@@ -1,0 +1,19 @@
+# cargo about: the licenses of the crates in the server binary, shipped with every build of it as
+# THIRD_PARTY_LICENSES.html. The accepted list matches deny.toml.
+accepted = ["MIT", "Apache-2.0", "BSD-3-Clause", "Zlib", "MPL-2.0", "Unicode-3.0", "ISC"]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+# Build dependencies stay in: lua-src compiles Lua into the binary.
+ignore-build-dependencies = false
+ignore-dev-dependencies = true
+# The server's own crates are under the server's LICENSE.
+private = { ignore = true }
+workarounds = ["ring"]
+
+# Its LICENSE holds the crate's MIT license and Lua's, which a plain MIT match would replace with the template text.
+[lua-src.clarify]
+license = "MIT"
+
+[[lua-src.clarify.files]]
+path = "LICENSE"
+license = "MIT"
+checksum = "bb53bb4136a0ac250ba54c3baf6fb0ee22f33879a696848dc0d0aa64dfa9412d"

@@ -1,0 +1,406 @@
+//! Edit sessions and map documents (ADR 0043).
+
+use std::time::Duration;
+
+use crate::event::EditEntity;
+use crate::ids::{BlipId, ColshapeId, GangZoneId, LabelId, MarkerId, ObjectId, PickupId, PlayerId, VehicleId};
+use crate::maps::{MapDocument, MapVehicle};
+use crate::objects::{ObjectParent, ObjectSpec};
+use crate::pickups::PickupSpec;
+use crate::protocol::VEHICLE_FULL_HEALTH;
+use crate::protocol::edit_snap_ok;
+use crate::roster::{EditError, EditTarget, EditUpdate};
+use crate::send::Send;
+use crate::vehicles::{VehicleParam, VehicleSpec};
+use crate::world_elements::Attach;
+use crate::world_scope::WorldScope;
+
+use super::ServerApi;
+use super::elements::{BlipParams, GangZoneParams, LabelParams, MarkerParams};
+use super::error::ApiError;
+
+/// What `load_map` created, in the document's order of each section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedMap {
+    pub objects: Vec<ObjectId>,
+    pub vehicles: Vec<VehicleId>,
+    pub pickups: Vec<PickupId>,
+    pub labels: Vec<LabelId>,
+    pub blips: Vec<BlipId>,
+    pub markers: Vec<MarkerId>,
+    pub gang_zones: Vec<GangZoneId>,
+    pub colshapes: Vec<ColshapeId>,
+}
+
+impl From<EditEntity> for EditTarget {
+    fn from(entity: EditEntity) -> Self {
+        match entity {
+            EditEntity::Object(id) => EditTarget::Object(id.0),
+            EditEntity::Vehicle(id) => EditTarget::Vehicle(id.0),
+            EditEntity::Pickup(id) => EditTarget::Pickup(id.0),
+            EditEntity::GangZone(id) => EditTarget::GangZone(id.0),
+            EditEntity::Colshape(id) => EditTarget::Colshape(id.0),
+        }
+    }
+}
+
+/// A change to an edit session: `None` leaves the field, `selected` `Some(None)` clears the selection.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EditParams {
+    pub grid: Option<f32>,
+    pub angle: Option<f32>,
+    pub pick_parent: Option<bool>,
+    pub selected: Option<Option<EditEntity>>,
+}
+
+impl ServerApi<'_> {
+    /// Opens the player's edit session. Its camera flies free and its controls are taken until `end_edit`, its death or its
+    /// departure. `grid` in meters and `angle` in degrees are the tool's snap, 0 = none.
+    pub fn begin_edit(&mut self, id: PlayerId, grid: f32, angle: f32) -> Result<Vec<Send>, ApiError> {
+        if !edit_snap_ok(grid, angle) {
+            return Err(ApiError::InvalidEdit("the snap is out of range"));
+        }
+        self.roster
+            .begin_edit(id.0, grid, angle)
+            .map_err(|e| Self::edit_error(id, e))
+    }
+
+    /// Closes the session. Without one: no sends.
+    pub fn end_edit(&mut self, id: PlayerId) -> Vec<Send> {
+        self.roster.end_edit(id.0).unwrap_or_default()
+    }
+
+    pub fn update_edit(&mut self, id: PlayerId, params: EditParams) -> Result<Vec<Send>, ApiError> {
+        let grid = params.grid.unwrap_or(0.0);
+        let angle = params.angle.unwrap_or(0.0);
+        if !edit_snap_ok(grid, angle) {
+            return Err(ApiError::InvalidEdit("the snap is out of range"));
+        }
+        let update = EditUpdate {
+            grid: params.grid,
+            angle: params.angle,
+            pick_parent: params.pick_parent,
+            selected: params.selected.map(|s| s.map(EditTarget::from)),
+        };
+        self.roster
+            .update_edit(id.0, update)
+            .map_err(|e| Self::edit_error(id, e))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn object_room(&self) -> usize {
+        self.roster.object_room()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn object_scope(&self, id: ObjectId) -> Option<WorldScope> {
+        self.roster.object_spec(id.0).map(|s| s.scope)
+    }
+
+    pub fn has_edit_session(&self, id: PlayerId) -> bool {
+        self.roster.has_edit_session(id.0)
+    }
+
+    /// Where the player's session camera was last reported and where it looks, by the client's word; None without one.
+    pub fn edit_camera(&self, id: PlayerId) -> Option<([f32; 3], [f32; 3])> {
+        self.roster.edit_camera(id.0)
+    }
+
+    /// Sends the object to the player again: what a commit proposed leaves its copy, applied or not.
+    pub fn resend_object(&mut self, id: PlayerId, object: ObjectId) -> Vec<Send> {
+        self.roster.resend_object(id.0, object.0)
+    }
+
+    /// Sends the player the vehicle's pose again, unless it moved since the proposal at `rev` (the move went out to every
+    /// copy): what a commit proposed leaves the editor's copy, applied or not.
+    pub fn resend_vehicle_pose(&mut self, id: PlayerId, vehicle: VehicleId, rev: u16) -> Vec<Send> {
+        if self.roster.vehicle_pose_rev(vehicle.0) != Some(rev) {
+            return Vec::new();
+        }
+        self.roster.resend_vehicle_pose(id.0, vehicle.0).into_iter().collect()
+    }
+
+    /// Sends the player the pickup again, unless it moved since the proposal at `rev`, as `resend_vehicle_pose`.
+    pub fn resend_pickup_pose(&mut self, id: PlayerId, pickup: PickupId, rev: u32) -> Vec<Send> {
+        if self.roster.pickup_pose_rev(pickup.0) != Some(rev) {
+            return Vec::new();
+        }
+        self.roster.resend_pickup_pose(id.0, pickup.0).into_iter().collect()
+    }
+
+    /// Refuses a pick of an entity the session's resource does not own.
+    pub fn refuse_edit_pick(&mut self, id: PlayerId, entity: EditEntity) -> Vec<Send> {
+        let update = EditUpdate {
+            selected: Some(None),
+            ..EditUpdate::default()
+        };
+        let mut sends = self.roster.update_edit(id.0, update).unwrap_or_default();
+        match entity {
+            EditEntity::Object(object) => sends.extend(self.resend_object(id, object)),
+            EditEntity::Vehicle(vehicle) => sends.extend(self.roster.resend_vehicle_pose(id.0, vehicle.0)),
+            EditEntity::Pickup(pickup) => sends.extend(self.roster.resend_pickup_pose(id.0, pickup.0)),
+            EditEntity::GangZone(zone) => self.roster.resend_gang_zone(id.0, zone.0),
+            EditEntity::Colshape(shape) => self.roster.resend_colshape(id.0, shape.0),
+        }
+        sends
+    }
+
+    /// The next tick shows the player the zone again, unless it changed since the proposal at `rev` (the change went
+    /// out to every copy), as `resend_vehicle_pose`.
+    pub fn resend_gang_zone(&mut self, id: PlayerId, zone: GangZoneId, rev: u32) {
+        if self.roster.gang_zone_rev(zone.0) == Some(rev) {
+            self.roster.resend_gang_zone(id.0, zone.0);
+        }
+    }
+
+    pub fn gang_zone_rev(&self, id: GangZoneId) -> Option<u32> {
+        self.roster.gang_zone_rev(id.0)
+    }
+
+    /// As `resend_gang_zone`, for a colshape's form.
+    pub fn resend_colshape(&mut self, id: PlayerId, shape: ColshapeId, rev: u32) {
+        if self.roster.colshape_rev(shape.0) == Some(rev) {
+            self.roster.resend_colshape(id.0, shape.0);
+        }
+    }
+
+    pub fn colshape_rev(&self, id: ColshapeId) -> Option<u32> {
+        self.roster.colshape_rev(id.0)
+    }
+
+    fn edit_error(id: PlayerId, error: EditError) -> ApiError {
+        match error {
+            EditError::PlayerNotFound => ApiError::PlayerNotFound(id),
+            EditError::NotAlive => ApiError::InvalidEdit("the player is not alive"),
+            EditError::Seated => ApiError::InvalidEdit("the player is in a vehicle"),
+            EditError::AlreadyOpen => ApiError::InvalidEdit("the player already has a session"),
+            EditError::NotOpen => ApiError::InvalidEdit("the player has no session"),
+            EditError::ObjectNotFound => ApiError::InvalidEdit("no such object"),
+            EditError::VehicleNotFound => ApiError::InvalidEdit("no such vehicle"),
+            EditError::PickupNotFound => ApiError::InvalidEdit("no such pickup"),
+            EditError::GangZoneNotFound => ApiError::InvalidEdit("no such gang zone"),
+            EditError::ColshapeNotFound => ApiError::InvalidEdit("no such colshape"),
+            EditError::QueueFull => ApiError::ReliableQueueFull,
+        }
+    }
+
+    pub fn pickup_pose_rev(&self, id: PickupId) -> Option<u32> {
+        self.roster.pickup_pose_rev(id.0)
+    }
+
+    /// Creates what a checked map document places in `scope`, whose interior each entity replaces: all of it or none.
+    pub fn load_map(&mut self, document: &MapDocument, scope: WorldScope) -> Result<(LoadedMap, Vec<Send>), ApiError> {
+        // Every limited family is checked before anything is made: each add queues its reliable shows at once, and a
+        // rollback could not take those back, so the clients would see part of the map come and go.
+        let room = self.roster.element_room();
+        let fits = self.roster.object_room() >= document.objects.len()
+            && room.labels >= document.labels.len()
+            && room.blips >= document.blips.len()
+            && room.markers >= document.markers.len()
+            && room.gang_zones >= document.gang_zones.len()
+            && self.roster.colshape_room() >= document.colshapes.len();
+        if !fits {
+            return Err(ApiError::TooManyPrimitives);
+        }
+        let mut ids: Vec<ObjectId> = Vec::with_capacity(document.objects.len());
+        for object in &document.objects {
+            let spec = ObjectSpec {
+                model: object.model,
+                pos: object.pos,
+                rot: object.rot,
+                stream_distance: object.stream_distance,
+                parent: object.parent.map(|at| ObjectParent::Object(ids[at].0)),
+                viewer: None,
+                scope: WorldScope {
+                    virtual_world: scope.virtual_world,
+                    interior: object.interior,
+                },
+            };
+            let added = self.roster.add_objects([spec]).ok_or(ApiError::TooManyPrimitives)?;
+            ids.extend(added.into_iter().map(ObjectId));
+        }
+        let mut sends = Vec::new();
+        let mut loaded = LoadedMap {
+            objects: ids,
+            vehicles: Vec::with_capacity(document.vehicles.len()),
+            pickups: Vec::with_capacity(document.pickups.len()),
+            labels: Vec::with_capacity(document.labels.len()),
+            blips: Vec::with_capacity(document.blips.len()),
+            markers: Vec::with_capacity(document.markers.len()),
+            gang_zones: Vec::with_capacity(document.gang_zones.len()),
+            colshapes: Vec::with_capacity(document.colshapes.len()),
+        };
+        let mut place = |api: &mut Self, loaded: &mut LoadedMap| -> Result<(), ApiError> {
+            for vehicle in &document.vehicles {
+                let (id, v) = api.load_map_vehicle(vehicle, scope.virtual_world)?;
+                loaded.vehicles.push(id);
+                sends.extend(v);
+            }
+            for pickup in &document.pickups {
+                let spec = PickupSpec {
+                    model: pickup.model,
+                    pos: pickup.pos,
+                    scale: pickup.scale,
+                    highlight: pickup.highlight,
+                    behavior: pickup.behavior,
+                    respawn: (pickup.respawn_delay > 0).then(|| Duration::from_secs(u64::from(pickup.respawn_delay))),
+                };
+                let scope = WorldScope {
+                    virtual_world: scope.virtual_world,
+                    interior: pickup.interior,
+                };
+                let (id, v) = api.add_pickup_scoped(spec, scope)?;
+                loaded.pickups.push(id);
+                sends.extend(v);
+            }
+            let scope_of = |interior| WorldScope {
+                virtual_world: scope.virtual_world,
+                interior,
+            };
+            for label in &document.labels {
+                let (id, v) = api.add_label(LabelParams {
+                    text: label.text.clone(),
+                    color: label.color,
+                    pos: label.pos,
+                    draw_distance: label.draw_distance,
+                    attach: Attach::None,
+                    viewer: None,
+                    scope: scope_of(label.interior),
+                })?;
+                loaded.labels.push(id);
+                sends.extend(v);
+            }
+            for blip in &document.blips {
+                let (id, v) = api.add_blip(BlipParams {
+                    sprite: blip.icon,
+                    color: blip.color,
+                    pos: blip.pos,
+                    attach: Attach::None,
+                    viewer: None,
+                    scope: scope_of(blip.interior),
+                    size: blip.size,
+                    pulse: blip.pulse,
+                    short_range: blip.short_range,
+                    draw_distance: blip.draw_distance,
+                })?;
+                loaded.blips.push(id);
+                sends.extend(v);
+            }
+            for marker in &document.markers {
+                let (id, v) = api.add_marker(MarkerParams {
+                    icon: marker.icon,
+                    color: marker.color,
+                    text: marker.text.clone(),
+                    pos: marker.pos,
+                    attach: Attach::None,
+                    viewer: None,
+                    scope: scope_of(marker.interior),
+                })?;
+                loaded.markers.push(id);
+                sends.extend(v);
+            }
+            for zone in &document.gang_zones {
+                let (id, v) = api.add_gang_zone(GangZoneParams {
+                    min: zone.min,
+                    max: zone.max,
+                    color: zone.color,
+                    alpha: zone.alpha,
+                    visible: true,
+                    scope: scope_of(zone.interior),
+                })?;
+                loaded.gang_zones.push(id);
+                sends.extend(v);
+            }
+            for shape in &document.colshapes {
+                loaded
+                    .colshapes
+                    .push(api.add_colshape(shape.form, scope_of(shape.interior))?);
+            }
+            Ok(())
+        };
+        if let Err(e) = place(self, &mut loaded) {
+            // The document and the room were checked: only a bug gets here, and a half-made map is worse than none.
+            for id in &loaded.colshapes {
+                let _ = self.roster.remove_colshape(id.0);
+            }
+            for id in &loaded.gang_zones {
+                let _ = self.roster.remove_gang_zone(id.0);
+            }
+            for id in &loaded.markers {
+                let _ = self.roster.remove_marker(id.0);
+            }
+            for id in &loaded.blips {
+                let _ = self.roster.remove_blip(id.0);
+            }
+            for id in &loaded.labels {
+                let _ = self.roster.remove_label(id.0);
+            }
+            for id in &loaded.pickups {
+                let _ = self.roster.remove_pickup(id.0);
+            }
+            for id in &loaded.vehicles {
+                let _ = self.roster.remove_vehicle(id.0);
+            }
+            for id in loaded.objects.iter().rev() {
+                let _ = self.roster.remove_object(id.0);
+            }
+            return Err(e);
+        }
+        sends.extend(self.roster.reconcile_streaming());
+        Ok((loaded, sends))
+    }
+
+    fn load_map_vehicle(&mut self, v: &MapVehicle, virtual_world: u32) -> Result<(VehicleId, Vec<Send>), ApiError> {
+        let spec = VehicleSpec {
+            model: v.model,
+            pos: v.pos,
+            heading: v.rot[2],
+            colors: v.colors,
+            clockwise: true,
+        };
+        let scope = WorldScope {
+            virtual_world,
+            interior: v.interior,
+        };
+        let (id, mut sends) = self.add_vehicle_scoped(spec, scope)?;
+        let mut apply = || -> Result<(), ApiError> {
+            if v.rot[0] != 0.0 || v.rot[1] != 0.0 {
+                sends.extend(self.set_vehicle_rotation(id, v.rot[0], v.rot[1], v.rot[2])?);
+            }
+            if v.paintjob.is_some() {
+                sends.extend(self.set_vehicle_paintjob(id, v.paintjob)?);
+            }
+            for &component in &v.components {
+                sends.extend(self.add_vehicle_component(id, component)?);
+            }
+            if v.plate.is_some() {
+                sends.extend(self.set_vehicle_plate(id, v.plate.as_deref())?);
+            }
+            if v.locked {
+                sends.extend(self.set_vehicle_param(id, VehicleParam::Locked, true)?);
+            }
+            if let Some(has) = v.siren {
+                sends.extend(self.set_vehicle_has_siren(id, has)?);
+            }
+            if v.health != VEHICLE_FULL_HEALTH {
+                sends.extend(self.set_vehicle_health(id, v.health)?);
+            }
+            if v.frozen {
+                sends.extend(self.set_vehicle_frozen(id, true)?);
+            }
+            Ok(())
+        };
+        match apply() {
+            Ok(()) => Ok((id, sends)),
+            Err(e) => {
+                let _ = self.roster.remove_vehicle(id.0);
+                Err(e)
+            }
+        }
+    }
+
+    /// The revision of the last gamemode transform of `vehicle`, None for an unknown vehicle.
+    pub fn vehicle_pose_rev(&self, vehicle: VehicleId) -> Option<u16> {
+        self.roster.vehicle_pose_rev(vehicle.0)
+    }
+}

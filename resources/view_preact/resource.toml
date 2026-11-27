@@ -1,0 +1,9 @@
+name = "view_preact"
+type = "gamemode"
+
+[server]
+scripts = ["server.lua"]
+
+[client]
+# Everything `npm run build` writes to ui/.
+files = ["ui/"]

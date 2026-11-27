@@ -1,0 +1,3 @@
+/node_modules/
+# The build output: `npm run build` writes it, and the server reads it when the resource starts.
+/ui/

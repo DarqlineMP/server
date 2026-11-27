@@ -1,0 +1,5 @@
+name = "hello"
+type = "gamemode"
+
+[server]
+scripts = ["server.lua"]

@@ -1,0 +1,55 @@
+:root {
+  --text: #f2f4ff;
+  --accent: #b548ff;
+  --line: #009dff;
+  --panel: #03040a;
+  --panel-opacity: 0.72;
+}
+
+/* The game shows through everything the page does not paint. */
+body {
+  margin: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: sans-serif;
+}
+
+.panel {
+  position: absolute;
+  top: 20%;
+  left: 50%;
+  width: 360px;
+  padding: 24px;
+  transform: translateX(-50%);
+  background: color-mix(in srgb, var(--panel) calc(var(--panel-opacity) * 100%), transparent);
+  border-left: 4px solid var(--line);
+}
+
+h1 {
+  margin: 0 0 8px;
+  font-size: 22px;
+}
+
+.count {
+  margin: 8px 0;
+  font-size: 64px;
+}
+
+.buttons {
+  display: flex;
+  gap: 8px;
+}
+
+button {
+  flex: 1;
+  padding: 10px;
+  border: 1px solid var(--accent);
+  background: transparent;
+  color: var(--text);
+  font-size: 16px;
+  cursor: pointer;
+}
+
+button:hover {
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
+}

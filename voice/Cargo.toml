@@ -1,0 +1,12 @@
+[package]
+name = "darqlinemp-voice"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "Wire format of the DarqlineMP voice plane"
+license = "MPL-2.0"
+repository = "https://github.com/DarqlineMP/server"
+publish = false
+
+[lib]
+name = "dlmp_voice"

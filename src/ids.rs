@@ -1,0 +1,71 @@
+//! Server-domain handles of the elements the server owns: opaque newtypes over the ids it assigns, so the API
+//! speaks `PlayerId` or `VehicleId` instead of a bare `u32`.
+
+/// Server-domain handle for a player: the server-assigned `player_id`. Opaque-ish newtype so the API speaks
+/// `PlayerId` instead of a bare `u32` (the "player handle" the lifecycle roadmap refers to).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PlayerId(pub u32);
+
+/// Server-domain handle for a 3D text label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LabelId(pub u32);
+
+/// Server-domain handle for a map blip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlipId(pub u32);
+
+/// Server-domain handle for a gang zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GangZoneId(pub u32);
+
+/// Server-domain handle for a checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CheckpointId(pub u32);
+
+/// Server-domain handle for an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ObjectId(pub u32);
+
+/// Server-domain handle for a static actor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ActorId(pub u32);
+
+/// Server-domain handle for a colshape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ColshapeId(pub u32);
+
+/// Server-domain handle for a team.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TeamId(pub u32);
+
+/// Server-domain handle for a voice channel; the same number names it on the voice plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VoiceChannelId(pub u32);
+
+/// Server-domain handle for one show of a dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DialogId(pub u32);
+
+/// Server-domain handle for one opening of a resource view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ViewId(pub u32);
+
+/// Server-domain handle for an on-screen marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MarkerId(pub u32);
+
+/// Server-domain handle for one show of a menu; steps between its levels keep it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MenuId(pub u32);
+
+/// Server-domain handle for one show of an offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OfferId(pub u32);
+
+/// Server-domain handle for a server-owned pickup (its registry id).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PickupId(pub u32);
+
+/// Server-domain handle for a server-owned vehicle (its registry id).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VehicleId(pub u32);

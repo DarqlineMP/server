@@ -1,0 +1,26 @@
+[package]
+name = "darqlinemp-game"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "The DarqlineMP game connection: its handshake, packet protection and frames, shared by the server and the game client"
+license = "MPL-2.0"
+repository = "https://github.com/DarqlineMP/server"
+publish = false
+
+[lib]
+name = "dlmp_game"
+
+[dependencies]
+# The Noise framework: the handshake and the session's packet encryption.
+snow = { version = "0.10", default-features = false, features = ["std", "default-resolver", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
+# The seal of the datagrams before the handshake completes.
+chacha20poly1305 = "0.10"
+# The seal's key and the packet number mask.
+blake2 = "0.10"
+# The address cookie.
+hmac = "0.12"
+sha2 = "0.10"
+# The server signs the handshake with its identity key.
+ed25519-dalek = "2"
+getrandom = "0.4"

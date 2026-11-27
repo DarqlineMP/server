@@ -1,0 +1,88 @@
+//! Arguments of player actions: messages, teleports, spawns and player readbacks.
+
+use mlua::{Table, Value};
+
+use crate::sdk::{PlayerLifeState, PlayerView};
+use crate::spawn::SpawnPoint;
+
+use super::{opt, parse_point, req};
+
+/// A `send_message` argument: a string, or a list of `{text=..., color=0xRRGGBB|nil}` runs.
+pub(crate) fn parse_message(message: &Value) -> mlua::Result<Vec<(String, Option<u32>)>> {
+    match message {
+        Value::String(s) => Ok(vec![(s.to_str()?.to_string(), None)]),
+        Value::Table(list) => list
+            .sequence_values::<Table>()
+            .map(|run| {
+                let run = run?;
+                Ok((run.get::<String>("text")?, run.get::<Option<u32>>("color")?))
+            })
+            .collect(),
+        other => Err(mlua::Error::runtime(format!(
+            "message must be a string or a list of segments, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Borrows parsed runs for `ServerApi::send_message_segments`.
+pub(crate) fn message_runs(runs: &[(String, Option<u32>)]) -> Vec<(&str, Option<u32>)> {
+    runs.iter().map(|(text, color)| (text.as_str(), *color)).collect()
+}
+
+pub(crate) fn player_name(view: &PlayerView) -> String {
+    String::from_utf8_lossy(&view.name).trim_end_matches('\0').to_string()
+}
+
+/// `Player:teleport` args: a point, and `ground` to stand the player on the ground under x, y; `z` is then optional and
+/// only guesses the height (default 0).
+pub(crate) fn parse_teleport(t: &Table) -> mlua::Result<(SpawnPoint, bool)> {
+    let ground = opt::<bool>(t, "ground", false)?;
+    let z = if ground {
+        opt::<f32>(t, "z", 0.0)?
+    } else {
+        req::<f32>(t, "z")?
+    };
+    Ok((
+        SpawnPoint {
+            pos: [req::<f32>(t, "x")?, req::<f32>(t, "y")?, z],
+            heading: opt::<f32>(t, "heading", 0.0)?,
+            interior: opt::<i32>(t, "interior", 0)?,
+        },
+        ground,
+    ))
+}
+
+/// spawn_player options: `{skin, variant = 1, x?, y?, z?, heading?, interior?}`; omitted
+/// coordinates fall back to the server spawn policy at call time.
+pub(crate) struct SpawnArgs {
+    pub skin: u32,
+    pub variant: u16,
+    pub point: Option<SpawnPoint>,
+}
+
+pub(crate) fn parse_spawn(t: &Table) -> mlua::Result<SpawnArgs> {
+    // A partial position is a script bug, not "use the default": any of x/y/z/heading/interior requires the full x/y/z.
+    let mut any_position = false;
+    for key in ["x", "y", "z", "heading", "interior"] {
+        any_position |= t.contains_key(key)?;
+    }
+    let point = if any_position { Some(parse_point(t)?) } else { None };
+    Ok(SpawnArgs {
+        skin: req::<u32>(t, "skin")?,
+        variant: opt::<u16>(t, "variant", 1)?,
+        point,
+    })
+}
+
+/// The Lua name of a special action.
+pub(crate) fn life_state_name(state: PlayerLifeState) -> &'static str {
+    match state {
+        PlayerLifeState::PreSpawn => "pre_spawn",
+        PlayerLifeState::OnFoot => "on_foot",
+        PlayerLifeState::Driver => "driver",
+        PlayerLifeState::Passenger => "passenger",
+        PlayerLifeState::Dead => "dead",
+        PlayerLifeState::Spectating => "spectating",
+    }
+}

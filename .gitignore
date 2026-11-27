@@ -1,0 +1,21 @@
+/target/
+# Written next to resources/ at run time: the ban list, the server's key files and the resource storage.
+/bans.toml
+/bans.toml.tmp
+/server_identity.key
+/server_identity.key.tmp
+/server_identity.key.old
+/server_identity.rotation
+/server_identity.*.new
+/server_secrets.key
+/server_secrets.key.tmp
+/data/
+# Drafts of the map editor: the maps themselves are committed with their resource.
+/resources/*/maps/.autosave/
+# The signing key of the web auth provider example, made on its first run.
+/examples/web-auth-provider/provider-key.pem
+# The documentation site: its dependencies, the Vite cache, the build's scratch files and the built site.
+/docs/node_modules/
+/docs/.vitepress/cache/
+/docs/.vitepress/.temp/
+/docs/.vitepress/dist/

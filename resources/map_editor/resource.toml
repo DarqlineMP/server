@@ -1,0 +1,17 @@
+name = "map_editor"
+type = "gamemode"
+
+[server]
+scripts = ["server.lua"]
+
+[client]
+files = [
+    "ui/index.html",
+    "ui/studio.css",
+    "ui/studio.js",
+    "ui/catalog.json",
+    "ui/vehicles.json",
+    "ui/fonts/exo2-regular.ttf",
+    "ui/fonts/exo2-semibold.ttf",
+    "ui/fonts/noto-sans-mono.ttf",
+]

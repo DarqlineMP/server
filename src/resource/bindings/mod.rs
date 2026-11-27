@@ -1,0 +1,797 @@
+//! Per-VM `dlmp` namespace and sandbox: registration (events, commands), timers, and typed wrappers over `ServerApi`
+//! reached through the scoped dispatch context, plus lookups (`dlmp.players()`, `dlmp.get_player(id)`). Semantic failures
+//! return `nil, err`; malformed arguments raise Lua errors. `ServerApi` validation stays authoritative.
+
+mod body;
+mod dialogs;
+mod editing;
+mod elements;
+mod hud;
+mod input;
+mod players;
+mod secrets;
+mod server;
+mod storage;
+mod vehicles;
+mod views;
+mod voice;
+mod weapons;
+mod world;
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+use mlua::{AnyUserData, Function, HookTriggers, Lua, MultiValue, ObjectLike, Table, Value, Variadic, VmState};
+use tracing::info;
+
+use crate::protocol::WEAPON_PROPERTY_FIRST_FLAG;
+use crate::sdk::{
+    ApiError, HudOwner, PlatformAction, PlayerId, PlayerListScope, PlayerVehicleParams, ServerApi, VehicleParam,
+};
+use crate::session::Send;
+
+use super::ResourceId;
+use super::actions::{self, fail, ok_true};
+use super::dispatch::{self, SharedDispatch, WATCHDOG_STRIDE, Watchdog};
+use super::elements::{ElementId, LuaElement};
+use super::handles::{
+    LuaActor, LuaBlip, LuaCheckpoint, LuaColshape, LuaGangZone, LuaLabel, LuaMarker, LuaObject, LuaPickup, LuaPlayer,
+    LuaTeam, LuaVehicle, LuaVoiceChannel, PLAYER_TWINS,
+};
+use super::marshal;
+use super::ownership::{Owned, OwnedKind};
+use super::registry::DialogEntry;
+use super::registry::MenuEntry;
+use super::registry::OfferEntry;
+use super::registry::{
+    CommandHandler, ConsoleCommand, EventHandler, LuaTimer, MIN_TIMER_DELAY_MS, Priority, SharedRegistries,
+    TimerControl, TimerEntry,
+};
+use super::{args, handles};
+
+/// The built-in events a handler can refuse (ADR 0038): an explicit `false`, an error or a timeout refuses them.
+pub(crate) const REFUSABLE_EVENTS: [&str; 10] = [
+    "vehicle_start_enter",
+    "vehicle_jack",
+    "vehicle_control",
+    "trailer_attach",
+    "winch_attach",
+    "player_remote_enter",
+    "player_detonate_satchels",
+    "player_stealth_kill",
+    "player_chat",
+    "player_connecting",
+];
+
+/// Accepted built-in event names. Custom resource events are a separate feature.
+pub(crate) const BUILTIN_EVENTS: [&str; 55] = [
+    "resource_start",
+    "resource_stop",
+    "player_auth",
+    "player_auth_disconnect",
+    "auth_request",
+    "player_connect",
+    "player_disconnect",
+    "player_spawn",
+    "player_pause",
+    "player_voice",
+    "voice_channel_join",
+    "voice_channel_leave",
+    "player_waypoint",
+    "player_weapon_switch",
+    "player_weapon_reload",
+    "player_suspicion",
+    "player_key_change",
+    "player_state_change",
+    "player_interior_change",
+    "player_stealth_kill",
+    "player_death",
+    "pickup_interact",
+    "checkpoint_enter",
+    "checkpoint_leave",
+    "colshape_enter",
+    "colshape_leave",
+    "object_move_end",
+    "entity_select",
+    "entity_edit",
+    "edit_end",
+    "player_weapon_fire",
+    "player_projectile_create",
+    "player_chat",
+    "player_action",
+    "player_damage",
+    "player_enter_vehicle",
+    "player_exit_vehicle",
+    "player_connecting",
+    "player_remote_enter",
+    "player_remote_exit",
+    "player_detonate_satchels",
+    "vehicle_death",
+    "vehicle_damage",
+    "vehicle_control",
+    "vehicle_start_enter",
+    "vehicle_jack",
+    "vehicle_syncer",
+    "spectate_lost",
+    "player_stream_in",
+    "player_stream_out",
+    "vehicle_respawn",
+    "trailer_attach",
+    "trailer_detach",
+    "winch_attach",
+    "winch_detach",
+];
+
+const MAX_COMMAND_NAME: usize = 64;
+
+/// Registry key of the per-VM `require` cache; dies with the VM, so reload resets it.
+const MODULE_CACHE_KEY: &str = "dlmp.require.modules";
+
+/// Stable identity of a Lua function within its VM.
+fn fn_key(f: &Function) -> usize {
+    Value::Function(f.clone()).to_pointer() as usize
+}
+
+/// A weapon skill tier by its Lua name (`nil` = "std"), None for any other.
+fn weapon_skill_arg(name: Option<&str>) -> Option<u8> {
+    use crate::protocol::{WEAPON_SKILL_POOR, WEAPON_SKILL_PRO, WEAPON_SKILL_STD};
+    match name {
+        Some("poor") => Some(WEAPON_SKILL_POOR),
+        None | Some("std") => Some(WEAPON_SKILL_STD),
+        Some("pro") => Some(WEAPON_SKILL_PRO),
+        Some(_) => None,
+    }
+}
+
+fn parse_priority(opts: Option<&Table>) -> mlua::Result<Priority> {
+    let Some(opts) = opts else { return Ok(Priority::Normal) };
+    match opts.get::<Option<String>>("priority")? {
+        None => Ok(Priority::Normal),
+        Some(s) => Priority::parse(&s)
+            .ok_or_else(|| mlua::Error::RuntimeError(format!("unknown priority '{s}' (high/normal/low)"))),
+    }
+}
+
+/// Everything the VM install needs beyond the `Lua` handle: the resource's
+/// identity, on-disk directory, declared dependencies and the shared host wiring.
+pub(crate) struct InstallCtx<'a> {
+    pub id: ResourceId,
+    pub name: &'a str,
+    pub dir: Option<PathBuf>,
+    pub dependencies: Vec<String>,
+    pub registries: SharedRegistries,
+    pub dispatch: SharedDispatch,
+    pub watchdog: Watchdog,
+    /// The namespace of a resource with `[storage]`; `dlmp.db` exists only then.
+    pub storage: Option<Rc<crate::storage::Namespace>>,
+}
+
+pub(crate) use storage::reply_args as storage_reply_args;
+pub(crate) use views::{ViewOwner, open_view};
+
+/// Installs the sandbox baseline, the callback watchdog hook and the `dlmp`
+/// table into a fresh resource VM.
+/// The answer of a `dlmp.create_*`: the new entity is recorded as `owner`'s and returned as its handle; a facade refusal
+/// is `nil, err`.
+fn created<T: OwnedKind, H: mlua::UserData + 'static>(
+    lua: &Lua,
+    registries: &SharedRegistries,
+    owner: ResourceId,
+    made: Result<T, String>,
+    handle: impl FnOnce(T) -> H,
+) -> mlua::Result<actions::LuaPair> {
+    match made {
+        Ok(entity) => {
+            registries.borrow_mut().owned.own(owner, entity);
+            Ok((Value::UserData(lua.create_userdata(handle(entity))?), Value::Nil))
+        }
+        Err(msg) => fail(lua, &msg),
+    }
+}
+
+/// `dlmp.destroy_*`: removes the entity through the facade and drops its owner record whatever the answer.
+fn destroy_owned(
+    lua: &Lua,
+    ctx: &SharedDispatch,
+    registries: &SharedRegistries,
+    entity: impl Into<Owned>,
+) -> mlua::Result<actions::LuaPair> {
+    let entity = entity.into();
+    let remove = |api: &mut ServerApi<'_>| entity.remove(api);
+    let result = if entity.defers_streaming() {
+        actions::act_deferred(lua, ctx, remove)
+    } else {
+        actions::act(lua, ctx, remove)
+    }?;
+    registries.borrow_mut().owned.release(entity);
+    Ok(result)
+}
+
+pub(crate) fn install(lua: &Lua, ctx: InstallCtx<'_>) -> mlua::Result<()> {
+    let InstallCtx {
+        id,
+        name,
+        dir,
+        dependencies,
+        registries,
+        dispatch,
+        watchdog,
+        storage,
+    } = ctx;
+    let globals = lua.globals();
+
+    // Sandbox: base + table + string + math only (no os/io/package/debug), and code loading stripped from base. `require`
+    // is reinstalled as a narrow resource-scoped loader, not Lua's `package`.
+    globals.set("load", Value::Nil)?;
+    globals.set("loadfile", Value::Nil)?;
+    globals.set("dofile", Value::Nil)?;
+
+    // Time guard: a per-callback deadline armed around every Lua entry; a busy loop errors out instead of wedging the
+    // server. Lua has no error `pcall` cannot catch, so past the deadline `pcall` and `xpcall` raise it again when the
+    // call they protect returns. Lua turns hooks off while an `xpcall` handler answers the hook's error and while a
+    // finalizer runs: a handler is skipped past the deadline, and `__gc` is refused.
+    let wd = watchdog.clone();
+    let expired = lua.create_function(move |_, ()| Ok(wd.expired()))?;
+    lua.load(
+        r#"
+        local expired, message = ...
+        local raw_pcall, raw_xpcall, raw_setmetatable, rawget, error, type = pcall, xpcall, setmetatable, rawget, error, type
+        local function after(...)
+            if expired() then
+                error(message, 0)
+            end
+            return ...
+        end
+        pcall = function(...)
+            return after(raw_pcall(...))
+        end
+        xpcall = function(f, handler, ...)
+            if type(handler) ~= "function" then
+                return raw_xpcall(f, handler, ...)
+            end
+            return after(raw_xpcall(f, function(...)
+                if expired() then
+                    return message
+                end
+                return handler(...)
+            end, ...))
+        end
+        setmetatable = function(t, mt)
+            if type(mt) == "table" and rawget(mt, "__gc") ~= nil then
+                error("__gc is not available in a resource", 2)
+            end
+            return raw_setmetatable(t, mt)
+        end
+        "#,
+    )
+    .set_name("=sandbox")
+    .call::<()>((expired, dispatch::TIME_LIMIT_ERROR))?;
+    let wd = watchdog.clone();
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(WATCHDOG_STRIDE),
+        move |_, _| {
+            if wd.expired() {
+                Err(mlua::Error::RuntimeError(dispatch::TIME_LIMIT_ERROR.into()))
+            } else {
+                Ok(VmState::Continue)
+            }
+        },
+    );
+
+    // Script output goes to the server log, tagged with the resource name.
+    let res_name = name.to_string();
+    let print_ctx = dispatch.clone();
+    globals.set(
+        "print",
+        lua.create_function(move |_, args: Variadic<Value>| {
+            let text = args.iter().map(display_value).collect::<Vec<_>>().join("\t");
+            info!("[lua:{res_name}] {text}");
+            if let Ok(mut ctx) = print_ctx.try_borrow_mut()
+                && let Some(output) = ctx.console_output.as_mut()
+                && output.len() + text.len() < dispatch::MAX_CONSOLE_OUTPUT
+            {
+                output.push_str(&text);
+                output.push('\n');
+            }
+            Ok(())
+        })?,
+    )?;
+
+    let dlmp = lua.create_table()?;
+    dlmp.set("root", LuaElement(ElementId::Root))?;
+    dlmp.set("resource", LuaElement(ElementId::Resource(id)))?;
+    dlmp.set("resource_root", LuaElement(ElementId::ResourceRoot(id)))?;
+
+    install_registration(lua, &dlmp, id, &registries, &dispatch)?;
+    install_sdk(lua, &dlmp, id, &registries, &dispatch)?;
+    views::install(lua, &dlmp, id, name, &registries, &dispatch)?;
+    install_import(lua, &dlmp, name, dependencies, &registries, &dispatch, &watchdog)?;
+    editing::install(lua, &dlmp, id, dir.clone(), &registries, &dispatch)?;
+    install_require(lua, dir, &dispatch, &watchdog)?;
+    if let Some(namespace) = storage {
+        storage::install(lua, &dlmp, id, name, namespace, &registries)?;
+    }
+    secrets::install(lua, &dlmp, id, name, &registries, &dispatch)?;
+
+    super::install_context(lua, id, &dlmp)?;
+    globals.set("dlmp", dlmp)?;
+    Ok(())
+}
+
+/// Resource-local `require`: loads a `.lua` file from the resource directory, runs it once with the facade suspended
+/// (load-time code) under a fresh watchdog, caches the result per VM.
+fn install_require(
+    lua: &Lua,
+    dir: Option<PathBuf>,
+    dispatch: &SharedDispatch,
+    watchdog: &Watchdog,
+) -> mlua::Result<()> {
+    lua.set_named_registry_value(MODULE_CACHE_KEY, lua.create_table()?)?;
+    // Names currently mid-load, in order: the require chain for cycle detection.
+    // Shared across every (re-entrant) require call in this VM.
+    let loading: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let disp = dispatch.clone();
+    let wd = watchdog.clone();
+    lua.globals().set(
+        "require",
+        lua.create_function(move |lua, name: String| require_module(lua, dir.as_deref(), &disp, &wd, &loading, &name))?,
+    )?;
+    Ok(())
+}
+
+/// Cache hit returns the stored value; otherwise load once and cache. A name mid-load is a circular require; a failing
+/// module is not cached.
+fn require_module(
+    lua: &Lua,
+    dir: Option<&Path>,
+    dispatch: &SharedDispatch,
+    watchdog: &Watchdog,
+    loading: &Rc<RefCell<Vec<String>>>,
+    name: &str,
+) -> mlua::Result<Value> {
+    let root = dir.ok_or_else(|| {
+        mlua::Error::RuntimeError("require is unavailable: this resource has no on-disk directory".into())
+    })?;
+    let rel = module_rel_path(name).map_err(mlua::Error::RuntimeError)?;
+
+    // Modules are singletons per VM. Nil returns normalize to `true`, so a
+    // present cache entry is never nil — a nil read means "not loaded yet".
+    let cache: Table = lua.named_registry_value(MODULE_CACHE_KEY)?;
+    let cached: Value = cache.get(name)?;
+    if !matches!(cached, Value::Nil) {
+        return Ok(cached);
+    }
+
+    // The name is already being loaded further up the chain: a require cycle.
+    if loading.borrow().iter().any(|n| n == name) {
+        let mut chain = loading.borrow().clone();
+        chain.push(name.to_string());
+        return Err(mlua::Error::RuntimeError(format!(
+            "circular require: {}",
+            chain.join(" -> ")
+        )));
+    }
+
+    // Beyond the name allowlist, the real file after every link must be inside the resource directory.
+    let failed = |e: &dyn std::fmt::Display| {
+        mlua::Error::RuntimeError(format!(
+            "cannot load module '{name}' from {}: {e}",
+            root.join(&rel).display()
+        ))
+    };
+    let path = super::files::file(root, &rel).map_err(|e| failed(&e))?;
+    let code = std::fs::read_to_string(&path).map_err(|e| failed(&e))?;
+
+    loading.borrow_mut().push(name.to_string());
+    let result = {
+        // Module bodies run as load-time code: no facade reachable. A module loaded at the top level gets a time budget
+        // of its own; one required inside a callback runs on the callback's, so a chain of modules cannot outlast it.
+        let _no_api = dispatch::suspend(dispatch);
+        let _wd = watchdog.arm_within();
+        lua.load(code.as_str()).set_name(format!("{name}.lua")).eval::<Value>()
+    };
+    loading.borrow_mut().pop();
+
+    // Propagate a module error WITHOUT caching it (the loading mark is cleared).
+    let value = result?;
+    // A module that returns nothing (or nil) caches as `true`, Lua-style, so it
+    // is not re-executed on the next require.
+    let value = if matches!(value, Value::Nil) {
+        Value::Boolean(true)
+    } else {
+        value
+    };
+    cache.set(name, &value)?;
+    Ok(value)
+}
+
+/// Module name -> resource-relative `.lua` path. Segment allowlist `[A-Za-z0-9_-]` with `/`, which structurally bans
+/// `..`, backslashes, drives, absolute paths and extensions.
+fn module_rel_path(name: &str) -> Result<PathBuf, String> {
+    if name.is_empty() {
+        return Err("empty module name".into());
+    }
+    let mut path = PathBuf::new();
+    for seg in name.split('/') {
+        if seg.is_empty() {
+            return Err(format!("invalid module name '{name}': empty path segment"));
+        }
+        if !seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            return Err(format!(
+                "invalid module name '{name}': segments may use only letters, digits, '_' and '-' ('/' separates directories)"
+            ));
+        }
+        path.push(seg);
+    }
+    path.set_extension("lua");
+    Ok(path)
+}
+
+/// `dlmp.import("<resource>")`, the only public entry to another resource's exports (ADR 0027), gated on a declared
+/// dependency so the contract has teeth. Returns a proxy resolving functions lazily by name at call time, which keeps it
+/// reload-safe.
+fn install_import(
+    lua: &Lua,
+    dlmp: &Table,
+    resource_name: &str,
+    dependencies: Vec<String>,
+    registries: &SharedRegistries,
+    dispatch: &SharedDispatch,
+    watchdog: &Watchdog,
+) -> mlua::Result<()> {
+    let reg = registries.clone();
+    let disp = dispatch.clone();
+    let wd = watchdog.clone();
+    let this = resource_name.to_string();
+    dlmp.set(
+        "import",
+        lua.create_function(move |lua, target: String| {
+            // Only the static manifest contract is checked here; whether the
+            // target is running is resolved lazily per call (reload-safe).
+            if !dependencies.contains(&target) {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "'{target}' is not a declared dependency of '{this}' (add it to [server] dependencies)"
+                )));
+            }
+            build_export_proxy(lua, reg.clone(), disp.clone(), wd.clone(), target)
+        })?,
+    )?;
+    Ok(())
+}
+
+/// Export proxy: `proxy.<fn>` resolves lazily in `call_export`. An unknown/stopped target or a callee error is a Lua
+/// error (catchable with `pcall`).
+fn build_export_proxy(
+    lua: &Lua,
+    registries: SharedRegistries,
+    dispatch: SharedDispatch,
+    caller_watchdog: Watchdog,
+    resource: String,
+) -> mlua::Result<Table> {
+    let proxy = lua.create_table()?;
+    let meta = lua.create_table()?;
+    meta.set(
+        "__index",
+        lua.create_function(move |lua, (_, fn_name): (Table, String)| {
+            let reg = registries.clone();
+            let disp = dispatch.clone();
+            let resource = resource.clone();
+            let caller_wd = caller_watchdog.clone();
+            lua.create_function(move |lua, args: MultiValue| {
+                call_export(lua, &reg, &disp, &caller_wd, &resource, &fn_name, args)
+            })
+        })?,
+    )?;
+    proxy.set_metatable(Some(meta));
+    Ok(proxy)
+}
+
+/// One cross-VM call: marshal args out, resolve the target, guard nesting, run the callee (its watchdog, its
+/// `this_resource`), marshal results back.
+fn call_export(
+    caller: &Lua,
+    registries: &SharedRegistries,
+    dispatch: &SharedDispatch,
+    caller_watchdog: &Watchdog,
+    resource: &str,
+    func: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
+    // Copy the arguments out of the caller VM before touching the target.
+    let owned_args = marshal::to_owned_multi(args)?;
+
+    // Lazy by-name resolution (short borrow, released before the call).
+    let target = registries.borrow().find_export(resource, func).ok_or_else(|| {
+        mlua::Error::RuntimeError(format!(
+            "export '{resource}.{func}' is not available (resource not running or not exported)"
+        ))
+    })?;
+
+    // Bound recursion; the guard decrements on drop.
+    let _depth = dispatch::enter_export(dispatch)?;
+
+    let target_args = marshal::into_multi(&target.lua, &owned_args)?;
+
+    // Present the callee's own resource as `dlmp.this_resource` for its duration;
+    // restore whatever was there (the caller may itself be the target mid-event).
+    let ctx_guard = ExportContext::enter(&target.lua, target.resource)?;
+    let wd = target.watchdog.arm();
+    let result = target.func.call::<MultiValue>(target_args);
+    drop(wd);
+    drop(ctx_guard);
+    // The callee had a budget of its own, so the caller's ran on meanwhile, unchecked: its hook counts the caller's
+    // instructions only. A loop of export calls that each return in time ends with the caller's budget.
+    if caller_watchdog.expired() {
+        return Err(mlua::Error::RuntimeError(dispatch::TIME_LIMIT_ERROR.into()));
+    }
+    let ret = result?;
+
+    // Copy the results back into the caller VM.
+    let owned_ret = marshal::to_owned_multi(ret)?;
+    marshal::into_multi(caller, &owned_ret)
+}
+
+/// Saves the target VM's dispatch context, sets `this_resource` to the callee (event/source cleared) and restores on drop:
+/// an export call is not an event dispatch.
+struct ExportContext {
+    dlmp: Table,
+    event_name: Value,
+    source: Value,
+    this_resource: Value,
+}
+
+impl ExportContext {
+    // Raw, on the table the bindings installed: this runs outside the callee's time limit, where no code of the
+    // resource may run.
+    fn enter(lua: &Lua, resource: ResourceId) -> mlua::Result<ExportContext> {
+        let dlmp = super::context_table(lua)?;
+        let saved = ExportContext {
+            event_name: dlmp.raw_get("event_name")?,
+            source: dlmp.raw_get("source")?,
+            this_resource: dlmp.raw_get("this_resource")?,
+            dlmp: dlmp.clone(),
+        };
+        dlmp.raw_set("event_name", Value::Nil)?;
+        dlmp.raw_set("source", Value::Nil)?;
+        dlmp.raw_set("this_resource", LuaElement(ElementId::Resource(resource)))?;
+        Ok(saved)
+    }
+}
+
+impl Drop for ExportContext {
+    fn drop(&mut self) {
+        let _ = self.dlmp.raw_set("event_name", self.event_name.clone());
+        let _ = self.dlmp.raw_set("source", self.source.clone());
+        let _ = self.dlmp.raw_set("this_resource", self.this_resource.clone());
+    }
+}
+
+/// Event/command registration and timers.
+fn install_registration(
+    lua: &Lua,
+    dlmp: &Table,
+    id: ResourceId,
+    registries: &SharedRegistries,
+    dispatch: &SharedDispatch,
+) -> mlua::Result<()> {
+    // dlmp.add_event_handler(name, element, fn, [opts {propagate=true, priority="normal"}])
+    let reg = registries.clone();
+    dlmp.set(
+        "add_event_handler",
+        lua.create_function(
+            move |lua, (event, element, func, opts): (String, AnyUserData, Function, Option<Table>)| {
+                let element = element.borrow::<LuaElement>()?.0;
+                if !BUILTIN_EVENTS.contains(&event.as_str()) {
+                    return fail(lua, &format!("unknown event '{event}'"));
+                }
+                let propagate = match &opts {
+                    Some(o) => o.get::<Option<bool>>("propagate")?.unwrap_or(true),
+                    None => true,
+                };
+                let priority = parse_priority(opts.as_ref())?;
+                let key = fn_key(&func);
+                let mut reg = reg.borrow_mut();
+                if reg
+                    .events
+                    .iter()
+                    .any(|h| h.resource == id && h.event == event && h.element == element && h.fn_key == key)
+                {
+                    return fail(lua, "handler already registered for this event and element");
+                }
+                let seq = reg.next_seq();
+                reg.events.push(EventHandler {
+                    resource: id,
+                    event,
+                    element,
+                    func,
+                    fn_key: key,
+                    propagate,
+                    priority,
+                    seq,
+                });
+                Ok(ok_true())
+            },
+        )?,
+    )?;
+
+    // dlmp.remove_event_handler(name, element, fn)
+    let reg = registries.clone();
+    dlmp.set(
+        "remove_event_handler",
+        lua.create_function(move |lua, (event, element, func): (String, AnyUserData, Function)| {
+            let element = element.borrow::<LuaElement>()?.0;
+            let key = fn_key(&func);
+            let mut reg = reg.borrow_mut();
+            let before = reg.events.len();
+            reg.events
+                .retain(|h| !(h.resource == id && h.event == event && h.element == element && h.fn_key == key));
+            if reg.events.len() == before {
+                return fail(lua, "no such handler");
+            }
+            Ok(ok_true())
+        })?,
+    )?;
+
+    // dlmp.add_command_handler(name, fn, [opts {case_sensitive=false, priority="normal"}])
+    let reg = registries.clone();
+    dlmp.set(
+        "add_command_handler",
+        lua.create_function(move |lua, (name, func, opts): (String, Function, Option<Table>)| {
+            if name.is_empty() || name.len() > MAX_COMMAND_NAME || name.chars().any(char::is_whitespace) {
+                return fail(lua, "command name must be non-empty, short and without whitespace");
+            }
+            let case_sensitive = match &opts {
+                Some(o) => o.get::<Option<bool>>("case_sensitive")?.unwrap_or(false),
+                None => false,
+            };
+            let priority = parse_priority(opts.as_ref())?;
+            let key = fn_key(&func);
+            let mut reg = reg.borrow_mut();
+            if reg
+                .commands
+                .iter()
+                .any(|c| c.resource == id && c.name == name && c.fn_key == key)
+            {
+                return fail(lua, "handler already registered for this command");
+            }
+            let seq = reg.next_seq();
+            reg.commands.push(CommandHandler {
+                resource: id,
+                name,
+                func,
+                fn_key: key,
+                case_sensitive,
+                priority,
+                seq,
+            });
+            Ok(ok_true())
+        })?,
+    )?;
+
+    // dlmp.add_console_command(name, fn): a line of the server console, for what only the operator may do.
+    let reg = registries.clone();
+    dlmp.set(
+        "add_console_command",
+        lua.create_function(move |lua, (name, func): (String, Function)| {
+            if name.is_empty() || name.len() > MAX_COMMAND_NAME || name.chars().any(char::is_whitespace) {
+                return fail(lua, "command name must be non-empty, short and without whitespace");
+            }
+            if crate::event_dispatch::CORE_CONSOLE_COMMANDS.contains(&name.as_str()) {
+                return fail(lua, "the server core holds this console command");
+            }
+            let mut reg = reg.borrow_mut();
+            if reg.console_commands.iter().any(|c| c.name == name) {
+                return fail(lua, "another resource holds this console command");
+            }
+            reg.console_commands.push(ConsoleCommand {
+                resource: id,
+                name,
+                func,
+            });
+            Ok(ok_true())
+        })?,
+    )?;
+
+    // dlmp.remove_command_handler(name, fn)
+    let reg = registries.clone();
+    dlmp.set(
+        "remove_command_handler",
+        lua.create_function(move |lua, (name, func): (String, Function)| {
+            let key = fn_key(&func);
+            let mut reg = reg.borrow_mut();
+            let before = reg.commands.len();
+            reg.commands
+                .retain(|c| !(c.resource == id && c.name == name && c.fn_key == key));
+            if reg.commands.len() == before {
+                return fail(lua, "no such handler");
+            }
+            Ok(ok_true())
+        })?,
+    )?;
+
+    // dlmp.set_timer(delay_ms, repeats, fn, ...) -> timer
+    // The delay clamps up to 50ms; repeats=0 means infinite. Counted from the step time of the dispatch it runs in.
+    let reg = registries.clone();
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "set_timer",
+        lua.create_function(
+            move |_, (delay_ms, repeats, func, args): (i64, u32, Function, Variadic<Value>)| {
+                let delay = Duration::from_millis((delay_ms.max(0) as u64).max(MIN_TIMER_DELAY_MS));
+                let now = ctx
+                    .borrow()
+                    .now
+                    .ok_or_else(|| mlua::Error::RuntimeError("dlmp.set_timer before the first server step".into()))?;
+                let control = Rc::new(TimerControl::new());
+                let mut reg = reg.borrow_mut();
+                reg.timers.push(TimerEntry {
+                    resource: id,
+                    interval: delay,
+                    remaining: if repeats == 0 { None } else { Some(repeats) },
+                    next_due: now + delay,
+                    func,
+                    args: args.into_iter().collect(),
+                    control: control.clone(),
+                });
+                Ok(LuaTimer { control })
+            },
+        )?,
+    )?;
+
+    Ok(())
+}
+
+/// Lookups + the facade verbs. Each verb is a thin wrapper —
+/// `ServerApi` validates, produced `Send`s land in the dispatch context.
+// A HUD write in the caller's name: a stop then has entries of this resource to look for.
+fn hud_write(
+    lua: &Lua,
+    ctx: &SharedDispatch,
+    registries: &SharedRegistries,
+    id: ResourceId,
+    write: impl FnOnce(&mut ServerApi<'_>, HudOwner) -> Result<Vec<Send>, ApiError>,
+) -> mlua::Result<actions::LuaPair> {
+    let result = actions::act(lua, ctx, |api| write(api, HudOwner(id.0)))?;
+    if matches!(result.0, Value::Boolean(true)) {
+        let mut registries = registries.borrow_mut();
+        if !registries.hud_writers.contains(&id) {
+            registries.hud_writers.push(id);
+        }
+    }
+    Ok(result)
+}
+
+fn install_sdk(
+    lua: &Lua,
+    dlmp: &Table,
+    id: ResourceId,
+    registries: &SharedRegistries,
+    dispatch: &SharedDispatch,
+) -> mlua::Result<()> {
+    players::install(lua, dlmp, id, registries, dispatch)?;
+    body::install(lua, dlmp, id, registries, dispatch)?;
+    dialogs::install(lua, dlmp, id, registries, dispatch)?;
+    elements::install(lua, dlmp, id, registries, dispatch)?;
+    hud::install(lua, dlmp, id, registries, dispatch)?;
+    input::install(lua, dlmp, id, registries, dispatch)?;
+    server::install(lua, dlmp, id, registries, dispatch)?;
+    vehicles::install(lua, dlmp, id, registries, dispatch)?;
+    voice::install(lua, dlmp, id, registries, dispatch)?;
+    weapons::install(lua, dlmp, id, registries, dispatch)?;
+    world::install(lua, dlmp, id, registries, dispatch)?;
+    Ok(())
+}
+
+/// Human-readable rendering for `print` arguments; mirrors what a script author expects.
+fn display_value(v: &Value) -> String {
+    match v {
+        Value::Nil => "nil".into(),
+        Value::Boolean(b) => b.to_string(),
+        Value::Integer(i) => i.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.to_string_lossy().to_string(),
+        other => format!("<{}>", other.type_name()),
+    }
+}

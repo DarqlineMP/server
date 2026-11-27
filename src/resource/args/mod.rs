@@ -1,0 +1,103 @@
+//! Lua argument parsers: read Lua tables and values into the SDK's parameter types, one file per domain of the
+//! facade. Malformed arguments are Lua errors; value ranges stay with `ServerApi`.
+
+mod body;
+mod camera;
+mod dialogs;
+mod editing;
+mod elements;
+mod hud;
+mod players;
+mod server;
+mod vehicles;
+mod weapons;
+mod world;
+
+use mlua::{AnyUserData, Table};
+
+use crate::protocol::UI_ICONS;
+use crate::resource::handles::player_arg;
+use crate::sdk::{Attach, PlayerId, WorldScope};
+use crate::spawn::SpawnPoint;
+
+pub(crate) use body::{
+    parse_animation, parse_player_stat, parse_sound_pos, parse_special_action, player_stat, special_action_name,
+    world_bounds,
+};
+pub(crate) use camera::spectate_actions;
+pub(crate) use dialogs::{DialogSpec, form_values_table, parse_dialog_spec, parse_menu, parse_offer, parse_table};
+pub(crate) use editing::parse_edit;
+pub(crate) use elements::{
+    colshape_form_table, parse_blip, parse_checkpoint, parse_colshape, parse_colshape_form, parse_gang_zone,
+    parse_label, parse_marker,
+};
+pub(crate) use hud::{
+    game_hud_component, hud_target, parse_announcement, parse_gauge, parse_kill_feed, parse_notification,
+    parse_progress, parse_speedometer, parse_status_line, parse_ui_theme, ui_theme_table,
+};
+pub(crate) use players::{life_state_name, message_runs, parse_message, parse_spawn, parse_teleport, player_name};
+pub(crate) use server::ip_arg;
+pub(crate) use vehicles::{
+    parse_vehicle, parse_vehicle_damage, parse_vehicle_door, parse_winch, vehicle_damage_table, winch_name,
+};
+pub(crate) use weapons::{parse_explosion, parse_extinguish, parse_fire};
+pub(crate) use world::{bone_by_name, parse_actor, parse_object, parse_pickup};
+
+/// Lossy view of a NUL-padded fixed-width string field (animation lib/name readback).
+pub(crate) fn str_field(f: &[u8]) -> String {
+    let end = f.iter().position(|&b| b == 0).unwrap_or(f.len());
+    String::from_utf8_lossy(&f[..end]).into_owned()
+}
+
+// --- table-argument parsers (missing required fields raise Lua errors) ---
+
+pub(crate) fn req<V: mlua::FromLua>(t: &Table, key: &str) -> mlua::Result<V> {
+    t.get::<Option<V>>(key)?
+        .ok_or_else(|| mlua::Error::RuntimeError(format!("missing required field '{key}'")))
+}
+
+pub(crate) fn opt<V: mlua::FromLua>(t: &Table, key: &str, default: V) -> mlua::Result<V> {
+    Ok(t.get::<Option<V>>(key)?.unwrap_or(default))
+}
+
+/// `{x, y, z, heading = 0, interior = 0}` (heading in degrees) -> SpawnPoint. Used by set_spawn_point, set_respawn,
+/// teleport and the spawn_player override.
+pub(crate) fn parse_point(t: &Table) -> mlua::Result<SpawnPoint> {
+    Ok(SpawnPoint {
+        pos: [req::<f32>(t, "x")?, req::<f32>(t, "y")?, req::<f32>(t, "z")?],
+        heading: opt::<f32>(t, "heading", 0.0)?,
+        interior: opt::<i32>(t, "interior", 0)?,
+    })
+}
+
+pub(crate) fn parse_scope(t: &Table) -> mlua::Result<WorldScope> {
+    Ok(WorldScope {
+        virtual_world: opt::<u32>(t, "virtual_world", 0)?,
+        interior: opt::<i32>(t, "interior", 0)?,
+    })
+}
+
+// The position, required unless the primitive is attached (where it is the offset).
+pub(crate) fn parse_pos(t: &Table, attach: Attach) -> mlua::Result<[f32; 3]> {
+    if attach == Attach::None {
+        return Ok([req::<f32>(t, "x")?, req::<f32>(t, "y")?, req::<f32>(t, "z")?]);
+    }
+    Ok([
+        opt::<f32>(t, "x", 0.0)?,
+        opt::<f32>(t, "y", 0.0)?,
+        opt::<f32>(t, "z", 0.0)?,
+    ])
+}
+
+// A built-in icon by its name.
+pub(crate) fn icon_by_name(name: &str) -> mlua::Result<u8> {
+    UI_ICONS
+        .iter()
+        .position(|&icon| icon == name)
+        .map(|at| at as u8) // < UI_ICONS.len()
+        .ok_or_else(|| mlua::Error::runtime(format!("unknown icon {name:?}")))
+}
+
+fn opt_player(t: &Table, key: &str) -> mlua::Result<Option<PlayerId>> {
+    t.get::<Option<AnyUserData>>(key)?.map(|ud| player_arg(&ud)).transpose()
+}

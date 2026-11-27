@@ -1,0 +1,102 @@
+{
+    "_comment": "DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PTERODACTYL PANEL - PTERODACTYL.IO",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-11-26T00:00:00+00:00",
+    "name": "DarqlineMP",
+    "author": "contact@darqline.com",
+    "description": "DarqlineMP multiplayer server, scripted with Lua resources. The install adds the starter resources of a release; resources you change or add are kept.",
+    "features": null,
+    "docker_images": {
+        "DarqlineMP alpha": "ghcr.io/darqlinemp/server:alpha"
+    },
+    "file_denylist": [],
+    "startup": "/opt/darqlinemp/darqlinemp-server {{SERVER_PORT}}",
+    "config": {
+        "files": "{}",
+        "startup": "{\"done\": \"DarqlineMP server listening on UDP\"}",
+        "logs": "{}",
+        "stop": "shutdown"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\n# Installs the starter resources of a DarqlineMP server release into the server folder. A resource folder that is\n# already there is kept as it is, so a reinstall adds missing resources and changes none.\nset -euo pipefail\nshopt -s nullglob dotglob\ncd /mnt/server\n\nrepo=DarqlineMP/server\nif [ -z \"${RESOURCES_VERSION:-}\" ] || [ \"${RESOURCES_VERSION}\" = \"latest\" ]; then\n    tag=$(curl -fsSL \"https://api.github.com/repos/${repo}/releases?per_page=1\" \\\n        | grep -o '\"tag_name\": *\"[^\"]*\"' | head -n 1 | cut -d '\"' -f 4)\n    if [ -z \"$tag\" ]; then\n        echo \"no release of ${repo} found\" >&2\n        exit 1\n    fi\nelse\n    tag=\"v${RESOURCES_VERSION#v}\"\nfi\nversion=${tag#v}\necho \"Starter resources of ${tag}\"\n# The archive must match its line in the release's SHA256SUMS: a download that was changed or cut stops the install.\narchive=\"darqlinemp-resources-${version}.tar.gz\"\nbase=\"https://github.com/${repo}/releases/download/${tag}\"\nrm -rf /tmp/release /tmp/download\nmkdir -p /tmp/release /tmp/download resources\ncurl -fsSL -o \"/tmp/download/${archive}\" \"${base}/${archive}\"\ncurl -fsSL -o /tmp/download/SHA256SUMS \"${base}/SHA256SUMS\"\n(cd /tmp/download && awk -v f=\"${archive}\" '$2 == f || $2 == \"*\" f' SHA256SUMS | sha256sum -c -)\ntar -xzf \"/tmp/download/${archive}\" -C /tmp/release\nfor entry in /tmp/release/resources/*; do\n    name=$(basename \"$entry\")\n    if [ -e \"resources/${name}\" ]; then\n        echo \"kept resources/${name}\"\n    else\n        cp -r \"$entry\" resources/\n        echo \"added resources/${name}\"\n    fi\ndone\n",
+            "container": "ghcr.io/pterodactyl/installers:debian@sha256:ca76d4f3d5e8374745cead849f659dca3f9bfa547a22359762c97f24cbf7d387",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Server name",
+            "description": "The name players see in the server list: 1 to 64 characters.",
+            "env_variable": "DARQLINEMP_NAME",
+            "default_value": "DarqlineMP server",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:64",
+            "field_type": "text"
+        },
+        {
+            "name": "Player slots",
+            "description": "Players who can be on the server at once: 1 to 1000.",
+            "env_variable": "DARQLINEMP_MAX_PLAYERS",
+            "default_value": "1000",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|between:1,1000",
+            "field_type": "text"
+        },
+        {
+            "name": "Password",
+            "description": "The password to join; empty lets everyone in.",
+            "env_variable": "DARQLINEMP_PASSWORD",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:64",
+            "field_type": "text"
+        },
+        {
+            "name": "Startup resources",
+            "description": "Resources started with the server, comma-separated folder names under resources/. A missing one stops the server from starting.",
+            "env_variable": "DARQLINEMP_RESOURCES_STARTUP",
+            "default_value": "accounts,demo",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:512",
+            "field_type": "text"
+        },
+        {
+            "name": "Auth resource",
+            "description": "The resource that decides who gets in, one of the startup resources (the starter `accounts` keeps a profile per player); empty lets everyone in as a guest.",
+            "env_variable": "DARQLINEMP_AUTH_RESOURCE",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:64",
+            "field_type": "text"
+        },
+        {
+            "name": "Voice chat",
+            "description": "true turns proximity voice chat on, false off.",
+            "env_variable": "DARQLINEMP_VOICE_ENABLED",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Resources version",
+            "description": "The release whose starter resources the install adds, for example 0.1.0-alpha.1; latest is the newest release.",
+            "env_variable": "RESOURCES_VERSION",
+            "default_value": "latest",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:32",
+            "field_type": "text"
+        }
+    ]
+}

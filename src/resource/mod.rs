@@ -1,0 +1,263 @@
+//! Lua resource runtime: `ResourceHost` runs one sandboxed Lua 5.4 VM per resource
+//! with resource-owned event/command/timer registries, and dispatches the game event stream (ADR 0048) into built-in
+//! events and the command registry. Lua never sees `Session`, `Roster`, transport or protocol types; it acts through `ServerApi` only.
+//! Single-threaded: `mlua` without `send`, and no Lua call crosses an `.await`.
+
+mod actions;
+mod args;
+mod bindings;
+mod dispatch;
+mod elements;
+mod events;
+pub(crate) mod files;
+mod handles;
+mod host;
+mod json;
+mod manifest;
+mod marshal;
+mod ownership;
+mod registry;
+
+#[cfg(test)]
+mod tests;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use mlua::{IntoLua, IntoLuaMulti, Lua, LuaOptions, MultiValue, StdLib, Table, Value};
+use tracing::{info, warn};
+
+use crate::client_files::{ClientFileStore, ClientResource};
+use crate::event::{
+    AuthIdentityEvent, AuthRequestEvent, PendingAuthEvent, PendingDisconnect, PendingEnd, ViewActionEvent, ViewClosed,
+    ViewReady,
+};
+use crate::sdk::ViewValue;
+use crate::sdk::{
+    CheckpointEvent, ColshapeEntity, ColshapeEvent, DialogResponse, PLAYER_KEY_NAMES, PickupBehavior, PickupInteracted,
+    PlayerId, PlayerInteriorChange, PlayerKeyChange, PlayerRemoteExit, PlayerStateChange, PlayerStreamChange,
+    PlayerSuspicion, PlayerVehicleChange, PlayerWeaponFire, RemoteEnterRequest, RemoteExitReason,
+    SatchelDetonateRequest, ServerApi, ShotTarget, SpectateLoss, StealthKillRequest, TrailerHitchRequest,
+    TrailerUnhitch, VehicleControlRequest, VehicleDamageChange, VehicleDeath, VehicleDeathCause, VehicleEnterRequest,
+    VehicleId, VehicleJackRequest, VehicleParam, VehicleSyncerChange, WinchLiftRequest, WinchRelease,
+};
+use crate::sdk::{
+    EditEntity, EditEvent, EditEventKind, MenuEvent, MenuEventKind, ObjectId, OfferAnswer, OfferEvent, PickupId,
+};
+use crate::session::Send;
+use crate::storage::{Completion, Migration, Reply, Storage};
+use bindings::REFUSABLE_EVENTS;
+use dispatch::{SharedDispatch, Watchdog};
+use elements::{ElementId, LuaElement, is_ancestor};
+use handles::{
+    LuaAuthRequest, LuaCheckpoint, LuaColshape, LuaGangZone, LuaObject, LuaPending, LuaPickup, LuaPlayer, LuaVehicle,
+    PlayerArg,
+};
+use registry::{Registries, SharedRegistries};
+
+/// Opaque identity of a loaded resource. Not reused within a host's lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceId(pub u32);
+
+#[derive(Debug)]
+pub enum ResourceError {
+    Manifest(String),
+    Io(String),
+    Script(String),
+    UnknownResource,
+    DuplicateName(String),
+    /// The operation must run under `with_api` (the resource owns server
+    /// entities that can only be removed through the facade).
+    NoDispatchContext,
+    /// A required dependency is not running. Startup is fail-closed:
+    /// the dependent never starts.
+    MissingDependency {
+        resource: String,
+        dependency: String,
+    },
+    /// The declared dependencies form a cycle; no start order exists.
+    DependencyCycle(Vec<String>),
+    /// A `resource.toml` `exports` name did not resolve to a global function
+    /// after the scripts ran.
+    MissingExport {
+        resource: String,
+        export: String,
+    },
+    /// The resource has no on-disk directory to reload from (e.g. started from
+    /// in-memory scripts by a test).
+    NotReloadable,
+    /// Its storage namespace did not open or a migration failed (ADR 0054).
+    Storage(String),
+}
+
+impl std::fmt::Display for ResourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ResourceError::Manifest(m) => write!(f, "manifest: {m}"),
+            ResourceError::Io(m) => write!(f, "io: {m}"),
+            ResourceError::Script(m) => write!(f, "script: {m}"),
+            ResourceError::UnknownResource => write!(f, "unknown resource"),
+            ResourceError::DuplicateName(n) => write!(f, "resource '{n}' is already loaded"),
+            ResourceError::NoDispatchContext => {
+                write!(
+                    f,
+                    "requires an active dispatch context (the resource owns server entities)"
+                )
+            }
+            ResourceError::MissingDependency { resource, dependency } => {
+                write!(f, "resource '{resource}' requires '{dependency}', which is not running")
+            }
+            ResourceError::DependencyCycle(names) => {
+                write!(f, "dependency cycle among resources: {}", names.join(", "))
+            }
+            ResourceError::MissingExport { resource, export } => {
+                write!(
+                    f,
+                    "resource '{resource}' declares export '{export}' but no such global function exists after load"
+                )
+            }
+            ResourceError::NotReloadable => write!(f, "resource has no on-disk directory to reload from"),
+            ResourceError::Storage(m) => write!(f, "storage: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for ResourceError {}
+
+struct ResourceEntry {
+    id: ResourceId,
+    name: String,
+    lua: Lua,
+    running: bool,
+    /// Per-VM callback deadline; the VM instruction hook enforces it.
+    watchdog: Watchdog,
+    /// Required dependency names; drives the stop-with-dependents warning.
+    dependencies: Vec<String>,
+    /// Source directory for reload; `None` when started from in-memory scripts (tests).
+    dir: Option<PathBuf>,
+}
+
+/// Non-script start inputs: required dependencies, export names, on-disk directory (for reload). Empty for in-memory
+/// tests.
+#[derive(Default)]
+struct StartSpec {
+    dependencies: Vec<String>,
+    exports: Vec<String>,
+    dir: Option<PathBuf>,
+    client: Option<ClientResource>,
+    /// The migrations of a resource with `[storage]`.
+    storage: Option<Vec<Migration>>,
+}
+
+/// What the handlers of a refusable event decided; `reason` is the first one a refusing handler gave.
+#[derive(Debug, Default)]
+pub struct Refusal {
+    pub refused: bool,
+    pub reason: Option<String>,
+    /// A handler failed (an error or the time guard), which refuses too.
+    pub failed: bool,
+}
+
+// What the connections are told when the auth resource fails them (ADR 0052): within `KICK_REASON_LEN`.
+const AUTH_FAILED_TEXT: &str = "Login failed.";
+const AUTH_STOPPED_TEXT: &str = "The server's login stopped.";
+
+/// A resource visible to the operator: whether it is running now (`Running`) or
+/// merely installed on disk (`Installed`, startable on demand).
+#[derive(Debug, Clone)]
+pub struct ResourceListing {
+    pub name: String,
+    pub running: bool,
+}
+
+pub struct ResourceHost {
+    registries: SharedRegistries,
+    /// Scoped `ServerApi` access + outgoing `Send` collection for Lua bindings.
+    dispatch: SharedDispatch,
+    resources: Vec<ResourceEntry>,
+    next_id: u32,
+    /// What the HTTP endpoint serves: the client files of the running resources.
+    client_store: ClientFileStore,
+    /// Of client-file runs: a reload announces a new one, so a client never mixes files of two.
+    next_generation: u32,
+    /// The resource that decides who gets in (the config's `[auth] resource`); None is guest mode (ADR 0052).
+    auth_resource: Option<String>,
+    /// Last field: dropped after the VMs, it waits for the writes they queued.
+    storage: Option<Storage>,
+}
+
+impl Default for ResourceHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// What the callback context is made of, once per VM: the `dlmp` table the bindings made, its keys, the resource's own
+/// element and the names of the events the VM heard so far. The context is written raw into that table, never through
+/// the globals or a metamethod: both are the resource's to change, and code they would run here has no time limit.
+struct ContextValues {
+    dlmp: Table,
+    event_name: mlua::String,
+    source: mlua::String,
+    this_resource: mlua::String,
+    resource: Value,
+    events: RefCell<HashMap<String, mlua::String>>,
+}
+
+impl ContextValues {
+    fn event(&self, lua: &Lua, event: &str) -> mlua::Result<mlua::String> {
+        if let Some(name) = self.events.borrow().get(event) {
+            return Ok(name.clone());
+        }
+        let name = lua.create_string(event)?;
+        self.events.borrow_mut().insert(event.to_owned(), name.clone());
+        Ok(name)
+    }
+}
+
+/// Keeps the `dlmp` table of resource `rid` for its callback context. The bindings call it once, as they install it.
+fn install_context(lua: &Lua, rid: ResourceId, dlmp: &Table) -> mlua::Result<()> {
+    let values = ContextValues {
+        dlmp: dlmp.clone(),
+        event_name: lua.create_string("event_name")?,
+        source: lua.create_string("source")?,
+        this_resource: lua.create_string("this_resource")?,
+        resource: LuaElement(ElementId::Resource(rid)).into_lua(lua)?,
+        events: RefCell::default(),
+    };
+    lua.set_app_data(values);
+    Ok(())
+}
+
+/// The `dlmp` table of the VM as the bindings installed it.
+fn context_table(lua: &Lua) -> mlua::Result<Table> {
+    lua.app_data_ref::<ContextValues>()
+        .map(|values| values.dlmp.clone())
+        .ok_or_else(|| mlua::Error::RuntimeError("callback context values are missing".into()))
+}
+
+/// Exposes the callback context for the duration of a dispatch:
+/// `dlmp.event_name`, `dlmp.source`, `dlmp.this_resource`.
+fn set_context(lua: &Lua, event: Option<&str>, source: Option<ElementId>) {
+    let Some(values) = lua.app_data_ref::<ContextValues>() else {
+        return;
+    };
+    let event = event.and_then(|e| values.event(lua, e).ok());
+    let _ = values.dlmp.raw_set(&values.event_name, event);
+    let _ = values.dlmp.raw_set(&values.source, source.map(LuaElement));
+    let _ = values.dlmp.raw_set(&values.this_resource, &values.resource);
+}
+
+fn clear_context(lua: &Lua) {
+    let Some(values) = lua.app_data_ref::<ContextValues>() else {
+        return;
+    };
+    let _ = values.dlmp.raw_set(&values.event_name, Value::Nil);
+    let _ = values.dlmp.raw_set(&values.source, Value::Nil);
+    let _ = values.dlmp.raw_set(&values.this_resource, Value::Nil);
+}

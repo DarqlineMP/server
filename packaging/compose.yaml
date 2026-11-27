@@ -1,0 +1,32 @@
+# A DarqlineMP server with Docker Compose. Before the first start, extract the starter resources archive of the
+# release (darqlinemp-resources-<version>.tar.gz) into ./server, so that ./server/resources exists. ./server is the
+# server folder: resources, the optional server.toml, the key files, the ban list and the resource storage live there,
+# and an update of the image leaves them as they are. The server runs as uid 1000; give ./server to that user, or set
+# `user:` to the owner of the folder.
+#
+#   docker compose up -d
+#   docker compose attach darqlinemp   # the server console; Ctrl-P Ctrl-Q detaches
+
+services:
+  darqlinemp:
+    image: ghcr.io/darqlinemp/server:alpha
+    restart: unless-stopped
+    ports:
+      - "23277:23277/udp" # game
+      - "23277:23277/tcp" # client files and the secure control channel
+    volumes:
+      - ./server:/srv/darqlinemp
+    environment:
+      DARQLINEMP_NAME: "My DarqlineMP server"
+      DARQLINEMP_RESOURCES_STARTUP: "accounts,demo"
+    # The console reads commands from standard input.
+    stdin_open: true
+    tty: true
+    # Time for the resources to stop and their storage writes to finish.
+    stop_grace_period: 30s
+    # The server log is the container's output: kept to five files of 20 MB, so a flood of lines can't fill the disk.
+    logging:
+      driver: local
+      options:
+        max-size: 20m
+        max-file: "5"

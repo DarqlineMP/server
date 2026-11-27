@@ -1,0 +1,1364 @@
+saved_at = 1794527016
+version = 1
+
+[[blip]]
+color = 4243520
+draw_distance = 2500.0
+icon = 0
+id = "blip-ls-beach"
+interior = 0
+pos = [368.97, -2043.63, 7.67]
+pulse = false
+short_range = true
+size = 0.75
+
+[[blip]]
+color = 4243520
+draw_distance = 2500.0
+icon = 0
+id = "blip-ls-ganton"
+interior = 0
+pos = [2226.63, -1721.95, 13.56]
+pulse = false
+short_range = true
+size = 0.75
+
+[[blip]]
+color = 4243520
+draw_distance = 2500.0
+icon = 0
+id = "blip-ls-grove"
+interior = 0
+pos = [2458.6001, -1668.4, 13.3]
+pulse = false
+short_range = true
+size = 0.75
+
+[[blip]]
+color = 4243520
+draw_distance = 2500.0
+icon = 0
+id = "blip-ls-market"
+interior = 0
+pos = [812.95, -1337.65, 13.54]
+pulse = false
+short_range = true
+size = 0.75
+
+[[blip]]
+color = 4243520
+draw_distance = 2500.0
+icon = 0
+id = "blip-ls-pershing"
+interior = 0
+pos = [1481.0, -1742.3, 13.55]
+pulse = false
+short_range = true
+size = 1.25
+
+[[blip]]
+color = 4243520
+draw_distance = 2500.0
+icon = 0
+id = "blip-ls-unity"
+interior = 0
+pos = [1743.0, -1861.42, 13.58]
+pulse = false
+short_range = true
+size = 0.75
+
+[[blip]]
+color = 16760896
+draw_distance = 2500.0
+icon = 0
+id = "blip-lv-creek"
+interior = 0
+pos = [2817.6299, 2400.03, 10.81]
+pulse = false
+short_range = true
+size = 0.75
+
+[[blip]]
+color = 16760896
+draw_distance = 2500.0
+icon = 0
+id = "blip-lv-linden"
+interior = 0
+pos = [2844.6699, 1291.0, 11.39]
+pulse = false
+short_range = true
+size = 0.75
+
+[[blip]]
+color = 16760896
+draw_distance = 2500.0
+icon = 0
+id = "blip-lv-pirate"
+interior = 0
+pos = [2022.42, 1545.05, 10.82]
+pulse = false
+short_range = true
+size = 0.75
+
+[[blip]]
+color = 16760896
+draw_distance = 2500.0
+icon = 0
+id = "blip-lv-police"
+interior = 0
+pos = [2290.0601, 2422.6799, 10.82]
+pulse = false
+short_range = true
+size = 0.75
+
+[[blip]]
+color = 16760896
+draw_distance = 2500.0
+icon = 0
+id = "blip-lv-royal"
+interior = 0
+pos = [2421.0, 1125.3199, 10.82]
+pulse = false
+short_range = true
+size = 0.75
+
+[[blip]]
+color = 16760896
+draw_distance = 2500.0
+icon = 0
+id = "blip-lv-strip"
+interior = 0
+pos = [2029.35, 1008.04, 10.82]
+pulse = false
+short_range = true
+size = 1.25
+
+[[blip]]
+color = 4231423
+draw_distance = 2500.0
+icon = 0
+id = "blip-sf-airport"
+interior = 0
+pos = [-1421.71, -292.68, 13.99]
+pulse = false
+short_range = true
+size = 0.75
+
+[[blip]]
+color = 4231423
+draw_distance = 2500.0
+icon = 0
+id = "blip-sf-cranberry"
+interior = 0
+pos = [-1974.37, 137.05, 27.69]
+pulse = false
+short_range = true
+size = 0.75
+
+[[blip]]
+color = 4231423
+draw_distance = 2500.0
+icon = 0
+id = "blip-sf-doherty"
+interior = 0
+pos = [-2027.6801, 175.0, 28.84]
+pulse = false
+short_range = true
+size = 0.75
+
+[[blip]]
+color = 4231423
+draw_distance = 2500.0
+icon = 0
+id = "blip-sf-hall"
+interior = 0
+pos = [-2706.0, 386.8, 4.37]
+pulse = false
+short_range = true
+size = 1.25
+
+[[blip]]
+color = 4231423
+draw_distance = 2500.0
+icon = 0
+id = "blip-sf-juniper"
+interior = 0
+pos = [-2520.0, -77.5, 22.84]
+pulse = false
+short_range = true
+size = 0.75
+
+[[blip]]
+color = 4231423
+draw_distance = 2500.0
+icon = 0
+id = "blip-sf-police"
+interior = 0
+pos = [-1604.96, 717.2, 11.88]
+pulse = false
+short_range = true
+size = 0.75
+
+[[checkpoint]]
+color = 16762960
+id = "route-ls-1"
+interior = 0
+kind = "race"
+next = "route-ls-2"
+pos = [1743.0, -1819.42, 13.58]
+radius = 10.0
+
+[checkpoint.attrs]
+route = "ls"
+step = 1
+
+[[checkpoint]]
+color = 16762960
+id = "route-ls-2"
+interior = 0
+kind = "race"
+next = "route-ls-3"
+pos = [2217.6299, -1731.95, 13.56]
+radius = 10.0
+
+[checkpoint.attrs]
+route = "ls"
+step = 2
+
+[[checkpoint]]
+color = 16762960
+id = "route-ls-3"
+interior = 0
+kind = "race"
+next = "route-ls-4"
+pos = [2490.6001, -1668.4, 13.3]
+radius = 10.0
+
+[checkpoint.attrs]
+route = "ls"
+step = 3
+
+[[checkpoint]]
+color = 16762960
+id = "route-ls-4"
+interior = 0
+kind = "race"
+next = "route-ls-5"
+pos = [800.95, -1324.65, 13.54]
+radius = 10.0
+
+[checkpoint.attrs]
+route = "ls"
+step = 4
+
+[[checkpoint]]
+color = 16762960
+id = "route-ls-5"
+interior = 0
+kind = "race_finish"
+pos = [368.97, -2042.63, 7.67]
+radius = 10.0
+
+[checkpoint.attrs]
+route = "ls"
+step = 5
+
+[[checkpoint]]
+color = 16762960
+id = "route-lv-1"
+interior = 0
+kind = "race"
+next = "route-lv-2"
+pos = [2427.0, 1125.3199, 10.82]
+radius = 10.0
+
+[checkpoint.attrs]
+route = "lv"
+step = 1
+
+[[checkpoint]]
+color = 16762960
+id = "route-lv-2"
+interior = 0
+kind = "race"
+next = "route-lv-3"
+pos = [2725.6699, 1291.0, 11.39]
+radius = 10.0
+
+[checkpoint.attrs]
+route = "lv"
+step = 2
+
+[[checkpoint]]
+color = 16762960
+id = "route-lv-3"
+interior = 0
+kind = "race"
+next = "route-lv-4"
+pos = [2846.6299, 2291.03, 10.81]
+radius = 10.0
+
+[checkpoint.attrs]
+route = "lv"
+step = 3
+
+[[checkpoint]]
+color = 16762960
+id = "route-lv-4"
+interior = 0
+kind = "race"
+next = "route-lv-5"
+pos = [2287.0601, 2412.6799, 10.82]
+radius = 10.0
+
+[checkpoint.attrs]
+route = "lv"
+step = 4
+
+[[checkpoint]]
+color = 16762960
+id = "route-lv-5"
+interior = 0
+kind = "race_finish"
+pos = [2040.42, 1545.05, 10.82]
+radius = 10.0
+
+[checkpoint.attrs]
+route = "lv"
+step = 5
+
+[[checkpoint]]
+color = 16762960
+id = "route-sf-1"
+interior = 0
+kind = "race"
+next = "route-sf-2"
+pos = [-2501.0, -69.5, 27.84]
+radius = 10.0
+
+[checkpoint.attrs]
+route = "sf"
+step = 1
+
+[[checkpoint]]
+color = 16762960
+id = "route-sf-2"
+interior = 0
+kind = "race"
+next = "route-sf-3"
+pos = [-2008.6801, 178.0, 28.84]
+radius = 10.0
+
+[checkpoint.attrs]
+route = "sf"
+step = 2
+
+[[checkpoint]]
+color = 16762960
+id = "route-sf-3"
+interior = 0
+kind = "race"
+next = "route-sf-4"
+pos = [-1425.71, -299.68, 13.99]
+radius = 10.0
+
+[checkpoint.attrs]
+route = "sf"
+step = 3
+
+[[checkpoint]]
+color = 16762960
+id = "route-sf-4"
+interior = 0
+kind = "race_finish"
+pos = [-1604.96, 731.2, 11.88]
+radius = 10.0
+
+[checkpoint.attrs]
+route = "sf"
+step = 4
+
+[[pickup]]
+behavior = "collectible"
+highlight = true
+id = "ls-armor"
+interior = 0
+model = 1242
+pos = [1487.0, -1742.3, 13.35]
+respawn_delay = 30
+scale = 1
+
+[pickup.attrs]
+amount = 50.0
+effect = "armor"
+max = 100.0
+
+[[pickup]]
+behavior = "collectible"
+highlight = true
+id = "ls-deagle"
+interior = 0
+model = 348
+pos = [1471.0, -1742.3, 13.35]
+respawn_delay = 30
+scale = 1
+
+[pickup.attrs]
+ammo = 100
+effect = "weapon"
+weapon = 24
+
+[[pickup]]
+behavior = "collectible"
+highlight = true
+id = "ls-health"
+interior = 0
+model = 1240
+pos = [1475.0, -1742.3, 13.35]
+respawn_delay = 30
+scale = 1
+
+[pickup.attrs]
+amount = 25.0
+effect = "health"
+max = 100.0
+
+[[pickup]]
+behavior = "collectible"
+highlight = true
+id = "lv-armor"
+interior = 0
+model = 1242
+pos = [2284.5, 2421.35, 10.62]
+respawn_delay = 30
+scale = 1
+
+[pickup.attrs]
+amount = 50.0
+effect = "armor"
+max = 100.0
+
+[[pickup]]
+behavior = "collectible"
+highlight = true
+id = "lv-health"
+interior = 0
+model = 1240
+pos = [2280.06, 2421.35, 10.62]
+respawn_delay = 30
+scale = 1
+
+[pickup.attrs]
+amount = 25.0
+effect = "health"
+max = 100.0
+
+[[pickup]]
+behavior = "collectible"
+highlight = true
+id = "lv-mp5"
+interior = 0
+model = 353
+pos = [2274.5, 2421.35, 10.62]
+respawn_delay = 30
+scale = 1
+
+[pickup.attrs]
+ammo = 150
+effect = "weapon"
+weapon = 29
+
+[[pickup]]
+behavior = "collectible"
+highlight = true
+id = "sf-armor"
+interior = 0
+model = 1242
+pos = [-2700.0, 386.8, 4.17]
+respawn_delay = 30
+scale = 1
+
+[pickup.attrs]
+amount = 50.0
+effect = "armor"
+max = 100.0
+
+[[pickup]]
+behavior = "collectible"
+highlight = true
+id = "sf-health"
+interior = 0
+model = 1240
+pos = [-2712.0, 386.8, 4.17]
+respawn_delay = 30
+scale = 1
+
+[pickup.attrs]
+amount = 25.0
+effect = "health"
+max = 100.0
+
+[[pickup]]
+behavior = "collectible"
+highlight = true
+id = "sf-shotgun"
+interior = 0
+model = 349
+pos = [-2706.0, 392.0, 4.17]
+respawn_delay = 30
+scale = 1
+
+[pickup.attrs]
+ammo = 50
+effect = "weapon"
+weapon = 25
+
+[[point]]
+heading = 0.0
+id = "car-ls-1"
+interior = 0
+kind = "vehicle_spawn"
+pos = [372.97, -2029.63, 7.67]
+
+[point.attrs]
+city = "ls"
+
+[[point]]
+heading = 90.0
+id = "car-ls-2"
+interior = 0
+kind = "vehicle_spawn"
+pos = [2230.6299, -1727.95, 13.56]
+
+[point.attrs]
+city = "ls"
+
+[[point]]
+heading = -90.0
+id = "car-ls-3"
+interior = 0
+kind = "vehicle_spawn"
+pos = [2461.6001, -1662.7816, 13.3]
+
+[point.attrs]
+city = "ls"
+
+[[point]]
+heading = -90.0
+id = "car-ls-4"
+interior = 0
+kind = "vehicle_spawn"
+pos = [839.95, -1331.2039, 13.54]
+
+[point.attrs]
+city = "ls"
+
+[[point]]
+heading = -90.0
+id = "car-ls-5"
+interior = 0
+kind = "vehicle_spawn"
+pos = [1756.4, -1858.5, 13.41]
+
+[point.attrs]
+city = "ls"
+
+[[point]]
+heading = -45.0
+id = "car-lv-1"
+interior = 0
+kind = "vehicle_spawn"
+pos = [2805.6299, 2415.03, 10.81]
+
+[point.attrs]
+city = "lv"
+
+[[point]]
+heading = 180.0
+id = "car-lv-2"
+interior = 0
+kind = "vehicle_spawn"
+pos = [2038.42, 1545.05, 10.82]
+
+[point.attrs]
+city = "lv"
+
+[[point]]
+heading = 90.0
+id = "car-lv-3"
+interior = 0
+kind = "vehicle_spawn"
+pos = [2290.0601, 2417.4824, 10.82]
+
+[point.attrs]
+city = "lv"
+
+[[point]]
+heading = 180.0
+id = "car-lv-4"
+interior = 0
+kind = "vehicle_spawn"
+pos = [2423.5923, 1112.3199, 10.82]
+
+[point.attrs]
+city = "lv"
+
+[[point]]
+heading = 52.3801
+id = "car-sf-1"
+interior = 0
+kind = "vehicle_spawn"
+pos = [-1424.4227, -295.9637, 13.99]
+
+[point.attrs]
+city = "sf"
+
+[[point]]
+heading = 0.0
+id = "car-sf-2"
+interior = 0
+kind = "vehicle_spawn"
+pos = [-1988.37, 137.05, 27.69]
+
+[point.attrs]
+city = "sf"
+
+[[point]]
+heading = -90.0
+id = "car-sf-3"
+interior = 0
+kind = "vehicle_spawn"
+pos = [-2033.0481, 178.6759, 28.84]
+
+[point.attrs]
+city = "sf"
+
+[[point]]
+heading = -90.0
+id = "grid-ls-1"
+interior = 0
+kind = "vehicle_spawn"
+pos = [1486.5, -1736.3, 13.55]
+
+[point.attrs]
+city = "ls"
+grid = 1
+
+[[point]]
+heading = -90.0
+id = "grid-ls-2"
+interior = 0
+kind = "vehicle_spawn"
+pos = [1477.5, -1736.3, 13.55]
+
+[point.attrs]
+city = "ls"
+grid = 2
+
+[[point]]
+heading = -90.0
+id = "grid-ls-3"
+interior = 0
+kind = "vehicle_spawn"
+pos = [1480.5, -1728.3, 13.55]
+
+[point.attrs]
+city = "ls"
+grid = 3
+
+[[point]]
+heading = -90.0
+id = "grid-ls-4"
+interior = 0
+kind = "vehicle_spawn"
+pos = [1472.5, -1728.3, 13.55]
+
+[point.attrs]
+city = "ls"
+grid = 4
+
+[[point]]
+heading = -90.0
+id = "grid-ls-5"
+interior = 0
+kind = "vehicle_spawn"
+pos = [1489.5, -1728.3, 13.55]
+
+[point.attrs]
+city = "ls"
+grid = 5
+
+[[point]]
+heading = -90.0
+id = "grid-ls-6"
+interior = 0
+kind = "vehicle_spawn"
+pos = [1463.5, -1728.3, 13.55]
+
+[point.attrs]
+city = "ls"
+grid = 6
+
+[[point]]
+heading = -90.0
+id = "grid-ls-7"
+interior = 0
+kind = "vehicle_spawn"
+pos = [1498.5, -1728.3, 13.55]
+
+[point.attrs]
+city = "ls"
+grid = 7
+
+[[point]]
+heading = -90.0
+id = "grid-ls-8"
+interior = 0
+kind = "vehicle_spawn"
+pos = [1455.5, -1728.3, 13.55]
+
+[point.attrs]
+city = "ls"
+grid = 8
+
+[[point]]
+heading = -90.0
+id = "grid-lv-1"
+interior = 0
+kind = "vehicle_spawn"
+pos = [2039.35, 1001.54, 10.82]
+
+[point.attrs]
+city = "lv"
+grid = 1
+
+[[point]]
+heading = -90.0
+id = "grid-lv-2"
+interior = 0
+kind = "vehicle_spawn"
+pos = [2039.35, 993.54, 10.82]
+
+[point.attrs]
+city = "lv"
+grid = 2
+
+[[point]]
+heading = -90.0
+id = "grid-lv-3"
+interior = 0
+kind = "vehicle_spawn"
+pos = [2039.35, 1025.54, 10.82]
+
+[point.attrs]
+city = "lv"
+grid = 3
+
+[[point]]
+heading = -90.0
+id = "grid-lv-4"
+interior = 0
+kind = "vehicle_spawn"
+pos = [2039.35, 1032.54, 10.82]
+
+[point.attrs]
+city = "lv"
+grid = 4
+
+[[point]]
+heading = 270.0
+id = "grid-lv-5"
+interior = 0
+kind = "vehicle_spawn"
+pos = [2013.35, 1010.54, 10.82]
+
+[point.attrs]
+city = "lv"
+grid = 5
+
+[[point]]
+heading = 270.0
+id = "grid-lv-6"
+interior = 0
+kind = "vehicle_spawn"
+pos = [2013.35, 1005.54, 10.82]
+
+[point.attrs]
+city = "lv"
+grid = 6
+
+[[point]]
+heading = 270.0
+id = "grid-lv-7"
+interior = 0
+kind = "vehicle_spawn"
+pos = [2005.35, 1010.54, 10.82]
+
+[point.attrs]
+city = "lv"
+grid = 7
+
+[[point]]
+heading = 270.0
+id = "grid-lv-8"
+interior = 0
+kind = "vehicle_spawn"
+pos = [2005.35, 1005.54, 10.82]
+
+[point.attrs]
+city = "lv"
+grid = 8
+
+[[point]]
+heading = -90.0
+id = "grid-sf-1"
+interior = 0
+kind = "vehicle_spawn"
+pos = [-2710.5, 411.8, 4.37]
+
+[point.attrs]
+city = "sf"
+grid = 1
+
+[[point]]
+heading = -90.0
+id = "grid-sf-2"
+interior = 0
+kind = "vehicle_spawn"
+pos = [-2702.5, 411.8, 4.37]
+
+[point.attrs]
+city = "sf"
+grid = 2
+
+[[point]]
+heading = 0.0
+id = "grid-sf-3"
+interior = 0
+kind = "vehicle_spawn"
+pos = [-2745.5, 383.8, 4.37]
+
+[point.attrs]
+city = "sf"
+grid = 3
+
+[[point]]
+heading = 0.0
+id = "grid-sf-4"
+interior = 0
+kind = "vehicle_spawn"
+pos = [-2745.5, 367.8, 4.37]
+
+[point.attrs]
+city = "sf"
+grid = 4
+
+[[point]]
+heading = 180.0
+id = "grid-sf-5"
+interior = 0
+kind = "vehicle_spawn"
+pos = [-2666.5, 381.8, 4.37]
+
+[point.attrs]
+city = "sf"
+grid = 5
+
+[[point]]
+heading = 180.0
+id = "grid-sf-6"
+interior = 0
+kind = "vehicle_spawn"
+pos = [-2666.5, 368.8, 4.37]
+
+[point.attrs]
+city = "sf"
+grid = 6
+
+[[point]]
+heading = 90.0
+id = "grid-sf-7"
+interior = 0
+kind = "vehicle_spawn"
+pos = [-2710.5, 339.8, 4.37]
+
+[point.attrs]
+city = "sf"
+grid = 7
+
+[[point]]
+heading = 90.0
+id = "grid-sf-8"
+interior = 0
+kind = "vehicle_spawn"
+pos = [-2702.5, 339.8, 4.37]
+
+[point.attrs]
+city = "sf"
+grid = 8
+
+[[point]]
+heading = 0.0
+id = "indoor-247"
+interior = 4
+kind = "indoor"
+pos = [-27.312, -29.278, 1003.55]
+
+[[point]]
+heading = 0.0
+id = "ls-beach"
+interior = 0
+kind = "spawn"
+pos = [368.97, -2043.63, 7.67]
+
+[point.attrs]
+city = "ls"
+
+[[point]]
+heading = 90.0
+id = "ls-ganton"
+interior = 0
+kind = "spawn"
+pos = [2226.63, -1721.95, 13.56]
+
+[point.attrs]
+city = "ls"
+
+[[point]]
+heading = 0.0
+id = "ls-grove"
+interior = 0
+kind = "spawn"
+pos = [2458.6, -1668.4, 13.3]
+
+[point.attrs]
+city = "ls"
+
+[[point]]
+heading = 0.0
+id = "ls-market"
+interior = 0
+kind = "spawn"
+pos = [812.95, -1337.65, 13.54]
+
+[point.attrs]
+city = "ls"
+
+[[point]]
+heading = 180.0
+id = "ls-pershing"
+interior = 0
+kind = "spawn"
+pos = [1481.0, -1742.3, 13.55]
+
+[point.attrs]
+city = "ls"
+main = 1
+
+[[point]]
+heading = 0.0
+id = "ls-unity"
+interior = 0
+kind = "spawn"
+pos = [1743.0, -1861.42, 13.58]
+
+[point.attrs]
+city = "ls"
+
+[[point]]
+heading = 45.0
+id = "lv-creek"
+interior = 0
+kind = "spawn"
+pos = [2817.6299, 2400.03, 10.81]
+
+[point.attrs]
+city = "lv"
+
+[[point]]
+heading = 90.0
+id = "lv-linden"
+interior = 0
+kind = "spawn"
+pos = [2844.6699, 1291.0, 11.39]
+
+[point.attrs]
+city = "lv"
+
+[[point]]
+heading = 270.0
+id = "lv-pirate"
+interior = 0
+kind = "spawn"
+pos = [2022.42, 1545.05, 10.82]
+
+[point.attrs]
+city = "lv"
+
+[[point]]
+heading = -180.0
+id = "lv-police"
+interior = 0
+kind = "spawn"
+pos = [2290.0601, 2422.6799, 10.82]
+
+[point.attrs]
+city = "lv"
+
+[[point]]
+heading = 0.0
+id = "lv-royal"
+interior = 0
+kind = "spawn"
+pos = [2421.0, 1125.32, 10.82]
+
+[point.attrs]
+city = "lv"
+
+[[point]]
+heading = 270.0
+id = "lv-strip"
+interior = 0
+kind = "spawn"
+pos = [2029.35, 1008.04, 10.82]
+
+[point.attrs]
+city = "lv"
+main = 1
+
+[[point]]
+heading = 135.0
+id = "sf-airport"
+interior = 0
+kind = "spawn"
+pos = [-1421.71, -292.68, 13.99]
+
+[point.attrs]
+city = "sf"
+
+[[point]]
+heading = 90.0
+id = "sf-cranberry"
+interior = 0
+kind = "spawn"
+pos = [-1974.37, 137.05, 27.69]
+
+[point.attrs]
+city = "sf"
+
+[[point]]
+heading = -90.0
+id = "sf-doherty"
+interior = 0
+kind = "spawn"
+pos = [-2027.6801, 175.0, 28.84]
+
+[point.attrs]
+city = "sf"
+
+[[point]]
+heading = 90.0
+id = "sf-hall"
+interior = 0
+kind = "spawn"
+pos = [-2706.0, 386.8, 4.37]
+
+[point.attrs]
+city = "sf"
+main = 1
+
+[[point]]
+heading = 0.0
+id = "sf-juniper"
+interior = 0
+kind = "spawn"
+pos = [-2520.0, -77.5, 22.84]
+
+[point.attrs]
+city = "sf"
+
+[[point]]
+heading = 0.0
+id = "sf-police"
+interior = 0
+kind = "spawn"
+pos = [-1604.96, 717.2, 11.88]
+
+[point.attrs]
+city = "sf"
+
+[[vehicle]]
+colors = [1, 1]
+frozen = false
+health = 1000
+id = "ls-beach-1"
+interior = 0
+locked = false
+model = 471
+pos = [372.6, -2036.9, 7.67]
+respawn_delay = 60
+rot = [0.0, 0.0, 0.0]
+
+[[vehicle]]
+colors = [6, 6]
+frozen = false
+health = 1000
+id = "ls-ganton-1"
+interior = 0
+locked = false
+model = 481
+pos = [2220.8999, -1713.6, 13.4]
+respawn_delay = 60
+rot = [0.0, 0.0, -6.1455]
+
+[[vehicle]]
+colors = [0, 0]
+frozen = false
+health = 1000
+id = "ls-ganton-2"
+interior = 0
+locked = false
+model = 445
+pos = [2221.8999, -1706.0, 13.48]
+respawn_delay = 60
+rot = [0.0, 0.0, -7.3839]
+
+[[vehicle]]
+colors = [16, 1]
+frozen = false
+health = 1000
+id = "ls-grove-1"
+interior = 0
+locked = false
+model = 492
+pos = [2445.0, -1662.8, 13.3]
+respawn_delay = 60
+rot = [0.0, 0.0, 270.0]
+
+[[vehicle]]
+colors = [3, 1]
+frozen = false
+health = 1000
+id = "ls-grove-2"
+interior = 0
+locked = false
+model = 567
+pos = [2452.0, -1662.8, 13.3]
+respawn_delay = 60
+rot = [0.0, 0.0, 270.0]
+
+[[vehicle]]
+colors = [3, 3]
+frozen = false
+health = 1000
+id = "ls-market-1"
+interior = 0
+locked = false
+model = 468
+pos = [819.6, -1331.2, 13.41]
+respawn_delay = 60
+rot = [0.0, 0.0, 270.0]
+
+[[vehicle]]
+colors = [1, 3]
+frozen = false
+health = 1000
+id = "ls-market-2"
+interior = 0
+locked = false
+model = 600
+pos = [830.7, -1331.2, 13.42]
+respawn_delay = 60
+rot = [0.0, 0.0, 270.0]
+
+[[vehicle]]
+colors = [1, 1]
+frozen = false
+health = 1000
+id = "ls-pershing-1"
+interior = 0
+locked = false
+model = 411
+pos = [1467.0, -1736.4, 13.38]
+respawn_delay = 60
+rot = [0.0, 0.0, -90.0]
+
+[[vehicle]]
+colors = [79, 79]
+frozen = false
+health = 1000
+id = "ls-pershing-2"
+interior = 0
+locked = false
+model = 541
+pos = [1496.2, -1736.4, 13.38]
+respawn_delay = 60
+rot = [0.0, 0.0, -90.0]
+
+[[vehicle]]
+colors = [0, 0]
+frozen = false
+health = 1000
+id = "ls-unity-1"
+interior = 0
+locked = false
+model = 560
+pos = [1737.4, -1858.5, 13.41]
+respawn_delay = 60
+rot = [0.0, 0.0, 270.0]
+
+[[vehicle]]
+colors = [6, 6]
+frozen = false
+health = 1000
+id = "ls-unity-2"
+interior = 0
+locked = false
+model = 475
+pos = [1747.4, -1858.5, 13.41]
+respawn_delay = 60
+rot = [0.0, 0.0, 270.0]
+
+[[vehicle]]
+colors = [1, 1]
+frozen = false
+health = 1000
+id = "lv-creek-1"
+interior = 0
+locked = false
+model = 400
+pos = [2809.8, 2410.6, 10.81]
+respawn_delay = 60
+rot = [0.0, 0.0, 315.0]
+
+[[vehicle]]
+colors = [6, 6]
+frozen = false
+health = 1000
+id = "lv-creek-2"
+interior = 0
+locked = false
+model = 579
+pos = [2813.8, 2406.6, 10.81]
+respawn_delay = 60
+rot = [0.0, 0.0, 315.0]
+
+[[vehicle]]
+colors = [1, 1]
+frozen = false
+health = 1000
+id = "lv-police-1"
+interior = 0
+locked = false
+model = 415
+pos = [2277.3, 2417.74, 10.67]
+respawn_delay = 60
+rot = [0.0, 0.0, 90.0]
+
+[[vehicle]]
+colors = [3, 3]
+frozen = false
+health = 1000
+id = "lv-police-2"
+interior = 0
+locked = false
+model = 522
+pos = [2302.3, 2417.74, 10.67]
+respawn_delay = 60
+rot = [0.0, 0.0, 90.0]
+
+[[vehicle]]
+colors = [0, 0]
+frozen = false
+health = 1000
+id = "lv-royal-1"
+interior = 0
+locked = false
+model = 402
+pos = [2423.5, 1134.8, 10.67]
+respawn_delay = 60
+rot = [0.0, 0.0, 180.0]
+
+[[vehicle]]
+colors = [0, 0]
+frozen = false
+health = 1000
+id = "lv-royal-2"
+interior = 0
+locked = false
+model = 463
+pos = [2423.5, 1122.8, 10.67]
+respawn_delay = 60
+rot = [0.0, 0.0, 180.0]
+
+[[vehicle]]
+colors = [3, 3]
+frozen = false
+health = 1000
+id = "lv-strip-1"
+interior = 0
+locked = false
+model = 451
+pos = [2039.35, 1017.55, 10.67]
+respawn_delay = 60
+rot = [0.0, 0.0, 180.0]
+
+[[vehicle]]
+colors = [6, 6]
+frozen = false
+health = 1000
+id = "lv-strip-2"
+interior = 0
+locked = false
+model = 429
+pos = [2039.35, 1009.7, 10.67]
+respawn_delay = 60
+rot = [0.0, 0.0, 180.0]
+
+[[vehicle]]
+colors = [3, 3]
+frozen = false
+health = 1000
+id = "sf-airport-1"
+interior = 0
+locked = false
+model = 477
+pos = [-1440.0, -285.0, 13.99]
+respawn_delay = 60
+rot = [0.0, 0.0, 60.0]
+
+[[vehicle]]
+colors = [0, 1]
+frozen = false
+health = 1000
+id = "sf-doherty-1"
+interior = 0
+locked = false
+model = 562
+pos = [-2033.0, 170.3792, 28.84]
+respawn_delay = 60
+rot = [0.0, 0.0, -90.0]
+
+[[vehicle]]
+colors = [1, 1]
+frozen = false
+health = 1000
+id = "sf-police-1"
+interior = 0
+locked = false
+model = 426
+pos = [-1627.0, 724.8, 14.3963]
+respawn_delay = 60
+rot = [0.0, 0.0, -90.0]
+
+[[vehicle]]
+colors = [79, 1]
+frozen = false
+health = 1000
+id = "sf-police-2"
+interior = 0
+locked = false
+model = 589
+pos = [-1635.0, 724.8, 14.2509]
+respawn_delay = 60
+rot = [0.0, 0.0, -90.0]

@@ -1,0 +1,315 @@
+//! Handles of pickups, objects and actors.
+
+use mlua::{AnyUserData, IntoLuaMulti, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value};
+
+use crate::resource::actions;
+use crate::resource::args;
+use crate::resource::dispatch::{self, SharedDispatch};
+use crate::sdk::{ActorAimTarget, ActorId, ObjectId, ObjectParentId, PickupId};
+
+use super::players::{LuaPlayer, player_arg};
+use super::vehicles::{LuaVehicle, vehicle_arg};
+
+/// `pickup:id()`, `pickup:set_position(x, y, z)`; `nil, err` once gone.
+pub(crate) struct LuaPickup {
+    pub id: PickupId,
+    pub ctx: SharedDispatch,
+}
+
+impl UserData for LuaPickup {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other.borrow::<LuaPickup>().map(|o| o.id == this.id).unwrap_or(false))
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(format!("pickup:{}", this.id.0)));
+        methods.add_method("id", |_, this, ()| Ok(this.id.0));
+        methods.add_method("set_position", |lua, this, (x, y, z): (f32, f32, f32)| {
+            actions::act(lua, &this.ctx, |api| api.set_pickup_position(this.id, [x, y, z]))
+        });
+    }
+}
+
+/// `object:id()`, `object:model()`, `object:position()`, `object:rotation()`, `object:is_moving()`,
+/// `object:set_position(x, y, z)`, `object:set_rotation(rx, ry, rz)`, `object:move(x, y, z, duration_ms, rx?, ry?, rz?)`, `object:stop()`,
+/// `object:attach(parent, x?, y?, z?, rx?, ry?, rz?)`, `object:detach()`; reads and actions are `nil, err` once gone.
+/// The position and rotation are relative to the parent while attached.
+pub(crate) struct LuaObject {
+    pub id: ObjectId,
+    pub ctx: SharedDispatch,
+}
+
+type ObjectMoveArgs = (f32, f32, f32, u32, Option<f32>, Option<f32>, Option<f32>);
+type ObjectBoneArgs = (
+    AnyUserData,
+    String,
+    Option<f32>,
+    Option<f32>,
+    Option<f32>,
+    Option<f32>,
+    Option<f32>,
+    Option<f32>,
+);
+type ObjectAttachArgs = (
+    AnyUserData,
+    Option<f32>,
+    Option<f32>,
+    Option<f32>,
+    Option<f32>,
+    Option<f32>,
+    Option<f32>,
+);
+
+impl UserData for LuaObject {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other.borrow::<LuaObject>().map(|o| o.id == this.id).unwrap_or(false))
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(format!("object:{}", this.id.0)));
+        methods.add_method("id", |_, this, ()| Ok(this.id.0));
+        methods.add_method("model", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.object_model(this.id))? {
+                Some(model) => model.into_lua_multi(lua),
+                None => (Value::Nil, format!("object {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("position", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.object_pose(this.id))? {
+                Some((pos, _)) => (pos[0], pos[1], pos[2]).into_lua_multi(lua),
+                None => (Value::Nil, format!("object {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("rotation", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.object_pose(this.id))? {
+                Some((_, rot)) => (rot[0], rot[1], rot[2]).into_lua_multi(lua),
+                None => (Value::Nil, format!("object {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("is_moving", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.object_moving(this.id))? {
+                Some(moving) => moving.into_lua_multi(lua),
+                None => (Value::Nil, format!("object {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("is_broken", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.object_broken(this.id))? {
+                Some(broken) => broken.into_lua_multi(lua),
+                None => (Value::Nil, format!("object {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("set_broken", |lua, this, on: bool| {
+            actions::act(lua, &this.ctx, |api| api.set_object_broken(this.id, on).map(|(_, v)| v))
+        });
+        methods.add_method("set_position", |lua, this, (x, y, z): (f32, f32, f32)| {
+            actions::act(lua, &this.ctx, |api| api.set_object_position(this.id, [x, y, z]))
+        });
+        methods.add_method("set_rotation", |lua, this, (x, y, z): (f32, f32, f32)| {
+            actions::act(lua, &this.ctx, |api| api.set_object_rotation(this.id, [x, y, z]))
+        });
+        methods.add_method("move", |lua, this, (x, y, z, ms, rx, ry, rz): ObjectMoveArgs| {
+            let rot = match (rx, ry, rz) {
+                (None, None, None) => None,
+                _ => Some([rx.unwrap_or(0.0), ry.unwrap_or(0.0), rz.unwrap_or(0.0)]),
+            };
+            actions::act(lua, &this.ctx, |api| api.move_object(this.id, [x, y, z], rot, ms))
+        });
+        methods.add_method("stop", |lua, this, ()| {
+            actions::act(lua, &this.ctx, |api| api.stop_object(this.id).map(|(_, v)| v))
+        });
+        methods.add_method(
+            "attach",
+            |lua, this, (parent, x, y, z, rx, ry, rz): ObjectAttachArgs| {
+                let parent = object_parent_arg(&parent)?;
+                let offset = [x.unwrap_or(0.0), y.unwrap_or(0.0), z.unwrap_or(0.0)];
+                let rot = [rx.unwrap_or(0.0), ry.unwrap_or(0.0), rz.unwrap_or(0.0)];
+                actions::act(lua, &this.ctx, |api| api.attach_object(this.id, parent, offset, rot))
+            },
+        );
+        methods.add_method(
+            "attach_bone",
+            |lua, this, (player, bone, x, y, z, rx, ry, rz): ObjectBoneArgs| {
+                let player = player_arg(&player)?;
+                let bone = match args::bone_by_name(&bone) {
+                    Ok(bone) => bone,
+                    Err(msg) => return actions::fail(lua, &msg),
+                };
+                let offset = [x.unwrap_or(0.0), y.unwrap_or(0.0), z.unwrap_or(0.0)];
+                let rot = [rx.unwrap_or(0.0), ry.unwrap_or(0.0), rz.unwrap_or(0.0)];
+                actions::act(lua, &this.ctx, |api| {
+                    api.attach_object(this.id, ObjectParentId::PlayerBone(player, bone), offset, rot)
+                })
+            },
+        );
+        methods.add_method("attach_in_place", |lua, this, parent: AnyUserData| {
+            let parent = object_parent_arg(&parent)?;
+            actions::act(lua, &this.ctx, |api| api.attach_object_in_place(this.id, parent))
+        });
+        methods.add_method("detach", |lua, this, ()| {
+            actions::act(lua, &this.ctx, |api| api.detach_object(this.id).map(|(_, v)| v))
+        });
+    }
+}
+
+/// Extracts the `PickupId` out of a pickup handle argument.
+pub(crate) fn pickup_arg(ud: &AnyUserData) -> mlua::Result<PickupId> {
+    ud.borrow::<LuaPickup>()
+        .map(|p| p.id)
+        .map_err(|_| mlua::Error::RuntimeError("expected a pickup handle".into()))
+}
+
+/// `actor:id()`, `actor:model()`, `actor:position()`, `actor:heading()`, `actor:animation()`,
+/// `actor:set_model(model, variant = 1)`,
+/// `actor:set_position(x, y, z)`, `actor:set_heading(degrees)`, `actor:apply_animation(spec)`,
+/// `actor:clear_animations()`; reads and actions are `nil, err` once gone.
+pub(crate) struct LuaActor {
+    pub id: ActorId,
+    pub ctx: SharedDispatch,
+}
+
+impl UserData for LuaActor {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other.borrow::<LuaActor>().map(|a| a.id == this.id).unwrap_or(false))
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(format!("actor:{}", this.id.0)));
+        methods.add_method("id", |_, this, ()| Ok(this.id.0));
+        methods.add_method("model", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.actor(this.id))? {
+                Some(actor) => (actor.model, actor.variant).into_lua_multi(lua),
+                None => (Value::Nil, format!("actor {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("position", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.actor(this.id))? {
+                Some(actor) => (actor.pos[0], actor.pos[1], actor.pos[2]).into_lua_multi(lua),
+                None => (Value::Nil, format!("actor {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("heading", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.actor(this.id))? {
+                Some(actor) => actor.heading.into_lua_multi(lua),
+                None => (Value::Nil, format!("actor {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("animation", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.actor_animation(this.id))? {
+                Some(Some(a)) => {
+                    let t = lua.create_table()?;
+                    t.set("lib", args::str_field(&a.lib))?;
+                    t.set("name", args::str_field(&a.name))?;
+                    t.set("time_ms", a.params.time_ms)?;
+                    t.set("looped", a.params.looped)?;
+                    t.set("freeze", a.params.freeze)?;
+                    Ok((Value::Table(t), Value::Nil))
+                }
+                Some(None) => Ok((Value::Nil, Value::Nil)),
+                None => actions::fail(lua, &format!("actor {} not found", this.id.0)),
+            }
+        });
+        methods.add_method("set_model", |lua, this, (model, variant): (u32, Option<u16>)| {
+            actions::act(lua, &this.ctx, |api| {
+                api.set_actor_model(this.id, model, variant.unwrap_or(1))
+            })
+        });
+        methods.add_method("set_position", |lua, this, (x, y, z): (f32, f32, f32)| {
+            actions::act(lua, &this.ctx, |api| api.set_actor_position(this.id, [x, y, z]))
+        });
+        methods.add_method("set_heading", |lua, this, heading: f32| {
+            actions::act(lua, &this.ctx, |api| api.set_actor_heading(this.id, heading))
+        });
+        methods.add_method("apply_animation", |lua, this, t: Table| {
+            let (lib, name, params) = args::parse_animation(&t)?;
+            actions::act(lua, &this.ctx, |api| {
+                api.apply_actor_animation(this.id, &lib, &name, params)
+            })
+        });
+        methods.add_method("clear_animations", |lua, this, ()| {
+            actions::act(lua, &this.ctx, |api| api.clear_actor_animations(this.id))
+        });
+        methods.add_method("weapon", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.actor_weapon(this.id))? {
+                Some(weapon) => weapon.into_lua_multi(lua),
+                None => (Value::Nil, format!("actor {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("set_weapon", |lua, this, weapon: u8| {
+            actions::act(lua, &this.ctx, |api| api.set_actor_weapon(this.id, weapon))
+        });
+        // aim_at(player) or aim_at(x, y, z).
+        methods.add_method("aim_at", |lua, this, args: MultiValue| {
+            let target = match args.front() {
+                Some(Value::UserData(ud)) => ActorAimTarget::Player(player_arg(ud)?),
+                _ => {
+                    let (x, y, z): (f32, f32, f32) = mlua::FromLuaMulti::from_lua_multi(args, lua)?;
+                    ActorAimTarget::Point([x, y, z])
+                }
+            };
+            actions::act(lua, &this.ctx, |api| api.set_actor_aim(this.id, Some(target)))
+        });
+        methods.add_method("stop_aiming", |lua, this, ()| {
+            actions::act(lua, &this.ctx, |api| api.set_actor_aim(this.id, None))
+        });
+        // A player handle, or x, y, z; nil for none; nil, err when the actor is gone.
+        methods.add_method("aim_target", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.actor_aim(this.id))? {
+                Some(Some(ActorAimTarget::Player(player))) => {
+                    Value::UserData(lua.create_userdata(LuaPlayer::new(player, &this.ctx))?).into_lua_multi(lua)
+                }
+                Some(Some(ActorAimTarget::Point(p))) => (p[0], p[1], p[2]).into_lua_multi(lua),
+                Some(None) => Value::Nil.into_lua_multi(lua),
+                None => (Value::Nil, format!("actor {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method(
+            "put_in_vehicle",
+            |lua, this, (vehicle, seat): (AnyUserData, Option<u8>)| {
+                let vehicle = vehicle_arg(&vehicle)?;
+                actions::act(lua, &this.ctx, |api| {
+                    api.put_actor_in_vehicle(this.id, vehicle, seat.unwrap_or(0))
+                })
+            },
+        );
+        methods.add_method("remove_from_vehicle", |lua, this, ()| {
+            actions::act(lua, &this.ctx, |api| api.remove_actor_from_vehicle(this.id))
+        });
+        // The vehicle and seat it sits in: vehicle, seat; nil in none; nil, err when the actor is gone.
+        methods.add_method("vehicle", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.actor_vehicle(this.id))? {
+                Some(Some((vehicle, seat))) => (
+                    Value::UserData(lua.create_userdata(LuaVehicle {
+                        id: vehicle,
+                        ctx: this.ctx.clone(),
+                    })?),
+                    Value::Integer(seat.into()),
+                )
+                    .into_lua_multi(lua),
+                Some(None) => Value::Nil.into_lua_multi(lua),
+                None => (Value::Nil, format!("actor {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+    }
+}
+
+pub(crate) fn actor_arg(ud: &AnyUserData) -> mlua::Result<ActorId> {
+    ud.borrow::<LuaActor>()
+        .map(|a| a.id)
+        .map_err(|_| mlua::Error::RuntimeError("expected an actor handle".into()))
+}
+
+pub(crate) fn object_arg(ud: &AnyUserData) -> mlua::Result<ObjectId> {
+    ud.borrow::<LuaObject>()
+        .map(|o| o.id)
+        .map_err(|_| mlua::Error::RuntimeError("expected an object handle".into()))
+}
+
+/// A player, vehicle or object handle as what an object follows.
+pub(crate) fn object_parent_arg(ud: &AnyUserData) -> mlua::Result<ObjectParentId> {
+    if let Ok(p) = player_arg(ud) {
+        return Ok(ObjectParentId::Player(p));
+    }
+    if let Ok(v) = vehicle_arg(ud) {
+        return Ok(ObjectParentId::Vehicle(v));
+    }
+    object_arg(ud)
+        .map(ObjectParentId::Object)
+        .map_err(|_| mlua::Error::RuntimeError("expected a player, vehicle or object handle".into()))
+}

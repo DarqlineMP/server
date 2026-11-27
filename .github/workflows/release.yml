@@ -1,0 +1,169 @@
+name: Release
+
+# A tag v<version> releases the server: the image in GHCR and a GitHub release with the archives. The tag must match
+# the version in Cargo.toml and name a commit of main. The jobs that publish run in the `release` environment, whose
+# reviewers approve each release; the repository's tag ruleset decides who may push a v* tag at all.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_ABOUT_VERSION: 0.9.3
+  IMAGE: ghcr.io/darqlinemp/server
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # The full checkout already has origin/main; a fetch of its own would need the credentials checkout drops.
+      - name: The tag names a commit of main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag $GITHUB_REF_NAME names $GITHUB_SHA, which is not on main"
+            exit 1
+          fi
+      - id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "darqlinemp-server") | .version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  binaries:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          # The oldest Ubuntu runner: its glibc is the oldest the Linux binary runs on.
+          - { os: ubuntu-22.04, name: linux, file: darqlinemp-server }
+          - { os: windows-2025, name: windows, file: darqlinemp-server.exe }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release --locked --bin darqlinemp-server
+        env:
+          DARQLINEMP_BUILD_ID: ${{ github.sha }}
+          # The Windows binary carries the C runtime, so hosts need no Visual C++ redistributable.
+          RUSTFLAGS: ${{ matrix.name == 'windows' && '-C target-feature=+crt-static' || '' }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: binary-${{ matrix.name }}
+          path: target/release/${{ matrix.file }}
+          if-no-files-found: error
+
+  archives:
+    needs: [version, binaries]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: binary-*
+          path: binaries
+      - run: cargo install --locked cargo-about --version "$CARGO_ABOUT_VERSION" --features cli
+      - run: >-
+          bash packaging/package.sh "${{ needs.version.outputs.version }}" binaries/binary-linux/darqlinemp-server
+          binaries/binary-windows/darqlinemp-server.exe dist
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  image:
+    needs: version
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: tags
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          tags="$IMAGE:$VERSION"
+          case "$VERSION" in
+            *-alpha*) tags="$tags,$IMAGE:alpha" ;;
+            *-*) ;;
+            *) tags="$tags,$IMAGE:latest" ;;
+          esac
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: DARQLINEMP_BUILD_ID=${{ github.sha }}
+          sbom: true
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  release:
+    needs: [version, archives, image]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dist
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          prerelease=()
+          case "$VERSION" in *-*) prerelease=(--prerelease) ;; esac
+          notes="Docker: \`docker pull $IMAGE:$VERSION\`. Starter resources: darqlinemp-resources-$VERSION.tar.gz or .zip. "
+          notes+="Verify a download with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`. "
+          notes+="Hosting guide: https://docs.darqline.com/server/"
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "DarqlineMP server $VERSION" --notes "$notes" "${prerelease[@]}"

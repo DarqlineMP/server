@@ -1,0 +1,500 @@
+use std::net::UdpSocket;
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::net::TcpListener;
+use tracing::{error, info, warn};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+use dlmp_server::bans::{BAN_FILE, BanList};
+use dlmp_server::config::{self, CONFIG_FILE, Overrides};
+use dlmp_server::control::listener::Limits as ControlLimits;
+use dlmp_server::identity::{self, IDENTITY_FILE, Identity, ROTATION_FILE};
+use dlmp_server::resource::ResourceHost;
+use dlmp_server::server_loop::{self, Inputs, Parts, ServerLoop};
+use dlmp_server::session::Session;
+use dlmp_server::transport::Limits as GameLimits;
+
+mod rcon;
+
+// Resources root: the working directory (deploy layout); a debug build also falls back to the crate directory (dev run
+// from the repo root). None is a startup failure.
+fn resources_root() -> Option<std::path::PathBuf> {
+    let cwd_local = std::path::PathBuf::from("resources");
+    if cwd_local.is_dir() {
+        return Some(cwd_local);
+    }
+    #[cfg(debug_assertions)]
+    {
+        let crate_local = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+        if crate_local.is_dir() {
+            return Some(crate_local);
+        }
+    }
+    None
+}
+
+// Turns off SIO_UDP_CONNRESET so a closed peer's ICMP error can no longer break
+// recv_from for the whole socket (classic Windows UDP gotcha).
+#[cfg(windows)]
+fn disable_udp_conn_reset(socket: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, WSAIoctl};
+
+    let raw = socket.as_raw_socket() as usize; // SOCKET
+    let enable: u32 = 0; // FALSE = disable connection-reset reporting
+    let mut bytes_returned: u32 = 0;
+    let ret = unsafe {
+        WSAIoctl(
+            raw,
+            SIO_UDP_CONNRESET,
+            &enable as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    if ret != 0 {
+        warn!("failed to disable SIO_UDP_CONNRESET");
+    }
+}
+
+// Room for the acks that come back at once after a step sent to every player: the kernel's default (208 KiB on Linux,
+// less on Windows) holds about 200 small datagrams and drops the rest, and each lost ack costs a resend after the RTO.
+const RECV_SOCKET_BUFFER: usize = 4 * 1024 * 1024;
+
+fn size_receive_buffer(socket: &UdpSocket) {
+    let sock = socket2::SockRef::from(socket);
+    if let Err(e) = sock.set_recv_buffer_size(RECV_SOCKET_BUFFER) {
+        warn!("cannot set the game socket's receive buffer: {e}");
+    }
+    match sock.recv_buffer_size() {
+        Ok(reported) => {
+            // Linux reports twice the size it granted: the other half is for its own bookkeeping.
+            let bytes = if cfg!(target_os = "linux") {
+                reported / 2
+            } else {
+                reported
+            };
+            if bytes >= RECV_SOCKET_BUFFER {
+                info!(bytes, "game socket receive buffer");
+            } else {
+                warn!(
+                    bytes,
+                    wanted = RECV_SOCKET_BUFFER,
+                    "the game socket's receive buffer is smaller than wanted - acks can be dropped when every player \
+                     gets packets at once; on Linux raise net.core.rmem_max"
+                );
+            }
+        }
+        Err(e) => warn!("cannot read the game socket's receive buffer: {e}"),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("rcon") => std::process::exit(rcon::run(&args[1..])),
+        Some("operator-token") => std::process::exit(rcon::operator_token(&args[1..])),
+        Some("rotate-identity") => std::process::exit(rotate_identity(&args[1..])),
+        _ => serve(),
+    }
+}
+
+// `rotate-identity`: gives the server in the working directory a new identity key and records, signed by the old key,
+// that the server moved to it. Run while the server is stopped. Returns the exit code.
+fn rotate_identity(args: &[String]) -> i32 {
+    if !args.is_empty() {
+        eprintln!("usage: darqlinemp-server rotate-identity   (in the server folder, with the server stopped)");
+        return 2;
+    }
+    let Some(resources_dir) = resources_root() else {
+        eprintln!("no 'resources' directory here: run this in the server folder");
+        return 1;
+    };
+    let server_dir = resources_dir.parent().unwrap_or(std::path::Path::new("")).to_path_buf();
+    match identity::rotate(&server_dir.join(IDENTITY_FILE), &server_dir.join(ROTATION_FILE)) {
+        Ok((old, new)) => {
+            println!(
+                "The server identity moved from {} to {}.",
+                old.fingerprint(),
+                new.fingerprint()
+            );
+            println!("New key: {}", new.public_key_hex());
+            println!();
+            println!("Launchers that remember the old key follow the server after the player confirms the move.");
+            println!("Keep {ROTATION_FILE} with the key file. The old key is in server_identity.key.old:");
+            println!("destroy it if it may have leaked. A server in the server list needs its entry updated.");
+            0
+        }
+        Err(e) => {
+            eprintln!("rotate-identity: {e}");
+            1
+        }
+    }
+}
+
+// The console reads standard input on a blocking thread that waits for a line. At exit the runtime leaves that thread
+// behind instead of waiting for it: with stdin held open (`docker run -i`, Pterodactyl) the process would never end.
+// The server loop has finished all its work, storage writes included, by the time `run_server` returns.
+fn serve() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("the async runtime");
+    runtime.block_on(run_server());
+    runtime.shutdown_background();
+}
+
+// A panic on any thread or task stops the server. Left alone, the panic of one thread would poison the locks it held and
+// fail the threads that share them one after another, and Tokio would swallow the panic of a task, leaving its work
+// undone without a word.
+fn exit_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        let thread = std::thread::current();
+        error!(
+            "thread '{}' {info}; the server stops",
+            thread.name().unwrap_or("unnamed")
+        );
+        std::process::exit(101);
+    }));
+}
+
+async fn run_server() {
+    let log_limit = dlmp_server::log_limit::PeerLogLimit::default();
+    let suppressed_warnings = log_limit.suppressed_counter();
+    tracing_subscriber::fmt().finish().with(log_limit).init();
+    exit_on_panic();
+    info!("{}", server_loop::version_text());
+    dlmp_server::tcp::raise_descriptor_limit();
+
+    // Server start, for the console `uptime`/`status` built-ins.
+    let start = Instant::now();
+
+    // `darqlinemp-server [game_port [client_files_port]]`, over the config: a second server on one machine takes other
+    // ports.
+    let mut args = std::env::args().skip(1);
+    let mut cli_port = |what: &str| match args.next() {
+        None => None,
+        Some(arg) => match arg.parse::<u16>() {
+            Ok(port) if port != 0 => Some(port),
+            _ => {
+                error!("the {what} port must be 1..65535, got '{arg}'; refusing to start");
+                std::process::exit(1);
+            }
+        },
+    };
+    let overrides = Overrides {
+        game_port: cli_port("game"),
+        client_files_port: cli_port("client files"),
+    };
+    if let Some(extra) = args.next() {
+        error!(
+            "unexpected argument '{extra}' (usage: darqlinemp-server [game_port [client_files_port]]); refusing to start"
+        );
+        std::process::exit(1);
+    }
+
+    let Some(resources_dir) = resources_root() else {
+        error!("no 'resources' directory in the working directory; refusing to start (fail-closed)");
+        std::process::exit(1);
+    };
+    info!("resources root: {}", resources_dir.display());
+    // The config and the ban file sit next to `resources`.
+    let server_dir = resources_dir.parent().unwrap_or(std::path::Path::new("")).to_path_buf();
+    let config_file = server_dir.join(CONFIG_FILE);
+    let cfg = match config::load(&config_file, &config::process_env, overrides) {
+        Ok(loaded) => {
+            if loaded.file_found {
+                info!("config: {}", config_file.display());
+            } else {
+                info!("config: {} not found, built-in defaults", config_file.display());
+            }
+            loaded.config
+        }
+        Err(e) => {
+            error!("config: {e}; refusing to start (fail-closed)");
+            std::process::exit(1);
+        }
+    };
+    let port = cfg.game_port;
+    let files_port = cfg.client_files_port();
+    let control_port = cfg.control_port();
+    info!(name = %cfg.name, max_players = cfg.max_players, password = cfg.password.is_some(), "server");
+
+    let socket = match UdpSocket::bind(("0.0.0.0", port)) {
+        Ok(socket) => socket,
+        Err(e) => {
+            error!("cannot listen for the game on UDP :{port}: {e}; refusing to start (fail-closed)");
+            std::process::exit(1);
+        }
+    };
+
+    // On Windows a sendto() to a closed peer makes the NEXT recv_from fail with WSAECONNRESET (10054); disable that legacy
+    // behavior.
+    #[cfg(windows)]
+    disable_udp_conn_reset(&socket);
+    size_receive_buffer(&socket);
+
+    // Client files go over TCP, on the game's port number unless configured apart; ServerHello announces the port.
+    let http = match TcpListener::bind(("0.0.0.0", files_port)).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            error!("cannot listen for client files on TCP :{files_port}: {e}; refusing to start (fail-closed)");
+            std::process::exit(1);
+        }
+    };
+
+    // The control channel shares the client files' listener when their ports are one number.
+    let control_listener = if control_port == files_port {
+        None
+    } else {
+        match TcpListener::bind(("0.0.0.0", control_port)).await {
+            Ok(listener) => Some(listener),
+            Err(e) => {
+                error!(
+                    "cannot listen for the control channel on TCP :{control_port}: {e}; refusing to start (fail-closed)"
+                );
+                std::process::exit(1);
+            }
+        }
+    };
+
+    info!(
+        "DarqlineMP server listening on UDP :{port} (game), TCP :{files_port} (client files) and TCP :{control_port} \
+         (control channel)"
+    );
+    if cfg.voice_enabled {
+        info!("voice chat on the game port, heard within {} m", cfg.voice_distance);
+    } else {
+        info!("voice chat is off");
+    }
+
+    let started = Instant::now();
+    let mut session = Session::new(started);
+    session.set_wall_clock(started, server_loop::wall_unix_now());
+    session.set_client_files_port(files_port);
+    session.set_control_port(control_port);
+    session.set_operators(cfg.operators.clone());
+    session.set_voice(cfg.voice_enabled);
+    session.set_voice_distance(f32::from(cfg.voice_distance));
+    for operator in &cfg.operators {
+        info!("operator '{}' may run: {}", operator.name, operator.allow.join(", "));
+    }
+    session.set_max_players(cfg.max_players);
+    session.set_max_connections_per_ip(cfg.max_connections_per_ip);
+    session.set_connection_attempts_per_minute(cfg.connection_attempts_per_minute);
+    session.set_limit_local_connections(cfg.limit_local_connections);
+    session.set_password(cfg.password.clone());
+    session.set_auth(
+        cfg.auth_resource
+            .as_ref()
+            .map(|_| Duration::from_secs(u64::from(cfg.auth_timeout_seconds))),
+    );
+    session.set_auth_providers(cfg.auth_providers.clone());
+    for provider in &cfg.auth_providers {
+        info!("auth provider '{}' at {}", provider.id, provider.origin);
+    }
+
+    // An unreadable ban file prevents the server from starting: an empty list would let every banned address
+    // back in.
+    let ban_file = server_dir.join(BAN_FILE);
+    match BanList::load(&ban_file) {
+        Ok(bans) => {
+            info!("ban list: {}", ban_file.display());
+            session.set_bans(bans);
+        }
+        Err(e) => {
+            error!("ban list unreadable: {e}; refusing to start (fail-closed)");
+            std::process::exit(1);
+        }
+    }
+    // The players pinned this key: a new one would lock them all out, so only a missing file makes one.
+    let identity_file = server_dir.join(IDENTITY_FILE);
+    let rotations = match Identity::load_or_create(&identity_file) {
+        Ok(identity) => {
+            info!(
+                "server identity {} (key {}): {}",
+                identity.fingerprint(),
+                identity.public_key_hex(),
+                identity_file.display()
+            );
+            // How the identity came to this key: launchers that remember an earlier one follow the statements.
+            let rotations = identity::load_rotations(&server_dir.join(ROTATION_FILE), &identity.public_key());
+            session.set_identity(identity);
+            rotations
+        }
+        Err(e) => Err(e),
+    };
+    let rotations = match rotations {
+        Ok(rotations) => {
+            if !rotations.is_empty() {
+                info!("the identity key was rotated {} time(s)", rotations.len());
+            }
+            rotations
+        }
+        Err(e) => {
+            error!("server identity: {e}; refusing to start (fail-closed)");
+            std::process::exit(1);
+        }
+    };
+    let mut resources = ResourceHost::new();
+    match &cfg.auth_resource {
+        Some(name) => info!("auth resource '{name}': it decides who gets in"),
+        None => info!("no auth resource: everyone joins as a guest"),
+    }
+    resources.set_auth_resource(cfg.auth_resource.clone());
+    // Resource storage (ADR 0054) sits next to `resources` too, one file per resource.
+    let (storage, storage_answers) = dlmp_server::storage::Storage::new(server_dir.join("data"));
+    resources.set_storage(storage);
+    // The key that seals what resources store sits next to `resources` too, made on the first start.
+    let secrets_file = server_dir.join(dlmp_server::secrets::SECRETS_FILE);
+    let secret_answers = match dlmp_server::secrets::Secrets::load_or_create(&secrets_file) {
+        Ok((secrets, answers)) => {
+            resources.set_secrets(secrets);
+            answers
+        }
+        Err(e) => {
+            error!("secrets key: {e}; refusing to start (fail-closed)");
+            std::process::exit(1);
+        }
+    };
+    // The control channel's certificate is over the identity key, so it starts after the key is known.
+    let control_tls = match dlmp_server::control::tls::server_config(session.identity()) {
+        Ok(config) => config,
+        Err(e) => {
+            error!("control channel: {e}; refusing to start (fail-closed)");
+            std::process::exit(1);
+        }
+    };
+    let (control, control_acceptor) = dlmp_server::control::listener::channel(
+        control_tls,
+        ControlLimits {
+            limit_local: cfg.limit_local_connections,
+            ..ControlLimits::SERVER
+        },
+    );
+    let files = dlmp_server::http::Acceptor::new(resources.client_store());
+    match control_listener {
+        None => {
+            tokio::spawn(dlmp_server::tcp::serve(http, Some(files), Some(control_acceptor)));
+        }
+        Some(listener) => {
+            tokio::spawn(dlmp_server::tcp::serve(http, Some(files), None));
+            tokio::spawn(dlmp_server::tcp::serve(listener, None, Some(control_acceptor)));
+        }
+    }
+    // The game connections present the same certificate, so their listener starts after the key is known too.
+    let game = match dlmp_server::transport::listen(
+        session.identity(),
+        socket,
+        GameLimits::server(
+            cfg.max_connections_per_ip,
+            cfg.connection_attempts_per_minute,
+            cfg.limit_local_connections,
+        ),
+    ) {
+        Ok(hub) => hub,
+        Err(e) => {
+            error!("{e}; refusing to start (fail-closed)");
+            std::process::exit(1);
+        }
+    };
+    // Every configured startup resource must start or the server refuses to run (fail-closed); they are ordered by
+    // dependency first, and a missing dependency or a cycle is a boot error too.
+    let startup: Vec<&str> = cfg.startup_resources.iter().map(String::as_str).collect();
+    let startup_order = match resources.plan_startup(&resources_dir, &startup) {
+        Ok(order) => order,
+        Err(e) => {
+            error!("resource startup planning failed: {e}; refusing to start (fail-closed)");
+            std::process::exit(1);
+        }
+    };
+    let mut server = ServerLoop::new(Parts {
+        game,
+        session,
+        resources,
+        config: cfg,
+        resources_dir,
+        rotations,
+        control,
+        suppressed_warnings,
+        start,
+    });
+    if let Err(e) = server.start_resources(&startup_order) {
+        error!("{e}; refusing to start (fail-closed)");
+        drop(server); // the storage writes the started resources queued still land
+        std::process::exit(1);
+    }
+    server
+        .run(Inputs {
+            storage: storage_answers,
+            secrets: secret_answers,
+            console: BufReader::new(tokio::io::stdin()).lines(),
+            stop: Box::pin(stop_signal()),
+        })
+        .await;
+}
+
+// Ctrl-C, or SIGTERM on Unix (`docker stop`): a shutdown like the console's. A signal that cannot be watched never fires.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                Ok(()) = tokio::signal::ctrl_c() => return,
+                Some(()) = term.recv() => return,
+                else => {}
+            }
+        }
+    }
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    // The test runs itself again as a child that installs the hook and panics where `DLMP_PANIC_CHILD` says.
+    #[test]
+    fn a_panic_on_a_thread_or_a_task_stops_the_server_with_a_log_line() {
+        const NAME: &str = "tests::a_panic_on_a_thread_or_a_task_stops_the_server_with_a_log_line";
+        if let Some(place) = std::env::var_os("DLMP_PANIC_CHILD") {
+            tracing_subscriber::fmt().init();
+            super::exit_on_panic();
+            if place == "task" {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                let _ = runtime.block_on(async { tokio::spawn(async { panic!("the task failed") }).await });
+            } else {
+                let _ = std::thread::spawn(|| panic!("the thread failed")).join();
+            }
+            // Reached only if the process went on after the panic: the parent sees a clean exit.
+            return;
+        }
+        for place in ["thread", "task"] {
+            let out = Command::new(std::env::current_exe().expect("the test binary"))
+                .args([NAME, "--exact", "--nocapture"])
+                .env("DLMP_PANIC_CHILD", place)
+                .output()
+                .expect("the child runs");
+            let log = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(out.status.code(), Some(101), "{place}: {log}");
+            assert!(
+                log.contains(&format!("the {place} failed; the server stops")),
+                "{place}: {log}"
+            );
+        }
+    }
+}

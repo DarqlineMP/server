@@ -1,0 +1,9 @@
+name = "demo"
+type = "gamemode"
+
+[server]
+scripts = ["server.lua"]
+dependencies = ["accounts"]
+
+[storage.migrations]
+sqlite = ["migrations/sqlite/001_records.sql"]

@@ -1,0 +1,114 @@
+//! Object model ids `create_object` accepts: every model of the supported game build that the client can place in
+//! the world, each with its reach: how far from the model's origin its collision box goes, in meters (rounded up), and
+//! whether the game breaks it.
+
+use std::sync::LazyLock;
+
+// One model a line, ascending: `<id> <reach>`, then ` b` for a model the game breaks.
+const OBJECT_MODELS_DATA: &str = include_str!("object_models.txt");
+
+struct ObjectModel {
+    id: u16,
+    reach: f32,
+    breakable: bool,
+}
+
+static OBJECT_MODELS: LazyLock<Vec<ObjectModel>> = LazyLock::new(|| {
+    OBJECT_MODELS_DATA
+        .lines()
+        .map(|line| {
+            let mut fields = line.split(' ');
+            let mut next = || fields.next().expect("object_models.txt: `<id> <reach> [b]`");
+            let id = next().parse().expect("object_models.txt: model id");
+            let reach = next().parse().expect("object_models.txt: reach");
+            let breakable = match fields.next() {
+                None => false,
+                Some("b") => true,
+                Some(_) => panic!("object_models.txt: only `b` follows the reach"),
+            };
+            ObjectModel { id, reach, breakable }
+        })
+        .collect()
+});
+
+fn object_model(model: u16) -> Option<&'static ObjectModel> {
+    let i = OBJECT_MODELS.binary_search_by_key(&model, |m| m.id).ok()?;
+    Some(&OBJECT_MODELS[i])
+}
+
+/// True if `model` is an object model the client can create.
+pub(crate) fn is_object_model(model: u16) -> bool {
+    model_reach(model).is_some()
+}
+
+/// How far from its origin a placed object of `model` reaches, in meters, whatever its rotation. None for a model that is
+/// not an object.
+pub(crate) fn model_reach(model: u16) -> Option<f32> {
+    object_model(model).map(|m| m.reach)
+}
+
+/// The weapons' models: a pickup shows them, an object cannot.
+const WEAPON_MODELS: [std::ops::RangeInclusive<u32>; 4] = [321..=328, 330..=331, 333..=339, 341..=373];
+
+/// True if a pickup can show `model`: an object model or a weapon's.
+pub(crate) fn is_pickup_model(model: u32) -> bool {
+    WEAPON_MODELS.iter().any(|r| r.contains(&model)) || u16::try_from(model).is_ok_and(is_object_model)
+}
+
+/// True if the game breaks a placed object of `model`: only such an object can be broken.
+pub(crate) fn model_breakable(model: u16) -> bool {
+    object_model(model).is_some_and(|m| m.breakable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_objects_and_refuses_the_rest() {
+        assert!(is_object_model(3095));
+        assert!(is_object_model(1225));
+        // No collision: the client cannot create it.
+        assert!(!is_object_model(784));
+        // A vehicle.
+        assert!(!is_object_model(411));
+        // A ped.
+        assert!(!is_object_model(7));
+    }
+
+    #[test]
+    fn a_pickup_shows_an_object_or_a_weapon() {
+        assert_eq!((300..615).filter(|&m| is_pickup_model(m)).count(), 50);
+        assert!(is_pickup_model(1240));
+        assert!(is_pickup_model(348));
+        assert!(!is_pickup_model(329));
+        assert!(!is_pickup_model(411));
+        assert!(!is_pickup_model(0));
+        assert!(!is_pickup_model(784));
+        assert!(!is_pickup_model(70_000));
+    }
+
+    #[test]
+    fn models_are_ascending_and_reach_somewhere() {
+        assert_eq!(OBJECT_MODELS.len(), 9912);
+        assert!(OBJECT_MODELS.windows(2).all(|pair| pair[0].id < pair[1].id));
+        assert!(OBJECT_MODELS.iter().all(|m| m.reach.is_finite() && m.reach > 0.0));
+    }
+
+    #[test]
+    fn the_game_breaks_a_barrel_and_a_fence_but_not_a_gate() {
+        assert_eq!(OBJECT_MODELS.iter().filter(|m| m.breakable).count(), 299);
+        assert!(model_breakable(1225));
+        assert!(model_breakable(1411));
+        assert!(!model_breakable(971));
+        assert!(!model_breakable(3095));
+        assert!(!model_breakable(784));
+    }
+
+    #[test]
+    fn a_barrel_reaches_a_meter_and_a_slab_six() {
+        assert_eq!(model_reach(1225), Some(1.1));
+        assert_eq!(model_reach(3095), Some(6.4));
+        assert_eq!(model_reach(784), None);
+    }
+}

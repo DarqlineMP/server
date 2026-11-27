@@ -1,0 +1,791 @@
+//! Vehicles: creation, seats, pose, look, tuning, damage, trains, trailers and remote control.
+
+use crate::ids::{PlayerId, VehicleId};
+use crate::protocol::pos_in_world;
+use crate::protocol::{
+    HANDLING_PROPERTIES, MAX_VEHICLE_DIRT, MAX_VEHICLE_NITRO, VEHICLE_COMPONENT_SLOTS, VEHICLE_MAX_COLOR,
+    VEHICLE_PLATE_LEN, VehicleDamageStatus, handling_value_ok, plate_is_valid,
+};
+use crate::protocol::{
+    VEHICLE_FULL_HEALTH, VEHICLE_MAX_DOOR_STATE, VEHICLE_MAX_PANEL_STATE, VEHICLE_MAX_WHEEL_STATE, vehicle_health_ok,
+};
+use crate::roster::{
+    OccupancyError, PlayerVehicleParamsError, RC_MAX_RANGE, RemoteError, STEPS_PER_SECOND, TowError, TrainEdit,
+    TuningEdit, VehicleEdit, VehicleEditError, VehiclePose, euler_of_rotation, rotation_of_euler,
+};
+use crate::send::Send;
+use crate::vehicles::{PlayerVehicleParams, VehicleParam, VehicleSpec, Winch};
+use crate::world_scope::WorldScope;
+use crate::{vehicle_handling, vehicle_models, vehicle_tuning};
+
+use super::ServerApi;
+use super::error::ApiError;
+
+pub use crate::protocol::{MAX_VEHICLE_MODEL, MIN_VEHICLE_MODEL};
+
+/// Read-only view of a server-owned vehicle (server state, not client physics): `health` and `damage` as the
+/// controlling player reports them (0 once blown up), and whether it is a wreck.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleView {
+    pub model: u16,
+    pub pos: [f32; 3],
+    pub heading: f32,
+    /// Pitch (nose up), roll (right side down) and heading in degrees (`set_vehicle_rotation`).
+    pub rotation: [f32; 3],
+    /// Its velocity (m/s) and turn velocity (rad/s) as its controller last reported them or the gamemode set them.
+    pub velocity: [f32; 3],
+    pub turn_velocity: [f32; 3],
+    /// Held still: by `set_vehicle_frozen` or by its frozen driver (`set_frozen`).
+    pub frozen: bool,
+    /// The last player at its wheel; None once that player left.
+    pub last_driver: Option<PlayerId>,
+    /// How many players sit in it.
+    pub occupant_count: usize,
+    pub colors: [u8; 2],
+    pub scope: WorldScope,
+    pub health: f32,
+    pub wrecked: bool,
+    pub damage: VehicleDamage,
+    /// Its server-owned params; a door is open when the last command opened it.
+    pub engine: bool,
+    pub lights: bool,
+    pub locked: bool,
+    pub doors_open: [bool; 6],
+    /// Whether its alarm sounds.
+    pub alarm: bool,
+    /// Whether it has a siren the driver switches with the horn, and whether that siren is on.
+    pub has_siren: bool,
+    pub siren: bool,
+    /// The vehicle towing it.
+    pub tractor: Option<VehicleId>,
+    /// A train engine's state.
+    pub train: Option<TrainView>,
+    /// The player driving it remotely (an RC model).
+    pub remote: Option<PlayerId>,
+    /// Whether the fire key and a crash blow the RC up.
+    pub rc_detonation: bool,
+    /// The winch of a helicopter.
+    pub winch: Option<Winch>,
+    /// The helicopter whose winch carries it.
+    pub lifter: Option<VehicleId>,
+    /// Its tuning: the part of each kind (index = kind, 0 = none), paintjob, number plate, dirt (None = the game's
+    /// own), taxi light and nitro charges left (0 without nitro).
+    pub components: [u16; VEHICLE_COMPONENT_SLOTS],
+    pub paintjob: Option<u8>,
+    pub plate: Option<[u8; VEHICLE_PLATE_LEN]>,
+    pub dirt: Option<u8>,
+    pub taxi_light: bool,
+    pub nitro: u8,
+    /// Its handling by property (`vehicle_handling_properties`, HANDLING.CFG units): the gamemode's where set, else
+    /// its model's own.
+    pub handling: [f32; HANDLING_PROPERTIES],
+}
+
+/// The fastest a gamemode sets a vehicle moving (m/s) and turning (rad/s): below what its controller's frames may
+/// report, so the copy that took it keeps sending plausible frames.
+pub const MAX_VEHICLE_VELOCITY: f32 = 200.0;
+pub const MAX_VEHICLE_TURN_VELOCITY: f32 = 25.0;
+
+/// The kind of vehicle part `component` is (0..`VEHICLE_COMPONENT_SLOTS`; a vehicle carries one of each), None for an
+/// id that is not a part.
+pub fn vehicle_component_slot(component: u16) -> Option<u8> {
+    vehicle_tuning::component_slot(component).and_then(|s| u8::try_from(s).ok())
+}
+
+/// Every handling property a gamemode sets (`set_vehicle_handling`), in `VehicleView::handling` order.
+pub fn vehicle_handling_properties() -> &'static [&'static str] {
+    &vehicle_handling::PROPERTIES
+}
+
+/// The index of handling property `name` in `vehicle_handling_properties`.
+pub fn vehicle_handling_property(name: &str) -> Option<usize> {
+    vehicle_handling::property_index(name)
+}
+
+/// Every part a vehicle of `model` takes, by the game's own data (empty for a model that takes none).
+pub fn vehicle_compatible_components(model: u16) -> Vec<u16> {
+    vehicle_tuning::compatible_components(model)
+}
+
+/// How many paintjobs vehicle `model` has.
+pub fn vehicle_paintjobs(model: u16) -> u8 {
+    vehicle_tuning::paintjobs(model)
+}
+
+/// The server state of a train: where it faces (along its track = clockwise), whether it is off its rails, and its
+/// speed in km/h where it faces (negative = backing), as its controller last reported it or the gamemode set it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrainView {
+    pub clockwise: bool,
+    pub derailed: bool,
+    pub speed_kmh: f32,
+}
+
+// Train speeds cross the API in km/h; the game keeps units per physics step (1 = 50 m/s) along its track.
+const TRAIN_KMH_PER_UNIT: f32 = 180.0;
+/// The fastest train speed the gamemode sets, km/h either way.
+pub const TRAIN_MAX_SPEED_KMH: f32 = crate::protocol::TRAIN_MAX_SPEED * TRAIN_KMH_PER_UNIT;
+
+/// The visible damage of a vehicle, part by part:
+/// - `panels`: front-left wing, front-right wing, rear-left wing, rear-right wing, windscreen, front bumper, rear
+///   bumper; 0 intact ..= 3 worst;
+/// - `doors`: bonnet, boot, front-left, front-right, rear-left, rear-right; 0 intact, 2 bashed, 4 missing (whether a
+///   door stands open is not damage);
+/// - `lights`: front-left, front-right, rear-right, rear-left; 0 intact, 1 smashed;
+/// - `wheels`: front-left, rear-left, front-right, rear-right; 0 intact, 1 burst, 2 missing.
+///
+/// Bikes, boats and aircraft carry none of it (always intact).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VehicleDamage {
+    pub panels: [u8; 7],
+    pub doors: [u8; 6],
+    pub lights: [u8; 4],
+    pub wheels: [u8; 4],
+}
+
+impl VehicleDamage {
+    /// Whether every part state is one a gamemode may set.
+    pub fn is_valid(&self) -> bool {
+        self.panels.iter().all(|&p| u32::from(p) <= VEHICLE_MAX_PANEL_STATE)
+            && self.doors.iter().all(|&d| matches!(d, 0 | 2 | VEHICLE_MAX_DOOR_STATE))
+            && self.lights.iter().all(|&l| l <= 1)
+            && self.wheels.iter().all(|&w| w <= VEHICLE_MAX_WHEEL_STATE)
+    }
+
+    fn to_wire(self) -> VehicleDamageStatus {
+        VehicleDamageStatus {
+            panels: (0..7).fold(0, |acc, i| acc | u32::from(self.panels[i] & 0xF) << (4 * i)),
+            doors: self.doors,
+            lights: (0..4).fold(0, |acc, i| acc | u32::from(self.lights[i] & 0x3) << (2 * i)),
+            wheels: self.wheels,
+        }
+    }
+
+    pub(crate) fn from_wire(s: &VehicleDamageStatus) -> VehicleDamage {
+        VehicleDamage {
+            panels: std::array::from_fn(|i| ((s.panels >> (4 * i)) & 0xF) as u8),
+            doors: s.doors,
+            lights: std::array::from_fn(|i| ((s.lights >> (2 * i)) & 0x3) as u8),
+            wheels: s.wheels,
+        }
+    }
+}
+
+// Wraps per-recipient (addr, packet) pairs into single-recipient `Send`s.
+fn vehicle_edit_error(e: VehicleEditError, vehicle: VehicleId) -> ApiError {
+    match e {
+        VehicleEditError::VehicleNotFound => ApiError::VehicleNotFound(vehicle),
+        VehicleEditError::Wrecked => ApiError::VehicleWrecked(vehicle),
+        VehicleEditError::NotTrain => ApiError::VehicleNotTrain(vehicle),
+        VehicleEditError::Derailed => ApiError::TrainDerailed(vehicle),
+        VehicleEditError::NotHelicopter => ApiError::VehicleNotHelicopter(vehicle),
+        VehicleEditError::NoSiren => ApiError::VehicleNoSiren(vehicle),
+        VehicleEditError::SirenUnsupported => ApiError::VehicleSirenUnsupported(vehicle),
+        VehicleEditError::ComponentUnfit(c) => ApiError::VehicleComponentUnfit(vehicle, c),
+        VehicleEditError::NoComponent(c) => ApiError::VehicleNoComponent(vehicle, c),
+        VehicleEditError::NoPaintjob(p) => ApiError::VehicleNoPaintjob(vehicle, p),
+        VehicleEditError::NotTaxi => ApiError::VehicleNotTaxi(vehicle),
+        VehicleEditError::NoNitro => ApiError::VehicleNoNitro(vehicle),
+        VehicleEditError::Train => ApiError::VehicleIsTrain(vehicle),
+        VehicleEditError::Frozen => ApiError::VehicleFrozen(vehicle),
+    }
+}
+
+// The facade error of a refused gamemode hitch whose vehicles exist and are intact.
+fn tow_error(e: TowError, trailer: VehicleId, tractor: VehicleId) -> ApiError {
+    match e {
+        TowError::VehicleNotFound => ApiError::VehicleNotFound(tractor),
+        TowError::Wrecked => ApiError::VehicleWrecked(tractor),
+        TowError::OtherScope => ApiError::VehicleInOtherWorld(tractor),
+        TowError::Driven => ApiError::VehicleDriven(trailer),
+        TowError::Busy => ApiError::VehicleTowBusy(trailer, tractor),
+        TowError::TooFar => ApiError::VehicleTooFarToTow(trailer, tractor),
+        TowError::Frozen(id) => ApiError::VehicleFrozen(VehicleId(id)),
+        TowError::CannotTow | TowError::Chain | TowError::NotController | TowError::StaleEpoch => {
+            ApiError::VehicleCannotTow(trailer, tractor)
+        }
+    }
+}
+
+impl ServerApi<'_> {
+    /// Creates a server-owned vehicle in the main world and streams it to the players in range.
+    /// Validates the model range and that position/heading are finite. Returns the new id + the streaming sends.
+    pub fn add_vehicle(&mut self, spec: VehicleSpec) -> Result<(VehicleId, Vec<Send>), ApiError> {
+        self.add_vehicle_scoped(spec, WorldScope::default())
+    }
+
+    /// Creates a server-owned vehicle in an explicit world scope: only players sharing `scope`
+    /// (and in range) are streamed it. Same validation as `add_vehicle`.
+    pub fn add_vehicle_scoped(
+        &mut self,
+        spec: VehicleSpec,
+        scope: WorldScope,
+    ) -> Result<(VehicleId, Vec<Send>), ApiError> {
+        if !crate::vehicle_models::is_spawnable(spec.model) {
+            return Err(ApiError::InvalidVehicleModel(spec.model));
+        }
+        if !spec.pos.iter().all(|v| v.is_finite()) || !pos_in_world(spec.pos) {
+            return Err(ApiError::InvalidPosition);
+        }
+        if !spec.heading.is_finite() {
+            return Err(ApiError::InvalidHeading);
+        }
+        if let Some(&c) = spec.colors.iter().find(|&&c| c > VEHICLE_MAX_COLOR) {
+            return Err(ApiError::InvalidVehicleColor(c));
+        }
+        let (id, sends) = self.roster.add_vehicle(spec, scope);
+        Ok((VehicleId(id), sends))
+    }
+
+    /// Removes a server-owned vehicle and streams it out of everyone who had it, or `VehicleNotFound`.
+    pub fn remove_vehicle(&mut self, id: VehicleId) -> Result<Vec<Send>, ApiError> {
+        match self.roster.remove_vehicle(id.0) {
+            Some(sends) => Ok(sends),
+            None => Err(ApiError::VehicleNotFound(id)),
+        }
+    }
+
+    /// Seats `player` in `seat` instantly (0 = driver, 1.. = passengers), taking it out of another vehicle first and
+    /// streaming the vehicle to it if needed. Raises no `player_enter_vehicle`.
+    pub fn put_player_in_vehicle(
+        &mut self,
+        player: PlayerId,
+        vehicle: VehicleId,
+        seat: u8,
+    ) -> Result<Vec<Send>, ApiError> {
+        if self.roster.vehicle(vehicle.0).is_none() {
+            return Err(ApiError::VehicleNotFound(vehicle));
+        }
+        match self
+            .roster
+            .seat_player(player.0, vehicle.0, seat, crate::protocol::OCCUPANCY_WARP, false, true)
+        {
+            Ok(out) => Ok(out),
+            Err(e) => Err(match e {
+                OccupancyError::PlayerNotFound => ApiError::PlayerNotFound(player),
+                OccupancyError::VehicleNotFound => ApiError::VehicleNotFound(vehicle),
+                OccupancyError::PlayerNotAlive => ApiError::PlayerNotAlive(player),
+                OccupancyError::PlayerHidden => ApiError::PlayerHidden(player),
+                OccupancyError::InvalidSeat => ApiError::InvalidVehicleSeat(seat),
+                OccupancyError::SeatTaken => ApiError::VehicleSeatTaken(seat),
+                OccupancyError::VehicleWrecked => ApiError::VehicleWrecked(vehicle),
+                OccupancyError::OtherScope => ApiError::VehicleInOtherWorld(vehicle),
+                // Unreachable here: the facade put neither requires streaming, refuses a seated player, checks the lock
+                // or the rails nor jacks.
+                OccupancyError::NotStreamed
+                | OccupancyError::AlreadyInVehicle
+                | OccupancyError::VehicleLocked
+                | OccupancyError::TrainDerailed
+                | OccupancyError::TooFar => ApiError::VehicleSeatTaken(seat),
+            }),
+        }
+    }
+
+    /// Respawns `vehicle`: everyone is taken out (no `player_exit_vehicle`) and it returns at its spawn point with full
+    /// health as a new life (`epoch` + 1) with the default params (engine and lights off, doors shut, unlocked). Works on
+    /// wrecks and intact vehicles.
+    pub fn respawn_vehicle(&mut self, vehicle: VehicleId) -> Result<Vec<Send>, ApiError> {
+        match self.roster.respawn_vehicle(vehicle.0) {
+            Some(out) => Ok(out),
+            None => Err(ApiError::VehicleNotFound(vehicle)),
+        }
+    }
+
+    /// Hitches `trailer` to `tractor`: every copy of the trailer is put at the tractor's tow bar, and the tractor's
+    /// controller drives it from then on. Only pairs the game hitches itself (`VehicleCannotTow` otherwise): the tow
+    /// truck and the farm tractor take a car that is not a trailer, the semi trucks a trailer, and so on. Both must be
+    /// intact, in one world and within 25 of each other, neither frozen (`VehicleFrozen`), the trailer without a driver,
+    /// both free of other links, and a chain at most four links long. Raises no `trailer_attach`; the same hitch again is a no-op.
+    pub fn attach_trailer(&mut self, trailer: VehicleId, tractor: VehicleId) -> Result<Vec<Send>, ApiError> {
+        for id in [trailer, tractor] {
+            let v = self.roster.vehicle(id.0).ok_or(ApiError::VehicleNotFound(id))?;
+            if v.wrecked {
+                return Err(ApiError::VehicleWrecked(id));
+            }
+        }
+        match self.roster.check_mode_hitch(trailer.0, tractor.0) {
+            Ok(true) => Ok(self.roster.hitch(trailer.0, tractor.0, true)),
+            Ok(false) => Ok(Vec::new()),
+            Err(e) => Err(tow_error(e, trailer, tractor)),
+        }
+    }
+
+    /// Unhitches `trailer` from the vehicle towing it (`VehicleNotTowed` if none). Raises no `trailer_detach`.
+    pub fn detach_trailer(&mut self, trailer: VehicleId) -> Result<Vec<Send>, ApiError> {
+        if self.roster.vehicle(trailer.0).is_none() {
+            return Err(ApiError::VehicleNotFound(trailer));
+        }
+        match self.roster.unhitch(trailer.0) {
+            Some((_, out)) => Ok(out),
+            None => Err(ApiError::VehicleNotTowed(trailer)),
+        }
+    }
+
+    /// Moves `vehicle` to `pos` on every copy, its occupants with it, at its rotation and with its speeds stopped (a frozen
+    /// one is held there); its controller's frames from before it took the move are dropped. A vehicle in a tow link or
+    /// on a winch is let go first. Within the world (`InvalidVehiclePosition`); not a train (`VehicleIsTrain`) or a
+    /// wreck.
+    pub fn set_vehicle_position(&mut self, vehicle: VehicleId, pos: [f32; 3]) -> Result<Vec<Send>, ApiError> {
+        if !pos.iter().all(|v| v.is_finite()) || !pos_in_world(pos) {
+            return Err(ApiError::InvalidVehiclePosition);
+        }
+        self.set_vehicle_pose(
+            vehicle,
+            VehiclePose {
+                pos: Some(pos),
+                ..VehiclePose::default()
+            },
+        )
+    }
+
+    /// Turns `vehicle` on every copy to `pitch` (nose up), `roll` (right side down) and `heading` (the `teleport`
+    /// heading), degrees, applied heading first, then pitch, then roll; it keeps its speeds. Level at the current heading
+    /// rights a vehicle on its roof. Like `set_vehicle_position` for links, trains and wrecks.
+    pub fn set_vehicle_rotation(
+        &mut self,
+        vehicle: VehicleId,
+        pitch: f32,
+        roll: f32,
+        heading: f32,
+    ) -> Result<Vec<Send>, ApiError> {
+        if ![pitch, roll, heading].iter().all(|v| v.is_finite()) {
+            return Err(ApiError::InvalidVehicleRotation);
+        }
+        self.set_vehicle_pose(
+            vehicle,
+            VehiclePose {
+                rot: Some(rotation_of_euler(pitch, roll, heading)),
+                ..VehiclePose::default()
+            },
+        )
+    }
+
+    /// Sets the velocity of `vehicle` (m/s, world axes) on every copy; physics carries on from it. Up to
+    /// `MAX_VEHICLE_VELOCITY` (`InvalidVehicleVelocity`); not on a frozen vehicle (`VehicleFrozen`), a train or a wreck.
+    pub fn set_vehicle_velocity(&mut self, vehicle: VehicleId, velocity: [f32; 3]) -> Result<Vec<Send>, ApiError> {
+        let len = velocity.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if len.is_nan() || len > MAX_VEHICLE_VELOCITY {
+            return Err(ApiError::InvalidVehicleVelocity(len));
+        }
+        self.set_vehicle_pose(
+            vehicle,
+            VehiclePose {
+                move_speed: Some(velocity.map(|v| v / STEPS_PER_SECOND)),
+                ..VehiclePose::default()
+            },
+        )
+    }
+
+    /// Sets the turn velocity of `vehicle` (rad/s about the world axes) on every copy, like `set_vehicle_velocity`. Up to
+    /// `MAX_VEHICLE_TURN_VELOCITY` (`InvalidVehicleTurnVelocity`).
+    pub fn set_vehicle_turn_velocity(&mut self, vehicle: VehicleId, velocity: [f32; 3]) -> Result<Vec<Send>, ApiError> {
+        let len = velocity.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if len.is_nan() || len > MAX_VEHICLE_TURN_VELOCITY {
+            return Err(ApiError::InvalidVehicleTurnVelocity(len));
+        }
+        self.set_vehicle_pose(
+            vehicle,
+            VehiclePose {
+                turn_speed: Some(velocity.map(|v| v / STEPS_PER_SECOND)),
+                ..VehiclePose::default()
+            },
+        )
+    }
+
+    fn set_vehicle_pose(&mut self, vehicle: VehicleId, pose: VehiclePose) -> Result<Vec<Send>, ApiError> {
+        self.edit_vehicle(vehicle, VehicleEdit::Pose(pose))
+    }
+
+    fn edit_vehicle(&mut self, vehicle: VehicleId, edit: VehicleEdit) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .edit_vehicle(vehicle.0, edit)
+            .map_err(|e| vehicle_edit_error(e, vehicle))
+    }
+
+    /// Holds `vehicle` still on every copy where the server has it (`frozen`), or lets it go: its driver can neither
+    /// drive it nor push it, nor can anything else; `set_vehicle_position` and `set_vehicle_rotation` still move it. A
+    /// freeze lets go of its tow links and winch first, and no hitch or winch takes it while frozen; a respawn keeps
+    /// it. Not a train (`VehicleIsTrain`) or a wreck.
+    pub fn set_vehicle_frozen(&mut self, vehicle: VehicleId, frozen: bool) -> Result<Vec<Send>, ApiError> {
+        self.edit_vehicle(vehicle, VehicleEdit::Frozen(frozen))
+    }
+
+    /// Paints `vehicle` with `colors` (primary, secondary; 0..=`VEHICLE_MAX_COLOR`) on every copy; a paintjob stays over
+    /// them. A respawn keeps them; not on a wreck.
+    pub fn set_vehicle_colors(&mut self, vehicle: VehicleId, colors: [u8; 2]) -> Result<Vec<Send>, ApiError> {
+        if let Some(&c) = colors.iter().find(|&&c| c > VEHICLE_MAX_COLOR) {
+            return Err(ApiError::InvalidVehicleColor(c));
+        }
+        self.edit_vehicle(vehicle, VehicleEdit::Colors(colors))
+    }
+
+    /// Every vehicle, by id.
+    pub fn vehicles(&self) -> Vec<VehicleId> {
+        self.roster.vehicle_ids().into_iter().map(VehicleId).collect()
+    }
+
+    /// Sets the health of `vehicle` on every copy of it. Below 250 it
+    /// burns and blows up as usual; a wreck only respawns (`VehicleWrecked`).
+    pub fn set_vehicle_health(&mut self, vehicle: VehicleId, health: f32) -> Result<Vec<Send>, ApiError> {
+        if !vehicle_health_ok(health) {
+            return Err(ApiError::InvalidVehicleHealth(health));
+        }
+        self.edit_vehicle(vehicle, VehicleEdit::Health(health))
+    }
+
+    /// Sets the visible damage of `vehicle` on every copy of
+    /// it; parts that come off now fly off. Raises no `vehicle_damage`. A wreck only respawns (`VehicleWrecked`).
+    pub fn set_vehicle_damage(&mut self, vehicle: VehicleId, damage: VehicleDamage) -> Result<Vec<Send>, ApiError> {
+        if !damage.is_valid() {
+            return Err(ApiError::InvalidVehicleDamage);
+        }
+        self.edit_vehicle(vehicle, VehicleEdit::Damage(damage.to_wire()))
+    }
+
+    /// Gives `vehicle` a siren its driver switches with the horn (`has`), or takes it away, which switches it off. A
+    /// model's own siren is the default; a respawn keeps what was set. Only cars, bikes and the Vortex take one
+    /// (`VehicleSirenUnsupported`); a wreck only respawns (`VehicleWrecked`).
+    pub fn set_vehicle_has_siren(&mut self, vehicle: VehicleId, has: bool) -> Result<Vec<Send>, ApiError> {
+        self.edit_vehicle(vehicle, VehicleEdit::HasSiren(has))
+    }
+
+    /// Puts part `component` on `vehicle` in place of the part of its kind; every copy streams it in and puts it on.
+    /// Only a part its model takes by the game's own data (`VehicleComponentUnfit`); a respawn keeps the tuning, a
+    /// wreck only respawns (`VehicleWrecked`).
+    pub fn add_vehicle_component(&mut self, vehicle: VehicleId, component: u16) -> Result<Vec<Send>, ApiError> {
+        self.edit_vehicle(vehicle, VehicleEdit::Tuning(TuningEdit::AddComponent(component)))
+    }
+
+    /// Takes part `component` off `vehicle` (`VehicleNoComponent` if it does not carry it).
+    pub fn remove_vehicle_component(&mut self, vehicle: VehicleId, component: u16) -> Result<Vec<Send>, ApiError> {
+        self.edit_vehicle(vehicle, VehicleEdit::Tuning(TuningEdit::RemoveComponent(component)))
+    }
+
+    /// Paints `vehicle` with paintjob `paintjob` of its model (below `vehicle_paintjobs`), or back to its plain colors
+    /// (None).
+    pub fn set_vehicle_paintjob(&mut self, vehicle: VehicleId, paintjob: Option<u8>) -> Result<Vec<Send>, ApiError> {
+        self.edit_vehicle(vehicle, VehicleEdit::Tuning(TuningEdit::Paintjob(paintjob)))
+    }
+
+    /// Puts `plate` (1..=`VEHICLE_PLATE_LEN` characters of A-Z, 0-9 and space, padded with spaces) on the number plate
+    /// of `vehicle`; None gives each copy a random plate of the game's own again.
+    pub fn set_vehicle_plate(&mut self, vehicle: VehicleId, plate: Option<&str>) -> Result<Vec<Send>, ApiError> {
+        let plate = match plate {
+            None => None,
+            Some(text) => {
+                if text.is_empty() || text.len() > VEHICLE_PLATE_LEN {
+                    return Err(ApiError::InvalidVehiclePlate);
+                }
+                let mut p = [b' '; VEHICLE_PLATE_LEN];
+                p[..text.len()].copy_from_slice(text.as_bytes());
+                if !plate_is_valid(&p) {
+                    return Err(ApiError::InvalidVehiclePlate);
+                }
+                Some(p)
+            }
+        };
+        self.edit_vehicle(vehicle, VehicleEdit::Tuning(TuningEdit::Plate(plate)))
+    }
+
+    /// Sets the dirt of `vehicle` (0 clean ..= `MAX_VEHICLE_DIRT`) on every copy; the copies' own driving changes it
+    /// later as the game does. None stops setting it.
+    pub fn set_vehicle_dirt(&mut self, vehicle: VehicleId, dirt: Option<u8>) -> Result<Vec<Send>, ApiError> {
+        if let Some(d) = dirt.filter(|&d| d > MAX_VEHICLE_DIRT) {
+            return Err(ApiError::InvalidVehicleDirt(d));
+        }
+        self.edit_vehicle(vehicle, VehicleEdit::Tuning(TuningEdit::Dirt(dirt)))
+    }
+
+    /// Sets the nitro charges left on `vehicle` (0..=`MAX_VEHICLE_NITRO`; `VehicleNoNitro` without a nitro part). Its
+    /// driver lights one at a time; the part goes with the last one burnt out.
+    pub fn set_vehicle_nitro_charges(&mut self, vehicle: VehicleId, charges: u8) -> Result<Vec<Send>, ApiError> {
+        if charges > MAX_VEHICLE_NITRO {
+            return Err(ApiError::InvalidVehicleNitro(charges));
+        }
+        self.edit_vehicle(vehicle, VehicleEdit::Tuning(TuningEdit::NitroCharges(charges)))
+    }
+
+    /// Sets handling property `property` (an index into `vehicle_handling_properties`) of `vehicle` to `value`
+    /// (HANDLING.CFG units, within the property's range; ABS 0 / 1, gears 1..=5) on every copy, or back to its model's
+    /// own (None). A respawn keeps it; not on a wreck.
+    pub fn set_vehicle_handling(
+        &mut self,
+        vehicle: VehicleId,
+        property: usize,
+        value: Option<f32>,
+    ) -> Result<Vec<Send>, ApiError> {
+        let name = *vehicle_handling::PROPERTIES
+            .get(property)
+            .ok_or(ApiError::UnknownHandlingProperty(property))?;
+        if let Some(v) = value.filter(|&v| !handling_value_ok(property, v)) {
+            return Err(ApiError::InvalidHandlingValue(name, v));
+        }
+        self.edit_vehicle(vehicle, VehicleEdit::Handling(property, value))
+    }
+
+    /// Switches the taxi light of a taxi (420, 438; `VehicleNotTaxi` otherwise).
+    pub fn set_vehicle_taxi_light(&mut self, vehicle: VehicleId, on: bool) -> Result<Vec<Send>, ApiError> {
+        self.edit_vehicle(vehicle, VehicleEdit::Tuning(TuningEdit::TaxiLight(on)))
+    }
+
+    /// Sets the params of `vehicle` for `player` alone: its own lock (`None` follows the vehicle's) and the objective
+    /// marker over the vehicle. A respawn of the vehicle clears them, as does the player's leave.
+    pub fn set_player_vehicle_params(
+        &mut self,
+        vehicle: VehicleId,
+        player: PlayerId,
+        params: PlayerVehicleParams,
+    ) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .set_player_vehicle_params(vehicle.0, player.0, params)
+            .map_err(|e| match e {
+                PlayerVehicleParamsError::VehicleNotFound => ApiError::VehicleNotFound(vehicle),
+                PlayerVehicleParamsError::PlayerNotFound => ApiError::PlayerNotFound(player),
+            })
+    }
+
+    /// The params of `vehicle` for `player` alone (default when none are set).
+    pub fn player_vehicle_params(&self, vehicle: VehicleId, player: PlayerId) -> PlayerVehicleParams {
+        self.roster.player_vehicle_params(vehicle.0, player.0)
+    }
+
+    /// Whether `vehicle` is locked to `player`: its own lock if set, else the vehicle's.
+    pub fn vehicle_locked_for(&self, vehicle: VehicleId, player: PlayerId) -> Result<bool, ApiError> {
+        let v = self
+            .roster
+            .vehicle(vehicle.0)
+            .ok_or(ApiError::VehicleNotFound(vehicle))?;
+        if self.roster.addr_of(player.0).is_none() {
+            return Err(ApiError::PlayerNotFound(player));
+        }
+        Ok(self.roster.locked_for(&v, player.0))
+    }
+
+    /// Whether `player` sees the objective marker over `vehicle`.
+    pub fn vehicle_objective(&self, vehicle: VehicleId, player: PlayerId) -> Result<bool, ApiError> {
+        self.roster
+            .vehicle(vehicle.0)
+            .ok_or(ApiError::VehicleNotFound(vehicle))?;
+        if self.roster.addr_of(player.0).is_none() {
+            return Err(ApiError::PlayerNotFound(player));
+        }
+        Ok(self.roster.player_vehicle_params(vehicle.0, player.0).objective)
+    }
+
+    /// Switches one vehicle param: engine, lights, door lock, one door open/closed, the alarm, or the siren of
+    /// a vehicle that has one (`VehicleNoSiren`). A locked vehicle refuses players getting in on their own (a server put
+    /// still works). A wreck only respawns (`VehicleWrecked`).
+    pub fn set_vehicle_param(
+        &mut self,
+        vehicle: VehicleId,
+        param: VehicleParam,
+        on: bool,
+    ) -> Result<Vec<Send>, ApiError> {
+        self.edit_vehicle(vehicle, VehicleEdit::Param(param, on))
+    }
+
+    /// Gives helicopter `vehicle` a winch (`Some`), swaps it or takes it off (`None`); a vehicle it carried falls. The
+    /// pilot lowers and raises the rope; the magnet picks up what it touches, the pilot lets go. Only a helicopter
+    /// (`VehicleNotHelicopter`); a wreck only respawns (`VehicleWrecked`), and a respawn takes the winch off.
+    pub fn set_vehicle_winch(&mut self, vehicle: VehicleId, winch: Option<Winch>) -> Result<Vec<Send>, ApiError> {
+        self.edit_vehicle(vehicle, VehicleEdit::Winch(winch))
+    }
+
+    /// Repairs `vehicle`: full health and no damage, on every copy.
+    pub fn repair_vehicle(&mut self, vehicle: VehicleId) -> Result<Vec<Send>, ApiError> {
+        let mut sends = self.set_vehicle_health(vehicle, VEHICLE_FULL_HEALTH)?;
+        sends.extend(self.set_vehicle_damage(vehicle, VehicleDamage::default())?);
+        Ok(sends)
+    }
+
+    /// Takes `player` out of whatever vehicle it sits in.
+    /// Raises no `player_exit_vehicle`. `PlayerNotInVehicle` when it sits nowhere.
+    pub fn remove_player_from_vehicle(&mut self, player: PlayerId) -> Result<Vec<Send>, ApiError> {
+        match self.roster.vacate_player(player.0) {
+            Some((_, _, out)) => Ok(out),
+            None if self.roster.player_summaries().iter().any(|p| p.id == player.0) => {
+                Err(ApiError::PlayerNotInVehicle(player))
+            }
+            None => Err(ApiError::PlayerNotFound(player)),
+        }
+    }
+
+    /// The vehicle and seat `player` occupies, None when it sits nowhere.
+    pub fn player_vehicle(&self, player: PlayerId) -> Option<(VehicleId, u8)> {
+        self.roster
+            .vehicle_seat_of(player.0)
+            .map(|(v, seat)| (VehicleId(v), seat))
+    }
+
+    /// Who sits in `seat` of `vehicle`, None for an empty seat or unknown vehicle.
+    pub fn vehicle_occupant(&self, vehicle: VehicleId, seat: u8) -> Option<PlayerId> {
+        self.roster.vehicle_occupant(vehicle.0, seat).map(PlayerId)
+    }
+
+    /// Allows taking a vehicle from its driver (on by default). Server-wide: outlives the resource that set it; off,
+    /// jacks are denied without `vehicle_jack`.
+    pub fn set_vehicle_jacking(&mut self, on: bool) {
+        self.roster.set_vehicle_jacking(on);
+    }
+
+    pub fn vehicle_jacking(&self) -> bool {
+        self.roster.vehicle_jacking()
+    }
+
+    /// Server state of a vehicle, None if no such id.
+    pub fn vehicle(&self, id: VehicleId) -> Option<VehicleView> {
+        self.roster.vehicle(id.0).map(|v| VehicleView {
+            model: v.model,
+            pos: v.pos,
+            heading: v.heading,
+            rotation: euler_of_rotation(&v.rot),
+            velocity: v.move_speed.map(|x| x * STEPS_PER_SECOND),
+            turn_velocity: v.turn_speed.map(|x| x * STEPS_PER_SECOND),
+            frozen: v.frozen,
+            last_driver: v.last_driver.map(PlayerId),
+            occupant_count: v.occupants.iter().flatten().count(),
+            colors: v.colors,
+            scope: v.scope,
+            health: v.health,
+            wrecked: v.wrecked,
+            damage: VehicleDamage::from_wire(&v.damage),
+            engine: v.engine,
+            lights: v.lights,
+            locked: v.locked,
+            doors_open: std::array::from_fn(|i| v.doors_open & (1 << i) != 0),
+            alarm: v.alarm,
+            has_siren: v.has_siren,
+            siren: v.siren,
+            tractor: v.towed_by.map(VehicleId),
+            remote: v.remote.map(PlayerId),
+            rc_detonation: v.rc_detonation,
+            winch: v.winch,
+            lifter: v.lifted_by.map(VehicleId),
+            components: v.tuning.components,
+            paintjob: v.tuning.paintjob,
+            plate: v.tuning.plate,
+            dirt: v.tuning.dirt,
+            taxi_light: v.tuning.taxi_light,
+            nitro: v.tuning.nitro,
+            handling: {
+                let mut h = vehicle_handling::defaults(v.model).unwrap_or([0.0; HANDLING_PROPERTIES]);
+                for (value, set) in h.iter_mut().zip(v.handling.values) {
+                    if let Some(set) = set {
+                        *value = set;
+                    }
+                }
+                h
+            },
+            train: v.train.map(|t| TrainView {
+                clockwise: t.clockwise,
+                derailed: t.derailed,
+                // `0.0 - v`, not `-v`: a train at rest reads 0, not -0.
+                speed_kmh: if t.clockwise {
+                    t.speed * TRAIN_KMH_PER_UNIT
+                } else {
+                    0.0 - t.speed * TRAIN_KMH_PER_UNIT
+                },
+            }),
+        })
+    }
+
+    /// Sets the speed of `train` in km/h where it faces (negative = backing) on every copy; its driver or syncer carries
+    /// on from it (one without a driver brakes to a stop as the game's empty train does). Too fast a train derails on a
+    /// curve on its driver's copy.
+    pub fn set_train_speed(&mut self, train: VehicleId, kmh: f32) -> Result<Vec<Send>, ApiError> {
+        if !kmh.is_finite() || kmh.abs() > TRAIN_MAX_SPEED_KMH {
+            return Err(ApiError::InvalidTrainSpeed(kmh));
+        }
+        let v = self.roster.vehicle(train.0).ok_or(ApiError::VehicleNotFound(train))?;
+        let t = v.train.ok_or(ApiError::VehicleNotTrain(train))?;
+        let along_track = kmh / TRAIN_KMH_PER_UNIT * if t.clockwise { 1.0 } else { -1.0 };
+        self.edit_vehicle(train, VehicleEdit::Train(TrainEdit::Speed(along_track)))
+    }
+
+    /// Turns `train` to face along its track (`clockwise`) or against it, every carriage alike; the carriages stay
+    /// where they are on the track.
+    pub fn set_train_direction(&mut self, train: VehicleId, clockwise: bool) -> Result<Vec<Send>, ApiError> {
+        self.edit_vehicle(train, VehicleEdit::Train(TrainEdit::Direction(clockwise)))
+    }
+
+    /// Derails `train`, or puts it back on the nearest point of its track at rest.
+    pub fn set_train_derailed(&mut self, train: VehicleId, derailed: bool) -> Result<Vec<Send>, ApiError> {
+        self.edit_vehicle(train, VehicleEdit::Train(TrainEdit::Derailed(derailed)))
+    }
+
+    /// Hands RC `vehicle` to `player`, who drives it remotely while its body stands where it is (its earlier RC, if any,
+    /// is let go). The player is alive, on foot, in the RC's world and within the RC range of it; nobody else drives
+    /// the RC.
+    pub fn set_remote_vehicle(&mut self, player: PlayerId, vehicle: VehicleId) -> Result<Vec<Send>, ApiError> {
+        self.roster.give_remote(player.0, vehicle.0).map_err(|e| match e {
+            RemoteError::PlayerNotFound => ApiError::PlayerNotFound(player),
+            RemoteError::VehicleNotFound => ApiError::VehicleNotFound(vehicle),
+            RemoteError::NotRc => ApiError::VehicleNotRc(vehicle),
+            RemoteError::PlayerNotAlive => ApiError::PlayerNotAlive(player),
+            RemoteError::VehicleWrecked => ApiError::VehicleWrecked(vehicle),
+            RemoteError::OtherScope => ApiError::VehicleInOtherWorld(vehicle),
+            RemoteError::TooFar | RemoteError::NotStreamed => ApiError::VehicleTooFar(vehicle),
+            RemoteError::InVehicle => ApiError::PlayerInVehicle(player),
+            // Locked and Driving are unreachable here: a gamemode hands over a locked RC too, and to a player
+            // driving another.
+            RemoteError::Taken | RemoteError::Locked | RemoteError::Driving => ApiError::VehicleRemoteTaken(vehicle),
+            RemoteError::QueueFull => ApiError::ReliableQueueFull,
+        })
+    }
+
+    /// Takes back the RC `player` drives (no-op without one).
+    pub fn remove_remote_vehicle(&mut self, player: PlayerId) -> Result<Vec<Send>, ApiError> {
+        if self.roster.addr_of(player.0).is_none() {
+            return Err(ApiError::PlayerNotFound(player));
+        }
+        Ok(self
+            .roster
+            .release_remote(player.0)
+            .map(|(_, sends)| sends)
+            .unwrap_or_default())
+    }
+
+    /// The RC `player` drives remotely, if any.
+    pub fn remote_vehicle(&self, player: PlayerId) -> Option<VehicleId> {
+        self.roster.remote_vehicle_of(player.0).map(VehicleId)
+    }
+
+    /// Whether the fire key and a crash blow RC `vehicle` up (default on, as in the game). Off, the RC Tiger fires its
+    /// minigun on the fire key instead.
+    pub fn set_vehicle_rc_detonation(&mut self, vehicle: VehicleId, on: bool) -> Result<Vec<Send>, ApiError> {
+        let v = self
+            .roster
+            .vehicle(vehicle.0)
+            .ok_or(ApiError::VehicleNotFound(vehicle))?;
+        if !vehicle_models::is_rc(v.model) {
+            return Err(ApiError::VehicleNotRc(vehicle));
+        }
+        self.roster
+            .set_rc_detonation(vehicle.0, on)
+            .ok_or(ApiError::VehicleNotFound(vehicle))
+    }
+
+    /// How far (meters) an RC may get from its driver's body before the server takes it back.
+    pub fn rc_range(&self) -> f32 {
+        self.roster.rc_range()
+    }
+
+    /// Sets the RC range for every RC (0..=RC_MAX_RANGE); one already farther is taken back by its next frame.
+    pub fn set_rc_range(&mut self, meters: f32) -> Result<(), ApiError> {
+        if !meters.is_finite() || !(0.0..=RC_MAX_RANGE).contains(&meters) {
+            return Err(ApiError::InvalidRcRange(meters));
+        }
+        self.roster.set_rc_range(meters);
+        Ok(())
+    }
+
+    /// The vehicle the winch of `heli` carries, None if it carries nothing (or does not exist).
+    pub fn vehicle_cargo(&self, heli: VehicleId) -> Option<VehicleId> {
+        self.roster.cargo_of(heli.0).map(VehicleId)
+    }
+
+    /// The vehicle `tractor` tows, None if it tows nothing (or does not exist).
+    pub fn vehicle_trailer(&self, tractor: VehicleId) -> Option<VehicleId> {
+        self.roster.trailer_of(tractor.0).map(VehicleId)
+    }
+}

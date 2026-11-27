@@ -1,0 +1,55 @@
+//! What the gamemode passes for a vehicle: the spec it is created from, its switchable params and doors, its params
+//! for one player, and the winch kinds of a helicopter.
+
+/// The caller-supplied description of a vehicle to create (the roster assigns the id and takes the scope).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleSpec {
+    pub model: u16,
+    pub pos: [f32; 3],
+    pub heading: f32,
+    pub colors: [u8; 2],
+    /// A train: it faces along its track (ignored for other vehicles).
+    pub clockwise: bool,
+}
+
+/// One server-owned param of a vehicle, switched on or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VehicleParam {
+    Engine,
+    Lights,
+    Locked,
+    /// Open (on) or close (off) one door.
+    Door(VehicleDoor),
+    /// The alarm sounds while on.
+    Alarm,
+    /// The siren of a vehicle that has one.
+    Siren,
+}
+
+/// The doors of a vehicle, in wire bit order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VehicleDoor {
+    Bonnet,
+    Boot,
+    FrontLeft,
+    FrontRight,
+    RearLeft,
+    RearRight,
+}
+
+/// The gamemode's params of one vehicle for one player alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlayerVehicleParams {
+    /// Its own lock: Some overrides the vehicle's for this player, None follows it.
+    pub locked: Option<bool>,
+    /// The objective marker over the vehicle, shown to this player only.
+    pub objective: bool,
+}
+
+/// A helicopter's winch: the magnet (lifts cars, monster trucks, motorbikes, the Dinghy and the Vortex) or the small
+/// magnet (lifts only the RC Tiger).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Winch {
+    Magnet,
+    SmallMagnet,
+}

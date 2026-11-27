@@ -1,0 +1,22 @@
+{
+  "theme": {
+    "font": "sans",
+    "font_size": 18,
+    "opacity": 0.72,
+    "glow": 1,
+    "color_text": 15922431,
+    "color_name": 8238335,
+    "color_time": 10791364,
+    "color_line": 40447,
+    "color_accent": 11880703,
+    "color_panel": 197642,
+    "color_icon": 15922431,
+    "color_health": 16726832,
+    "color_armor": 15922431,
+    "color_breath": 40447,
+    "color_money": 5294200
+  },
+  "voice": "idle",
+  "hud": null,
+  "snapshots": [{ "topic": "state", "revision": 1, "data": { "name": "Player", "count": 3 } }]
+}

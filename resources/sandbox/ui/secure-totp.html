@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Authenticator app</title>
+<link rel="stylesheet" href="style.css">
+<script src="secure-totp.js" defer></script>
+</head>
+<body>
+<section id="panel">
+  <h1>Authenticator app</h1>
+  <p>Add this key to your authenticator app, then enter the code it shows.</p>
+  <input id="secret" readonly>
+  <form id="confirm">
+    <input id="code" inputmode="numeric" autocomplete="one-time-code" placeholder="Code from your app" maxlength="6">
+    <div class="buttons">
+      <button type="submit">Turn on</button>
+      <button id="close" type="button">Close</button>
+    </div>
+  </form>
+  <p id="status">Asking the server for a key...</p>
+</section>
+</body>
+</html>

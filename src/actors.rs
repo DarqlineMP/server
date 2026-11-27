@@ -1,0 +1,533 @@
+//! Static actors: characters a resource places, which stand where the server puts them and play the animation it sets.
+//! A client gets the nearest ones in its scope and mirrors them. See docs/protocol/world.md §ActorState.
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use crate::protocol::{
+    ACTOR_AIM_NONE, ACTOR_AIM_PLAYER, ACTOR_AIM_POINT, ANIM_FLAG_FREEZE, ANIM_NAME_LEN, NO_PLAYER, Outbound,
+};
+use crate::reliable::ReliableEndpoint;
+use crate::send::Send;
+use crate::world_scope::WorldScope;
+
+/// Actors on the server at once.
+pub const MAX_ACTORS: usize = 1000;
+/// Shown to one player at once: each one is a character of the client's own pool, which remote players share.
+pub const MAX_SHOWN_ACTORS: usize = 32;
+/// How far from a player's view an actor is shown.
+pub const ACTOR_STREAM_DISTANCE: f32 = 150.0;
+// Queue room actors leave free: a crowd shown at once must not refuse the teleport or the chat line behind it.
+const ACTOR_QUEUE_RESERVE: usize = 32;
+
+/// The copy of an actor a viewer holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeldActor {
+    rev: u32,
+    anim_rev: u32,
+    seat: Option<ActorSeat>,
+}
+
+/// What an actor aims its weapon at: a point, or player `id` of connection generation `token`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ActorAim {
+    Point([f32; 3]),
+    Player { id: u32, token: u32 },
+}
+
+/// A seat of a server vehicle an actor sits in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActorSeat {
+    pub(crate) vehicle: u32,
+    pub(crate) seat: u8,
+}
+
+/// Why an actor was not put in a seat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActorSeatError {
+    ActorNotFound,
+    VehicleNotFound,
+    /// Not a seat of the vehicle itself: a train's carriages and an RC have none for an actor.
+    InvalidSeat,
+    /// A player or another actor sits there.
+    SeatTaken,
+}
+
+/// Where each server vehicle is: an actor in a vehicle is shown where the vehicle is.
+pub(crate) type VehiclePlaces = HashMap<u32, ([f32; 3], WorldScope)>;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ActorSpec {
+    pub(crate) model: u32,
+    pub(crate) variant: u16,
+    /// Where it stands while it sits in no vehicle.
+    pub(crate) pos: [f32; 3],
+    /// Degrees.
+    pub(crate) heading: f32,
+    pub(crate) scope: WorldScope,
+    /// Weapon type in its hands; 0 is none.
+    pub(crate) weapon: u8,
+    pub(crate) aim: Option<ActorAim>,
+    pub(crate) seat: Option<ActorSeat>,
+    /// Stands on the surface under `pos` on each client rather than at its exact height.
+    pub(crate) on_ground: bool,
+}
+
+impl ActorSpec {
+    // The vehicle's place while it sits in one the server has, its own otherwise.
+    fn place(&self, vehicles: &VehiclePlaces) -> ([f32; 3], WorldScope) {
+        self.seat
+            .and_then(|s| vehicles.get(&s.vehicle).copied())
+            .unwrap_or((self.pos, self.scope))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ActorAnim {
+    pub(crate) lib: [u8; ANIM_NAME_LEN],
+    pub(crate) name: [u8; ANIM_NAME_LEN],
+    pub(crate) delta: f32,
+    pub(crate) flags: u8,
+    pub(crate) time_ms: u32,
+    /// Set by the roster when the animation is stored.
+    pub(crate) started_at: Instant,
+}
+
+impl ActorAnim {
+    // A timed animation that does not freeze ends by itself on every client; one that freezes ignores its time.
+    fn expired(&self, now: Instant) -> bool {
+        self.time_ms > 0
+            && self.flags & ANIM_FLAG_FREEZE == 0
+            && now.duration_since(self.started_at) >= Duration::from_millis(u64::from(self.time_ms))
+    }
+}
+
+struct Actor {
+    id: u32,
+    spec: ActorSpec,
+    anim: Option<ActorAnim>,
+    // Told apart from `rev`: a client restarts the animation only when this one changes.
+    anim_rev: u32,
+    // A holder of an older one is shown the actor again.
+    rev: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct Actors {
+    items: Vec<Actor>,
+    next_id: u32,
+}
+
+impl Actors {
+    pub(crate) fn has_room(&self) -> bool {
+        self.items.len() < MAX_ACTORS
+    }
+
+    pub(crate) fn add(&mut self, spec: ActorSpec) -> Option<u32> {
+        if !self.has_room() {
+            return None;
+        }
+        self.next_id = self.next_id.checked_add(1).unwrap_or(1);
+        let id = self.next_id;
+        self.items.push(Actor {
+            id,
+            spec,
+            anim: None,
+            anim_rev: 0,
+            rev: 1,
+        });
+        Some(id)
+    }
+
+    pub(crate) fn remove(&mut self, id: u32) -> bool {
+        let before = self.items.len();
+        self.items.retain(|a| a.id != id);
+        self.items.len() != before
+    }
+
+    pub(crate) fn spec(&self, id: u32) -> Option<ActorSpec> {
+        self.items.iter().find(|a| a.id == id).map(|a| a.spec)
+    }
+
+    /// The animation still playing at `now`.
+    pub(crate) fn anim(&self, id: u32, now: Instant) -> Option<Option<ActorAnim>> {
+        self.items
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.anim.filter(|anim| !anim.expired(now)))
+    }
+
+    /// Changes actor `id` under a new revision. False for no such actor.
+    pub(crate) fn edit(&mut self, id: u32, change: impl FnOnce(&mut ActorSpec)) -> bool {
+        let Some(actor) = self.items.iter_mut().find(|a| a.id == id) else {
+            return false;
+        };
+        change(&mut actor.spec);
+        actor.rev = actor.rev.wrapping_add(1);
+        true
+    }
+
+    /// The actor that sits in `seat` of `vehicle`.
+    pub(crate) fn in_seat(&self, vehicle: u32, seat: u8) -> Option<u32> {
+        self.items
+            .iter()
+            .find(|a| a.spec.seat == Some(ActorSeat { vehicle, seat }))
+            .map(|a| a.id)
+    }
+
+    /// Stops the actors aiming at player `id` under a new revision: its id goes to the next player who joins.
+    pub(crate) fn forget_player(&mut self, id: u32) {
+        for actor in &mut self.items {
+            if matches!(actor.spec.aim, Some(ActorAim::Player { id: aimed, .. }) if aimed == id) {
+                actor.spec.aim = None;
+                actor.rev = actor.rev.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Stands the actors in vehicle `id` back at their own place under a new revision.
+    pub(crate) fn forget_vehicle(&mut self, id: u32) {
+        for actor in &mut self.items {
+            if actor.spec.seat.is_some_and(|s| s.vehicle == id) {
+                actor.spec.seat = None;
+                actor.rev = actor.rev.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Sets or clears the animation of actor `id`. False for no such actor.
+    pub(crate) fn set_anim(&mut self, id: u32, anim: Option<ActorAnim>) -> bool {
+        let Some(actor) = self.items.iter_mut().find(|a| a.id == id) else {
+            return false;
+        };
+        actor.set_anim(anim);
+        true
+    }
+
+    /// Clears the animation of actor `id`, one that ended by itself too. Whether it had one; None for no such actor.
+    pub(crate) fn clear_anim(&mut self, id: u32) -> Option<bool> {
+        let actor = self.items.iter_mut().find(|a| a.id == id)?;
+        let had = actor.anim.is_some();
+        if had {
+            actor.set_anim(None);
+        }
+        Some(had)
+    }
+
+    /// Drops the timed animations that ended by `now` under a new revision: a viewer that started one late, after a
+    /// delayed show, is shown the actor without it.
+    pub(crate) fn expire_anims(&mut self, now: Instant) {
+        for actor in &mut self.items {
+            if actor.anim.is_some_and(|anim| anim.expired(now)) {
+                actor.set_anim(None);
+            }
+        }
+    }
+
+    // Nearest first, as many as a client holds.
+    fn visible_to(&self, pos: [f32; 3], scope: WorldScope, vehicles: &VehiclePlaces) -> Vec<&Actor> {
+        let reach = ACTOR_STREAM_DISTANCE * ACTOR_STREAM_DISTANCE;
+        let mut visible: Vec<(&Actor, f32)> = self
+            .items
+            .iter()
+            .map(|a| (a, a.spec.place(vehicles)))
+            .filter(|(_, (_, s))| *s == scope)
+            .map(|(a, (p, _))| (a, dist2(p, pos)))
+            .filter(|(_, d)| *d <= reach)
+            .collect();
+        visible.sort_by(|a, b| a.1.total_cmp(&b.1));
+        visible.truncate(MAX_SHOWN_ACTORS);
+        visible.into_iter().map(|(a, _)| a).collect()
+    }
+
+    /// The actors a viewer holding `shown` would no longer hold at `pos` in `scope`.
+    pub(crate) fn stale_at(
+        &self,
+        pos: [f32; 3],
+        scope: WorldScope,
+        vehicles: &VehiclePlaces,
+        shown: &HashMap<u32, HeldActor>,
+    ) -> Vec<u32> {
+        let keep: HashSet<u32> = self.visible_to(pos, scope, vehicles).iter().map(|a| a.id).collect();
+        shown.keys().copied().filter(|id| !keep.contains(id)).collect()
+    }
+
+    /// Hides `stale` from a viewer. Critical: a hidden actor left on the client stands with its collision in a world the
+    /// player is no longer in. A viewer holds at most `MAX_SHOWN_ACTORS`, so this stays bounded.
+    pub(crate) fn hide(
+        stale: &[u32],
+        shown: &mut HashMap<u32, HeldActor>,
+        reliable: &mut ReliableEndpoint<Outbound>,
+        addr: SocketAddr,
+        now: Instant,
+        out: &mut Vec<Send>,
+    ) {
+        for &id in stale {
+            let Some(packet) = reliable.enqueue_critical(now, |event_id| actor_hide(event_id, id)) else {
+                return;
+            };
+            shown.remove(&id);
+            out.push(Send::one(addr, packet));
+        }
+    }
+
+    /// Brings what a viewer at `pos` in `scope` is shown to what is visible to it now, nearest first, as far as the queue
+    /// allows: the rest follows in later passes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reconcile(
+        &self,
+        pos: [f32; 3],
+        scope: WorldScope,
+        vehicles: &VehiclePlaces,
+        shown: &mut HashMap<u32, HeldActor>,
+        reliable: &mut ReliableEndpoint<Outbound>,
+        addr: SocketAddr,
+        now: Instant,
+        out: &mut Vec<Send>,
+    ) {
+        Self::hide(
+            &self.stale_at(pos, scope, vehicles, shown),
+            shown,
+            reliable,
+            addr,
+            now,
+            out,
+        );
+        for actor in self.visible_to(pos, scope, vehicles) {
+            let held = shown.get(&actor.id).copied();
+            if held.is_some_and(|h| h.rev == actor.rev) {
+                continue;
+            }
+            // Critical as a hide is: the viewer's copy plays an animation that has ended or was cleared, or holds a seat
+            // the server may already have given a player, whose seat change is critical too. A show that has to wait for
+            // room is skipped, not the rest of the pass, so a farther stop still goes out.
+            let stops = held.is_some_and(|h| h.anim_rev != actor.anim_rev) && actor.playing(now).is_none();
+            let reseats = held.is_some_and(|h| h.seat != actor.spec.seat);
+            let packet = if stops || reseats {
+                reliable.enqueue_critical(now, |event_id| actor.show(event_id, now))
+            } else if reliable.droppable_room() > ACTOR_QUEUE_RESERVE {
+                reliable.enqueue(now, |event_id| actor.show(event_id, now))
+            } else {
+                continue;
+            };
+            let Some(packet) = packet else {
+                continue;
+            };
+            shown.insert(
+                actor.id,
+                HeldActor {
+                    rev: actor.rev,
+                    anim_rev: actor.anim_rev,
+                    seat: actor.spec.seat,
+                },
+            );
+            out.push(Send::one(addr, packet));
+        }
+    }
+}
+
+impl Actor {
+    fn set_anim(&mut self, anim: Option<ActorAnim>) {
+        self.anim = anim;
+        self.anim_rev = self.anim_rev.wrapping_add(1);
+        self.rev = self.rev.wrapping_add(1);
+    }
+
+    fn playing(&self, now: Instant) -> Option<ActorAnim> {
+        self.anim.filter(|anim| !anim.expired(now))
+    }
+
+    fn show(&self, event_id: u32, now: Instant) -> Outbound {
+        let anim = self.playing(now);
+        let elapsed_ms = anim.map_or(0, |a| {
+            now.duration_since(a.started_at).as_millis().min(u128::from(u32::MAX)) as u32
+        });
+        Outbound::ActorState {
+            event_id,
+            actor_id: self.id,
+            active: true,
+            model: self.spec.model,
+            variant: self.spec.variant,
+            pos: self.spec.pos,
+            heading: self.spec.heading,
+            rev: self.rev,
+            anim_rev: self.anim_rev,
+            lib: anim.map_or([0; ANIM_NAME_LEN], |a| a.lib),
+            name: anim.map_or([0; ANIM_NAME_LEN], |a| a.name),
+            delta: anim.map_or(0.0, |a| a.delta),
+            flags: anim.map_or(0, |a| a.flags),
+            time: anim.map_or(0, |a| a.time_ms),
+            elapsed_ms,
+            weapon: self.spec.weapon,
+            aim: match self.spec.aim {
+                None => ACTOR_AIM_NONE,
+                Some(ActorAim::Point(_)) => ACTOR_AIM_POINT,
+                Some(ActorAim::Player { .. }) => ACTOR_AIM_PLAYER,
+            },
+            aim_pos: match self.spec.aim {
+                Some(ActorAim::Point(p)) => p,
+                _ => [0.0; 3],
+            },
+            aim_player: match self.spec.aim {
+                Some(ActorAim::Player { id, .. }) => id,
+                _ => NO_PLAYER,
+            },
+            aim_player_token: match self.spec.aim {
+                Some(ActorAim::Player { token, .. }) => token,
+                _ => 0,
+            },
+            vehicle_id: self.spec.seat.map_or(0, |s| s.vehicle),
+            seat: self.spec.seat.map_or(0, |s| s.seat),
+            on_ground: self.spec.on_ground,
+        }
+    }
+}
+
+fn actor_hide(event_id: u32, actor_id: u32) -> Outbound {
+    Outbound::ActorState {
+        event_id,
+        actor_id,
+        active: false,
+        model: 0,
+        variant: 0,
+        pos: [0.0; 3],
+        heading: 0.0,
+        rev: 0,
+        anim_rev: 0,
+        lib: [0; ANIM_NAME_LEN],
+        name: [0; ANIM_NAME_LEN],
+        delta: 0.0,
+        flags: 0,
+        time: 0,
+        elapsed_ms: 0,
+        weapon: 0,
+        aim: ACTOR_AIM_NONE,
+        aim_pos: [0.0; 3],
+        aim_player: NO_PLAYER,
+        aim_player_token: 0,
+        vehicle_id: 0,
+        seat: 0,
+        on_ground: false,
+    }
+}
+
+fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(x: f32) -> ActorSpec {
+        ActorSpec {
+            model: 7,
+            variant: 1,
+            pos: [x, 0.0, 10.0],
+            heading: 90.0,
+            scope: WorldScope::default(),
+            weapon: 0,
+            aim: None,
+            seat: None,
+            on_ground: false,
+        }
+    }
+
+    #[test]
+    fn the_nearest_actors_are_the_ones_shown_over_the_cap() {
+        let mut actors = Actors::default();
+        let ids: Vec<u32> = (0..MAX_SHOWN_ACTORS + 3)
+            .map(|i| actors.add(spec(i as f32)).unwrap())
+            .collect();
+        let visible: Vec<u32> = actors
+            .visible_to([0.0, 0.0, 10.0], WorldScope::default(), &VehiclePlaces::new())
+            .iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(visible, ids[..MAX_SHOWN_ACTORS]);
+    }
+
+    #[test]
+    fn an_actor_of_another_scope_or_out_of_reach_is_not_visible() {
+        let mut actors = Actors::default();
+        actors.add(spec(ACTOR_STREAM_DISTANCE + 1.0)).unwrap();
+        let mut inside = spec(1.0);
+        inside.scope.interior = 3;
+        actors.add(inside).unwrap();
+        let none = VehiclePlaces::new();
+        assert!(
+            actors
+                .visible_to([0.0, 0.0, 10.0], WorldScope::default(), &none)
+                .is_empty()
+        );
+        assert_eq!(actors.visible_to([0.0, 0.0, 10.0], inside.scope, &none).len(), 1);
+    }
+
+    #[test]
+    fn ids_are_not_reused_and_the_limit_refuses() {
+        let mut actors = Actors::default();
+        let first = actors.add(spec(0.0)).unwrap();
+        assert!(actors.remove(first));
+        assert!(!actors.remove(first));
+        assert_ne!(actors.add(spec(0.0)).unwrap(), first);
+        while actors.has_room() {
+            actors.add(spec(0.0)).unwrap();
+        }
+        assert_eq!(actors.add(spec(0.0)), None);
+    }
+
+    #[test]
+    fn a_timed_animation_ends_and_a_frozen_one_does_not() {
+        let mut actors = Actors::default();
+        let id = actors.add(spec(0.0)).unwrap();
+        let start = Instant::now();
+        let mut anim = ActorAnim {
+            lib: [0; ANIM_NAME_LEN],
+            name: [0; ANIM_NAME_LEN],
+            delta: 4.0,
+            flags: 0,
+            time_ms: 1000,
+            started_at: start,
+        };
+        assert!(actors.set_anim(id, Some(anim)));
+        let later = start + Duration::from_millis(1000);
+        assert!(actors.anim(id, start).unwrap().is_some());
+        assert!(actors.anim(id, later).unwrap().is_none());
+        anim.flags = ANIM_FLAG_FREEZE;
+        assert!(actors.set_anim(id, Some(anim)));
+        assert!(actors.anim(id, later).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_ended_animation_is_dropped_under_a_new_revision_and_a_frozen_one_stays() {
+        let mut actors = Actors::default();
+        let timed = actors.add(spec(0.0)).unwrap();
+        let frozen = actors.add(spec(1.0)).unwrap();
+        let start = Instant::now();
+        let anim = ActorAnim {
+            lib: [0; ANIM_NAME_LEN],
+            name: [0; ANIM_NAME_LEN],
+            delta: 4.0,
+            flags: 0,
+            time_ms: 1000,
+            started_at: start,
+        };
+        actors.set_anim(timed, Some(anim));
+        actors.set_anim(
+            frozen,
+            Some(ActorAnim {
+                flags: ANIM_FLAG_FREEZE,
+                ..anim
+            }),
+        );
+        let rev = |actors: &Actors, id: u32| actors.items.iter().find(|a| a.id == id).map(|a| (a.rev, a.anim_rev));
+        let before = (rev(&actors, timed), rev(&actors, frozen));
+        actors.expire_anims(start + Duration::from_millis(999));
+        assert_eq!((rev(&actors, timed), rev(&actors, frozen)), before);
+        actors.expire_anims(start + Duration::from_millis(1000));
+        assert_ne!(rev(&actors, timed), before.0);
+        assert_eq!(rev(&actors, frozen), before.1);
+        assert_eq!(actors.clear_anim(timed), Some(false));
+    }
+}

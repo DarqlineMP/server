@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sign in</title>
+<link rel="stylesheet" href="style.css">
+<script src="secure-login.js" defer></script>
+</head>
+<body>
+<section id="panel">
+  <h1>Sign in</h1>
+  <form id="login">
+    <input id="username" autocomplete="username" placeholder="Name" maxlength="24">
+    <input id="password" type="password" autocomplete="current-password" placeholder="Password">
+    <div class="buttons">
+      <button id="submit" type="submit">Sign in</button>
+      <button id="forgot" type="button">Recover</button>
+    </div>
+  </form>
+  <form id="totp" hidden>
+    <input id="code" inputmode="numeric" autocomplete="one-time-code" placeholder="Code from your app" maxlength="6">
+    <div class="buttons"><button type="submit">Confirm</button></div>
+  </form>
+  <form id="recover" hidden>
+    <input id="recover-name" placeholder="Name" maxlength="24">
+    <input id="recover-code" placeholder="Recovery code">
+    <input id="recover-password" type="password" autocomplete="new-password" placeholder="New password">
+    <div class="buttons"><button type="submit">Set the password</button></div>
+  </form>
+  <p id="status">The first login of a name registers it.</p>
+</section>
+</body>
+</html>

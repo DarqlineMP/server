@@ -1,0 +1,9 @@
+name = "accounts"
+type = "library"
+
+[server]
+scripts = ["server.lua"]
+exports = ["account_id"]
+
+[storage.migrations]
+sqlite = ["migrations/sqlite/001_accounts.sql"]

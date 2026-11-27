@@ -1,0 +1,404 @@
+//! One connected client (its transport `Connection`, `PlayerState`, reliable lane and flood budgets) and `Clients`,
+//! the registry by address with the one lookup by player id.
+
+use super::*;
+
+// Player ids live in 0..MAX_PLAYERS; freed ids are reused (lowest-free first). The 1000-slot cap is server-side only;
+// actually rendering that many remote puppets needs distance streaming (roadmap), which is a separate client concern.
+pub(crate) const MAX_PLAYERS: usize = 1000;
+
+// Drop a client we have not heard from for this long.
+pub(super) const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
+// One address's connections unless the config sets another limit: a household shares it, but 1000 slots must take
+// more than a few addresses to fill.
+pub(crate) const MAX_CONNECTIONS_PER_IP: usize = 5;
+
+// The server assigns each player's skin id (the client never picks). Until a configurable skin
+// set lands, everyone gets one default model id; extend SKINS to vary it by slot.
+pub(super) const SKINS: [u32; 1] = [9];
+
+// How long past the moment an honest client dies of what the server counted its `DeathReport` may take: a round trip to
+// learn of it or report it, another for a lost datagram, and the report's own wait. The round trip counts as
+// `HIT_SETTLE_MAX_RTT` at most.
+const DEATH_REPORT_WAIT: Duration = Duration::from_secs(1);
+
+pub(crate) fn skin_for(slot: usize) -> u32 {
+    SKINS[slot % SKINS.len()]
+}
+
+// Default appearance variant. MUST be non-zero: only a non-zero variant looks the same on every client (0 =
+// unspecified). The gamemode changes it via `set_skin`.
+pub(crate) fn variant_for(_slot: usize) -> u16 {
+    1
+}
+
+#[cfg(not(test))]
+pub(super) fn new_secret(_token: u32) -> Option<u64> {
+    random_nonzero()
+}
+
+// Tests name both sides of a connection from the one value `hello` returns: see `gen_of`.
+#[cfg(test)]
+pub(super) fn new_secret(token: u32) -> Option<u64> {
+    Some(0xD1C3_0000_0000_0000 | u64::from(token))
+}
+
+/// The public generation of the connection with this test secret.
+#[cfg(test)]
+pub(crate) fn gen_of(secret: u64) -> u32 {
+    secret as u32
+}
+
+/// Transport identity of a client: the address is the roster key; owns the connection's secret, generation and liveness
+/// and validates inbound packets. Only the client ever sees `secret`; `token` is public, every recipient of a relay reads
+/// it (ADR 0042).
+pub(crate) struct Connection {
+    pub(super) secret: u64,
+    pub(super) token: u32,
+    pub(super) last_seen: Instant,
+    pub(super) keepalive: Option<(u32, Instant)>, // the nonce of the last ServerKeepalive and when it went, until its pong
+    // The verified credential key of its Hello, None without one.
+    pub(super) credential: Option<[u8; crate::protocol::CREDENTIAL_KEY_LEN]>,
+    // The binding of the game connection's handshake: with the address, it names the connection to the voice relay.
+    pub(super) binding: [u8; crate::protocol::BINDING_LEN],
+}
+
+impl Connection {
+    // A packet of this connection arrived: the connection is alive. The game connection authenticated it.
+    pub(super) fn touch(&mut self, now: Instant) {
+        self.last_seen = now;
+    }
+
+    /// The connection's generation token. The decision layer stamps this as the player generation
+    /// (`player_token`) onto relayed S->C packets.
+    pub(crate) fn token(&self) -> u32 {
+        self.token
+    }
+}
+
+// Whether `c` receives the broadcasts about player `subject_id`: the subject itself or a connection it is shown to.
+pub(super) fn shows(c: &Client, subject_id: u32) -> bool {
+    c.player.id == subject_id || c.player.streamed_players.contains(subject_id)
+}
+
+/// One connected client: its transport `Connection`, its `PlayerState`, and its reliable event-lane
+/// endpoint. 1:1, keyed by address. `reliable` is delivery (separate SRP from `Connection`'s identity /
+/// validation) — the reliable chat stream in both directions for this connection (ADR 0007).
+pub(crate) struct Client {
+    pub(crate) conn: Connection,
+    pub(crate) player: PlayerState,
+    pub(crate) reliable: ReliableEndpoint<Outbound>,
+    pub(super) flood: FloodGuard,
+    // Declared input actions this connection last reported down: a press and a release must alternate.
+    pub(super) actions_down: HashSet<u32>,
+    // The dialog this connection may answer; a show replaces it, an answer or a hide clears it.
+    pub(super) dialog: Option<OpenDialog>,
+    // What the client has of an open table dialog; `dialog` decides what an answer may contain.
+    pub(super) modal_table: Option<ShownTable>,
+    // The fields of an open form, by which its answer is read; set only while `dialog` is that form.
+    pub(super) modal_form: Option<Vec<(String, FormRule)>>,
+    // The passive table on the screen: a slot of its own, so a held key never touches a dialog waiting for an answer.
+    pub(super) passive_table: Option<ShownTable>,
+    // The menu on the screen: it takes no input capture, so a dialog can stand over it.
+    pub(super) menu: Option<OpenMenu>,
+    // The offer on the screen: one at a time, the next is refused until this one has its answer or its time is up.
+    pub(super) offer: Option<OpenOffer>,
+    // The waypoint on its map: what its client reported last, or what a resource set after that.
+    pub(super) waypoint: Option<[f32; 2]>,
+    // The waypoint the resources know of: `player_waypoint` catches up with `waypoint` as the flood budget allows.
+    pub(super) waypoint_told: Option<[f32; 2]>,
+    // The labels, blips, markers and checkpoints shown to it.
+    pub(super) shown_elements: Shown,
+    // The objects shown to it, id -> the revision it has.
+    pub(super) shown_objects: HashMap<u32, ShownObject>,
+    // The actors shown to it and the copy it has of each.
+    pub(super) shown_actors: HashMap<u32, HeldActor>,
+    pub(super) held_spawn_grant: Option<HeldSpawnGrant>,
+    pub(super) hud: HudState,
+    // The resource view on the screen: one at a time, a new one replaces it.
+    pub(super) view: Option<OpenView>,
+}
+
+impl Client {
+    /// Spends one event of `kind` from this connection's budget; false when the budget is used up.
+    pub(crate) fn allow(&mut self, kind: Flood, now: Instant) -> bool {
+        let flood = &mut self.flood;
+        match kind {
+            Flood::Chat => flood.chat.allow(now),
+            Flood::Command => flood.command.allow(now),
+            Flood::Action => flood.action.allow(now),
+            Flood::Vehicle => flood.vehicle.allow(now),
+            Flood::Dialog => flood.dialog.allow(now),
+            Flood::MenuHover => flood.menu_hover.allow(now),
+            Flood::Menu => flood.menu.allow(now),
+            Flood::Offer => flood.offer.allow(now),
+            Flood::EntityEdit => flood.entity_edit.allow(now),
+            Flood::View => flood.view.allow(now),
+            Flood::Auth => flood.auth.allow(now),
+            Flood::PlayerFrame => flood.player_frames.allow(now),
+            Flood::RespawnResend => flood.respawn_resend.allow(now),
+        }
+    }
+
+    /// Whether the `SetHealth(0)` of a death the server committed is still unacked: a respawn grant waits for it.
+    pub(crate) fn respawn_fenced(&self) -> bool {
+        self.player.death_fence.is_some_and(|e| !self.reliable.acked(e))
+    }
+
+    /// How long the server waits for this victim's `DeathReport` past the moment an honest client dies: its round trip,
+    /// twice (one to learn of the death or report it, one for a lost datagram), and `DEATH_REPORT_WAIT`.
+    pub(crate) fn death_wait(&self) -> Duration {
+        self.reliable.rtt().unwrap_or(UNMEASURED_RTT).min(HIT_SETTLE_MAX_RTT) * 2 + DEATH_REPORT_WAIT
+    }
+}
+
+// A spawn grant waiting for the objects of the point it lands on.
+#[derive(Clone)]
+pub(super) struct HeldSpawnGrant {
+    pub(super) pos: [f32; 3],
+    pub(super) interior: i32,
+    // The last of those objects on the queue, once all of them are on it. Fixed then, so objects streamed later cannot put
+    // the grant off.
+    pub(super) after_event: Option<u32>,
+    pub(super) packet: Outbound,
+}
+
+// A droppable packet refused or a critical one past the hard cap (the session then ends the connection) is not sent.
+pub(super) fn enqueue_hud(
+    addr: SocketAddr,
+    c: &mut Client,
+    packets: Vec<HudPacket>,
+    now: Instant,
+    sends: &mut Vec<Send>,
+) {
+    // Rows replayed after a clear rebuild the list: losing one would take down an entry its owner still holds.
+    let rebuilds = packets.iter().any(HudPacket::opens_rebuild);
+    for packet in packets {
+        let build = |event_id| packet.outbound(event_id);
+        let sent = if rebuilds || packet.is_critical() {
+            c.reliable.enqueue_critical(now, build)
+        } else {
+            c.reliable.enqueue(now, build)
+        };
+        sends.extend(sent.map(|pkt| Send::one(addr, pkt)));
+    }
+}
+
+/// A class of C->S events limited per connection: each relays to others or wakes the gamemode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flood {
+    Chat,
+    Command,
+    /// Presses and releases of declared input actions.
+    Action,
+    /// Vehicle enter, exit, control and damage reports.
+    Vehicle,
+    /// Answers to dialogs, valid or not.
+    Dialog,
+    /// Moves over the items of a menu, valid or not.
+    MenuHover,
+    /// Picks and steps back in a menu, valid or not.
+    Menu,
+    /// Answers to offers, valid or not.
+    Offer,
+    /// Picks and commits of an edit session, valid or not.
+    EntityEdit,
+    /// Actions of a resource view, valid or not.
+    View,
+    /// Web auth assertions of a connection in PreAuth, valid or not (ADR 0055).
+    Auth,
+    /// Position frames (`PlayerSync`), valid or not.
+    PlayerFrame,
+    /// Repeats of a respawn request while its grant is in flight, each of which sends the grant again.
+    RespawnResend,
+}
+
+// `PlayerSync`s a client sends a second at most: one per pass of its 16 ms send loop, so half a second holds 32.
+const PLAYER_FRAMES: f32 = 64.0;
+
+// A grant in flight goes out again as often as the client repeats its request, once a second; the second repeat in the
+// burst takes a request that jitter brought early.
+const RESPAWN_RESENDS: f32 = 1.0;
+const RESPAWN_RESEND_BURST: f32 = 2.0;
+
+// Siren switches a pilot makes a second, and at once, over all the vehicles it drives: a short horn press each, so a
+// driver tapping it stays well within.
+const SIREN_SWITCHES: f32 = 4.0;
+const SIREN_SWITCH_BURST: f32 = 2.0;
+
+// `VehicleFrame`s a vehicle's driver (or remote driver) sends a second, and its syncer: a client sends the vehicle it
+// drives every 33 ms and one it syncs every 100 ms.
+pub(super) const VEHICLE_FRAMES_DRIVEN: f32 = 31.0;
+pub(super) const VEHICLE_FRAMES_SYNCED: f32 = 10.5;
+// A client sends the frames of at most this many vehicles it syncs every 100 ms, however many it is the syncer of: the
+// connection's allowance is one driven vehicle and these, so a syncer of a whole car park cannot multiply it.
+const VEHICLE_FRAMES_SYNCED_AT_ONCE: f32 = 8.0;
+const VEHICLE_FRAMES_PER_CONNECTION: f32 =
+    VEHICLE_FRAMES_DRIVEN + VEHICLE_FRAMES_SYNCED_AT_ONCE * VEHICLE_FRAMES_SYNCED;
+
+// Far above what a player types or a client sends (vehicle damage goes out at most ten times a second), far below what
+// fills the others' reliable queues. Vehicle frames are limited per vehicle at the rate the client sends them and per
+// connection.
+pub(super) struct FloodGuard {
+    pub(super) chat: RateLimit,
+    pub(super) command: RateLimit,
+    pub(super) action: RateLimit,
+    pub(super) vehicle: RateLimit,
+    pub(super) dialog: RateLimit,
+    pub(super) menu_hover: RateLimit,
+    pub(super) menu: RateLimit,
+    pub(super) offer: RateLimit,
+    pub(super) entity_edit: RateLimit,
+    pub(super) view: RateLimit,
+    pub(super) auth: RateLimit,
+    pub(super) waypoint: RateLimit,
+    pub(super) edit_camera: RateLimit,
+    pub(super) checkpoint: RateLimit,
+    pub(super) colshape: RateLimit,
+    pub(super) colshape_scan: RateLimit,
+    pub(super) vehicle_frames: HashMap<u32, RateLimit>,
+    pub(super) vehicle_frames_total: RateLimit,
+    pub(super) siren: RateLimit,
+    pub(super) player_frames: RateLimit,
+    pub(super) respawn_resend: RateLimit,
+}
+
+impl FloodGuard {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            chat: RateLimit::new(5.0, 2.0, now),
+            command: RateLimit::new(10.0, 4.0, now),
+            // A press and a release per key, a few keys a second: far above hands, far below a flood of Lua handlers.
+            action: RateLimit::new(20.0, 10.0, now),
+            vehicle: RateLimit::new(30.0, 15.0, now),
+            // An answer takes a human decision; a script reopening a dialog at once still fits.
+            dialog: RateLimit::new(5.0, 2.0, now),
+            // The client sends a settled item at most 10 times a second, however fast the list runs.
+            menu_hover: RateLimit::new(20.0, 12.0, now),
+            // Far above hands. What a step sends is bounded by the ack it waits for (`OpenMenu::level_event`).
+            menu: RateLimit::new(10.0, 5.0, now),
+            // One answer closes an offer and the next takes a resource's show, so this only bounds junk.
+            offer: RateLimit::new(5.0, 2.0, now),
+            // A pick and a commit per drag, far above hands.
+            entity_edit: RateLimit::new(20.0, 10.0, now),
+            // A page sends an edit on Enter or blur and a hover per settled item: far above hands.
+            view: RateLimit::new(20.0, 10.0, now),
+            // A login form submitted by hand: a few at once, then one per two seconds.
+            auth: RateLimit::new(3.0, 0.5, now),
+            // `player_waypoint` events: a click on the map or the game taking the waypoint off on arrival, far above hands.
+            // A change past it is told later, the latest only.
+            waypoint: RateLimit::new(5.0, 2.0, now),
+            // The client reports at most 5 times a second.
+            edit_camera: RateLimit::new(10.0, 6.0, now),
+            // Crossings a body can make, with room for a whole set created around it.
+            checkpoint: RateLimit::new(20.0, 4.0, now),
+            // Crossings of its player and the vehicles it controls: a fast car through a row of zones, with room for a
+            // pile created around them.
+            colshape: RateLimit::new(64.0, 16.0, now),
+            // A check walks every colshape, and position frames come at up to `PLAYER_FRAMES` a second. Often enough that a
+            // fast vehicle does not skip a zone; the tick covers what this leaves out.
+            colshape_scan: RateLimit::new(40.0, 30.0, now),
+            vehicle_frames: HashMap::new(),
+            vehicle_frames_total: RateLimit::jittered(VEHICLE_FRAMES_PER_CONNECTION, now),
+            siren: RateLimit::new(SIREN_SWITCH_BURST, SIREN_SWITCHES, now),
+            player_frames: RateLimit::jittered(PLAYER_FRAMES, now),
+            respawn_resend: RateLimit::new(RESPAWN_RESEND_BURST, RESPAWN_RESENDS, now),
+        }
+    }
+}
+
+/// The connected clients by address, and the one lookup by player id every cross-player operation goes through.
+#[derive(Default)]
+pub(super) struct Clients {
+    by_addr: HashMap<SocketAddr, Client>,
+    // Where each registered id lives. Exact because a client's `player.id` never changes while it is registered.
+    addr_of: HashMap<u32, SocketAddr>,
+}
+
+impl Clients {
+    pub(super) fn by_id(&self, id: u32) -> Option<&Client> {
+        self.entry_by_id(id).map(|(_, c)| c)
+    }
+
+    pub(super) fn by_id_mut(&mut self, id: u32) -> Option<&mut Client> {
+        self.entry_by_id_mut(id).map(|(_, c)| c)
+    }
+
+    pub(super) fn entry_by_id(&self, id: u32) -> Option<(&SocketAddr, &Client)> {
+        let entry = self.by_addr.get_key_value(self.addr_of.get(&id)?)?;
+        debug_assert_eq!(entry.1.player.id, id, "id index out of sync");
+        Some(entry)
+    }
+
+    pub(super) fn entry_by_id_mut(&mut self, id: u32) -> Option<(&SocketAddr, &mut Client)> {
+        let addr = self.addr_of.get(&id)?;
+        let c = self.by_addr.get_mut(addr)?;
+        debug_assert_eq!(c.player.id, id, "id index out of sync");
+        Some((addr, c))
+    }
+
+    pub(super) fn get(&self, addr: &SocketAddr) -> Option<&Client> {
+        self.by_addr.get(addr)
+    }
+
+    pub(super) fn get_mut(&mut self, addr: &SocketAddr) -> Option<&mut Client> {
+        self.by_addr.get_mut(addr)
+    }
+
+    pub(super) fn contains_key(&self, addr: &SocketAddr) -> bool {
+        self.by_addr.contains_key(addr)
+    }
+
+    /// Registers `client` at `addr`; its id must be free.
+    pub(super) fn insert(&mut self, addr: SocketAddr, client: Client) -> Option<Client> {
+        let id = client.player.id;
+        debug_assert!(
+            self.addr_of.get(&id).is_none_or(|a| *a == addr),
+            "id {id} already registered"
+        );
+        let old = self.by_addr.insert(addr, client);
+        if let Some(old) = &old {
+            self.addr_of.remove(&old.player.id);
+        }
+        self.addr_of.insert(id, addr);
+        old
+    }
+
+    pub(super) fn remove(&mut self, addr: &SocketAddr) -> Option<Client> {
+        let c = self.by_addr.remove(addr)?;
+        self.addr_of.remove(&c.player.id);
+        Some(c)
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.by_addr.len()
+    }
+
+    pub(super) fn keys(&self) -> hash_map::Keys<'_, SocketAddr, Client> {
+        self.by_addr.keys()
+    }
+
+    pub(super) fn values(&self) -> hash_map::Values<'_, SocketAddr, Client> {
+        self.by_addr.values()
+    }
+
+    pub(super) fn values_mut(&mut self) -> hash_map::ValuesMut<'_, SocketAddr, Client> {
+        self.by_addr.values_mut()
+    }
+
+    pub(super) fn iter(&self) -> hash_map::Iter<'_, SocketAddr, Client> {
+        self.by_addr.iter()
+    }
+
+    pub(super) fn iter_mut(&mut self) -> hash_map::IterMut<'_, SocketAddr, Client> {
+        self.by_addr.iter_mut()
+    }
+}
+
+impl std::ops::Index<&SocketAddr> for Clients {
+    type Output = Client;
+
+    fn index(&self, addr: &SocketAddr) -> &Client {
+        &self.by_addr[addr]
+    }
+}

@@ -1,0 +1,1009 @@
+//! Server config: `server.toml` next to `resources/`, read once at start. A value comes from the command line, else a
+//! `DARQLINEMP_*` environment variable, else the file, else the built-in default. Any invalid value prevents the
+//! server from starting; nothing silently falls back to its default.
+
+use crate::control::Operator;
+use crate::web_auth::{MAX_PROVIDERS, Provider};
+use std::path::{Component, Path};
+
+use serde::Deserialize;
+
+use crate::handshake::{CONNECTION_ATTEMPTS_PER_MINUTE, MAX_CONNECTION_ATTEMPTS_PER_MINUTE};
+use crate::roster::{MAX_CONNECTIONS_PER_IP, MAX_PLAYERS};
+use crate::text::{is_format_char, password_ok};
+
+/// The config file name, looked up next to `resources/`.
+pub const CONFIG_FILE: &str = "server.toml";
+
+/// The game port when nothing sets one.
+pub const DEFAULT_GAME_PORT: u16 = 23277;
+
+// Bytes, not characters: a server list or query field has a byte budget.
+const MAX_NAME_BYTES: usize = 64;
+
+const ENV_NAME: &str = "DARQLINEMP_NAME";
+const ENV_MAX_PLAYERS: &str = "DARQLINEMP_MAX_PLAYERS";
+const ENV_PASSWORD: &str = "DARQLINEMP_PASSWORD";
+const ENV_GAME_PORT: &str = "DARQLINEMP_NETWORK_GAME_PORT";
+const ENV_CLIENT_FILES_PORT: &str = "DARQLINEMP_NETWORK_CLIENT_FILES_PORT";
+const ENV_CONTROL_PORT: &str = "DARQLINEMP_NETWORK_CONTROL_PORT";
+const ENV_MAX_CONNECTIONS_PER_IP: &str = "DARQLINEMP_NETWORK_MAX_CONNECTIONS_PER_IP";
+const ENV_CONNECTION_ATTEMPTS_PER_MINUTE: &str = "DARQLINEMP_NETWORK_CONNECTION_ATTEMPTS_PER_MINUTE";
+const ENV_LIMIT_LOCAL_CONNECTIONS: &str = "DARQLINEMP_NETWORK_LIMIT_LOCAL_CONNECTIONS";
+// A comma-separated list; an empty value is an empty list.
+const ENV_STARTUP: &str = "DARQLINEMP_RESOURCES_STARTUP";
+// An empty value is no auth resource (guest).
+const ENV_AUTH_RESOURCE: &str = "DARQLINEMP_AUTH_RESOURCE";
+const ENV_AUTH_TIMEOUT: &str = "DARQLINEMP_AUTH_TIMEOUT_SECONDS";
+const ENV_VOICE_ENABLED: &str = "DARQLINEMP_VOICE_ENABLED";
+const ENV_VOICE_DISTANCE: &str = "DARQLINEMP_VOICE_DISTANCE";
+const ENV_METRICS_INTERVAL: &str = "DARQLINEMP_METRICS_LOG_INTERVAL_SECONDS";
+const METRICS_INTERVAL_MAX: u32 = 3600;
+/// Operators the config may name.
+pub const MAX_OPERATORS: usize = 16;
+
+/// How far a voice carries when nothing sets a distance, world units.
+pub const DEFAULT_VOICE_DISTANCE: u16 = 40;
+const VOICE_DISTANCE_RANGE: std::ops::RangeInclusive<u16> = 5..=200;
+
+/// The time a connection may wait for the auth resource's decision when nothing sets one.
+pub const DEFAULT_AUTH_TIMEOUT_SECONDS: u32 = 120;
+const AUTH_TIMEOUT_RANGE: std::ops::RangeInclusive<u32> = 10..=600;
+
+/// The resolved launch parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerConfig {
+    /// The server's display name.
+    pub name: String,
+    /// Slots a connection may take, `1..=MAX_PLAYERS`.
+    pub max_players: usize,
+    /// What a new connection must prove it knows; None (an empty value) lets everyone in.
+    pub password: Option<String>,
+    /// The UDP port of the game.
+    pub game_port: u16,
+    /// The TCP port of the resource client files; None serves them on the game's port number.
+    pub client_files_port: Option<u16>,
+    /// The TCP port of the secure control channel; None serves it on the game's port number.
+    pub control_port: Option<u16>,
+    /// Who may run console commands over the control channel, and which ones.
+    pub operators: Vec<Operator>,
+    /// Connections one address may hold, `1..=MAX_PLAYERS`; loopback is exempt unless `limit_local_connections`.
+    pub max_connections_per_ip: usize,
+    /// New connections one address may try per minute after the first few, `1..=6000`; loopback is exempt unless
+    /// `limit_local_connections`.
+    pub connection_attempts_per_minute: u32,
+    /// Connections from this machine (loopback) get the limits of any other address: a server behind a tunnel or a
+    /// proxy on the same machine sees every player there.
+    pub limit_local_connections: bool,
+    /// Resources started at boot; the order among them follows their dependencies.
+    pub startup_resources: Vec<String>,
+    /// The resource that decides who gets in, one of `startup_resources`; None lets everyone in as a guest (ADR 0052).
+    pub auth_resource: Option<String>,
+    /// Seconds a connection may wait for the auth resource's decision.
+    pub auth_timeout_seconds: u32,
+    /// The auth sites the auth resource's login screen may reach and whose JWTs the core takes (ADR 0055).
+    pub auth_providers: Vec<Provider>,
+    /// Whether the server relays voice chat, on the game connection.
+    pub voice_enabled: bool,
+    /// How far a voice carries, world units.
+    pub voice_distance: u16,
+    /// Seconds between the performance report lines in the log; 0 writes none.
+    pub metrics_log_interval_seconds: u32,
+}
+
+impl ServerConfig {
+    /// The TCP port the client files are served on and `ServerHello` announces.
+    pub fn client_files_port(&self) -> u16 {
+        self.client_files_port.unwrap_or(self.game_port)
+    }
+
+    /// The TCP port the secure control channel is served on and `ServerHello` announces.
+    pub fn control_port(&self) -> u16 {
+        self.control_port.unwrap_or(self.game_port)
+    }
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            name: "DarqlineMP server".into(),
+            max_players: MAX_PLAYERS,
+            password: None,
+            game_port: DEFAULT_GAME_PORT,
+            client_files_port: None,
+            control_port: None,
+            operators: Vec::new(),
+            max_connections_per_ip: MAX_CONNECTIONS_PER_IP,
+            connection_attempts_per_minute: CONNECTION_ATTEMPTS_PER_MINUTE,
+            limit_local_connections: false,
+            startup_resources: vec!["accounts".into(), "demo".into()],
+            auth_resource: None,
+            auth_timeout_seconds: DEFAULT_AUTH_TIMEOUT_SECONDS,
+            auth_providers: Vec::new(),
+            voice_enabled: true,
+            voice_distance: DEFAULT_VOICE_DISTANCE,
+            metrics_log_interval_seconds: 0,
+        }
+    }
+}
+
+/// Values given on the command line, over every other source.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Overrides {
+    pub game_port: Option<u16>,
+    pub client_files_port: Option<u16>,
+}
+
+/// A loaded config and whether the file was there.
+#[derive(Debug)]
+pub struct Loaded {
+    pub config: ServerConfig,
+    pub file_found: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct File {
+    name: Option<String>,
+    max_players: Option<usize>,
+    password: Option<String>,
+    #[serde(default)]
+    network: NetworkTable,
+    #[serde(default)]
+    resources: ResourcesTable,
+    #[serde(default)]
+    auth: AuthTable,
+    #[serde(default)]
+    voice: VoiceTable,
+    #[serde(default)]
+    metrics: MetricsTable,
+    #[serde(default)]
+    operators: Vec<OperatorTable>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct VoiceTable {
+    enabled: Option<bool>,
+    distance: Option<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperatorTable {
+    name: String,
+    token_sha256: String,
+    allow: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct MetricsTable {
+    log_interval_seconds: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct NetworkTable {
+    game_port: Option<u16>,
+    client_files_port: Option<u16>,
+    control_port: Option<u16>,
+    max_connections_per_ip: Option<usize>,
+    connection_attempts_per_minute: Option<u32>,
+    limit_local_connections: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ResourcesTable {
+    startup: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct AuthTable {
+    resource: Option<String>,
+    timeout_seconds: Option<u32>,
+    #[serde(default)]
+    providers: Vec<ProviderTable>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderTable {
+    id: String,
+    origin: String,
+    public_key: String,
+}
+
+/// Reads one environment variable; a value that is not UTF-8 is an error, not an absent variable.
+pub fn process_env(key: &str) -> Result<Option<String>, String> {
+    match std::env::var(key) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{key}: the value is not UTF-8")),
+    }
+}
+
+/// Loads the config at `path`: a missing file leaves the defaults; `env` reads one variable.
+pub fn load(
+    path: &Path,
+    env: &dyn Fn(&str) -> Result<Option<String>, String>,
+    overrides: Overrides,
+) -> Result<Loaded, String> {
+    let (text, file_found) = match std::fs::read_to_string(path) {
+        Ok(text) => (text, true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let config = resolve(&text, &path.display().to_string(), env, overrides)?;
+    Ok(Loaded { config, file_found })
+}
+
+// Layers the sources over the defaults, lowest first; `file` names the file in errors.
+fn parse_bool(name: &str, value: &str) -> Result<bool, String> {
+    match value.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("{name}: '{value}' is neither true nor false")),
+    }
+}
+
+fn resolve(
+    text: &str,
+    file: &str,
+    env: &dyn Fn(&str) -> Result<Option<String>, String>,
+    overrides: Overrides,
+) -> Result<ServerConfig, String> {
+    let mut config = ServerConfig::default();
+    apply_file(&mut config, text).map_err(|e| format!("{file}: {e}"))?;
+    apply_env(&mut config, env)?;
+    if let Some(port) = overrides.game_port {
+        config.game_port = check_port(port).map_err(|e| format!("command line: {e}"))?;
+    }
+    if let Some(port) = overrides.client_files_port {
+        config.client_files_port = Some(check_port(port).map_err(|e| format!("command line: {e}"))?);
+    }
+    if !config.auth_providers.is_empty() && config.auth_resource.is_none() {
+        return Err("auth.providers: no auth.resource shows a login screen that could use them".into());
+    }
+    // Over the layered values: the file may name the resource and env change the startup list, or the other way round.
+    if let Some(name) = &config.auth_resource
+        && !config.startup_resources.contains(name)
+    {
+        return Err(format!(
+            "auth.resource: '{name}' is not in resources.startup, so nobody could ever get in"
+        ));
+    }
+    Ok(config)
+}
+
+fn apply_file(config: &mut ServerConfig, text: &str) -> Result<(), String> {
+    let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
+    if let Some(name) = file.name {
+        config.name = check_name(name).map_err(|e| format!("name: {e}"))?;
+    }
+    if let Some(max) = file.max_players {
+        config.max_players = check_max_players(max).map_err(|e| format!("max_players: {e}"))?;
+    }
+    if let Some(password) = file.password {
+        config.password = check_password(password).map_err(|e| format!("password: {e}"))?;
+    }
+    if let Some(port) = file.network.game_port {
+        config.game_port = check_port(port).map_err(|e| format!("network.game_port: {e}"))?;
+    }
+    if let Some(port) = file.network.client_files_port {
+        config.client_files_port = Some(check_port(port).map_err(|e| format!("network.client_files_port: {e}"))?);
+    }
+    if let Some(port) = file.network.control_port {
+        config.control_port = Some(check_port(port).map_err(|e| format!("network.control_port: {e}"))?);
+    }
+    if let Some(max) = file.network.max_connections_per_ip {
+        config.max_connections_per_ip =
+            check_max_players(max).map_err(|e| format!("network.max_connections_per_ip: {e}"))?;
+    }
+    if let Some(rate) = file.network.connection_attempts_per_minute {
+        config.connection_attempts_per_minute =
+            check_attempt_rate(rate).map_err(|e| format!("network.connection_attempts_per_minute: {e}"))?;
+    }
+    if let Some(limit) = file.network.limit_local_connections {
+        config.limit_local_connections = limit;
+    }
+    if let Some(startup) = file.resources.startup {
+        config.startup_resources = check_startup(startup).map_err(|e| format!("resources.startup: {e}"))?;
+    }
+    if let Some(name) = file.auth.resource {
+        config.auth_resource = check_auth_resource(name).map_err(|e| format!("auth.resource: {e}"))?;
+    }
+    if let Some(seconds) = file.auth.timeout_seconds {
+        config.auth_timeout_seconds = check_auth_timeout(seconds).map_err(|e| format!("auth.timeout_seconds: {e}"))?;
+    }
+    config.auth_providers = check_providers(file.auth.providers).map_err(|e| format!("auth.providers: {e}"))?;
+    config.operators = check_operators(file.operators).map_err(|e| format!("operators: {e}"))?;
+    if let Some(enabled) = file.voice.enabled {
+        config.voice_enabled = enabled;
+    }
+    if let Some(distance) = file.voice.distance {
+        config.voice_distance = check_voice_distance(distance).map_err(|e| format!("voice.distance: {e}"))?;
+    }
+    if let Some(seconds) = file.metrics.log_interval_seconds {
+        config.metrics_log_interval_seconds =
+            check_metrics_interval(seconds).map_err(|e| format!("metrics.log_interval_seconds: {e}"))?;
+    }
+    Ok(())
+}
+
+fn check_providers(tables: Vec<ProviderTable>) -> Result<Vec<Provider>, String> {
+    if tables.len() > MAX_PROVIDERS {
+        return Err(format!("at most {MAX_PROVIDERS} providers"));
+    }
+    let mut providers: Vec<Provider> = Vec::with_capacity(tables.len());
+    for t in tables {
+        let provider = Provider::new(&t.id, &t.origin, &t.public_key)?;
+        if providers
+            .iter()
+            .any(|p| p.id == provider.id || p.origin == provider.origin)
+        {
+            return Err(format!("'{}' repeats an id or an origin", provider.id));
+        }
+        providers.push(provider);
+    }
+    Ok(providers)
+}
+
+fn check_operators(tables: Vec<OperatorTable>) -> Result<Vec<Operator>, String> {
+    if tables.len() > MAX_OPERATORS {
+        return Err(format!("at most {MAX_OPERATORS} operators"));
+    }
+    let mut operators: Vec<Operator> = Vec::with_capacity(tables.len());
+    for t in tables {
+        if !dlmp_control::wire::operator_name_ok(&t.name) {
+            return Err(format!("name '{}' must be [a-z0-9_-], 1..32 bytes", t.name));
+        }
+        if operators.iter().any(|o| o.name == t.name) {
+            return Err(format!("'{}' is listed twice", t.name));
+        }
+        let token_hash =
+            hex32(&t.token_sha256).ok_or_else(|| format!("'{}': token_sha256 must be 64 hex digits", t.name))?;
+        let word = |w: &String| w == "*" || dlmp_control::wire::auth_action_ok(w);
+        if t.allow.is_empty() || !t.allow.iter().all(word) {
+            return Err(format!(
+                "'{}': allow must list console command names or \"*\" for all of them",
+                t.name
+            ));
+        }
+        operators.push(Operator {
+            name: t.name,
+            token_hash,
+            allow: t.allow,
+        });
+    }
+    Ok(operators)
+}
+
+fn hex32(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (byte, pair) in out.iter_mut().zip(text.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn apply_env(config: &mut ServerConfig, env: &dyn Fn(&str) -> Result<Option<String>, String>) -> Result<(), String> {
+    if let Some(name) = env(ENV_NAME)? {
+        config.name = check_name(name).map_err(|e| format!("{ENV_NAME}: {e}"))?;
+    }
+    if let Some(value) = env(ENV_MAX_PLAYERS)? {
+        let max = parse(&value).map_err(|e| format!("{ENV_MAX_PLAYERS}: {e}"))?;
+        config.max_players = check_max_players(max).map_err(|e| format!("{ENV_MAX_PLAYERS}: {e}"))?;
+    }
+    if let Some(value) = env(ENV_PASSWORD)? {
+        config.password = check_password(value).map_err(|e| format!("{ENV_PASSWORD}: {e}"))?;
+    }
+    if let Some(value) = env(ENV_GAME_PORT)? {
+        let port = parse(&value).map_err(|e| format!("{ENV_GAME_PORT}: {e}"))?;
+        config.game_port = check_port(port).map_err(|e| format!("{ENV_GAME_PORT}: {e}"))?;
+    }
+    if let Some(value) = env(ENV_CLIENT_FILES_PORT)? {
+        let port = parse(&value).map_err(|e| format!("{ENV_CLIENT_FILES_PORT}: {e}"))?;
+        config.client_files_port = Some(check_port(port).map_err(|e| format!("{ENV_CLIENT_FILES_PORT}: {e}"))?);
+    }
+    if let Some(value) = env(ENV_CONTROL_PORT)? {
+        let port = parse(&value).map_err(|e| format!("{ENV_CONTROL_PORT}: {e}"))?;
+        config.control_port = Some(check_port(port).map_err(|e| format!("{ENV_CONTROL_PORT}: {e}"))?);
+    }
+    if let Some(value) = env(ENV_MAX_CONNECTIONS_PER_IP)? {
+        let max = parse(&value).map_err(|e| format!("{ENV_MAX_CONNECTIONS_PER_IP}: {e}"))?;
+        config.max_connections_per_ip =
+            check_max_players(max).map_err(|e| format!("{ENV_MAX_CONNECTIONS_PER_IP}: {e}"))?;
+    }
+    if let Some(value) = env(ENV_CONNECTION_ATTEMPTS_PER_MINUTE)? {
+        let rate = parse(&value).map_err(|e| format!("{ENV_CONNECTION_ATTEMPTS_PER_MINUTE}: {e}"))?;
+        config.connection_attempts_per_minute =
+            check_attempt_rate(rate).map_err(|e| format!("{ENV_CONNECTION_ATTEMPTS_PER_MINUTE}: {e}"))?;
+    }
+    if let Some(value) = env(ENV_STARTUP)? {
+        let names = if value.trim().is_empty() {
+            Vec::new()
+        } else {
+            value.split(',').map(|n| n.trim().to_string()).collect()
+        };
+        config.startup_resources = check_startup(names).map_err(|e| format!("{ENV_STARTUP}: {e}"))?;
+    }
+    if let Some(value) = env(ENV_AUTH_RESOURCE)? {
+        config.auth_resource = check_auth_resource(value).map_err(|e| format!("{ENV_AUTH_RESOURCE}: {e}"))?;
+    }
+    if let Some(value) = env(ENV_AUTH_TIMEOUT)? {
+        let seconds = parse(&value).map_err(|e| format!("{ENV_AUTH_TIMEOUT}: {e}"))?;
+        config.auth_timeout_seconds = check_auth_timeout(seconds).map_err(|e| format!("{ENV_AUTH_TIMEOUT}: {e}"))?;
+    }
+    if let Some(value) = env(ENV_VOICE_ENABLED)? {
+        config.voice_enabled = parse_bool(ENV_VOICE_ENABLED, &value)?;
+    }
+    if let Some(value) = env(ENV_LIMIT_LOCAL_CONNECTIONS)? {
+        config.limit_local_connections = parse_bool(ENV_LIMIT_LOCAL_CONNECTIONS, &value)?;
+    }
+    if let Some(value) = env(ENV_VOICE_DISTANCE)? {
+        let distance = parse(&value).map_err(|e| format!("{ENV_VOICE_DISTANCE}: {e}"))?;
+        config.voice_distance = check_voice_distance(distance).map_err(|e| format!("{ENV_VOICE_DISTANCE}: {e}"))?;
+    }
+    if let Some(value) = env(ENV_METRICS_INTERVAL)? {
+        let seconds = parse(&value).map_err(|e| format!("{ENV_METRICS_INTERVAL}: {e}"))?;
+        config.metrics_log_interval_seconds =
+            check_metrics_interval(seconds).map_err(|e| format!("{ENV_METRICS_INTERVAL}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn parse<T: std::str::FromStr>(value: &str) -> Result<T, String> {
+    value
+        .trim()
+        .parse()
+        .map_err(|_| format!("'{value}' is not a valid number"))
+}
+
+fn check_name(name: String) -> Result<String, String> {
+    let printable = name.chars().all(|c| !c.is_control() && !is_format_char(c));
+    if name.trim().is_empty() || name.trim() != name || !printable || name.len() > MAX_NAME_BYTES {
+        return Err(format!(
+            "must be 1..{MAX_NAME_BYTES} bytes of printable text without surrounding spaces"
+        ));
+    }
+    Ok(name)
+}
+
+// Empty is no password. Any text otherwise, spaces included, as the players type it: the error never repeats it.
+fn check_password(password: String) -> Result<Option<String>, String> {
+    if password.is_empty() {
+        return Ok(None);
+    }
+    if !password_ok(&password) {
+        return Err("must be empty or 1..64 bytes of text without control characters".into());
+    }
+    Ok(Some(password))
+}
+
+fn check_max_players(max: usize) -> Result<usize, String> {
+    if !(1..=MAX_PLAYERS).contains(&max) {
+        return Err(format!("must be 1..{MAX_PLAYERS}, got {max}"));
+    }
+    Ok(max)
+}
+
+fn check_attempt_rate(rate: u32) -> Result<u32, String> {
+    if !(1..=MAX_CONNECTION_ATTEMPTS_PER_MINUTE).contains(&rate) {
+        return Err(format!("must be 1..{MAX_CONNECTION_ATTEMPTS_PER_MINUTE}, got {rate}"));
+    }
+    Ok(rate)
+}
+
+fn check_voice_distance(distance: u16) -> Result<u16, String> {
+    if !VOICE_DISTANCE_RANGE.contains(&distance) {
+        return Err(format!(
+            "must be {}..{}, got {distance}",
+            VOICE_DISTANCE_RANGE.start(),
+            VOICE_DISTANCE_RANGE.end()
+        ));
+    }
+    Ok(distance)
+}
+
+fn check_port(port: u16) -> Result<u16, String> {
+    if port == 0 {
+        return Err("must be 1..65535, got 0".into());
+    }
+    Ok(port)
+}
+
+// Empty is guest; a name otherwise, checked as a startup entry is.
+fn check_auth_resource(name: String) -> Result<Option<String>, String> {
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let mut checked = check_startup(vec![name])?;
+    Ok(checked.pop())
+}
+
+fn check_auth_timeout(seconds: u32) -> Result<u32, String> {
+    if !AUTH_TIMEOUT_RANGE.contains(&seconds) {
+        return Err(format!(
+            "must be {}..{}, got {seconds}",
+            AUTH_TIMEOUT_RANGE.start(),
+            AUTH_TIMEOUT_RANGE.end()
+        ));
+    }
+    Ok(seconds)
+}
+
+fn check_metrics_interval(seconds: u32) -> Result<u32, String> {
+    if seconds > METRICS_INTERVAL_MAX {
+        return Err(format!("must be 0..{METRICS_INTERVAL_MAX}, got {seconds}"));
+    }
+    Ok(seconds)
+}
+
+fn check_startup(names: Vec<String>) -> Result<Vec<String>, String> {
+    for (i, name) in names.iter().enumerate() {
+        // A name is one directory under `resources/`, never a path out of it: `join` drops the root for a Windows drive
+        // prefix (`C:demo`), so a colon is refused on every OS.
+        let mut parts = Path::new(name).components();
+        let single =
+            matches!((parts.next(), parts.next()), (Some(Component::Normal(part)), None) if part == name.as_str());
+        if !single || name.contains(['/', '\\', ':']) {
+            return Err(format!("'{name}' is not a resource directory name"));
+        }
+        if names[..i].contains(name) {
+            return Err(format!("'{name}' is listed twice"));
+        }
+    }
+    Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn with(text: &str, vars: &[(&str, &str)], overrides: Overrides) -> Result<ServerConfig, String> {
+        let vars: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        resolve(
+            text,
+            CONFIG_FILE,
+            &move |key: &str| Ok(vars.get(key).cloned()),
+            overrides,
+        )
+    }
+
+    fn from_file(text: &str) -> Result<ServerConfig, String> {
+        with(text, &[], Overrides::default())
+    }
+
+    #[test]
+    fn shipped_template_states_the_defaults() {
+        let template = include_str!("../server.toml");
+        assert_eq!(from_file(template), Ok(ServerConfig::default()));
+    }
+
+    #[test]
+    fn voice_is_on_by_default_and_rides_the_game_port() {
+        assert_eq!(from_file("").map(|c| c.voice_enabled), Ok(true));
+        assert_eq!(
+            from_file("[voice]\nenabled = false\n").map(|c| c.voice_enabled),
+            Ok(false)
+        );
+        assert_eq!(
+            with("", &[(ENV_VOICE_ENABLED, "false")], Overrides::default()).map(|c| c.voice_enabled),
+            Ok(false)
+        );
+        assert_eq!(
+            with("", &[(ENV_VOICE_DISTANCE, "60")], Overrides::default()).map(|c| c.voice_distance),
+            Ok(60)
+        );
+        assert_eq!(
+            with("", &[(ENV_LIMIT_LOCAL_CONNECTIONS, "true")], Overrides::default()).map(|c| c.limit_local_connections),
+            Ok(true)
+        );
+        assert!(with("", &[(ENV_LIMIT_LOCAL_CONNECTIONS, "yes")], Overrides::default()).is_err());
+        // Voice has no port of its own: a config that names one is refused, as any unknown key.
+        assert!(from_file("[voice]\nport = 9000\n").is_err());
+        assert!(from_file("[network]\ngame_port = 65535\n").is_ok());
+        assert!(from_file("[voice]\ndistance = 4\n").is_err());
+        assert!(from_file("[voice]\ndistance = 201\n").is_err());
+        assert!(with("", &[(ENV_VOICE_ENABLED, "yes")], Overrides::default()).is_err());
+    }
+
+    #[test]
+    fn empty_file_is_the_defaults() {
+        assert_eq!(from_file(""), Ok(ServerConfig::default()));
+    }
+
+    #[test]
+    fn missing_file_is_the_defaults() {
+        let path = std::env::temp_dir().join("darqlinemp-no-such-dir").join(CONFIG_FILE);
+        let loaded = load(&path, &|_| Ok(None), Overrides::default()).expect("defaults");
+        assert!(!loaded.file_found);
+        assert_eq!(loaded.config, ServerConfig::default());
+    }
+
+    #[test]
+    fn file_sets_every_key() {
+        let config = from_file(
+            "name = \"Test\"\nmax_players = 32\n[network]\ngame_port = 7790\nclient_files_port = 7795\ncontrol_port = 7796\nmax_connections_per_ip = 12\nconnection_attempts_per_minute = 90\nlimit_local_connections = true\n[resources]\nstartup = [\"demo\"]\n[voice]\nenabled = true\ndistance = 25\n",
+        )
+        .expect("valid");
+        assert_eq!(
+            config,
+            ServerConfig {
+                name: "Test".into(),
+                max_players: 32,
+                password: None,
+                game_port: 7790,
+                client_files_port: Some(7795),
+                control_port: Some(7796),
+                operators: Vec::new(),
+                max_connections_per_ip: 12,
+                connection_attempts_per_minute: 90,
+                limit_local_connections: true,
+                startup_resources: vec!["demo".into()],
+                auth_resource: None,
+                auth_timeout_seconds: DEFAULT_AUTH_TIMEOUT_SECONDS,
+                auth_providers: Vec::new(),
+                voice_enabled: true,
+                voice_distance: 25,
+                metrics_log_interval_seconds: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn the_control_port_defaults_to_the_game_port_number() {
+        assert_eq!(from_file("").map(|c| c.control_port()), Ok(DEFAULT_GAME_PORT));
+        assert_eq!(
+            from_file("[network]\ngame_port = 7790\n").map(|c| c.control_port()),
+            Ok(7790)
+        );
+        assert_eq!(
+            with(
+                "[network]\ncontrol_port = 7796\n",
+                &[(ENV_CONTROL_PORT, "7797")],
+                Overrides::default()
+            )
+            .map(|c| c.control_port()),
+            Ok(7797)
+        );
+        assert!(from_file("[network]\ncontrol_port = 0\n").is_err());
+    }
+
+    #[test]
+    fn operators_are_named_once_with_a_token_hash_and_what_they_may_run() {
+        let hash = "ab".repeat(32);
+        let entry = |name: &str, hash: &str, allow: &str| {
+            format!("[[operators]]\nname = \"{name}\"\ntoken_sha256 = \"{hash}\"\nallow = {allow}\n")
+        };
+        let config = from_file(&entry("night-shift", &hash, "[\"players\", \"ban\"]")).expect("valid");
+        assert_eq!(
+            config.operators,
+            vec![Operator {
+                name: "night-shift".into(),
+                token_hash: [0xAB; 32],
+                allow: vec!["players".into(), "ban".into()],
+            }]
+        );
+        assert!(from_file(&entry("admin", &hash, "[\"*\"]")).is_ok());
+        assert!(
+            from_file(&entry("Admin", &hash, "[\"*\"]")).is_err(),
+            "a name outside [a-z0-9_-]"
+        );
+        assert!(from_file(&entry("admin", "abc", "[\"*\"]")).is_err(), "a short hash");
+        assert!(
+            from_file(&entry("admin", &"zz".repeat(32), "[\"*\"]")).is_err(),
+            "not hex"
+        );
+        assert!(from_file(&entry("admin", &hash, "[]")).is_err(), "nothing allowed");
+        assert!(
+            from_file(&entry("admin", &hash, "[\"ban 5\"]")).is_err(),
+            "not a command name"
+        );
+        let twice = entry("admin", &hash, "[\"*\"]").repeat(2);
+        assert!(from_file(&twice).is_err(), "one name twice");
+        let many = (0..=MAX_OPERATORS)
+            .map(|i| entry(&format!("op{i}"), &hash, "[\"*\"]"))
+            .collect::<String>();
+        assert!(from_file(&many).is_err(), "too many");
+        assert!(
+            from_file("[[operators]]\nname = \"a\"\ntoken = \"x\"\nallow = [\"*\"]\n").is_err(),
+            "a token in clear"
+        );
+    }
+
+    #[test]
+    fn connections_per_ip_default_to_five_and_stay_within_the_slots() {
+        assert_eq!(
+            from_file("").map(|c| c.max_connections_per_ip),
+            Ok(MAX_CONNECTIONS_PER_IP)
+        );
+        assert_eq!(
+            from_file("[network]\nmax_connections_per_ip = 40\n").map(|c| c.max_connections_per_ip),
+            Ok(40)
+        );
+        assert_eq!(
+            with(
+                "[network]\nmax_connections_per_ip = 40\n",
+                &[(ENV_MAX_CONNECTIONS_PER_IP, "2")],
+                Overrides::default()
+            )
+            .map(|c| c.max_connections_per_ip),
+            Ok(2)
+        );
+        assert!(from_file("[network]\nmax_connections_per_ip = 0\n").is_err());
+        assert!(from_file(&format!("[network]\nmax_connections_per_ip = {}\n", MAX_PLAYERS + 1)).is_err());
+        assert!(with("", &[(ENV_MAX_CONNECTIONS_PER_IP, "many")], Overrides::default()).is_err());
+    }
+
+    #[test]
+    fn connection_attempts_default_to_thirty_a_minute_and_are_capped() {
+        assert_eq!(
+            from_file("").map(|c| c.connection_attempts_per_minute),
+            Ok(CONNECTION_ATTEMPTS_PER_MINUTE)
+        );
+        assert_eq!(
+            with(
+                "[network]\nconnection_attempts_per_minute = 600\n",
+                &[(ENV_CONNECTION_ATTEMPTS_PER_MINUTE, "6000")],
+                Overrides::default()
+            )
+            .map(|c| c.connection_attempts_per_minute),
+            Ok(MAX_CONNECTION_ATTEMPTS_PER_MINUTE)
+        );
+        assert!(from_file("[network]\nconnection_attempts_per_minute = 0\n").is_err());
+        assert!(
+            from_file(&format!(
+                "[network]\nconnection_attempts_per_minute = {}\n",
+                MAX_CONNECTION_ATTEMPTS_PER_MINUTE + 1
+            ))
+            .is_err()
+        );
+        assert!(with("", &[(ENV_CONNECTION_ATTEMPTS_PER_MINUTE, "-1")], Overrides::default()).is_err());
+    }
+
+    #[test]
+    fn metrics_interval_is_off_by_default_and_capped() {
+        assert_eq!(from_file("").map(|c| c.metrics_log_interval_seconds), Ok(0));
+        assert_eq!(
+            from_file(
+                "[metrics]
+log_interval_seconds = 10
+"
+            )
+            .map(|c| c.metrics_log_interval_seconds),
+            Ok(10)
+        );
+        assert_eq!(
+            with(
+                "[metrics]
+log_interval_seconds = 10
+",
+                &[(ENV_METRICS_INTERVAL, "0")],
+                Overrides::default()
+            )
+            .map(|c| c.metrics_log_interval_seconds),
+            Ok(0)
+        );
+        assert!(
+            from_file(
+                "[metrics]
+log_interval_seconds = 3601
+"
+            )
+            .is_err()
+        );
+        assert!(with("", &[(ENV_METRICS_INTERVAL, "-1")], Overrides::default()).is_err());
+        assert!(
+            from_file(
+                "[metrics]
+unknown = 1
+"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn auth_names_a_startup_resource_and_empty_is_guest() {
+        let file =
+            "[resources]\nstartup = [\"demo\", \"accounts\"]\n[auth]\nresource = \"accounts\"\ntimeout_seconds = 300\n";
+        let config = from_file(file).expect("valid");
+        assert_eq!(config.auth_resource.as_deref(), Some("accounts"));
+        assert_eq!(config.auth_timeout_seconds, 300);
+        assert_eq!(
+            from_file("[auth]\nresource = \"\"\n").map(|c| c.auth_resource),
+            Ok(None)
+        );
+        let cleared = with(file, &[(ENV_AUTH_RESOURCE, "")], Overrides::default());
+        assert_eq!(cleared.map(|c| c.auth_resource), Ok(None), "an empty variable is guest");
+        let env = with(
+            "[resources]\nstartup = [\"demo\"]\n",
+            &[(ENV_AUTH_RESOURCE, "demo"), (ENV_AUTH_TIMEOUT, "10")],
+            Overrides::default(),
+        )
+        .expect("valid");
+        assert_eq!(
+            (env.auth_resource.as_deref(), env.auth_timeout_seconds),
+            (Some("demo"), 10)
+        );
+    }
+
+    #[test]
+    fn an_auth_resource_outside_startup_stops_the_start() {
+        assert!(from_file("[auth]\nresource = \"sandbox\"\n").is_err());
+        let file = "[resources]\nstartup = [\"accounts\"]\n[auth]\nresource = \"accounts\"\n";
+        assert!(with(file, &[(ENV_STARTUP, "demo")], Overrides::default()).is_err());
+        assert!(from_file("[resources]\nstartup = [\"x\"]\n[auth]\nresource = \"../x\"\n").is_err());
+    }
+
+    #[test]
+    fn auth_timeout_out_of_range_stops_the_start() {
+        for seconds in ["9", "601", "0"] {
+            assert!(
+                from_file(&format!("[auth]\ntimeout_seconds = {seconds}\n")).is_err(),
+                "{seconds}"
+            );
+            assert!(
+                with("", &[(ENV_AUTH_TIMEOUT, seconds)], Overrides::default()).is_err(),
+                "{seconds}"
+            );
+        }
+        assert!(from_file("[auth]\ntimeout_seconds = 600\n").is_ok());
+        assert!(from_file("[auth]\nunknown = 1\n").is_err());
+    }
+
+    #[test]
+    fn env_overrides_the_file_and_the_command_line_overrides_env() {
+        let file = "name = \"File\"\nmax_players = 10\n[network]\ngame_port = 7790\n";
+        let vars = [
+            (ENV_NAME, "Env"),
+            (ENV_MAX_PLAYERS, " 20 "),
+            (ENV_GAME_PORT, "7791"),
+            (ENV_STARTUP, "sandbox, demo ,map_editor"),
+        ];
+        let cli = Overrides {
+            game_port: Some(7792),
+            client_files_port: None,
+        };
+        let config = with(file, &vars, cli).expect("valid");
+        assert_eq!(config.name, "Env");
+        assert_eq!(config.max_players, 20);
+        assert_eq!(config.game_port, 7792);
+        assert_eq!(config.startup_resources, ["sandbox", "demo", "map_editor"]);
+        assert_eq!(with(file, &vars, Overrides::default()).map(|c| c.game_port), Ok(7791));
+    }
+
+    #[test]
+    fn client_files_follow_the_game_port_unless_set() {
+        assert_eq!(ServerConfig::default().client_files_port(), DEFAULT_GAME_PORT);
+        let moved = Overrides {
+            game_port: Some(7792),
+            client_files_port: None,
+        };
+        assert_eq!(with("", &[], moved).map(|c| c.client_files_port()), Ok(7792));
+        let file = "[network]\ngame_port = 7790\nclient_files_port = 7800\n";
+        assert_eq!(from_file(file).map(|c| c.client_files_port()), Ok(7800));
+        let env = with(file, &[(ENV_CLIENT_FILES_PORT, "7801")], Overrides::default());
+        assert_eq!(env.map(|c| c.client_files_port()), Ok(7801));
+        let cli = Overrides {
+            game_port: None,
+            client_files_port: Some(7802),
+        };
+        let config = with(file, &[(ENV_CLIENT_FILES_PORT, "7801")], cli).expect("valid");
+        assert_eq!((config.game_port, config.client_files_port()), (7790, 7802));
+    }
+
+    #[test]
+    fn empty_env_list_starts_no_resource() {
+        let config = with("", &[(ENV_STARTUP, " ")], Overrides::default()).expect("valid");
+        assert!(config.startup_resources.is_empty());
+    }
+
+    #[test]
+    fn unknown_key_stops_the_start() {
+        assert!(from_file("maxplayers = 10\n").is_err());
+        assert!(from_file("[network]\nport = 7777\n").is_err());
+        assert!(from_file("[gameplay]\nweather = 1\n").is_err());
+    }
+
+    #[test]
+    fn wrong_type_stops_the_start() {
+        assert!(from_file("max_players = \"10\"\n").is_err());
+        assert!(from_file("name = 5\n").is_err());
+        assert!(from_file("[resources]\nstartup = \"demo\"\n").is_err());
+        assert!(from_file("not toml").is_err());
+    }
+
+    #[test]
+    fn out_of_range_stops_the_start() {
+        assert!(from_file("max_players = 0\n").is_err());
+        assert!(from_file(&format!("max_players = {}\n", MAX_PLAYERS + 1)).is_err());
+        assert_eq!(
+            from_file(&format!("max_players = {MAX_PLAYERS}\n")).map(|c| c.max_players),
+            Ok(MAX_PLAYERS)
+        );
+        assert!(from_file("max_players = -1\n").is_err());
+        assert!(from_file("[network]\ngame_port = 0\n").is_err());
+        assert!(from_file("[network]\ngame_port = 65536\n").is_err());
+        assert!(from_file("[network]\nclient_files_port = 0\n").is_err());
+        assert!(from_file("[network]\nclient_files_port = 65536\n").is_err());
+        for (game_port, client_files_port) in [(Some(0), None), (None, Some(0))] {
+            let cli = Overrides {
+                game_port,
+                client_files_port,
+            };
+            assert!(with("", &[], cli).is_err());
+        }
+    }
+
+    #[test]
+    fn bad_name_stops_the_start() {
+        for name in ["", " ", " padded", "tab\there", "\u{200B}hidden"] {
+            assert!(from_file(&format!("name = {name:?}\n")).is_err(), "{name:?}");
+        }
+        assert!(from_file(&format!("name = \"{}\"\n", "x".repeat(MAX_NAME_BYTES + 1))).is_err());
+        assert!(from_file(&format!("name = \"{}\"\n", "x".repeat(MAX_NAME_BYTES))).is_ok());
+        assert_eq!(from_file("name = \"Сервер\"\n").map(|c| c.name), Ok("Сервер".into()));
+    }
+
+    #[test]
+    fn a_password_is_text_and_empty_is_none() {
+        assert_eq!(from_file("").map(|c| c.password), Ok(None));
+        assert_eq!(from_file("password = \"\"\n").map(|c| c.password), Ok(None));
+        assert_eq!(
+            from_file("password = \" пароль с пробелами \"\n").map(|c| c.password),
+            Ok(Some(" пароль с пробелами ".into()))
+        );
+        assert!(from_file(&format!("password = \"{}\"\n", "x".repeat(65))).is_err());
+        assert!(from_file("password = \"tab\\there\"\n").is_err());
+        let env = with("password = \"file\"\n", &[(ENV_PASSWORD, "env")], Overrides::default());
+        assert_eq!(env.map(|c| c.password), Ok(Some("env".into())));
+        let cleared = with("password = \"file\"\n", &[(ENV_PASSWORD, "")], Overrides::default());
+        assert_eq!(
+            cleared.map(|c| c.password),
+            Ok(None),
+            "an empty variable clears the file's"
+        );
+    }
+
+    #[test]
+    fn bad_startup_list_stops_the_start() {
+        for list in [
+            "[\"\"]",
+            "[\"..\"]",
+            "[\"../demo\"]",
+            "[\"a\\\\b\"]",
+            "[\".\"]",
+            "[\"C:demo\"]",
+            "[\"demo:x\"]",
+            "[\"demo\", \"demo\"]",
+        ] {
+            assert!(
+                from_file(&format!("[resources]\nstartup = {list}\n")).is_err(),
+                "{list}"
+            );
+        }
+        assert!(with("", &[(ENV_STARTUP, "demo,,sandbox")], Overrides::default()).is_err());
+    }
+
+    #[test]
+    fn unparsable_env_stops_the_start() {
+        assert!(with("", &[(ENV_MAX_PLAYERS, "many")], Overrides::default()).is_err());
+        assert!(with("", &[(ENV_MAX_PLAYERS, "0")], Overrides::default()).is_err());
+        assert!(with("", &[(ENV_GAME_PORT, "70000")], Overrides::default()).is_err());
+        assert!(with("", &[(ENV_CLIENT_FILES_PORT, "0")], Overrides::default()).is_err());
+        assert!(with("", &[(ENV_CLIENT_FILES_PORT, "http")], Overrides::default()).is_err());
+        assert!(with("", &[(ENV_NAME, "")], Overrides::default()).is_err());
+        let broken = |_: &str| Err("X: the value is not UTF-8".to_string());
+        assert!(resolve("", CONFIG_FILE, &broken, Overrides::default()).is_err());
+    }
+}

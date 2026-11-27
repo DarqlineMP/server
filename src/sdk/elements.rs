@@ -1,0 +1,525 @@
+//! World elements: labels, blips, markers, gang zones, checkpoints and colshapes.
+
+use crate::colshapes::ColshapeForm;
+use crate::ids::{BlipId, CheckpointId, ColshapeId, GangZoneId, LabelId, MarkerId, PlayerId, VehicleId};
+use crate::protocol::{
+    ATTACH_NONE, ATTACH_PLAYER, ATTACH_VEHICLE, LABEL_TEXT_LEN, MARKER_TEXT_LEN, MAX_BLIP_SIZE, MIN_BLIP_SIZE,
+    UI_COLOR_MAX, blip_ok, checkpoint_ok, gang_zone_ok, label_ok, marker_ok,
+};
+use crate::protocol::{gang_zone_area_ok, pos_in_world};
+use crate::send::Send;
+use crate::world_elements::{Attach, BlipSpec, CheckpointSpec, GangZoneSpec, LabelSpec, MarkerSpec};
+use crate::world_scope::WorldScope;
+
+use super::error::ApiError;
+use super::hud::{hud_color, hud_text};
+use super::{ServerApi, text_field};
+
+/// A label's draw distance when its script names none.
+pub const DEFAULT_LABEL_DRAW_DISTANCE: f32 = 20.0;
+/// The draw distances a blip takes, in meters.
+pub const BLIP_DRAW_DISTANCES: std::ops::RangeInclusive<f32> = 1.0..=20_000.0;
+pub const DEFAULT_GANG_ZONE_ALPHA: u8 = 128;
+
+/// A 3D text label to create. `pos` is the offset when attached; an attached label takes its entity's scope.
+#[derive(Debug, Clone)]
+pub struct LabelParams {
+    pub text: String,
+    pub color: u32,
+    pub pos: [f32; 3],
+    pub draw_distance: f32,
+    pub attach: Attach,
+    pub viewer: Option<PlayerId>,
+    pub scope: WorldScope,
+}
+
+/// An on-screen marker to create. `icon` indexes `UI_ICONS`; no `color` takes the theme's. An attached one follows its
+/// entity and takes its scope.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarkerParams {
+    pub icon: u8,
+    pub color: Option<u32>,
+    pub text: String,
+    pub pos: [f32; 3],
+    pub attach: Attach,
+    pub viewer: Option<PlayerId>,
+    pub scope: WorldScope,
+}
+
+/// A map blip to create. `sprite` 0 is the colored dot; an attached one has no icon and takes its entity's scope.
+/// `size` multiplies the native size of the dot or icon; `pulse` makes it pulse on the pause map; `short_range` keeps it
+/// off the radar while it is outside the radar's view; `draw_distance` hides it from a player farther away, None never.
+#[derive(Debug, Clone, Copy)]
+pub struct BlipParams {
+    pub sprite: u8,
+    pub color: u32,
+    pub pos: [f32; 3],
+    pub attach: Attach,
+    pub viewer: Option<PlayerId>,
+    pub scope: WorldScope,
+    pub size: f32,
+    pub pulse: bool,
+    pub short_range: bool,
+    pub draw_distance: Option<f32>,
+}
+
+/// A gang zone to create: a world rectangle, `min` below `max` on both axes. `visible` is whether everyone sees it from
+/// the start.
+#[derive(Debug, Clone, Copy)]
+pub struct GangZoneParams {
+    pub min: [f32; 2],
+    pub max: [f32; 2],
+    pub color: u32,
+    pub alpha: u8,
+    pub visible: bool,
+    pub scope: WorldScope,
+}
+
+/// A checkpoint of one player to create. `kind` is a `CHECKPOINT_*`; `next` is where a race checkpoint points.
+#[derive(Debug, Clone, Copy)]
+pub struct CheckpointParams {
+    pub player: PlayerId,
+    pub kind: u8,
+    pub pos: [f32; 3],
+    pub next: [f32; 3],
+    pub radius: f32,
+    pub color: u32,
+    pub scope: WorldScope,
+}
+
+fn blip_draw_distance_ok(draw_distance: Option<f32>) -> Result<(), ApiError> {
+    match draw_distance {
+        Some(d) if !BLIP_DRAW_DISTANCES.contains(&d) => {
+            Err(ApiError::InvalidPrimitive("blip draw distance out of range"))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn attach_wire(attach: Attach) -> (u8, u32) {
+    match attach {
+        Attach::None => (ATTACH_NONE, 0),
+        Attach::Player(id) => (ATTACH_PLAYER, id),
+        Attach::Vehicle(id) => (ATTACH_VEHICLE, id),
+    }
+}
+
+fn label_text_field(text: &str) -> Result<[u8; LABEL_TEXT_LEN], ApiError> {
+    if text.is_empty() {
+        return Err(ApiError::InvalidPrimitive("empty label text"));
+    }
+    text_field(text).ok_or(ApiError::InvalidPrimitive("label text too long"))
+}
+
+impl ServerApi<'_> {
+    /// Creates a 3D text label; visible to whoever is in its scope within its draw distance.
+    pub fn add_label(&mut self, params: LabelParams) -> Result<(LabelId, Vec<Send>), ApiError> {
+        let (attach_kind, _) = attach_wire(params.attach);
+        if !pos_in_world(params.pos) {
+            return Err(ApiError::InvalidPosition);
+        }
+        if !label_ok(params.color, params.pos, params.draw_distance, attach_kind) {
+            return Err(ApiError::InvalidPrimitive(
+                "label color, position or draw distance out of range",
+            ));
+        }
+        self.attach_exists(params.attach)?;
+        self.viewer_exists(params.viewer)?;
+        let spec = LabelSpec {
+            text: label_text_field(&params.text)?,
+            color: params.color,
+            pos: params.pos,
+            draw_distance: params.draw_distance,
+            attach: params.attach,
+            viewer: params.viewer.map(|p| p.0),
+            scope: params.scope,
+        };
+        let (id, sends) = self.roster.add_label(spec).ok_or(ApiError::TooManyPrimitives)?;
+        Ok((LabelId(id), sends))
+    }
+
+    pub fn remove_label(&mut self, id: LabelId) -> Result<Vec<Send>, ApiError> {
+        self.roster.remove_label(id.0).ok_or(ApiError::LabelNotFound(id))
+    }
+
+    pub fn set_label_text(&mut self, id: LabelId, text: &str) -> Result<Vec<Send>, ApiError> {
+        let text = label_text_field(text)?;
+        self.roster
+            .edit_label(id.0, |l| l.text = text)
+            .ok_or(ApiError::LabelNotFound(id))
+    }
+
+    pub fn set_label_color(&mut self, id: LabelId, color: u32) -> Result<Vec<Send>, ApiError> {
+        if color > UI_COLOR_MAX {
+            return Err(ApiError::InvalidUiColor(color));
+        }
+        self.roster
+            .edit_label(id.0, |l| l.color = color)
+            .ok_or(ApiError::LabelNotFound(id))
+    }
+
+    /// Moves the label; the offset of an attached one.
+    pub fn set_label_position(&mut self, id: LabelId, pos: [f32; 3]) -> Result<Vec<Send>, ApiError> {
+        if !pos_in_world(pos) {
+            return Err(ApiError::InvalidPosition);
+        }
+        self.roster
+            .edit_label(id.0, |l| l.pos = pos)
+            .ok_or(ApiError::LabelNotFound(id))
+    }
+
+    /// Creates a map blip, visible to whoever is in its scope.
+    pub fn add_blip(&mut self, params: BlipParams) -> Result<(BlipId, Vec<Send>), ApiError> {
+        let (attach_kind, _) = attach_wire(params.attach);
+        if !pos_in_world(params.pos) {
+            return Err(ApiError::InvalidPosition);
+        }
+        if !blip_ok(params.sprite, params.color, params.pos, attach_kind, params.size, 0) {
+            return Err(ApiError::InvalidPrimitive(
+                "blip icon, color, size or position out of range, or an icon on an attached blip",
+            ));
+        }
+        blip_draw_distance_ok(params.draw_distance)?;
+        self.attach_exists(params.attach)?;
+        self.viewer_exists(params.viewer)?;
+        let spec = BlipSpec {
+            sprite: params.sprite,
+            color: params.color,
+            pos: params.pos,
+            attach: params.attach,
+            viewer: params.viewer.map(|p| p.0),
+            scope: params.scope,
+            size: params.size,
+            pulse: params.pulse,
+            short_range: params.short_range,
+            draw_distance: params.draw_distance,
+        };
+        let (id, sends) = self.roster.add_blip(spec).ok_or(ApiError::TooManyPrimitives)?;
+        Ok((BlipId(id), sends))
+    }
+
+    pub fn remove_blip(&mut self, id: BlipId) -> Result<Vec<Send>, ApiError> {
+        self.roster.remove_blip(id.0).ok_or(ApiError::BlipNotFound(id))
+    }
+
+    pub fn set_blip_color(&mut self, id: BlipId, color: u32) -> Result<Vec<Send>, ApiError> {
+        if color > UI_COLOR_MAX {
+            return Err(ApiError::InvalidUiColor(color));
+        }
+        self.roster
+            .edit_blip(id.0, |b| b.color = color)
+            .ok_or(ApiError::BlipNotFound(id))
+    }
+
+    /// Sets the multiplier of the native size of the blip's dot or icon.
+    pub fn set_blip_size(&mut self, id: BlipId, size: f32) -> Result<Vec<Send>, ApiError> {
+        if !(MIN_BLIP_SIZE..=MAX_BLIP_SIZE).contains(&size) {
+            return Err(ApiError::InvalidPrimitive("blip size out of range"));
+        }
+        self.roster
+            .edit_blip(id.0, |b| b.size = size)
+            .ok_or(ApiError::BlipNotFound(id))
+    }
+
+    /// Whether the blip pulses on the pause map.
+    pub fn set_blip_pulse(&mut self, id: BlipId, pulse: bool) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .edit_blip(id.0, |b| b.pulse = pulse)
+            .ok_or(ApiError::BlipNotFound(id))
+    }
+
+    /// Whether the blip stays off the radar while it is outside the radar's view; the map always shows it.
+    pub fn set_blip_short_range(&mut self, id: BlipId, short_range: bool) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .edit_blip(id.0, |b| b.short_range = short_range)
+            .ok_or(ApiError::BlipNotFound(id))
+    }
+
+    /// Hides the blip from a player farther than `draw_distance`; None shows it at any distance.
+    pub fn set_blip_draw_distance(&mut self, id: BlipId, draw_distance: Option<f32>) -> Result<Vec<Send>, ApiError> {
+        blip_draw_distance_ok(draw_distance)?;
+        self.roster
+            .edit_blip(id.0, |b| b.draw_distance = draw_distance)
+            .ok_or(ApiError::BlipNotFound(id))
+    }
+
+    /// Moves a blip on a coordinate; an attached one follows its entity.
+    pub fn set_blip_position(&mut self, id: BlipId, pos: [f32; 3]) -> Result<Vec<Send>, ApiError> {
+        if !pos_in_world(pos) {
+            return Err(ApiError::InvalidPosition);
+        }
+        let spec = self.roster.blip_spec(id.0).ok_or(ApiError::BlipNotFound(id))?;
+        if spec.attach != Attach::None {
+            return Err(ApiError::InvalidPrimitive("an attached blip follows its entity"));
+        }
+        self.roster
+            .edit_blip(id.0, |b| b.pos = pos)
+            .ok_or(ApiError::BlipNotFound(id))
+    }
+
+    /// Creates an on-screen marker, shown at any distance to whoever is in its scope.
+    pub fn add_marker(&mut self, params: MarkerParams) -> Result<(MarkerId, Vec<Send>), ApiError> {
+        let (attach_kind, _) = attach_wire(params.attach);
+        if !pos_in_world(params.pos) {
+            return Err(ApiError::InvalidPosition);
+        }
+        let color = hud_color(params.color)?;
+        if !marker_ok(params.icon, color, params.pos, attach_kind) {
+            return Err(ApiError::InvalidPrimitive("marker icon or color out of range"));
+        }
+        let text: [u8; MARKER_TEXT_LEN] = hud_text(&params.text)?;
+        self.attach_exists(params.attach)?;
+        self.viewer_exists(params.viewer)?;
+        let spec = MarkerSpec {
+            icon: params.icon,
+            color,
+            text,
+            pos: params.pos,
+            attach: params.attach,
+            viewer: params.viewer.map(|p| p.0),
+            scope: params.scope,
+        };
+        let (id, sends) = self.roster.add_marker(spec).ok_or(ApiError::TooManyPrimitives)?;
+        Ok((MarkerId(id), sends))
+    }
+
+    pub fn remove_marker(&mut self, id: MarkerId) -> Result<Vec<Send>, ApiError> {
+        self.roster.remove_marker(id.0).ok_or(ApiError::MarkerNotFound(id))
+    }
+
+    /// Changes the marker's text; empty shows only its icon and distance.
+    pub fn set_marker_text(&mut self, id: MarkerId, text: &str) -> Result<Vec<Send>, ApiError> {
+        let text: [u8; MARKER_TEXT_LEN] = hud_text(text)?;
+        self.roster
+            .edit_marker(id.0, |m| m.text = text)
+            .ok_or(ApiError::MarkerNotFound(id))
+    }
+
+    pub fn set_marker_color(&mut self, id: MarkerId, color: Option<u32>) -> Result<Vec<Send>, ApiError> {
+        let color = hud_color(color)?;
+        self.roster
+            .edit_marker(id.0, |m| m.color = color)
+            .ok_or(ApiError::MarkerNotFound(id))
+    }
+
+    /// Moves a marker on a coordinate; an attached one follows its entity.
+    pub fn set_marker_position(&mut self, id: MarkerId, pos: [f32; 3]) -> Result<Vec<Send>, ApiError> {
+        if !pos_in_world(pos) {
+            return Err(ApiError::InvalidPosition);
+        }
+        let spec = self.roster.marker_spec(id.0).ok_or(ApiError::MarkerNotFound(id))?;
+        if spec.attach != Attach::None {
+            return Err(ApiError::InvalidPrimitive("an attached marker follows its entity"));
+        }
+        self.roster
+            .edit_marker(id.0, |m| m.pos = pos)
+            .ok_or(ApiError::MarkerNotFound(id))
+    }
+
+    /// Creates a gang zone, drawn on the radar and map of whoever sees it in its scope.
+    pub fn add_gang_zone(&mut self, params: GangZoneParams) -> Result<(GangZoneId, Vec<Send>), ApiError> {
+        if !gang_zone_ok(params.min, params.max, params.color, 0) {
+            return Err(ApiError::InvalidPrimitive(
+                "a gang zone needs min below max on both axes and a color in range",
+            ));
+        }
+        if !pos_in_world([params.min[0], params.min[1], 0.0]) || !pos_in_world([params.max[0], params.max[1], 0.0]) {
+            return Err(ApiError::InvalidPosition);
+        }
+        let spec = GangZoneSpec {
+            min: params.min,
+            max: params.max,
+            color: params.color,
+            alpha: params.alpha,
+            flash_color: None,
+            scope: params.scope,
+        };
+        let (id, sends) = self
+            .roster
+            .add_gang_zone(spec, params.visible)
+            .ok_or(ApiError::TooManyPrimitives)?;
+        Ok((GangZoneId(id), sends))
+    }
+
+    pub fn remove_gang_zone(&mut self, id: GangZoneId) -> Result<Vec<Send>, ApiError> {
+        self.roster.remove_gang_zone(id.0).ok_or(ApiError::GangZoneNotFound(id))
+    }
+
+    /// Moves the zone onto `min`..`max`.
+    pub fn set_gang_zone_area(&mut self, id: GangZoneId, min: [f32; 2], max: [f32; 2]) -> Result<Vec<Send>, ApiError> {
+        if !gang_zone_ok(min, max, 0, 0) {
+            return Err(ApiError::InvalidPrimitive(
+                "a gang zone needs min below max on both axes",
+            ));
+        }
+        if !gang_zone_area_ok(min, max) {
+            return Err(ApiError::InvalidPosition);
+        }
+        // The same rectangle again sends nothing.
+        if self.roster.gang_zone_area(id.0) == Some((min, max)) {
+            return Ok(Vec::new());
+        }
+        self.roster
+            .edit_gang_zone(id.0, |z| {
+                z.min = min;
+                z.max = max;
+            })
+            .ok_or(ApiError::GangZoneNotFound(id))
+    }
+
+    /// Recolors the zone; `alpha` None keeps its opacity.
+    pub fn set_gang_zone_color(
+        &mut self,
+        id: GangZoneId,
+        color: u32,
+        alpha: Option<u8>,
+    ) -> Result<Vec<Send>, ApiError> {
+        if color > UI_COLOR_MAX {
+            return Err(ApiError::InvalidUiColor(color));
+        }
+        self.roster
+            .edit_gang_zone(id.0, |z| {
+                z.color = color;
+                z.alpha = alpha.unwrap_or(z.alpha);
+            })
+            .ok_or(ApiError::GangZoneNotFound(id))
+    }
+
+    /// Makes the zone pulse between its color and `flash_color`; None stops it.
+    pub fn set_gang_zone_flash(&mut self, id: GangZoneId, flash_color: Option<u32>) -> Result<Vec<Send>, ApiError> {
+        if let Some(color) = flash_color
+            && color > UI_COLOR_MAX
+        {
+            return Err(ApiError::InvalidUiColor(color));
+        }
+        self.roster
+            .edit_gang_zone(id.0, |z| z.flash_color = flash_color)
+            .ok_or(ApiError::GangZoneNotFound(id))
+    }
+
+    /// Shows or hides the zone for one player, or for everyone, which drops the per-player choices. A per-player
+    /// choice is dropped when that player leaves.
+    pub fn set_gang_zone_visible(
+        &mut self,
+        id: GangZoneId,
+        player: Option<PlayerId>,
+        visible: bool,
+    ) -> Result<Vec<Send>, ApiError> {
+        self.viewer_exists(player)?;
+        self.roster
+            .set_gang_zone_visible(id.0, player.map(|p| p.0), visible)
+            .ok_or(ApiError::GangZoneNotFound(id))
+    }
+
+    /// Creates a checkpoint of one player. Entering and leaving it surface as `CheckpointEvent`.
+    pub fn add_checkpoint(&mut self, params: CheckpointParams) -> Result<(CheckpointId, Vec<Send>), ApiError> {
+        if !pos_in_world(params.pos) || !pos_in_world(params.next) {
+            return Err(ApiError::InvalidPosition);
+        }
+        if !checkpoint_ok(params.kind, params.pos, params.next, params.radius, params.color) {
+            return Err(ApiError::InvalidPrimitive(
+                "checkpoint kind, position, radius or color out of range",
+            ));
+        }
+        self.viewer_exists(Some(params.player))?;
+        let spec = CheckpointSpec {
+            player: params.player.0,
+            kind: params.kind,
+            pos: params.pos,
+            next: params.next,
+            radius: params.radius,
+            color: params.color,
+            scope: params.scope,
+        };
+        let (id, sends) = self.roster.add_checkpoint(spec).ok_or(ApiError::TooManyPrimitives)?;
+        Ok((CheckpointId(id), sends))
+    }
+
+    /// Removes a checkpoint; no leave event follows.
+    pub fn remove_checkpoint(&mut self, id: CheckpointId) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .remove_checkpoint(id.0)
+            .ok_or(ApiError::CheckpointNotFound(id))
+    }
+
+    /// Whether the checkpoint's player is inside it now, or `None` if it is gone.
+    pub fn checkpoint_inside(&self, id: CheckpointId) -> Option<bool> {
+        self.roster.checkpoint_inside(id.0)
+    }
+
+    /// The player a checkpoint belongs to, or `None` if it is gone.
+    pub fn checkpoint_player(&self, id: CheckpointId) -> Option<PlayerId> {
+        self.roster.checkpoint_player(id.0).map(PlayerId)
+    }
+
+    /// Creates a colshape. Crossing it surfaces as `ColshapeEvent`; a dead player and a wreck count as outside.
+    pub fn add_colshape(&mut self, form: ColshapeForm, scope: WorldScope) -> Result<ColshapeId, ApiError> {
+        if !form.is_valid() {
+            return Err(ApiError::InvalidPrimitive(
+                "a colshape needs a position in the world and a size above 0 on every axis",
+            ));
+        }
+        self.roster
+            .add_colshape(form, scope)
+            .map(ColshapeId)
+            .ok_or(ApiError::TooManyPrimitives)
+    }
+
+    /// Removes a colshape; no leave event follows. Its outline goes from whom it was shown to.
+    pub fn remove_colshape(&mut self, id: ColshapeId) -> Result<Vec<Send>, ApiError> {
+        self.roster.remove_colshape(id.0).ok_or(ApiError::ColshapeNotFound(id))
+    }
+
+    pub fn colshape_exists(&self, id: ColshapeId) -> bool {
+        self.roster.colshape_exists(id.0)
+    }
+
+    /// Gives the colshape a new form, of any kind; who is inside is checked again at once, with its events, on the crossing
+    /// budget of each player it moves in or out, as a new colshape does. Applying an edit session's proposal hands that to
+    /// the editing player: give a session its own world. The same form again sends nothing.
+    pub fn set_colshape_form(&mut self, id: ColshapeId, form: ColshapeForm) -> Result<Vec<Send>, ApiError> {
+        if !form.is_valid() {
+            return Err(ApiError::InvalidPrimitive(
+                "a colshape needs a position in the world and a size above 0 on every axis",
+            ));
+        }
+        match self.roster.colshape_form(id.0) {
+            None => Err(ApiError::ColshapeNotFound(id)),
+            Some(now) if now == form => Ok(Vec::new()),
+            Some(_) => self
+                .roster
+                .set_colshape_form(id.0, form)
+                .ok_or(ApiError::ColshapeNotFound(id)),
+        }
+    }
+
+    pub fn colshape_form(&self, id: ColshapeId) -> Option<ColshapeForm> {
+        self.roster.colshape_form(id.0)
+    }
+
+    /// Shows or hides the colshape's outline to the player: its client draws it in an edit session. Nobody is shown one
+    /// by default; the choice is dropped when the player leaves.
+    pub fn set_colshape_visible(
+        &mut self,
+        id: ColshapeId,
+        player: PlayerId,
+        visible: bool,
+    ) -> Result<Vec<Send>, ApiError> {
+        self.viewer_exists(Some(player))?;
+        self.roster
+            .set_colshape_shown(id.0, player.0, visible)
+            .ok_or(ApiError::ColshapeNotFound(id))
+    }
+
+    /// The players inside the colshape now, or `None` if it is gone.
+    pub fn colshape_players(&self, id: ColshapeId) -> Option<Vec<PlayerId>> {
+        let players = self.roster.colshape_players(id.0)?;
+        Some(players.into_iter().map(PlayerId).collect())
+    }
+
+    /// The vehicles inside the colshape now, or `None` if it is gone.
+    pub fn colshape_vehicles(&self, id: ColshapeId) -> Option<Vec<VehicleId>> {
+        let vehicles = self.roster.colshape_vehicles(id.0)?;
+        Some(vehicles.into_iter().map(VehicleId).collect())
+    }
+}

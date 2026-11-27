@@ -1,0 +1,109 @@
+# DarqlineMP server configuration.
+#
+# The server reads this file once at start from the folder that holds `resources/`. Every value below is the built-in
+# default, so a missing file or key behaves exactly like this file. Each value can also be set by an environment variable
+# (shown next to it), which wins over the file; the ports given on the command line (`darqlinemp-server
+# [game_port [client_files_port]]`) win over both.
+#
+# An unknown key, a wrong type, a value out of range or an unparsable environment variable prevents the server
+# from starting.
+
+# Display name of the server: 1..64 bytes of printable text.
+# Env: DARQLINEMP_NAME
+name = "DarqlineMP server"
+
+# Player slots: 1..1000. A connection past them is refused as `server_full`.
+# Env: DARQLINEMP_MAX_PLAYERS
+max_players = 1000
+
+# Password to join: up to 64 bytes of text, no control characters; empty lets everyone in. Players never send it in clear:
+# they prove they know it. Change it while running with `password set <text>` / `password clear` or Lua.
+# Env: DARQLINEMP_PASSWORD
+password = ""
+
+[network]
+# UDP port of the game: 1..65535.
+# Env: DARQLINEMP_NETWORK_GAME_PORT
+game_port = 23277
+
+# TCP port the resource client files are served on, 1..65535; players get it when they join. Unset, it is the game port
+# number, so one number opens both UDP and TCP.
+# Env: DARQLINEMP_NETWORK_CLIENT_FILES_PORT
+# client_files_port = 23277
+
+# TCP port of the secure control channel (logins with a password, the remote console), 1..65535; players get it when
+# they join. Unset, it is the game port number. It may be the client files port: the server tells the two apart.
+# Env: DARQLINEMP_NETWORK_CONTROL_PORT
+# control_port = 23277
+
+# Connections one IP address may hold: 1..1000. One more is refused as `too_many_connections`. Players behind one router
+# share an address; connections from this machine (loopback) have no limit.
+# Env: DARQLINEMP_NETWORK_MAX_CONNECTIONS_PER_IP
+max_connections_per_ip = 5
+
+# New connections one IP address may start per minute after the first 5: 1..6000. A connection over the rate gets no
+# answer, and its client retries. Connections from this machine (loopback) have no limit.
+# Env: DARQLINEMP_NETWORK_CONNECTION_ATTEMPTS_PER_MINUTE
+connection_attempts_per_minute = 30
+
+# Whether connections from this machine (loopback) get the limits of any other address. Off, bots and local clients
+# share 127.0.0.1 without limits, and the log says so once when the first of them connects. Turn it on when a tunnel or
+# a proxy on this machine forwards the players: they all arrive from loopback, the limits per address then hold them, and
+# a ban of the address bans them all.
+# Env: DARQLINEMP_NETWORK_LIMIT_LOCAL_CONNECTIONS
+limit_local_connections = false
+
+[resources]
+# Resources started at boot, by directory name under `resources/`. They start in dependency order; one that is missing
+# or fails to start stops the server. Other installed resources start from the console (`resource start <name>`).
+# Env: DARQLINEMP_RESOURCES_STARTUP (comma-separated, e.g. "accounts,demo,sandbox"; empty starts none)
+startup = ["accounts", "demo"]
+
+[auth]
+# The resource that decides who gets in (logins, accounts, whitelists). Until it accepts a connection, the other
+# resources do not see that player. Unset or empty lets everyone in as a guest. The name must be in
+# `[resources] startup`; while that resource is not running nobody gets in, and stopping it disconnects everyone. The
+# shipped `accounts` keeps one profile per launcher device and turns away a client started without the launcher.
+# Env: DARQLINEMP_AUTH_RESOURCE
+# resource = "accounts"
+
+# Seconds a connection may wait for the auth resource's decision: 10..600.
+# Env: DARQLINEMP_AUTH_TIMEOUT_SECONDS
+timeout_seconds = 120
+
+# Auth sites the auth resource's login screen may reach (web login): up to 4, each `id` ([a-z0-9_-], 1..31 bytes), `origin`
+# (https://<host>[:port] with a DNS name, or http:// on 127.0.0.1 or localhost for a server on the same computer) and
+# `public_key` (its Ed25519 key, base64url).
+# The core takes a sign-in token only when it is signed by one of these keys for this server. Needs `resource` above. Not
+# settable by environment. Example site: examples/web-auth-provider.
+# [[auth.providers]]
+# id = "example"
+# origin = "http://127.0.0.1:8090"
+# public_key = "..."
+
+# Operators of the remote console: up to 16, each `name` ([a-z0-9_-], 1..32 bytes), `token_sha256` (SHA-256 of the
+# operator's token, 64 hex digits) and `allow` (the console commands the operator may run, or ["*"] for all of them).
+# `darqlinemp-server operator-token` makes a token and prints the entry for it; `darqlinemp-server rcon` is the console
+# client. Without an entry nobody can use the remote console. Not settable by environment.
+# [[operators]]
+# name = "admin"
+# token_sha256 = "..."
+# allow = ["players", "status", "resource"]
+
+[voice]
+# Voice chat: players hold a key to talk, and players nearby in the same virtual world and interior hear them. The
+# server relays the encrypted audio on the game port and neither records nor decodes it. `false` turns it off; players
+# then have no voice.
+# Env: DARQLINEMP_VOICE_ENABLED
+enabled = true
+
+# How far a voice carries, in meters: 5..200.
+# Env: DARQLINEMP_VOICE_DISTANCE
+distance = 40
+
+[metrics]
+# Seconds between performance report lines in the log (`perf ...`: step times, reliable delivery, traffic, live
+# connections and entities), each covering the time since the previous report: 0..3600; 0 writes none. The console
+# command `perf` prints the same report at any time.
+# Env: DARQLINEMP_METRICS_LOG_INTERVAL_SECONDS
+log_interval_seconds = 0

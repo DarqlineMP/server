@@ -1,0 +1,1344 @@
+//! Player packets: sync, spawn, state, vitals, appearance and movement (docs/protocol/player.md).
+
+use super::*;
+
+/// `SetCamera.mode`: the player's own camera, a fixed shot, following another player, flown by the player in an edit
+/// session.
+pub const CAMERA_OWN: u8 = 0;
+
+pub const CAMERA_FIXED: u8 = 1;
+
+pub const CAMERA_SPECTATE: u8 = 2;
+
+pub const CAMERA_FREE: u8 = 3;
+
+const PKT_PLAYER_SYNC: u8 = 0x03;
+
+pub(super) const PKT_REMOTE_PLAYER_SYNC: u8 = 0x04;
+
+const PKT_RESPAWN_REQUEST: u8 = 0x0C;
+
+const PKT_RESPAWN_PLAYER: u8 = 0x0D;
+
+const PKT_PLAYER_SKILLS: u8 = 0x10;
+
+const PKT_SET_WANTED: u8 = 0x11;
+
+const PKT_TELEPORT_PLAYER: u8 = 0x15;
+
+const PKT_DEATH_REPORT: u8 = 0x1B;
+
+const PKT_PLAYER_WASTED: u8 = 0x1C;
+
+const PKT_PLAYER_SPAWNED: u8 = 0x1D;
+
+const PKT_SET_SKIN: u8 = 0x20;
+
+const PKT_SET_MONEY: u8 = 0x28;
+
+const PKT_REQUEST_SPAWN: u8 = 0x29;
+
+const PKT_SPAWN_PLAYER: u8 = 0x2A;
+
+const PKT_APPLY_ANIMATION: u8 = 0x2B;
+
+const PKT_CLEAR_ANIMATIONS: u8 = 0x2C;
+
+const PKT_SET_WALKING_STYLE: u8 = 0x2D;
+
+const PKT_SET_ANIMATION_PROGRESS: u8 = 0x2E;
+
+const PKT_SET_ANIMATION_SPEED: u8 = 0x2F;
+
+const PKT_PLAYER_STREAM_OUT: u8 = 0x45;
+
+const PKT_SET_FIGHTING_STYLE: u8 = 0x56;
+
+const PKT_SET_HEADLESS: u8 = 0x57;
+
+const PKT_SET_FROZEN: u8 = 0x72;
+
+const PKT_SET_CAMERA: u8 = 0x73;
+
+const PKT_SET_VELOCITY: u8 = 0x90;
+
+const PKT_SET_GRAVITY: u8 = 0x91;
+
+const PKT_SET_DRUNK_LEVEL: u8 = 0x92;
+
+const PKT_SET_PLAYER_STATS: u8 = 0x93;
+
+const PKT_SET_WORLD_BOUNDS: u8 = 0x94;
+
+const PKT_PLAY_SOUND: u8 = 0xA4;
+
+const PKT_AUDIO_STREAM_PLAY: u8 = 0xA5;
+
+const PKT_AUDIO_STREAM_STOP: u8 = 0xA6;
+
+const PKT_SET_ON_FIRE: u8 = 0x58;
+
+const PKT_SET_SPECIAL_ACTION: u8 = 0x59;
+
+const PKT_SCOPE_CHANGED: u8 = 0x5D;
+
+/// The game sounds a `PlaySound` may name, ascending: interface sounds, world sounds and the starts and stops of the
+/// music tracks. Mirrored by the C++ codec. See docs/protocol/player.md §PlaySound.
+pub const SOUNDS: [u16; 53] = [
+    1002, 1009, 1027, 1039, 1052, 1053, 1054, 1055, 1056, 1057, 1058, 1062, 1063, 1068, 1069, 1076, 1077, 1083, 1084,
+    1085, 1095, 1097, 1098, 1100, 1101, 1130, 1131, 1132, 1133, 1134, 1135, 1136, 1137, 1138, 1139, 1140, 1141, 1142,
+    1143, 1145, 1147, 1148, 1149, 1150, 1181, 1182, 1183, 1184, 1185, 1186, 1187, 1188, 1190,
+];
+
+pub fn sound_ok(sound: u16) -> bool {
+    SOUNDS.binary_search(&sound).is_ok()
+}
+
+/// `AudioStreamPlay.url`: the field, and the longest URL it holds.
+pub const AUDIO_STREAM_URL_LEN: usize = 256;
+
+pub const MAX_AUDIO_STREAM_URL_LEN: usize = AUDIO_STREAM_URL_LEN - 1;
+
+/// `AudioStreamPlay.distance`: how far a stream at a point is heard, meters.
+pub const MAX_AUDIO_STREAM_DISTANCE: f32 = 500.0;
+
+pub const DEFAULT_AUDIO_STREAM_DISTANCE: f32 = 50.0;
+
+pub fn audio_stream_volume_ok(volume: f32) -> bool {
+    (0.0..=1.0).contains(&volume)
+}
+
+pub fn audio_stream_distance_ok(distance: f32) -> bool {
+    distance > 0.0 && distance <= MAX_AUDIO_STREAM_DISTANCE
+}
+
+/// An audio stream's address: `http://` or `https://`, a host, an optional port and an optional path and query of
+/// visible ASCII, at most `MAX_AUDIO_STREAM_URL_LEN` bytes. The host is a lowercase DNS name under a top-level domain
+/// or a public IPv4 address: no credentials, no single-label or `.localhost` name and no private, loopback or
+/// link-local address, so nothing that names the player's own network.
+pub fn audio_stream_url_str_ok(url: &str) -> bool {
+    if url.len() > MAX_AUDIO_STREAM_URL_LEN {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else {
+        return false;
+    };
+    let (authority, tail) = match rest.find(['/', '?']) {
+        Some(at) => rest.split_at(at),
+        None => (rest, ""),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let port_ok = port.is_none_or(|p| {
+        !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0)
+    });
+    port_ok && audio_stream_host_ok(host) && tail.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn audio_stream_host_ok(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    let tld = labels.last().copied().unwrap_or_default();
+    if tld.bytes().all(|b| b.is_ascii_digit()) {
+        // Dotted decimal only: four numbers with no leading zero, which a resolver could read as octal.
+        let octets: Vec<u8> = labels
+            .iter()
+            .filter(|l| l.bytes().all(|b| b.is_ascii_digit()) && (l.len() == 1 || !l.starts_with('0')))
+            .filter_map(|l| l.parse().ok())
+            .collect();
+        return labels.len() == 4 && octets.len() == 4 && public_ipv4([octets[0], octets[1], octets[2], octets[3]]);
+    }
+    labels.len() >= 2
+        && tld != "localhost"
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+// Not this network, private, shared, loopback, link-local, IETF protocol assignments, documentation, benchmarking,
+// the old 6to4 relay, multicast or reserved.
+fn public_ipv4(ip: [u8; 4]) -> bool {
+    !matches!(
+        ip,
+        [0 | 10 | 127, ..]
+            | [100, 64..=127, ..]
+            | [169, 254, ..]
+            | [172, 16..=31, ..]
+            | [192, 0, 0 | 2, _]
+            | [192, 88, 99, _]
+            | [192, 168, ..]
+            | [198, 18..=19, ..]
+            | [198, 51, 100, _]
+            | [203, 0, 113, _]
+            | [224..=255, ..]
+    )
+}
+
+pub fn audio_stream_url_ok(field: &[u8; AUDIO_STREAM_URL_LEN]) -> bool {
+    padded_text(field).is_some_and(audio_stream_url_str_ok)
+}
+
+/// Special actions (`Frame.special_action`, `SetSpecialAction`): none, wearing a jetpack, hands up, on the phone, or one
+/// of four dances (`SPECIAL_ACTION_DANCE1 + style - 1`), or carrying.
+pub const SPECIAL_ACTION_NONE: u8 = 0;
+
+pub const SPECIAL_ACTION_JETPACK: u8 = 1;
+
+pub const SPECIAL_ACTION_HANDS_UP: u8 = 2;
+
+pub const SPECIAL_ACTION_PHONE: u8 = 3;
+
+pub const SPECIAL_ACTION_DANCE1: u8 = 4;
+
+pub const SPECIAL_ACTION_DANCE2: u8 = 5;
+
+pub const SPECIAL_ACTION_DANCE3: u8 = 6;
+
+pub const SPECIAL_ACTION_DANCE4: u8 = 7;
+
+pub const SPECIAL_ACTION_CARRY: u8 = 8;
+
+pub const MAX_SPECIAL_ACTION: u8 = SPECIAL_ACTION_CARRY;
+
+/// How far from the origin a camera position or look-at point can be on any axis; the client drops a shot past it.
+pub const MAX_CAMERA_COORD: f32 = 100_000.0;
+/// The longest transition to a fixed camera; the client caps a longer one.
+pub const MAX_CAMERA_TRANSITION_MS: u32 = 60_000;
+/// The shortest distance between a fixed camera and its look-at point.
+pub const MIN_CAMERA_LOOK_DISTANCE: f32 = 0.01;
+
+/// Whether a camera position or look-at point is finite and within `MAX_CAMERA_COORD` on every axis.
+pub(crate) fn camera_point_ok(point: [f32; 3]) -> bool {
+    point.iter().all(|v| v.is_finite() && v.abs() <= MAX_CAMERA_COORD)
+}
+
+/// The highest parachute stage a frame carries (3 = canopy); a frame above it is dropped.
+pub const MAX_PARACHUTE_STAGE: u8 = 3;
+
+/// The highest `Frame::state`, the game's weapon state: ready, firing, reloading, out of ammo, a melee hit landing.
+pub const MAX_WEAPON_STATE: u8 = 4;
+
+/// Bounds of the jetpack controls in a frame: strafe and thrust angle (radians) as the game keeps them.
+pub const JET_STRAFE_MAX: f32 = 3.0;
+
+pub const JET_ANGLE_MAX: f32 = 1.5;
+
+/// Bounds of the angles in a frame: `yaw` in degrees, `cam_yaw` in radians. A frame outside them fails decoding.
+const MAX_FRAME_YAW: f32 = 180.0;
+
+const MAX_FRAME_CAM_YAW: f32 = std::f32::consts::PI;
+
+/// Highest interior (the game's area code) a spawn or teleport may carry; clients drop a packet above it.
+pub const MAX_AREA: i32 = 255;
+
+/// Highest valid wanted level: SA DE uses 0..6 stars. The server clamps/rejects out of range before relay.
+pub const MAX_WANTED_LEVEL: u8 = 6;
+
+/// Fighting style of a fresh connection: grab-kick, the game's own player default.
+pub const DEFAULT_FIGHTING_STYLE: u8 = 15;
+
+/// Player fighting styles: 4 normal, 5 boxing, 6 kung fu, 7 knee-head, 15 grab-kick, 16 elbow. 8..=14 are the melee
+/// weapons' own combo sets, not player styles.
+pub const fn is_fighting_style(style: u8) -> bool {
+    matches!(style, 4..=7 | 15 | 16)
+}
+
+/// `SetVelocity` bound, units per step (100 m/s).
+pub const MAX_SET_VELOCITY: f32 = 2.0;
+
+/// A player's gravity, units per step squared: the game's own, and how far either way it may go.
+pub const DEFAULT_GRAVITY: f32 = 0.008;
+
+pub const MAX_GRAVITY: f32 = 0.1;
+
+/// `SetPlayerStats` bound and default: a full bar.
+pub const MAX_PLAYER_STAT: u16 = 1000;
+
+/// `SetWorldBounds` corners stay within the world a frame may report.
+pub const MAX_WORLD_BOUND: f32 = 6000.0;
+
+/// Whether a `SetVelocity` speed, units per step, is one the client writes.
+pub fn set_velocity_ok(vel: [f32; 3]) -> bool {
+    vel.iter().all(|v| v.is_finite()) && vel.iter().map(|v| v * v).sum::<f32>() <= MAX_SET_VELOCITY * MAX_SET_VELOCITY
+}
+
+/// Whether a player's gravity is one the client applies.
+pub fn gravity_ok(gravity: f32) -> bool {
+    gravity.is_finite() && gravity.abs() <= MAX_GRAVITY
+}
+
+/// Whether world bounds are a rectangle with an area inside the world.
+pub fn world_bounds_ok(min: [f32; 2], max: [f32; 2]) -> bool {
+    min.iter()
+        .chain(max.iter())
+        .all(|v| v.is_finite() && v.abs() <= MAX_WORLD_BOUND)
+        && min[0] < max[0]
+        && min[1] < max[1]
+}
+
+/// The text of a NUL-padded name field: non-empty, NUL-terminated inside the field, zeros after.
+pub fn padded_text(field: &[u8]) -> Option<&str> {
+    let end = field.iter().position(|&b| b == 0)?;
+    if end == 0 || field[end..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    std::str::from_utf8(&field[..end]).ok()
+}
+
+/// Animation speed sanity bound for `SetAnimationSpeed` / `ApplyAnimation.speed`: a PRODUCT bound
+/// (the engine's association rate takes any float; 0 = paused), mirrored by the C++ codec's strict decode.
+pub const MAX_ANIM_SPEED: f32 = 10.0;
+
+/// `ApplyAnimation.flags` bits (mirrored by the C++ codec). DONT_INTERRUPT: the animation refuses interruption and
+/// movement does not cancel it. RETAIN_STATE: re-duck at the end if ducked at apply.
+pub const ANIM_FLAG_LOOP: u8 = 0x01;
+
+pub const ANIM_FLAG_LOCK_X: u8 = 0x02;
+
+pub const ANIM_FLAG_LOCK_Y: u8 = 0x04;
+
+pub const ANIM_FLAG_FREEZE: u8 = 0x08;
+
+pub const ANIM_FLAG_DONT_INTERRUPT: u8 = 0x10;
+
+pub const ANIM_FLAG_RETAIN_STATE: u8 = 0x20;
+
+/// `Frame::aim_target` of a player aiming at no other player.
+pub const NO_AIM_TARGET: u16 = 0xFFFF;
+
+/// Per-tick motion + input payload of `PlayerSync` and `RemotePlayerSync`; the server relays it without interpreting
+/// most fields. Fixed-size, little-endian, 102 bytes:
+/// pos(3*f32) yaw(f32) keys(u16) ducked(u8) cam(3*f32) vel(3*f32) shift(2*f32) move_state(u8) on_ground(u8) hp(f32)
+/// armor(f32) alive(u8) death_epoch(u16) weapon(u8) state(u8) clip(u16) total(u16) cam_yaw(f32) weapon_rev(u16)
+/// parachute_stage(u8) paused(u8) on_fire(u8) special_action(u8) special_rev(u16) jet_thrust(i8) jet_stop(u8)
+/// jet_strafe(f32) jet_angle(f32) aim_target(u16) physics_rev(u16) vital_rev(u16) damage_seq(u32).
+/// The server reads `hp`/`armor` (never relays a lethal hp while it holds the sender alive, ADR 0017), `alive` /
+/// `death_epoch` (life state and generation; death actuation itself rides the reliable events) and the weapon fields
+/// (inventory observation). Field semantics: docs/protocol/README.md.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    pub pos: [f32; 3],
+    pub yaw: f32,
+    pub keys: u16,
+    pub ducked: bool,
+    pub cam: [f32; 3],
+    pub vel: [f32; 3],
+    pub shift: [f32; 2],
+    pub move_state: u8,
+    pub on_ground: bool,
+    pub hp: f32,
+    pub armor: f32,
+    pub alive: bool,
+    pub death_epoch: u16,
+    pub weapon: u8,
+    pub state: u8,
+    pub clip: u16,
+    pub total: u16,
+    pub cam_yaw: f32,
+    // Last APPLIED inventory revision echoed by the client: weapon/ammo observations count only when it equals the
+    // current rev, so a frame racing an in-flight mutation can't drag the store down. u16 so a mutation burst can't wrap
+    // within one frame's flight.
+    pub weapon_rev: u16,
+    // The sender's parachute stage (0 none, 1 skydive, 2 open, 3 canopy), relayed verbatim.
+    pub parachute_stage: u8,
+    // The sender's game is paused (menu open): its body is frozen and its input neutral. The server keeps the edge as the
+    // player's pause state.
+    pub paused: bool,
+    // The sender is burning (an observation of its own copy, relayed verbatim); `SetOnFire` only commands the owner.
+    pub on_fire: bool,
+    // The sender's special action as its own ped shows it (`SPECIAL_ACTION_*`). The server relays its own value: the
+    // frame can only end the action the server set.
+    pub special_action: u8,
+    // Last APPLIED `SetSpecialAction` revision echoed by the client: the observation counts only when it equals the
+    // current rev, so a frame from before the set can't end it.
+    pub special_rev: u16,
+    // The sender's jetpack controls after its input step, 0 without a jetpack: thrust (-1 down, 0, 1 up), stop, strafe
+    // (-3..=3) and thrust angle (radians). Every receiver flies the sender's copy with them.
+    pub jet_thrust: i8,
+    pub jet_stop: bool,
+    pub jet_strafe: f32,
+    pub jet_angle: f32,
+    // The player the sender aims at (`NO_AIM_TARGET`: none), a claim the server checks. Never relayed.
+    pub aim_target: u16,
+    // Last APPLIED `SetVelocity` / `SetGravity` revision echoed by the client: the movement check takes what those
+    // commands allow up to it. Never relayed.
+    pub physics_rev: u16,
+    // Last health / armor command revision the client took, applied or dropped: the vitals count against the server's
+    // only when it is the current one. Never relayed.
+    pub vital_rev: u16,
+    // The seq of the last `DamageReport` the client sent when it took these vitals: the server takes the report first.
+    // Never relayed.
+    pub damage_seq: u32,
+}
+
+/// Hand-rolled so the zero/keepalive frame is GROUNDED, matching the C++ default; a derived `Default` would make it
+/// airborne.
+impl Default for Frame {
+    fn default() -> Self {
+        Frame {
+            pos: [0.0; 3],
+            yaw: 0.0,
+            keys: 0,
+            ducked: false,
+            cam: [0.0; 3],
+            vel: [0.0; 3],
+            shift: [0.0; 2],
+            move_state: 0,
+            on_ground: true,
+            hp: 0.0,
+            armor: 0.0,
+            alive: true, // a fresh/keepalive frame is a connected, living player (death is latched false)
+            death_epoch: 0,
+            weapon: 0, // WEAPON_UNARMED
+            state: 0,  // WEAPONSTATE_READY
+            clip: 0,
+            total: 0,
+            cam_yaw: 0.0,
+            weapon_rev: 0,
+            parachute_stage: 0,
+            paused: false,
+            on_fire: false,
+            special_action: SPECIAL_ACTION_NONE,
+            special_rev: 0,
+            jet_thrust: 0,
+            jet_stop: false,
+            jet_strafe: 0.0,
+            jet_angle: 0.0,
+            aim_target: NO_AIM_TARGET,
+            physics_rev: 0,
+            vital_rev: 0,
+            damage_seq: 0,
+        }
+    }
+}
+
+impl Frame {
+    /// Wire size in bytes.
+    pub const SIZE: usize = 102;
+
+    /// True if every float field is finite and the angles are within their bounds: guards game memory from NaN/Inf and
+    /// from angles a receiver's normalization cannot handle. `decode` rejects a frame that fails this.
+    fn floats_valid(&self) -> bool {
+        self.pos.iter().all(|v| v.is_finite())
+            && self.yaw.abs() <= MAX_FRAME_YAW
+            && self.cam.iter().all(|v| v.is_finite())
+            && self.vel.iter().all(|v| v.is_finite())
+            && self.shift.iter().all(|v| v.is_finite())
+            && self.hp.is_finite()
+            && self.armor.is_finite()
+            && self.cam_yaw.abs() <= MAX_FRAME_CAM_YAW
+            && self.jet_strafe.is_finite()
+            && self.jet_angle.is_finite()
+    }
+
+    /// Appends the frame's little-endian bytes to `b` (field order = wire order).
+    pub(super) fn encode_into(&self, b: &mut Writer) {
+        for v in self.pos {
+            b.put(v);
+        }
+        b.put(self.yaw);
+        b.put(self.keys);
+        b.u8(self.ducked as u8);
+        for v in self.cam {
+            b.put(v);
+        }
+        for v in self.vel {
+            b.put(v);
+        }
+        for v in self.shift {
+            b.put(v);
+        }
+        b.u8(self.move_state);
+        b.u8(self.on_ground as u8);
+        b.put(self.hp);
+        b.put(self.armor);
+        b.u8(self.alive as u8);
+        b.put(self.death_epoch);
+        b.u8(self.weapon);
+        b.u8(self.state);
+        b.put(self.clip);
+        b.put(self.total);
+        b.put(self.cam_yaw);
+        b.put(self.weapon_rev);
+        b.u8(self.parachute_stage);
+        b.u8(self.paused as u8);
+        b.u8(self.on_fire as u8);
+        b.u8(self.special_action);
+        b.put(self.special_rev);
+        b.put(self.jet_thrust);
+        b.u8(self.jet_stop as u8);
+        b.put(self.jet_strafe);
+        b.put(self.jet_angle);
+        b.put(self.aim_target);
+        b.put(self.physics_rev);
+        b.put(self.vital_rev);
+        b.put(self.damage_seq);
+    }
+
+    /// Decodes a frame from the front of `p`. `None` if too short or if a float is non-finite or out of bounds.
+    #[cfg(test)]
+    pub(super) fn decode(p: &[u8]) -> Option<Frame> {
+        Self::read(&mut Reader::new(p))
+    }
+
+    /// Reads a frame; `None` if a float is non-finite or out of bounds.
+    pub(super) fn read(r: &mut Reader) -> Option<Frame> {
+        let frame = Frame {
+            pos: [r.f32()?, r.f32()?, r.f32()?],
+            yaw: r.f32()?,
+            keys: r.u16()?,
+            ducked: r.bool()?,
+            cam: [r.f32()?, r.f32()?, r.f32()?],
+            vel: [r.f32()?, r.f32()?, r.f32()?],
+            shift: [r.f32()?, r.f32()?],
+            move_state: r.u8()?,
+            on_ground: r.bool()?,
+            hp: r.f32()?,
+            armor: r.f32()?,
+            alive: r.bool()?,
+            death_epoch: r.u16()?,
+            weapon: r.u8()?,
+            state: r.u8()?,
+            clip: r.u16()?,
+            total: r.u16()?,
+            cam_yaw: r.f32()?,
+            weapon_rev: r.u16()?,
+            parachute_stage: r.u8()?,
+            paused: r.bool()?,
+            on_fire: r.bool()?,
+            special_action: r.u8()?,
+            special_rev: r.u16()?,
+            jet_thrust: r.i8()?,
+            jet_stop: r.bool()?,
+            jet_strafe: r.f32()?,
+            jet_angle: r.f32()?,
+            aim_target: r.u16()?,
+            physics_rev: r.u16()?,
+            vital_rev: r.u16()?,
+            damage_seq: r.u32()?,
+        };
+        frame.floats_valid().then_some(frame)
+    }
+}
+
+impl Inbound {
+    pub(super) fn decode_player(id: u8, payload: &[u8]) -> Option<Inbound> {
+        match id {
+            PKT_PLAYER_SYNC => {
+                let mut r = Reader::new(payload);
+                let seq = r.u32()?;
+                let frame = Frame::read(&mut r)?;
+                let packet = Inbound::PlayerSync { seq, frame };
+                r.finish(packet)
+            }
+            PKT_RESPAWN_REQUEST => Reader::new(payload).finish(Inbound::RespawnRequest),
+            PKT_REQUEST_SPAWN => Reader::new(payload).finish(Inbound::RequestSpawn),
+            PKT_DEATH_REPORT => {
+                let mut r = Reader::new(payload);
+                let packet = Inbound::DeathReport {
+                    event_id: r.u32()?,
+                    weapon: r.u8()?,
+                    anim_group: u16::from_le_bytes([r.u8()?, r.u8()?]),
+                    anim: u16::from_le_bytes([r.u8()?, r.u8()?]),
+                };
+                r.finish(packet)
+            }
+            _ => None,
+        }
+    }
+    pub(super) fn encode_player(&self) -> Option<Vec<u8>> {
+        Some(match *self {
+            Inbound::PlayerSync { seq, frame } => {
+                let mut b = Writer::new(PKT_PLAYER_SYNC);
+                b.put(seq);
+                frame.encode_into(&mut b);
+                b.finish()
+            }
+            Inbound::RespawnRequest => Writer::new(PKT_RESPAWN_REQUEST).finish(),
+            Inbound::RequestSpawn => Writer::new(PKT_REQUEST_SPAWN).finish(),
+            Inbound::DeathReport {
+                event_id,
+                weapon,
+                anim_group,
+                anim,
+            } => {
+                let mut b = Writer::new(PKT_DEATH_REPORT);
+                b.put(event_id);
+                b.u8(weapon);
+                b.put(anim_group);
+                b.put(anim);
+                b.finish()
+            }
+            _ => return None,
+        })
+    }
+}
+
+impl Outbound {
+    pub(super) fn encode_player(&self) -> Option<Vec<u8>> {
+        Some(match *self {
+            Outbound::RemotePlayerSync {
+                id,
+                player_token,
+                seq,
+                frame,
+                skin,
+                variant,
+                walk_style,
+                fight_style,
+                headless,
+                damage_group,
+                relation,
+                gravity,
+            } => {
+                let mut b = Writer::new(PKT_REMOTE_PLAYER_SYNC);
+                b.put(id);
+                b.put(player_token);
+                b.put(seq);
+                frame.encode_into(&mut b);
+                b.put(skin);
+                b.put(variant); // appearance variant (appended)
+                b.u8(walk_style); // walking style (appended)
+                b.u8(fight_style); // fighting style (appended)
+                b.u8(headless as u8); // headless (appended)
+                b.put(damage_group); // damage group (appended)
+                wr_relation(&mut b, &relation); // relation to the recipient (appended)
+                b.put(gravity); // gravity (appended)
+                b.finish()
+            }
+            Outbound::PlayerStreamOut {
+                id,
+                player_token,
+                event_id,
+                last_seq,
+                last_shot_order,
+            } => {
+                let mut b = Writer::new(PKT_PLAYER_STREAM_OUT);
+                b.put(id);
+                b.put(player_token);
+                b.put(event_id);
+                b.put(last_seq);
+                b.put(last_shot_order);
+                b.finish()
+            }
+            Outbound::RespawnPlayer { spawn, heading, area } => {
+                let mut b = Writer::new(PKT_RESPAWN_PLAYER);
+                b.vec3(&spawn);
+                b.put(heading);
+                b.put(area);
+                b.finish()
+            }
+            Outbound::SpawnPlayer {
+                spawn,
+                heading,
+                area,
+                skin,
+                variant,
+            } => {
+                let mut b = Writer::new(PKT_SPAWN_PLAYER);
+                b.vec3(&spawn);
+                b.put(heading);
+                b.put(area);
+                b.put(skin);
+                b.put(variant);
+                b.finish()
+            }
+            Outbound::PlayerSkills {
+                id,
+                player_token,
+                event_id,
+                skills,
+            } => {
+                let mut b = Writer::new(PKT_PLAYER_SKILLS);
+                b.put(id);
+                b.put(player_token);
+                b.put(event_id);
+                for s in skills {
+                    b.put(s);
+                }
+                b.finish()
+            }
+            Outbound::SetWanted { event_id, level } => {
+                let mut b = Writer::new(PKT_SET_WANTED);
+                b.put(event_id);
+                b.u8(level);
+                b.finish()
+            }
+            Outbound::TeleportPlayer {
+                event_id,
+                pos,
+                heading,
+                area,
+                ground,
+            } => {
+                let mut b = Writer::new(PKT_TELEPORT_PLAYER);
+                b.put(event_id);
+                b.vec3(&pos);
+                b.put(heading);
+                b.put(area);
+                b.u8(u8::from(ground));
+                b.finish()
+            }
+            Outbound::PlayerWasted {
+                id,
+                player_token,
+                event_id,
+                weapon,
+                anim_group,
+                anim,
+            } => {
+                let mut b = Writer::new(PKT_PLAYER_WASTED);
+                b.put(id);
+                b.put(player_token);
+                b.put(event_id);
+                b.u8(weapon);
+                b.put(anim_group);
+                b.put(anim);
+                b.finish()
+            }
+            Outbound::PlayerSpawned {
+                id,
+                player_token,
+                event_id,
+                spawn,
+                heading,
+                sync_seq,
+            } => {
+                let mut b = Writer::new(PKT_PLAYER_SPAWNED);
+                b.put(id);
+                b.put(player_token);
+                b.put(event_id);
+                b.vec3(&spawn);
+                b.put(heading);
+                b.put(sync_seq);
+                b.finish()
+            }
+            Outbound::SetSkin {
+                event_id,
+                model,
+                variant,
+            } => {
+                let mut b = Writer::new(PKT_SET_SKIN);
+                b.put(event_id);
+                b.put(model);
+                b.put(variant);
+                b.finish()
+            }
+            Outbound::SetMoney { event_id, amount } => {
+                let mut b = Writer::new(PKT_SET_MONEY);
+                b.put(event_id);
+                b.put(amount);
+                b.finish()
+            }
+            Outbound::ApplyAnimation {
+                id,
+                player_token,
+                event_id,
+                lib,
+                name,
+                delta,
+                flags,
+                time,
+                speed,
+                elapsed_ms,
+            } => {
+                let mut b = Writer::new(PKT_APPLY_ANIMATION);
+                b.put(id);
+                b.put(player_token);
+                b.put(event_id);
+                b.bytes(&lib);
+                b.bytes(&name);
+                b.put(delta);
+                b.u8(flags);
+                b.put(time);
+                b.put(speed);
+                b.put(elapsed_ms);
+                b.finish()
+            }
+            Outbound::ClearAnimations {
+                id,
+                player_token,
+                event_id,
+            } => {
+                let mut b = Writer::new(PKT_CLEAR_ANIMATIONS);
+                b.put(id);
+                b.put(player_token);
+                b.put(event_id);
+                b.finish()
+            }
+            Outbound::SetAnimationProgress {
+                id,
+                player_token,
+                event_id,
+                progress,
+            } => {
+                let mut b = Writer::new(PKT_SET_ANIMATION_PROGRESS);
+                b.put(id);
+                b.put(player_token);
+                b.put(event_id);
+                b.put(progress);
+                b.finish()
+            }
+            Outbound::SetAnimationSpeed {
+                id,
+                player_token,
+                event_id,
+                speed,
+            } => {
+                let mut b = Writer::new(PKT_SET_ANIMATION_SPEED);
+                b.put(id);
+                b.put(player_token);
+                b.put(event_id);
+                b.put(speed);
+                b.finish()
+            }
+            Outbound::SetWalkingStyle { event_id, style } => {
+                let mut b = Writer::new(PKT_SET_WALKING_STYLE);
+                b.put(event_id);
+                b.u8(style);
+                b.finish()
+            }
+            Outbound::SetFightingStyle { event_id, style } => {
+                let mut b = Writer::new(PKT_SET_FIGHTING_STYLE);
+                b.put(event_id);
+                b.u8(style);
+                b.finish()
+            }
+            Outbound::SetHeadless { event_id, headless } => {
+                let mut b = Writer::new(PKT_SET_HEADLESS);
+                b.put(event_id);
+                b.u8(headless as u8);
+                b.finish()
+            }
+            Outbound::SetFrozen { event_id, frozen } => {
+                let mut b = Writer::new(PKT_SET_FROZEN);
+                b.put(event_id);
+                b.u8(frozen as u8);
+                b.finish()
+            }
+            Outbound::SetCamera {
+                event_id,
+                mode,
+                pos,
+                look_at,
+                transition_ms,
+                target,
+                prev_action,
+                next_action,
+            } => {
+                let mut b = Writer::new(PKT_SET_CAMERA);
+                b.put(event_id);
+                b.u8(mode);
+                for v in pos.iter().chain(look_at.iter()) {
+                    b.put(v);
+                }
+                b.put(transition_ms);
+                put_player_ref(&mut b, target);
+                b.put(prev_action);
+                b.put(next_action);
+                b.finish()
+            }
+            Outbound::SetOnFire { event_id, on_fire } => {
+                let mut b = Writer::new(PKT_SET_ON_FIRE);
+                b.put(event_id);
+                b.u8(on_fire as u8);
+                b.finish()
+            }
+            Outbound::SetSpecialAction { event_id, action, rev } => {
+                let mut b = Writer::new(PKT_SET_SPECIAL_ACTION);
+                b.put(event_id);
+                b.u8(action);
+                b.put(rev);
+                b.finish()
+            }
+            Outbound::SetVelocity {
+                event_id,
+                vel,
+                life,
+                rev,
+            } => {
+                let mut b = Writer::new(PKT_SET_VELOCITY);
+                b.put(event_id);
+                for v in vel {
+                    b.put(v);
+                }
+                b.put(life);
+                b.put(rev);
+                b.finish()
+            }
+            Outbound::SetGravity { event_id, gravity, rev } => {
+                let mut b = Writer::new(PKT_SET_GRAVITY);
+                b.put(event_id);
+                b.put(gravity);
+                b.put(rev);
+                b.finish()
+            }
+            Outbound::SetDrunkLevel { event_id, level } => {
+                let mut b = Writer::new(PKT_SET_DRUNK_LEVEL);
+                b.put(event_id);
+                b.u8(level);
+                b.finish()
+            }
+            Outbound::SetPlayerStats {
+                event_id,
+                stamina,
+                lung_capacity,
+            } => {
+                let mut b = Writer::new(PKT_SET_PLAYER_STATS);
+                b.put(event_id);
+                b.put(stamina);
+                b.put(lung_capacity);
+                b.finish()
+            }
+            Outbound::SetWorldBounds { event_id, bounds } => {
+                let mut b = Writer::new(PKT_SET_WORLD_BOUNDS);
+                b.put(event_id);
+                b.u8(bounds.is_some() as u8);
+                let (min, max) = bounds.unwrap_or(([0.0; 2], [0.0; 2]));
+                for v in min.into_iter().chain(max) {
+                    b.put(v);
+                }
+                b.finish()
+            }
+            Outbound::PlaySound { event_id, sound, pos } => {
+                let mut b = Writer::new(PKT_PLAY_SOUND);
+                b.put(event_id);
+                b.put(sound);
+                b.u8(pos.is_some() as u8);
+                b.vec3(&pos.unwrap_or_default());
+                b.finish()
+            }
+            Outbound::AudioStreamPlay {
+                event_id,
+                volume,
+                at,
+                ref url,
+            } => {
+                let mut b = Writer::new(PKT_AUDIO_STREAM_PLAY);
+                b.put(event_id);
+                b.put(volume);
+                b.u8(at.is_some() as u8);
+                let (pos, distance) = at.unwrap_or_default();
+                b.vec3(&pos);
+                b.put(distance);
+                b.bytes(&url[..]);
+                b.finish()
+            }
+            Outbound::AudioStreamStop { event_id } => {
+                let mut b = Writer::new(PKT_AUDIO_STREAM_STOP);
+                b.put(event_id);
+                b.finish()
+            }
+            Outbound::ScopeChanged { event_id } => {
+                let mut b = Writer::new(PKT_SCOPE_CHANGED);
+                b.put(event_id);
+                b.finish()
+            }
+            _ => return None,
+        })
+    }
+    pub(super) fn decode_player(id: u8, payload: &[u8]) -> Option<Outbound> {
+        match id {
+            PKT_PLAYER_STREAM_OUT => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::PlayerStreamOut {
+                    id: r.u32()?,
+                    player_token: r.u32()?,
+                    event_id: r.u32()?,
+                    last_seq: r.u32()?,
+                    last_shot_order: r.u32()?,
+                };
+                r.finish(packet)
+            }
+            PKT_REMOTE_PLAYER_SYNC => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::RemotePlayerSync {
+                    id: r.u32()?,
+                    player_token: r.u32()?,
+                    seq: r.u32()?,
+                    frame: Frame::read(&mut r)?,
+                    skin: r.u32()?,
+                    variant: r.u16()?,
+                    walk_style: r.u8()?,
+                    fight_style: r.u8()?,
+                    headless: r.bool()?,
+                    damage_group: r.u32()?,
+                    relation: r.relation()?,
+                    gravity: r.f32().filter(|&g| gravity_ok(g))?,
+                };
+                r.finish(packet)
+            }
+            PKT_RESPAWN_PLAYER => {
+                let mut r = Reader::new(payload);
+                let spawn = r.vec3()?;
+                let heading = r.f32()?;
+                let area = r.i32()?;
+                if !spawn.iter().all(|v| v.is_finite()) || !heading.is_finite() || !(0..=MAX_AREA).contains(&area) {
+                    return None; // reject NaN/Inf spawn point / heading and an area out of range
+                }
+                let packet = Outbound::RespawnPlayer { spawn, heading, area };
+                r.finish(packet)
+            }
+            PKT_SPAWN_PLAYER => {
+                let mut r = Reader::new(payload);
+                let spawn = r.vec3()?;
+                let heading = r.f32()?;
+                let area = r.i32()?;
+                if !spawn.iter().all(|v| v.is_finite()) || !heading.is_finite() || !(0..=MAX_AREA).contains(&area) {
+                    return None; // reject NaN/Inf spawn point / heading and an area out of range
+                }
+                let packet = Outbound::SpawnPlayer {
+                    spawn,
+                    heading,
+                    area,
+                    skin: r.u32()?,
+                    variant: r.u16()?,
+                };
+                r.finish(packet)
+            }
+            PKT_PLAYER_SKILLS => {
+                let mut r = Reader::new(payload);
+                let id = r.u32()?;
+                let player_token = r.u32()?;
+                let event_id = r.u32()?;
+                let mut skills = [0u16; WEAPON_SKILL_COUNT];
+                for s in &mut skills {
+                    *s = r.u16()?;
+                }
+                let packet = Outbound::PlayerSkills {
+                    id,
+                    player_token,
+                    event_id,
+                    skills,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_WANTED => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let level = r.u8()?;
+                let packet = Outbound::SetWanted { event_id, level };
+                r.finish(packet)
+            }
+            PKT_TELEPORT_PLAYER => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let pos = r.vec3()?;
+                let heading = r.f32()?;
+                let area = r.i32()?;
+                let ground = r.flag()?;
+                if !pos.iter().all(|v| v.is_finite()) || !heading.is_finite() || !(0..=MAX_AREA).contains(&area) {
+                    return None; // reject NaN/Inf teleport point / heading and an area out of range
+                }
+                let packet = Outbound::TeleportPlayer {
+                    event_id,
+                    pos,
+                    heading,
+                    area,
+                    ground,
+                };
+                r.finish(packet)
+            }
+            PKT_PLAYER_WASTED => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::PlayerWasted {
+                    id: r.u32()?,
+                    player_token: r.u32()?,
+                    event_id: r.u32()?,
+                    weapon: r.u8()?,
+                    anim_group: u16::from_le_bytes([r.u8()?, r.u8()?]),
+                    anim: u16::from_le_bytes([r.u8()?, r.u8()?]),
+                };
+                r.finish(packet)
+            }
+            PKT_PLAYER_SPAWNED => {
+                let mut r = Reader::new(payload);
+                let id = r.u32()?;
+                let player_token = r.u32()?;
+                let event_id = r.u32()?;
+                let spawn = [r.f32()?, r.f32()?, r.f32()?];
+                let heading = r.f32()?;
+                let sync_seq = r.u32()?;
+                if !spawn.iter().all(|v| v.is_finite()) || !heading.is_finite() {
+                    return None; // reject NaN/Inf spawn point / heading
+                }
+                let packet = Outbound::PlayerSpawned {
+                    id,
+                    player_token,
+                    event_id,
+                    spawn,
+                    heading,
+                    sync_seq,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_SKIN => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::SetSkin {
+                    event_id: r.u32()?,
+                    model: r.u32()?,
+                    variant: r.u16()?,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_MONEY => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::SetMoney {
+                    event_id: r.u32()?,
+                    amount: r.i32()?,
+                };
+                r.finish(packet)
+            }
+            PKT_APPLY_ANIMATION => {
+                let mut r = Reader::new(payload);
+                let id = r.u32()?;
+                let player_token = r.u32()?;
+                let event_id = r.u32()?;
+                let lib = r.anim_name()?;
+                let name = r.anim_name()?;
+                let delta = r.f32()?;
+                let flags = r.u8()?;
+                let time = r.u32()?;
+                let speed = r.f32()?;
+                let elapsed_ms = r.u32()?;
+                if !delta.is_finite() {
+                    return None;
+                }
+                if !speed.is_finite() || !(0.0..=MAX_ANIM_SPEED).contains(&speed) {
+                    return None;
+                }
+                let packet = Outbound::ApplyAnimation {
+                    id,
+                    player_token,
+                    event_id,
+                    lib,
+                    name,
+                    delta,
+                    flags,
+                    time,
+                    speed,
+                    elapsed_ms,
+                };
+                r.finish(packet)
+            }
+            PKT_CLEAR_ANIMATIONS => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::ClearAnimations {
+                    id: r.u32()?,
+                    player_token: r.u32()?,
+                    event_id: r.u32()?,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_ANIMATION_PROGRESS => {
+                let mut r = Reader::new(payload);
+                let id = r.u32()?;
+                let player_token = r.u32()?;
+                let event_id = r.u32()?;
+                let progress = r.f32()?;
+                if !progress.is_finite() || !(0.0..=1.0).contains(&progress) {
+                    return None;
+                }
+                let packet = Outbound::SetAnimationProgress {
+                    id,
+                    player_token,
+                    event_id,
+                    progress,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_ANIMATION_SPEED => {
+                let mut r = Reader::new(payload);
+                let id = r.u32()?;
+                let player_token = r.u32()?;
+                let event_id = r.u32()?;
+                let speed = r.f32()?;
+                if !speed.is_finite() || !(0.0..=MAX_ANIM_SPEED).contains(&speed) {
+                    return None;
+                }
+                let packet = Outbound::SetAnimationSpeed {
+                    id,
+                    player_token,
+                    event_id,
+                    speed,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_WALKING_STYLE => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::SetWalkingStyle {
+                    event_id: r.u32()?,
+                    style: r.u8()?,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_FIGHTING_STYLE => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::SetFightingStyle {
+                    event_id: r.u32()?,
+                    style: r.u8()?,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_HEADLESS => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::SetHeadless {
+                    event_id: r.u32()?,
+                    headless: r.bool()?,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_FROZEN => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::SetFrozen {
+                    event_id: r.u32()?,
+                    frozen: r.bool()?,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_CAMERA => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let mode = r.u8()?;
+                let pos = [r.f32()?, r.f32()?, r.f32()?];
+                let look_at = [r.f32()?, r.f32()?, r.f32()?];
+                let transition_ms = r.u32()?;
+                let target = r.player_ref()?;
+                let prev_action = r.u32()?;
+                let next_action = r.u32()?;
+                let packet = Outbound::SetCamera {
+                    event_id,
+                    mode,
+                    pos,
+                    look_at,
+                    transition_ms,
+                    target,
+                    prev_action,
+                    next_action,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_ON_FIRE => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::SetOnFire {
+                    event_id: r.u32()?,
+                    on_fire: r.bool()?,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_SPECIAL_ACTION => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::SetSpecialAction {
+                    event_id: r.u32()?,
+                    action: r.u8().filter(|&a| a <= MAX_SPECIAL_ACTION)?,
+                    rev: r.u16()?,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_VELOCITY => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::SetVelocity {
+                    event_id: r.u32()?,
+                    vel: r.vec3().filter(|&v| set_velocity_ok(v))?,
+                    life: r.u16()?,
+                    rev: r.u16()?,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_GRAVITY => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::SetGravity {
+                    event_id: r.u32()?,
+                    gravity: r.f32().filter(|&g| gravity_ok(g))?,
+                    rev: r.u16()?,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_DRUNK_LEVEL => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::SetDrunkLevel {
+                    event_id: r.u32()?,
+                    level: r.u8()?,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_PLAYER_STATS => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::SetPlayerStats {
+                    event_id: r.u32()?,
+                    stamina: r.u16().filter(|&s| s <= MAX_PLAYER_STAT)?,
+                    lung_capacity: r.u16().filter(|&s| s <= MAX_PLAYER_STAT)?,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_WORLD_BOUNDS => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let bounded = r.flag()?;
+                let (min, max) = ([r.f32()?, r.f32()?], [r.f32()?, r.f32()?]);
+                let bounds = if bounded {
+                    if !world_bounds_ok(min, max) {
+                        return None;
+                    }
+                    Some((min, max))
+                } else {
+                    if min.iter().chain(max.iter()).any(|&v| v != 0.0) {
+                        return None;
+                    }
+                    None
+                };
+                r.finish(Outbound::SetWorldBounds { event_id, bounds })
+            }
+            PKT_PLAY_SOUND => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let sound = r.u16().filter(|&s| sound_ok(s))?;
+                let positional = r.flag()?;
+                let pos = r.point(positional)?;
+                r.finish(Outbound::PlaySound { event_id, sound, pos })
+            }
+            PKT_AUDIO_STREAM_PLAY => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let volume = r.f32().filter(|&v| audio_stream_volume_ok(v))?;
+                let positional = r.flag()?;
+                let pos = r.point(positional)?;
+                let distance = r.f32()?;
+                let at = match pos {
+                    Some(pos) if audio_stream_distance_ok(distance) => Some((pos, distance)),
+                    None if distance == 0.0 => None,
+                    _ => return None,
+                };
+                let url: [u8; AUDIO_STREAM_URL_LEN] = r.array()?;
+                if !audio_stream_url_ok(&url) {
+                    return None;
+                }
+                let packet = Outbound::AudioStreamPlay {
+                    event_id,
+                    volume,
+                    at,
+                    url: Box::new(url),
+                };
+                r.finish(packet)
+            }
+            PKT_AUDIO_STREAM_STOP => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::AudioStreamStop { event_id: r.u32()? };
+                r.finish(packet)
+            }
+            PKT_SCOPE_CHANGED => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::ScopeChanged { event_id: r.u32()? };
+                r.finish(packet)
+            }
+            _ => None,
+        }
+    }
+}

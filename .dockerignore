@@ -1,0 +1,17 @@
+target/
+# A server folder's own files, when the image is built where a server ran: keys, bans and storage stay out of the build.
+bans.toml
+bans.toml.tmp
+server_identity.key
+server_identity.key.tmp
+server_identity.key.old
+server_identity.rotation
+server_identity.*.new
+server_secrets.key
+server_secrets.key.tmp
+data/
+resources/*/maps/.autosave/
+Dockerfile
+.dockerignore
+# The image builds only the server; its tests and the documentation site read docs/.
+docs

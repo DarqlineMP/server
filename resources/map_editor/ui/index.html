@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Map Editor Studio</title>
+<link rel="stylesheet" href="studio.css">
+<script src="studio.js" defer></script>
+</head>
+<body>
+<aside id="left" class="column" hidden>
+  <section id="browser" class="panel">
+    <nav class="tabs">
+      <button class="tab" data-tab="entities">Entities</button>
+      <button class="tab" data-tab="add">Add</button>
+    </nav>
+    <div class="rule" data-mark></div>
+    <div class="tab-body" id="entities">
+      <label class="field search"><input id="tree-search" type="text" maxlength="32" autocomplete="off" spellcheck="false" placeholder="Find by name or id"></label>
+      <div class="list" id="tree"><div class="spacer"></div></div>
+      <p class="hint" id="tree-note" hidden></p>
+    </div>
+    <div class="tab-body" id="add" hidden>
+      <label class="field search"><input id="catalog-search" type="text" maxlength="32" autocomplete="off" spellcheck="false" placeholder="Find a model by name or id"></label>
+      <div class="list" id="catalog"><div class="spacer"></div></div>
+      <p class="hint" id="catalog-note" hidden></p>
+    </div>
+  </section>
+</aside>
+<aside id="right" class="column" hidden>
+  <section id="map" class="panel">
+    <h1 id="map-name"></h1>
+    <div class="rule" data-mark></div>
+    <div class="actions">
+      <button id="undo" class="btn secondary">Undo <span class="count" id="undo-count"></span></button>
+      <button id="redo" class="btn secondary">Redo <span class="count" id="redo-count"></span></button>
+      <button id="save" class="btn secondary">Save</button>
+      <button id="end" class="btn ghost">Exit</button>
+    </div>
+  </section>
+  <section id="inspector" class="panel grow">
+    <div class="group-head">
+      <h2 class="group">Selection</h2>
+      <button id="show-in-list" class="btn flat small" hidden>Show in list</button>
+    </div>
+    <div id="selection"></div>
+    <div class="actions" id="entity-actions" hidden>
+      <button id="duplicate" class="btn secondary">Duplicate</button>
+      <button id="delete" class="btn secondary">Delete</button>
+      <button id="attach" class="btn secondary">Attach</button>
+    </div>
+    <div class="scroll" id="fields"></div>
+    <p class="hint refusal" id="refusal" hidden></p>
+  </section>
+  <section id="status" class="panel">
+    <div class="row">
+      <span class="label">Map</span>
+      <span class="value" id="saved"></span>
+    </div>
+    <div class="row">
+      <span class="label">Entities</span>
+      <span class="value" id="count"></span>
+    </div>
+    <label class="row">
+      <span class="label">Interior</span>
+      <span class="field"><input id="interior" type="text" inputmode="numeric" autocomplete="off" spellcheck="false"></span>
+    </label>
+    <h2 class="group">Snap</h2>
+    <label class="row">
+      <span class="label">Grid, m</span>
+      <span class="field"><input id="grid" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-min="0" data-max="1000"></span>
+    </label>
+    <label class="row">
+      <span class="label">Angle, deg</span>
+      <span class="field"><input id="angle" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" data-min="0" data-max="360"></span>
+    </label>
+    <p class="hint" id="snap-hint">0 turns a step off</p>
+  </section>
+</aside>
+</body>
+</html>
