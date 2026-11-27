@@ -65,7 +65,7 @@ to the kept value.
 - logs every action the page proposes, with its fields and revision, and marks one the client would drop;
 - outlines the rectangles the page passes to `setInputRegions`.
 
-It answers no action, because what an action does is decided by your Lua code. To see the page in another state, edit
+The mock logs actions without running them; your Lua resource handles them in game. To see the page in another state, edit
 `dev/mock.json` and press **Resend**:
 
 ```json
