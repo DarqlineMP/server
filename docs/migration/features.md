@@ -18,7 +18,7 @@ planned items have no dates.
 |---|---|---|
 | Server-side scripts | Available | Lua 5.4 [resources](../scripting/resources.md) with a manifest, [events, commands and timers](../scripting/events.md). |
 | Calls between resources | Available | A resource's exports, called through [`dlmp.import`](../../resources/.types/dlmp.lua#dlmp.import). |
-| Client-side scripts | Not planned | The server is authoritative and the client runs no game mode code. Interfaces use the built-in dialogs, menus and HUD widgets or a [view](../guides/views.md) ([ADR 0049](../adr/0049-resource-client-files-and-views.md)). |
+| Client-side scripts | Not yet | Game modes run on the server, and interfaces use the built-in dialogs, menus and HUD widgets or a [view](../guides/views.md) ([ADR 0049](../adr/0049-resource-client-files-and-views.md)). Client-side scripting is considered when game modes need what these tools cannot do. |
 | Pawn scripts, script compatibility | Not planned | Game modes are ported, not loaded unchanged: see [Moving a game mode](README.md). |
 | Native plugins and modules | Not planned | Resources run in a [sandbox](../scripting/errors-and-sandbox.md); storage, commands and dialogs are built in. |
 | Database | Available | Each resource has its own SQLite database; a call is queued and answers in a callback: [Storing data](../guides/storage.md). |
@@ -89,7 +89,8 @@ planned items have no dates.
 |---|---|---|
 | Chat and commands | Available | [Chat and commands](../guides/chat-and-commands.md). |
 | Dialogs, menus, tables | Available | [Dialogs and the HUD](../guides/dialogs-and-hud.md). |
-| Text draws, DX drawing | Not planned | There is no drawing API. HUD widgets replace common text draws: status lines, announcements, countdowns, progress, notifications, gauges, speedometer, kill feed ([Dialogs and the HUD](../guides/dialogs-and-hud.md)); a [view](../guides/views.md) draws a custom interface in HTML. A text draw that previews a 3D model has no counterpart. |
+| Text draws, DX drawing | Not planned | There is no drawing API. HUD widgets replace common text draws: status lines, announcements, countdowns, progress, notifications, gauges, speedometer, kill feed ([Dialogs and the HUD](../guides/dialogs-and-hud.md)); a [view](../guides/views.md) draws a custom interface in HTML. |
+| 3D model previews | Not yet | A skin, vehicle or object shown in a menu or a shop, as SA:MP preview text draws do. It would come as a built-in widget, not as a drawing API. |
 | Custom interfaces (HTML) | Available | [Views](../guides/views.md): an HTML page of the resource, isolated from the game and the network. |
 | The game's HUD | Available | Hide or redraw its components, themes: [`dlmp.set_game_hud_visible`](../../resources/.types/dlmp.lua#dlmp.set_game_hud_visible), [Theme editor](../theme-editor.md). |
 | Sounds and audio streams | Partial | The game's sounds by id ([sound catalog](../catalog/sounds.md)) and one audio stream per player by URL: [`player:play_audio_stream`](../../resources/.types/dlmp.lua#Player:play_audio_stream). A sound cannot follow an element. |
