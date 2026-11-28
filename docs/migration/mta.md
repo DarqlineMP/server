@@ -69,7 +69,7 @@ events.
 | `setElementVelocity` | `player:set_velocity(x, y, z)` |
 | `setElementFrozen`, `toggleAllControls` | `player:set_frozen(frozen)` |
 | `setCameraMatrix` | `player:set_camera(...)` |
-| `setCameraTarget` | `player:spectate(target)` for another player, `player:reset_camera()` for the player itself; a vehicle target has no equivalent yet |
+| `setCameraTarget` | `player:spectate(target)` for another player, `player:reset_camera()` for the player itself; a vehicle target has no equivalent yet ([planned](features.md#players)) |
 | `setTime`, `setMinuteDuration` | `dlmp.run_clock(hour, minute, minute_ms)` for everyone, `player:set_time(hour, minute)` for one player |
 | `setWeather` | `player:set_weather(weather)` for each player |
 | `kickPlayer`, `banPlayer` | `player:kick(reason)`, `player:ban(reason, seconds)` |

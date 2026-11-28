@@ -5,6 +5,7 @@ unchanged. Most systems of those platforms have counterparts here under differen
 mapping is a draft that covers the main functions and events; for anything it does not list, search the
 [API reference](../api/README.md).
 
+- [Feature status](features.md): which systems DarqlineMP has, plans or will not add
 - [From SA:MP and open.mp](samp.md)
 - [From MTA](mta.md)
 

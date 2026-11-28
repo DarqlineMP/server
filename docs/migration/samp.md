@@ -71,7 +71,7 @@ methods also have a `dlmp.<name>(player, ...)` form; the API reference lists whi
 | `ShowPlayerNameTagForPlayer(viewer, target, show)` | `target:set_nametag_visible_for(viewer, show)`: the method belongs to the player whose nametag it is |
 | `SetPlayerCameraPos`, `SetPlayerCameraLookAt`, `SetCameraBehindPlayer` | `player:set_camera(...)`, `player:reset_camera()` |
 | `PlayerSpectatePlayer` | `player:spectate(target)`, `player:reset_camera()` to stop |
-| `PlayerSpectateVehicle` | none yet: `spectate` follows players only |
+| `PlayerSpectateVehicle` | none yet: `spectate` follows players only ([planned](features.md#players)) |
 | `Kick`, `Ban`, `BanEx` | `player:kick(reason)`, `player:ban(reason, seconds)` |
 
 ## Weapons

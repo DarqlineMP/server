@@ -1392,6 +1392,117 @@ function Timer:cancel() end
 ---@return boolean active
 function Timer:is_active() end
 
+---A character placed in the world by the server. It stands where the server puts it or sits in a vehicle, plays the
+---animation the server sets, holds and aims a weapon without firing and takes no damage. It is removed when its creating
+---resource stops. Reads and actions return `nil, err` once it is gone.
+---@class Actor
+local Actor = {}
+
+---@return integer id
+function Actor:id() end
+
+---Skin model and variant.
+---@return integer|nil model, integer|string|nil variant
+function Actor:model() end
+
+---@return number|nil x_or_nil, number|string|nil y_or_err, number|nil z
+function Actor:position() end
+
+---@return number|nil degrees, string|nil err
+function Actor:heading() end
+
+---The current animation as a table with `lib`, `name`, `time_ms`, `looped` and `freeze`, or nil when none is playing.
+---@return table|nil animation, string|nil err
+function Actor:animation() end
+
+---@param model integer A player skin, as `Player:set_skin` takes.
+---@param variant? integer Skin variant (default 1).
+---@return boolean|nil ok, string|nil err
+function Actor:set_model(model, variant) end
+
+---@param x number
+---@param y number
+---@param z number
+---@return boolean|nil ok, string|nil err
+function Actor:set_position(x, y, z) end
+
+---@param degrees number From -360 to 360.
+---@return boolean|nil ok, string|nil err
+function Actor:set_heading(degrees) end
+
+---Plays a named animation. A player who comes into range later sees it at the point it has reached. `interruptable`
+---and `retain_state` have no effect on an actor.
+---@param args AnimationArgs
+---@return boolean|nil ok, string|nil err
+function Actor:apply_animation(args) end
+
+---@return boolean|nil ok, string|nil err
+function Actor:clear_animations() end
+
+---The weapon type in the actor's hands, 0 for none.
+---@return integer|nil weapon, string|nil err
+function Actor:weapon() end
+
+---Puts a weapon in the actor's hands, 0 for none. Melee weapons (1-15) and hand guns up to the rifle (22-33) are
+---allowed. The actor never fires.
+---@param weapon integer
+---@return boolean|nil ok, string|nil err
+function Actor:set_weapon(weapon) end
+
+---Aims the actor's weapon at a player, whom it follows as they move, or at a point. Aiming at a player ends when that
+---player leaves. An actor in a vehicle does not aim until it is out again.
+---@overload fun(self: Actor, x: number, y: number, z: number): boolean|nil, string|nil
+---@param player Player
+---@return boolean|nil ok, string|nil err
+function Actor:aim_at(player) end
+
+---Lowers the actor's weapon.
+---@return boolean|nil ok, string|nil err
+function Actor:stop_aiming() end
+
+---What the actor aims at: a player, or `x, y, z` for a point; nil when it does not aim.
+---@return Player|number|nil player_or_x, number|string|nil y_or_err, number|nil z
+function Actor:aim_target() end
+
+---Sits the actor in a seat of a vehicle, leaving a seat it held before. The seat must be one of the vehicle's own
+---(not a train carriage) and free. While the actor holds it, no player gets in there and the seat cannot be taken
+---from it. The actor is seen where the vehicle is, keeps its seat when the vehicle respawns and stands at its own
+---position again when the vehicle is destroyed.
+---@param vehicle Vehicle
+---@param seat? integer 0 is the driver (default).
+---@return boolean|nil ok, string|nil err
+function Actor:put_in_vehicle(vehicle, seat) end
+
+---Stands the actor at its own position again.
+---@return boolean|nil ok, string|nil err
+function Actor:remove_from_vehicle() end
+
+---The vehicle and seat the actor sits in; nil when it stands.
+---@return Vehicle|nil vehicle, integer|string|nil seat_or_err
+function Actor:vehicle() end
+
+---An on-screen marker made by `dlmp.create_marker`.
+---@class Marker
+local Marker = {}
+
+---@return integer
+function Marker:id() end
+
+---@param text string
+---@return boolean|nil ok, string|nil err
+function Marker:set_text(text) end
+
+---@param color integer|nil 0xRRGGBB; `nil` uses the theme's accent color.
+---@return boolean|nil ok, string|nil err
+function Marker:set_color(color) end
+
+---Fails for an attached marker, which follows its entity.
+---@param x number
+---@param y number
+---@param z number
+---@return boolean|nil ok, string|nil err
+function Marker:set_position(x, y, z) end
+
 ---------------------------------------------------------------------------
 -- The dlmp namespace
 ---------------------------------------------------------------------------
@@ -2626,95 +2737,6 @@ function dlmp.create_object(spec) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_object(object) end
 
----A character placed in the world by the server. It stands where the server puts it or sits in a vehicle, plays the
----animation the server sets, holds and aims a weapon without firing and takes no damage. It is removed when its creating resource stops. Reads and actions return `nil, err` once it
----is gone.
----@class Actor
-local Actor = {}
-
----@return integer id
-function Actor:id() end
-
----Skin model and variant.
----@return integer|nil model, integer|string|nil variant
-function Actor:model() end
-
----@return number|nil x_or_nil, number|string|nil y_or_err, number|nil z
-function Actor:position() end
-
----@return number|nil degrees, string|nil err
-function Actor:heading() end
-
----The current animation as a table with `lib`, `name`, `time_ms`, `looped` and `freeze`, or nil when none is playing.
----@return table|nil animation, string|nil err
-function Actor:animation() end
-
----@param model integer A player skin, as `Player:set_skin` takes.
----@param variant? integer Skin variant (default 1).
----@return boolean|nil ok, string|nil err
-function Actor:set_model(model, variant) end
-
----@param x number
----@param y number
----@param z number
----@return boolean|nil ok, string|nil err
-function Actor:set_position(x, y, z) end
-
----@param degrees number From -360 to 360.
----@return boolean|nil ok, string|nil err
-function Actor:set_heading(degrees) end
-
----Plays a named animation. A player who comes into range later sees it at the point it has reached. `interruptable`
----and `retain_state` have no effect on an actor.
----@param args AnimationArgs
----@return boolean|nil ok, string|nil err
-function Actor:apply_animation(args) end
-
----@return boolean|nil ok, string|nil err
-function Actor:clear_animations() end
-
----The weapon type in the actor's hands, 0 for none.
----@return integer|nil weapon, string|nil err
-function Actor:weapon() end
-
----Puts a weapon in the actor's hands, 0 for none. Melee weapons (1-15) and hand guns up to the rifle (22-33) are
----allowed. The actor never fires.
----@param weapon integer
----@return boolean|nil ok, string|nil err
-function Actor:set_weapon(weapon) end
-
----Aims the actor's weapon at a player, whom it follows as they move, or at a point. Aiming at a player ends when that
----player leaves. An actor in a vehicle does not aim until it is out again.
----@overload fun(self: Actor, x: number, y: number, z: number): boolean|nil, string|nil
----@param player Player
----@return boolean|nil ok, string|nil err
-function Actor:aim_at(player) end
-
----Lowers the actor's weapon.
----@return boolean|nil ok, string|nil err
-function Actor:stop_aiming() end
-
----What the actor aims at: a player, or `x, y, z` for a point; nil when it does not aim.
----@return Player|number|nil player_or_x, number|string|nil y_or_err, number|nil z
-function Actor:aim_target() end
-
----Sits the actor in a seat of a vehicle, leaving a seat it held before. The seat must be one of the vehicle's own
----(not a train carriage) and free. While the actor holds it, no player gets in there and the seat cannot be taken
----from it. The actor is seen where the vehicle is, keeps its seat when the vehicle respawns and stands at its own
----position again when the vehicle is destroyed.
----@param vehicle Vehicle
----@param seat? integer 0 is the driver (default).
----@return boolean|nil ok, string|nil err
-function Actor:put_in_vehicle(vehicle, seat) end
-
----Stands the actor at its own position again.
----@return boolean|nil ok, string|nil err
-function Actor:remove_from_vehicle() end
-
----The vehicle and seat the actor sits in; nil when it stands.
----@return Vehicle|nil vehicle, integer|string|nil seat_or_err
-function Actor:vehicle() end
-
 ---@class ActorSpec
 ---@field model integer A player skin, as `Player:set_skin` takes.
 ---@field variant? integer Skin variant (default 1).
@@ -2762,27 +2784,6 @@ function dlmp.create_marker(spec) end
 ---@param marker Marker
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_marker(marker) end
-
----@class Marker
-local Marker = {}
-
----@return integer
-function Marker:id() end
-
----@param text string
----@return boolean|nil ok, string|nil err
-function Marker:set_text(text) end
-
----@param color integer|nil 0xRRGGBB; `nil` uses the theme's accent color.
----@return boolean|nil ok, string|nil err
-function Marker:set_color(color) end
-
----Fails for an attached marker, which follows its entity.
----@param x number
----@param y number
----@param z number
----@return boolean|nil ok, string|nil err
-function Marker:set_position(x, y, z) end
 
 -- --- Maps and editing ---
 
