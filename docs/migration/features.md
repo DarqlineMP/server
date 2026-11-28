@@ -2,7 +2,7 @@
 
 This page shows which systems of SA:MP, open.mp and MTA: San Andreas DarqlineMP has. It lists systems, not single
 functions: the [SA:MP and open.mp](samp.md) and [MTA](mta.md) mappings name the calls. DarqlineMP is in alpha, and
-planned items have no dates.
+planned items have no dates. [What DarqlineMP adds](#what-darqlinemp-adds) lists what is built in beyond them.
 
 | Status | Meaning |
 |---|---|
@@ -90,9 +90,59 @@ planned items have no dates.
 | Chat and commands | Available | [Chat and commands](../guides/chat-and-commands.md). |
 | Dialogs, menus, tables | Available | [Dialogs and the HUD](../guides/dialogs-and-hud.md). |
 | Text draws, DX drawing | Not planned | There is no drawing API. HUD widgets replace common text draws: status lines, announcements, countdowns, progress, notifications, gauges, speedometer, kill feed ([Dialogs and the HUD](../guides/dialogs-and-hud.md)); a [view](../guides/views.md) draws a custom interface in HTML. |
-| 3D model previews | Not yet | A skin, vehicle or object shown in a menu or a shop, as SA:MP preview text draws do. It would come as a built-in widget, not as a drawing API. |
+| 3D model previews | Partial | A [view](../guides/views.md) draws the resource's own 3D models with WebGL; until `.glb` files are accepted, their geometry ships as JSON or JavaScript. Previews of the game's own skins, vehicles and objects, as SA:MP preview text draws show them, are not available yet and would come as a built-in widget. |
 | Custom interfaces (HTML) | Available | [Views](../guides/views.md): an HTML page of the resource, isolated from the game and the network. |
 | The game's HUD | Available | Hide or redraw its components, themes: [`dlmp.set_game_hud_visible`](../../resources/.types/dlmp.lua#dlmp.set_game_hud_visible), [Theme editor](../theme-editor.md). |
 | Sounds and audio streams | Partial | The game's sounds by id ([sound catalog](../catalog/sounds.md)) and one audio stream per player by URL: [`player:play_audio_stream`](../../resources/.types/dlmp.lua#Player:play_audio_stream). A sound cannot follow an element. |
 | Voice chat | Available | Built in, by distance and in channels: [Configuration](../server/configuration.md), [`dlmp.create_voice_channel`](../../resources/.types/dlmp.lua#dlmp.create_voice_channel). |
 | Discord Rich Presence | Planned | |
+
+## What DarqlineMP adds
+
+Built into DarqlineMP; a SA:MP or MTA server usually gets these from plugins and community resources, or not at all.
+
+**Server authority**
+
+- The server keeps health and armor and decides deaths; damage counts once the player who takes it confirms the hit
+  ([ADR 0045](../adr/0045-server-vital-ledger.md)).
+- A shot is checked against where its target was when the shooter fired
+  ([ADR 0041](../adr/0041-shot-rewind-on-the-recipient.md)).
+- The server owns every weapon inventory ([ADR 0024](../adr/0024-server-owned-weapon-inventory-reconciliation.md)).
+- A refusable event is refused when its handler fails ([ADR 0038](../adr/0038-refusable-events-fail-closed.md)).
+
+**Network**
+
+- The game connection is encrypted and authenticated, with no fixed bytes that traffic filtering could recognize
+  ([ADR 0066](../adr/0066-encrypted-game-connection.md)).
+- Voice chat by distance and in team or radio channels, relayed by the server on the game port
+  ([Configuration](../server/configuration.md), [ADR 0051](../adr/0051-server-relayed-voice-chat.md)).
+
+**Game mode tools**
+
+- HUD widgets, and a [theme editor](../theme-editor.md) for the built-in interface and the game's HUD:
+  [Dialogs and the HUD](../guides/dialogs-and-hud.md).
+- Dialogs with forms, tables and offers: [`dlmp.show_dialog`](../../resources/.types/dlmp.lua#dlmp.show_dialog),
+  [`dlmp.show_table`](../../resources/.types/dlmp.lua#dlmp.show_table),
+  [`dlmp.show_offer`](../../resources/.types/dlmp.lua#dlmp.show_offer).
+- [Views](../guides/views.md): HTML pages of a resource, isolated from the game and the network.
+- Actions with their own keys, which a player can bind to another key:
+  [`dlmp.register_action`](../../resources/.types/dlmp.lua#dlmp.register_action).
+- An in-game map editor; game modes load its maps with
+  [`dlmp.load_map`](../../resources/.types/dlmp.lua#dlmp.load_map).
+
+**Resources**
+
+- Each resource has its own SQLite database with migrations: [Storing data](../guides/storage.md).
+- Everything a resource creates is removed when it stops, so a reload starts clean:
+  [Lifecycle](../scripting/resources.md#lifecycle).
+- A handle never acts on a new player who got a reused id: [Handles after removal](../scripting/elements.md#handles-after-removal).
+- Password hashing, TOTP codes and sealed tokens for sign-in:
+  [`dlmp.hash_password`](../../resources/.types/dlmp.lua#dlmp.hash_password),
+  [`dlmp.totp_verify`](../../resources/.types/dlmp.lua#dlmp.totp_verify), [`dlmp.seal`](../../resources/.types/dlmp.lua#dlmp.seal).
+
+**Players and hosting**
+
+- A server knows a player by their launcher installation, not by name, and can confirm a sign-in on its own website
+  before the player joins ([Configuration](../server/configuration.md), [ADR 0055](../adr/0055-web-auth-assertion.md)).
+- Players get the game client through a launcher with signed updates and find servers in its server list. A server runs
+  from a release download, [Docker](../server/README.md#docker) or [Pterodactyl](../server/README.md#pterodactyl).

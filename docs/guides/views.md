@@ -112,6 +112,8 @@ A page runs isolated from the game, the network and the player's files. The rule
   template sets Vite's `assetsInlineLimit` to 0 for this reason.
 - **No workers, frames, popups, JavaScript dialogs, file pickers, clipboard writes or printing.**
 - **Web storage lasts as long as the view.** Keep state on the server.
+- **WebGL 2 works** on the player's graphics card, so a page can draw 3D, for example with three.js. Ship the geometry
+  as client files of the listed types: `.glb` files are not accepted yet.
 
 ## Files a build may produce
 
