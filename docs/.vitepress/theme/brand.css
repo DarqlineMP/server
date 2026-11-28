@@ -145,9 +145,38 @@ body {
 
 /* Buttons, panels and blocks have square corners; a button's lower right corner is cut, as on the site. */
 .VPButton {
+  position: relative;
   border-radius: 0 !important;
-  clip-path: polygon(0 0, 100% 0, 100% 68%, calc(100% - 14px) 100%, 0 100%);
+  clip-path: polygon(0 0, 100% 0, 100% calc(100% - 14px), calc(100% - 14px) 100%, 0 100%);
   font-weight: 600;
+}
+
+/* The clip-path would cut the border off with the corner, so ::before draws it as a 1px frame of the cut shape: the outer
+   outline, then the inner one 1px in, whose 45° cut sits at 14 - 1 + √2 px. */
+.VPButton.alt {
+  border-color: transparent !important;
+}
+
+.VPButton.alt::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  background: var(--vp-button-alt-border);
+  clip-path: polygon(
+    0 0,
+    100% 0,
+    100% calc(100% - 14px),
+    calc(100% - 14px) 100%,
+    0 100%,
+    0 0,
+    1px 1px,
+    1px calc(100% - 1px),
+    calc(100% - 14.41px) calc(100% - 1px),
+    calc(100% - 1px) calc(100% - 14.41px),
+    calc(100% - 1px) 1px,
+    1px 1px
+  );
 }
 
 .VPFeature,
