@@ -1,11 +1,11 @@
-//! Handles of pickups, objects and actors.
+//! Handles of pickups, objects, actors and effects.
 
 use mlua::{AnyUserData, IntoLuaMulti, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value};
 
 use crate::resource::actions;
 use crate::resource::args;
 use crate::resource::dispatch::{self, SharedDispatch};
-use crate::sdk::{ActorAimTarget, ActorId, ObjectId, ObjectParentId, PickupId};
+use crate::sdk::{ActorAimTarget, ActorId, EffectId, ObjectId, ObjectParentId, PickupId};
 
 use super::players::{LuaPlayer, player_arg};
 use super::vehicles::{LuaVehicle, vehicle_arg};
@@ -98,6 +98,38 @@ impl UserData for LuaObject {
         });
         methods.add_method("set_broken", |lua, this, on: bool| {
             actions::act(lua, &this.ctx, |api| api.set_object_broken(this.id, on).map(|(_, v)| v))
+        });
+        methods.add_method("scale", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.object_scale(this.id))? {
+                Some(scale) => scale.into_lua_multi(lua),
+                None => (Value::Nil, format!("object {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("set_scale", |lua, this, scale: f32| {
+            actions::act(lua, &this.ctx, |api| {
+                api.set_object_scale(this.id, scale).map(|(_, v)| v)
+            })
+        });
+        methods.add_method("material", |lua, this, slot: u8| {
+            match dispatch::read(&this.ctx, |api| api.object_material(this.id, slot))? {
+                Some(Some(look)) => {
+                    let t = lua.create_table()?;
+                    t.set("color", look.color)?;
+                    if let Some((model, model_slot)) = look.source {
+                        t.set("model", model)?;
+                        t.set("model_slot", model_slot)?;
+                    }
+                    t.into_lua_multi(lua)
+                }
+                Some(None) => Value::Nil.into_lua_multi(lua),
+                None => (Value::Nil, format!("object {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("set_material", |lua, this, (slot, look): (u8, Option<Table>)| {
+            let look = look.as_ref().map(args::parse_material_look).transpose()?;
+            actions::act(lua, &this.ctx, |api| {
+                api.set_object_material(this.id, slot, look).map(|(_, v)| v)
+            })
         });
         methods.add_method("set_position", |lua, this, (x, y, z): (f32, f32, f32)| {
             actions::act(lua, &this.ctx, |api| api.set_object_position(this.id, [x, y, z]))
@@ -287,6 +319,47 @@ impl UserData for LuaActor {
             }
         });
     }
+}
+
+/// `effect:id()`, `effect:name()`, `effect:position()` (the offset when attached), `effect:remaining_ms()` (nil for an
+/// effect without a duration); reads are `nil, err` once it is gone.
+pub(crate) struct LuaEffect {
+    pub id: EffectId,
+    pub ctx: SharedDispatch,
+}
+
+impl UserData for LuaEffect {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other.borrow::<LuaEffect>().map(|e| e.id == this.id).unwrap_or(false))
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(format!("effect:{}", this.id.0)));
+        methods.add_method("id", |_, this, ()| Ok(this.id.0));
+        methods.add_method("name", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.effect(this.id))? {
+                Some(effect) => effect.kind.name().into_lua_multi(lua),
+                None => (Value::Nil, format!("effect {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("position", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.effect(this.id))? {
+                Some(effect) => (effect.pos[0], effect.pos[1], effect.pos[2]).into_lua_multi(lua),
+                None => (Value::Nil, format!("effect {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("remaining_ms", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.effect(this.id))? {
+                Some(effect) => effect.duration_ms.into_lua_multi(lua),
+                None => (Value::Nil, format!("effect {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+    }
+}
+
+pub(crate) fn effect_arg(ud: &AnyUserData) -> mlua::Result<EffectId> {
+    ud.borrow::<LuaEffect>()
+        .map(|e| e.id)
+        .map_err(|_| mlua::Error::RuntimeError("expected an effect handle".into()))
 }
 
 pub(crate) fn actor_arg(ud: &AnyUserData) -> mlua::Result<ActorId> {

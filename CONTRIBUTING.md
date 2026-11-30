@@ -24,6 +24,24 @@ Thank you for helping with the DarqlineMP server. Bug reports, fixes, documentat
   stylua --check resources
   ```
 
+- A change to the PostgreSQL storage also runs its integration tests against each supported version. With Docker,
+  [`scripts/postgres-for-tests.sh`](scripts/postgres-for-tests.sh) starts a server and prints its connection string:
+
+  ```sh
+  export DLMP_TEST_POSTGRES=$(scripts/postgres-for-tests.sh start 16)
+  cargo test --lib postgres -- --ignored
+  scripts/postgres-for-tests.sh stop 16
+  ```
+
+- A change to the MySQL and MariaDB storage runs its integration tests against each supported release of both
+  products in the same way, with [`scripts/mysql-for-tests.sh`](scripts/mysql-for-tests.sh):
+
+  ```sh
+  export DLMP_TEST_MYSQL=$(sh scripts/mysql-for-tests.sh start mariadb 11.8)
+  cargo test --lib mysql -- --ignored
+  sh scripts/mysql-for-tests.sh stop mariadb 11.8
+  ```
+
 - Write code comments and documentation in US English. A comment says what the code cannot: the reason for a
   non-obvious choice, an invariant, a trap. Update the documentation in `docs/` when behavior changes.
 - New dependencies need a reason; their licenses must pass `cargo deny check` ([`deny.toml`](deny.toml)).

@@ -8,7 +8,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use dlmp_server::bans::{BAN_FILE, BanList};
-use dlmp_server::config::{self, CONFIG_FILE, Overrides};
+use dlmp_server::config::{self, CONFIG_FILE, Overrides, StorageBackend};
 use dlmp_server::control::listener::Limits as ControlLimits;
 use dlmp_server::identity::{self, IDENTITY_FILE, Identity, ROTATION_FILE};
 use dlmp_server::resource::ResourceHost;
@@ -350,8 +350,32 @@ async fn run_server() {
         None => info!("no auth resource: everyone joins as a guest"),
     }
     resources.set_auth_resource(cfg.auth_resource.clone());
-    // Resource storage (ADR 0054) sits next to `resources` too, one file per resource.
-    let (storage, storage_answers) = dlmp_server::storage::Storage::new(server_dir.join("data"));
+    // Resource storage (ADR 0054): one SQLite file per resource next to `resources`, or the database server the config
+    // names (PostgreSQL: ADR 0069, MySQL and MariaDB: ADR 0070), checked before any resource starts.
+    let (storage, storage_answers) = match &cfg.storage {
+        StorageBackend::Sqlite => dlmp_server::storage::Storage::new(server_dir.join("data")),
+        StorageBackend::Postgres(database) | StorageBackend::Mysql(database) => {
+            let mut database = database.clone();
+            if let dlmp_server::storage::StorageTls::Verify(ca_file) = &mut database.tls {
+                *ca_file = server_dir.join(&*ca_file);
+            }
+            let (shown, open): (_, fn(_) -> _) = match &cfg.storage {
+                StorageBackend::Postgres(_) => ("PostgreSQL", dlmp_server::storage::Storage::postgres),
+                _ => ("MySQL or MariaDB", dlmp_server::storage::Storage::mysql),
+            };
+            info!(
+                "storage: {shown} database '{}' at {}:{} as '{}'",
+                database.database, database.host, database.port, database.user
+            );
+            match open(database) {
+                Ok(storage) => storage,
+                Err(e) => {
+                    error!("storage: {e}; refusing to start (fail-closed)");
+                    std::process::exit(1);
+                }
+            }
+        }
+    };
     resources.set_storage(storage);
     // The key that seals what resources store sits next to `resources` too, made on the first start.
     let secrets_file = server_dir.join(dlmp_server::secrets::SECRETS_FILE);
@@ -362,6 +386,17 @@ async fn run_server() {
         }
         Err(e) => {
             error!("secrets key: {e}; refusing to start (fail-closed)");
+            std::process::exit(1);
+        }
+    };
+    // Outbound HTTPS of resources (ADR 0076), on a runtime of its own.
+    let http_answers = match dlmp_server::fetch::Fetcher::start() {
+        Ok((fetcher, answers)) => {
+            resources.set_http(fetcher);
+            answers
+        }
+        Err(e) => {
+            error!("{e}; refusing to start (fail-closed)");
             std::process::exit(1);
         }
     };
@@ -436,6 +471,7 @@ async fn run_server() {
         .run(Inputs {
             storage: storage_answers,
             secrets: secret_answers,
+            http: http_answers,
             console: BufReader::new(tokio::io::stdin()).lines(),
             stop: Box::pin(stop_signal()),
         })

@@ -6,25 +6,94 @@ local M = {}
 
 local accounts = dlmp.import("accounts")
 
-local NOW = "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER) AS ms"
-local COMPLETION = [[
+-- The SQL of each storage backend, in its dialect. MySQL and MariaDB share the schema but name the new row of an
+-- upsert differently: MySQL by an alias, MariaDB by VALUES(), which MySQL deprecates.
+local SQL = {
+    sqlite = {
+        now = "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER) AS ms",
+        completion = [[
 INSERT INTO players (account, name, completions) VALUES (?, ?, 1)
 ON CONFLICT (account) DO UPDATE SET name = excluded.name, completions = completions + 1
-]]
-local BEST = [[
+]],
+        best = [[
 INSERT INTO route_times (account, route, best_ms) VALUES (?, ?, ?)
 ON CONFLICT (account, route) DO UPDATE SET best_ms = min(best_ms, excluded.best_ms)
-]]
-local WIN = [[
+]],
+        win = [[
 INSERT INTO players (account, name, wins) VALUES (?, ?, 1)
 ON CONFLICT (account) DO UPDATE SET name = excluded.name, wins = wins + 1
-]]
-local OWN_BESTS = "SELECT route, best_ms FROM route_times WHERE account = ?"
-local TOP = [[
+]],
+        own_bests = "SELECT route, best_ms FROM route_times WHERE account = ?",
+        top = [[
 SELECT p.name AS name, t.best_ms AS best_ms FROM route_times t JOIN players p ON p.account = t.account
 WHERE t.route = ? ORDER BY t.best_ms LIMIT 10
-]]
-local OWN_STATS = "SELECT wins, completions FROM players WHERE account = ?"
+]],
+        own_stats = "SELECT wins, completions FROM players WHERE account = ?",
+    },
+    postgres = {
+        now = "SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms",
+        completion = [[
+INSERT INTO players (account, name, completions) VALUES ($1, $2, 1)
+ON CONFLICT (account) DO UPDATE SET name = excluded.name, completions = players.completions + 1
+]],
+        best = [[
+INSERT INTO route_times (account, route, best_ms) VALUES ($1, $2, $3)
+ON CONFLICT (account, route) DO UPDATE SET best_ms = least(route_times.best_ms, excluded.best_ms)
+]],
+        win = [[
+INSERT INTO players (account, name, wins) VALUES ($1, $2, 1)
+ON CONFLICT (account) DO UPDATE SET name = excluded.name, wins = players.wins + 1
+]],
+        own_bests = "SELECT route, best_ms FROM route_times WHERE account = $1",
+        top = [[
+SELECT p.name AS name, t.best_ms AS best_ms FROM route_times t JOIN players p ON p.account = t.account
+WHERE t.route = $1 ORDER BY t.best_ms LIMIT 10
+]],
+        own_stats = "SELECT wins, completions FROM players WHERE account = $1",
+    },
+    mysql = {
+        now = "SELECT CAST(UNIX_TIMESTAMP(SYSDATE(3)) * 1000 AS SIGNED) AS ms",
+        completion = [[
+INSERT INTO players (account, name, completions) VALUES (?, ?, 1) AS new
+ON DUPLICATE KEY UPDATE name = new.name, completions = players.completions + 1
+]],
+        best = [[
+INSERT INTO route_times (account, route, best_ms) VALUES (?, ?, ?) AS new
+ON DUPLICATE KEY UPDATE best_ms = LEAST(route_times.best_ms, new.best_ms)
+]],
+        win = [[
+INSERT INTO players (account, name, wins) VALUES (?, ?, 1) AS new
+ON DUPLICATE KEY UPDATE name = new.name, wins = players.wins + 1
+]],
+        own_bests = "SELECT route, best_ms FROM route_times WHERE account = ?",
+        top = [[
+SELECT p.name AS name, t.best_ms AS best_ms FROM route_times t JOIN players p ON p.account = t.account
+WHERE t.route = ? ORDER BY t.best_ms LIMIT 10
+]],
+        own_stats = "SELECT wins, completions FROM players WHERE account = ?",
+    },
+}
+SQL.mariadb = {
+    now = SQL.mysql.now,
+    completion = [[
+INSERT INTO players (account, name, completions) VALUES (?, ?, 1)
+ON DUPLICATE KEY UPDATE name = VALUES(name), completions = completions + 1
+]],
+    best = [[
+INSERT INTO route_times (account, route, best_ms) VALUES (?, ?, ?)
+ON DUPLICATE KEY UPDATE best_ms = LEAST(best_ms, VALUES(best_ms))
+]],
+    win = [[
+INSERT INTO players (account, name, wins) VALUES (?, ?, 1)
+ON DUPLICATE KEY UPDATE name = VALUES(name), wins = wins + 1
+]],
+    own_bests = SQL.mysql.own_bests,
+    top = SQL.mysql.top,
+    own_stats = SQL.mysql.own_stats,
+}
+local sql = SQL[dlmp.db.backend]
+local NOW, COMPLETION, BEST, WIN = sql.now, sql.completion, sql.best, sql.win
+local OWN_BESTS, TOP, OWN_STATS = sql.own_bests, sql.top, sql.own_stats
 
 -- player id -> the number of its connection: an answer of the storage is for the player only while it is unchanged
 -- (ids are reused).

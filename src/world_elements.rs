@@ -1,5 +1,6 @@
-//! World elements: 3D labels, map blips, markers, gang zones, per-player checkpoints and the colshapes a client is
-//! shown. The server owns them; a client gets what is visible to it and draws that. See docs/protocol/world.md §Label3D.
+//! World elements: 3D labels, map blips, markers, gang zones, removals of the game's buildings, sea levels, per-player
+//! checkpoints and the colshapes a client is shown. The server owns them; a client gets what is visible to it and draws or applies
+//! that. See docs/protocol/world.md §Label3D.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -11,15 +12,25 @@ use crate::colshapes::ShownColshape;
 use crate::player_set::PlayerSet;
 use crate::protocol::pos_in_world;
 use crate::protocol::{
-    ATTACH_NONE, ATTACH_PLAYER, ATTACH_VEHICLE, BLIP_PULSE, BLIP_SHORT_RANGE, CHECKPOINT_AIR, CHECKPOINT_AIR_FINISH,
-    LABEL_TEXT_LEN, MARKER_TEXT_LEN, Outbound,
+    ATTACH_NONE, ATTACH_PLAYER, ATTACH_VEHICLE, BLIP_PULSE, BLIP_SHORT_RANGE, BUILDING_ANY_MODEL, CHECKPOINT_AIR,
+    CHECKPOINT_AIR_FINISH, LABEL_TEXT_LEN, MARKER_TEXT_LEN, Outbound,
 };
-use crate::reliable::ReliableEndpoint;
+use crate::reliable::{ReliableEndpoint, bundles_for};
 use crate::send::Send;
 use crate::world_scope::WorldScope;
 
 /// Elements of one family alive at once: an upper bound on what every reconcile walks.
 pub(crate) const MAX_ELEMENTS: usize = 4096;
+/// Removals of the game's buildings alive at once (ADR 0071).
+pub(crate) const MAX_BUILDING_REMOVALS: usize = 1024;
+/// Sea levels alive at once (ADR 0072): far more than world scopes a gamemode floods.
+pub(crate) const MAX_SEA_LEVELS: usize = 256;
+// How late a frame its client sent under a sea level may come after the ack of the next: a client applies a level at
+// its next frame, and frames do not wait on one another.
+const SEA_FRAME_LATENESS: Duration = Duration::from_secs(1);
+// Sea levels sent to one client and not yet replaced for every check. At the bound the next waits until its client
+// confirms one: it applies only the latest level anyway, so skipped ones change nothing.
+const MAX_UNSETTLED_SEAS: usize = 32;
 /// Checkpoints of one player, well within what a client draws.
 pub(crate) const MAX_CHECKPOINTS_PER_PLAYER: usize = 16;
 // Shown to one player at once, nearest first: what a client draws and its map stays readable with.
@@ -29,6 +40,7 @@ const MAX_SHOWN_MARKERS: usize = 32;
 const MARKER_SHOWN_FAVOR: f32 = 0.64;
 const MAX_SHOWN_GANG_ZONES: usize = 1024;
 const MAX_SHOWN_COLSHAPES: usize = 256;
+const MAX_SHOWN_BUILDING_REMOVALS: usize = 1024;
 // A ground checkpoint is a cylinder at least this tall each way: a jump or a ramp does not leave it.
 const CHECKPOINT_MIN_HALF_HEIGHT: f32 = 5.0;
 // A blip on an entity not shown to its viewer stands at this position, so it moves only this often and this far.
@@ -47,7 +59,7 @@ pub enum Attach {
 }
 
 impl Attach {
-    fn wire(self) -> (u8, u32) {
+    pub(crate) fn wire(self) -> (u8, u32) {
         match self {
             Attach::None => (ATTACH_NONE, 0),
             Attach::Player(id) => (ATTACH_PLAYER, id),
@@ -128,6 +140,16 @@ pub struct GangZoneSpec {
     pub scope: WorldScope,
 }
 
+/// A removal of the game's buildings: those of `model` (any model when None) whose origin lies within `radius` of
+/// `pos`, for the players in `scope`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BuildingRemovalSpec {
+    pub model: Option<u16>,
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub scope: WorldScope,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct CheckpointSpec {
     pub player: u32,
@@ -177,6 +199,19 @@ impl GangZone {
         ];
         (pos[0] - center[0]).powi(2) + (pos[1] - center[1]).powi(2)
     }
+}
+
+// Never edited: a removal is created and destroyed whole, so its revision stays 1.
+struct BuildingRemoval {
+    id: u32,
+    spec: BuildingRemovalSpec,
+}
+
+// A sea level set for a scope; the latest one set for a scope is its sea.
+struct SeaLevel {
+    id: u32,
+    level: f32,
+    scope: WorldScope,
 }
 
 struct Checkpoint {
@@ -259,11 +294,112 @@ pub(crate) struct Shown {
     blips: HashMap<u32, u32>,
     markers: HashMap<u32, u32>,
     gang_zones: HashMap<u32, u32>,
+    building_removals: HashMap<u32, u32>,
     checkpoints: HashMap<u32, u32>,
     colshapes: HashMap<u32, u32>,
+    // The sea level its client has applied for sure, None for the game's own: what a new connection starts with.
+    sea_applied: Option<f32>,
+    // The sea levels sent since, oldest first, which it may have applied.
+    seas_sent: Vec<SentSea>,
+}
+
+struct SentSea {
+    level: Option<f32>,
+    // No other level shares it: each level starts a bundle.
+    event_id: u32,
+    acked: Option<Instant>,
+    // Its client's `WaterApplied` named it.
+    applied: bool,
+}
+
+impl SentSea {
+    // Whether what its client sent before it applied this level has come by `now`, for a check of `witness`.
+    fn replaces_earlier(&self, witness: SeaWitness, now: Instant) -> bool {
+        match witness {
+            SeaWitness::Frame => self
+                .acked
+                .is_some_and(|t| now.saturating_duration_since(t) >= SEA_FRAME_LATENESS),
+            SeaWitness::Report => self.applied,
+        }
+    }
+}
+
+/// What a client sent that a check is about, which tells the sea levels it may have been sent under.
+#[derive(Clone, Copy)]
+pub(crate) enum SeaWitness {
+    /// A frame: unordered, and never sent after the next applied level's ack by more than `SEA_FRAME_LATENESS`.
+    Frame,
+    /// A report on the ordered lane: the client's `WaterApplied` of a level comes after every report it sent before,
+    /// however long the lane holds them. A client that never confirms keeps the earlier levels for its own reports.
+    Report,
 }
 
 impl Shown {
+    /// The sea levels what the client sent and the server takes at `now` may have been sent under, None for the game's
+    /// own: the last level that replaced the earlier ones for `witness`, then each sent since. A level reaches the
+    /// client only once sent, so a change the server has not sent yet is not among them.
+    pub(crate) fn sea_levels(&self, witness: SeaWitness, now: Instant) -> impl Iterator<Item = Option<f32>> + '_ {
+        let replaced = |s: &SentSea| s.replaces_earlier(witness, now);
+        let (applied, sent) = match self.seas_sent.iter().rposition(replaced) {
+            Some(i) => (None, &self.seas_sent[i..]),
+            None => (Some(self.sea_applied), &self.seas_sent[..]),
+        };
+        applied.into_iter().chain(sent.iter().map(|s| s.level))
+    }
+
+    /// Notes when the client acked each sea level sent to it; `acked` tells whether it acked an event.
+    pub(crate) fn note_sea_acks(&mut self, acked: impl Fn(u32) -> bool, now: Instant) {
+        for s in self.seas_sent.iter_mut().filter(|s| s.acked.is_none()) {
+            if acked(s.event_id) {
+                s.acked = Some(now);
+            }
+        }
+        self.settle_seas(now);
+    }
+
+    /// Takes the client's word that it applied the level sent as event `level_event`, which replaces those sent before
+    /// it for reports; false if no level waiting for that word was sent under that id.
+    pub(crate) fn note_sea_applied(&mut self, level_event: u32, now: Instant) -> bool {
+        let Some(s) = self
+            .seas_sent
+            .iter_mut()
+            .find(|s| s.event_id == level_event && !s.applied)
+        else {
+            return false;
+        };
+        s.applied = true;
+        self.settle_seas(now);
+        true
+    }
+
+    fn note_sea_sent(&mut self, level: Option<f32>, event_id: u32) {
+        self.seas_sent.push(SentSea {
+            level,
+            event_id,
+            acked: None,
+            applied: false,
+        });
+    }
+
+    // Forgets the levels that every check has seen replaced.
+    fn settle_seas(&mut self, now: Instant) {
+        let last = |witness| {
+            self.seas_sent
+                .iter()
+                .rposition(|s: &SentSea| s.replaces_earlier(witness, now))
+        };
+        if let (Some(frame), Some(report)) = (last(SeaWitness::Frame), last(SeaWitness::Report)) {
+            let i = frame.min(report);
+            self.sea_applied = self.seas_sent[i].level;
+            self.seas_sent.drain(..=i);
+        }
+    }
+
+    // The sea level sent last, or the one applied.
+    fn sea_level(&self) -> Option<f32> {
+        self.seas_sent.last().map_or(self.sea_applied, |s| s.level)
+    }
+
     pub(crate) fn has_colshape(&self, id: u32) -> bool {
         self.colshapes.contains_key(&id)
     }
@@ -288,12 +424,14 @@ impl Shown {
     }
 }
 
-/// Every label, blip, gang zone and checkpoint. Ids are monotonic and never reused.
+/// Every label, blip, gang zone, building removal, sea level and checkpoint. Ids are monotonic and never reused.
 pub(crate) struct WorldElements {
     labels: Vec<Label>,
     blips: Vec<Blip>,
     markers: Vec<Marker>,
     gang_zones: Vec<GangZone>,
+    building_removals: Vec<BuildingRemoval>,
+    sea_levels: Vec<SeaLevel>,
     checkpoints: Vec<Checkpoint>,
     next_id: u32,
     crossings: Vec<CheckpointCrossing>,
@@ -305,6 +443,8 @@ pub(crate) struct ElementCounts {
     pub(crate) blips: usize,
     pub(crate) markers: usize,
     pub(crate) gang_zones: usize,
+    pub(crate) building_removals: usize,
+    pub(crate) sea_levels: usize,
     pub(crate) checkpoints: usize,
 }
 
@@ -315,6 +455,8 @@ impl WorldElements {
             blips: self.blips.len(),
             markers: self.markers.len(),
             gang_zones: self.gang_zones.len(),
+            building_removals: self.building_removals.len(),
+            sea_levels: self.sea_levels.len(),
             checkpoints: self.checkpoints.len(),
         }
     }
@@ -325,6 +467,8 @@ impl WorldElements {
             blips: Vec::new(),
             markers: Vec::new(),
             gang_zones: Vec::new(),
+            building_removals: Vec::new(),
+            sea_levels: Vec::new(),
             checkpoints: Vec::new(),
             next_id: 1,
             crossings: Vec::new(),
@@ -345,6 +489,7 @@ impl WorldElements {
             blips: free(self.blips.len()),
             markers: free(self.markers.len()),
             gang_zones: free(self.gang_zones.len()),
+            building_removals: MAX_BUILDING_REMOVALS.saturating_sub(self.building_removals.len()),
         }
     }
 
@@ -401,6 +546,42 @@ impl WorldElements {
             rev: 1,
         });
         Some(id)
+    }
+
+    pub(crate) fn add_building_removal(&mut self, spec: BuildingRemovalSpec) -> Option<u32> {
+        if self.building_removals.len() >= MAX_BUILDING_REMOVALS {
+            return None;
+        }
+        let id = self.take_id();
+        self.building_removals.push(BuildingRemoval { id, spec });
+        Some(id)
+    }
+
+    pub(crate) fn remove_building_removal(&mut self, id: u32) -> bool {
+        let before = self.building_removals.len();
+        self.building_removals.retain(|r| r.id != id);
+        self.building_removals.len() != before
+    }
+
+    /// Sets the sea of `scope` to `level` until this one is removed or a later one is set for the scope.
+    pub(crate) fn add_sea_level(&mut self, level: f32, scope: WorldScope) -> Option<u32> {
+        if self.sea_levels.len() >= MAX_SEA_LEVELS {
+            return None;
+        }
+        let id = self.take_id();
+        self.sea_levels.push(SeaLevel { id, level, scope });
+        Some(id)
+    }
+
+    pub(crate) fn remove_sea_level(&mut self, id: u32) -> bool {
+        let before = self.sea_levels.len();
+        self.sea_levels.retain(|s| s.id != id);
+        self.sea_levels.len() != before
+    }
+
+    /// The sea level of `scope`: the latest set there, None for the game's own.
+    pub(crate) fn sea_level(&self, scope: WorldScope) -> Option<f32> {
+        self.sea_levels.iter().rev().find(|s| s.scope == scope).map(|s| s.level)
     }
 
     pub(crate) fn add_checkpoint(&mut self, spec: CheckpointSpec) -> Option<u32> {
@@ -541,6 +722,74 @@ impl WorldElements {
 
     pub(crate) fn checkpoint_player(&self, id: u32) -> Option<u32> {
         self.checkpoints.iter().find(|c| c.id == id).map(|c| c.spec.player)
+    }
+
+    // The removals a player at `pos` in `scope` is shown, nearest first.
+    fn removals_for(&self, scope: WorldScope, pos: [f32; 3]) -> Vec<(&BuildingRemoval, f32)> {
+        let mut removals: Vec<(&BuildingRemoval, f32)> = self
+            .building_removals
+            .iter()
+            .filter(|r| r.spec.scope == scope)
+            .map(|r| (r, dist2(r.spec.pos, pos)))
+            .collect();
+        nearest(&mut removals, MAX_SHOWN_BUILDING_REMOVALS);
+        removals.sort_by(|a, b| a.1.total_cmp(&b.1));
+        removals
+    }
+
+    // What a player shown `shown` lacks of the removals at `pos` in `scope`: the lifts, then the removals to apply.
+    fn removal_changes(&self, scope: WorldScope, pos: [f32; 3], shown: &Shown) -> Vec<(u32, Option<&BuildingRemoval>)> {
+        let wanted = self.removals_for(scope, pos);
+        let mut changes: Vec<(u32, Option<&BuildingRemoval>)> = shown
+            .building_removals
+            .keys()
+            .filter(|id| !wanted.iter().any(|(r, _)| r.id == **id))
+            .map(|&id| (id, None))
+            .collect();
+        changes.extend(
+            wanted
+                .iter()
+                .filter(|(r, _)| !shown.building_removals.contains_key(&r.id))
+                .map(|&(r, _)| (r.id, Some(r))),
+        );
+        changes
+    }
+
+    /// The reliable bundles a player landing at `pos` in `scope` needs for every removal change there: all of them fit in
+    /// a few, since a datagram holds dozens.
+    pub(crate) fn removal_bundles_at(&self, scope: WorldScope, pos: [f32; 3], shown: &Shown) -> usize {
+        let changes = self.removal_changes(scope, pos, shown).len();
+        bundles_for(changes, building_removal_hide(0, 0).encode().len())
+    }
+
+    /// Brings every removal change a player landing at `pos` in `scope` lacks ahead of a teleport on the same stream, so
+    /// the client hides all it lands among before it looks for the ground. The caller checks the room with
+    /// `removal_bundles_at` first.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_removals_at(
+        &self,
+        scope: WorldScope,
+        pos: [f32; 3],
+        shown: &mut Shown,
+        reliable: &mut ReliableEndpoint<Outbound>,
+        addr: SocketAddr,
+        now: Instant,
+        out: &mut Vec<Send>,
+    ) {
+        for (id, removal) in self.removal_changes(scope, pos, shown) {
+            let enqueued = reliable.enqueue(now, |event_id| match removal {
+                Some(r) => building_removal_show(event_id, r),
+                None => building_removal_hide(event_id, id),
+            });
+            let Some(pkt) = enqueued else {
+                return;
+            };
+            match removal {
+                Some(_) => shown.building_removals.insert(id, 1),
+                None => shown.building_removals.remove(&id),
+            };
+            out.push(Send::one(addr, pkt));
+        }
     }
 
     /// Takes away everything bound to a departed player: its id will name another one.
@@ -840,6 +1089,38 @@ impl WorldElements {
             },
         );
 
+        let removals = self.removals_for(viewer.scope, viewer.pos);
+        let wanted: Vec<(u32, u32)> = removals.iter().map(|(r, _)| (r.id, 1)).collect();
+        sync_family(
+            &wanted,
+            &mut shown.building_removals,
+            reliable,
+            addr,
+            now,
+            out,
+            building_removal_hide,
+            |id, event_id| {
+                let r = removals.iter().find(|(r, _)| r.id == id).map(|(r, _)| *r)?;
+                Some(building_removal_show(event_id, r))
+            },
+        );
+
+        // A level's frame window may have passed since its client's word: room for the next.
+        shown.settle_seas(now);
+        let sea = self.sea_level(viewer.scope);
+        if sea.map(f32::to_bits) != shown.sea_level().map(f32::to_bits) && shown.seas_sent.len() < MAX_UNSETTLED_SEAS {
+            // An event id no other level shares: the client confirms a level by it.
+            reliable.seal();
+            let mut sent_id = 0;
+            if let Some(pkt) = reliable.enqueue(now, |event_id| {
+                sent_id = event_id;
+                Outbound::WaterLevel { event_id, sea }
+            }) {
+                shown.note_sea_sent(sea, sent_id);
+                out.push(Send::one(addr, pkt));
+            }
+        }
+
         let checkpoints: Vec<&Checkpoint> = self
             .checkpoints
             .iter()
@@ -991,6 +1272,28 @@ fn gang_zone_hide(event_id: u32, zone_id: u32) -> Outbound {
     }
 }
 
+fn building_removal_show(event_id: u32, r: &BuildingRemoval) -> Outbound {
+    Outbound::BuildingRemoval {
+        event_id,
+        removal_id: r.id,
+        active: true,
+        model: r.spec.model.map_or(BUILDING_ANY_MODEL, i32::from),
+        pos: r.spec.pos,
+        radius: r.spec.radius,
+    }
+}
+
+fn building_removal_hide(event_id: u32, removal_id: u32) -> Outbound {
+    Outbound::BuildingRemoval {
+        event_id,
+        removal_id,
+        active: false,
+        model: BUILDING_ANY_MODEL,
+        pos: [0.0; 3],
+        radius: 0.0,
+    }
+}
+
 fn checkpoint_hide(event_id: u32, checkpoint_id: u32) -> Outbound {
     Outbound::Checkpoint {
         event_id,
@@ -1009,6 +1312,7 @@ pub(crate) struct ElementRoom {
     pub(crate) blips: usize,
     pub(crate) markers: usize,
     pub(crate) gang_zones: usize,
+    pub(crate) building_removals: usize,
 }
 
 // One family's pass: `wanted` is what should be shown as (id, rev), `show` builds an id's packet.
@@ -1045,5 +1349,66 @@ fn sync_family(
         };
         shown.insert(id, rev);
         out.push(Send::one(addr, pkt));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn levels(shown: &Shown, witness: SeaWitness, now: Instant) -> Vec<Option<f32>> {
+        shown.sea_levels(witness, now).collect()
+    }
+
+    fn send(shown: &mut Shown, level: Option<f32>, event_id: u32) {
+        shown.note_sea_sent(level, event_id);
+    }
+
+    #[test]
+    fn a_client_may_show_each_sea_level_sent_to_it_until_a_later_one_replaces_it() {
+        let now = Instant::now();
+        let mut shown = Shown::default();
+        assert_eq!(levels(&shown, SeaWitness::Frame, now), vec![None], "the game's own sea");
+        send(&mut shown, Some(15.0), 1);
+        send(&mut shown, Some(-20.0), 2);
+        let all = vec![None, Some(15.0), Some(-20.0)];
+        assert_eq!(levels(&shown, SeaWitness::Frame, now), all, "none acked");
+        shown.note_sea_acks(|event| event <= 1, now);
+        assert_eq!(levels(&shown, SeaWitness::Frame, now), all, "just acked");
+        let t1 = now + SEA_FRAME_LATENESS;
+        let from_15 = vec![Some(15.0), Some(-20.0)];
+        assert_eq!(
+            levels(&shown, SeaWitness::Frame, t1),
+            from_15,
+            "a frame comes soon after the ack"
+        );
+        let much_later = t1 + Duration::from_secs(3600);
+        assert_eq!(
+            levels(&shown, SeaWitness::Report, much_later),
+            all,
+            "a report may wait on the ordered lane, however long"
+        );
+
+        assert!(shown.note_sea_applied(1, t1));
+        assert_eq!(levels(&shown, SeaWitness::Report, t1), from_15);
+        assert!(!shown.note_sea_applied(1, t1), "applied already");
+        assert!(!shown.note_sea_applied(9, t1), "never sent");
+
+        send(&mut shown, None, 3);
+        shown.note_sea_acks(|_| true, t1);
+        assert!(
+            shown.note_sea_applied(3, t1),
+            "latest wins on the client: it may skip a level"
+        );
+        assert_eq!(levels(&shown, SeaWitness::Report, t1), vec![None]);
+        assert_eq!(
+            levels(&shown, SeaWitness::Frame, t1),
+            vec![Some(15.0), Some(-20.0), None],
+            "a frame sent under the levels before may still come"
+        );
+        let t2 = t1 + SEA_FRAME_LATENESS;
+        assert_eq!(levels(&shown, SeaWitness::Frame, t2), vec![None]);
+        shown.note_sea_acks(|_| true, t2);
+        assert_eq!((shown.sea_applied, shown.seas_sent.len()), (None, 0), "settled");
     }
 }

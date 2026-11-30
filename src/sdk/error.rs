@@ -5,10 +5,12 @@ use std::net::IpAddr;
 
 use crate::actors::MAX_ACTORS;
 use crate::clock::{MAX_UTC_OFFSET_MIN, MIN_UTC_OFFSET_MIN};
+use crate::effects::{EffectLimit, MAX_EFFECTS, MAX_EFFECTS_PER_ENTITY, MAX_EFFECTS_PER_OWNER};
 use crate::ids::{
-    ActorId, BlipId, CheckpointId, ColshapeId, GangZoneId, LabelId, MarkerId, ObjectId, PickupId, PlayerId, TeamId,
-    VehicleId, VoiceChannelId,
+    ActorId, BlipId, BuildingRemovalId, CheckpointId, ColshapeId, EffectId, GangZoneId, LabelId, MarkerId, ObjectId,
+    PickupId, PlayerId, SeaLevelId, TeamId, VehicleId, VoiceChannelId,
 };
+use crate::objects::MAX_OBJECTS;
 use crate::protocol::VEHICLE_MAX_HEALTH;
 use crate::protocol::{
     ANIM_NAME_LEN, CHAT_SEGMENTS, CONNECT_REJECT_TEXT_LEN, DRIVEBY_FIRST_WEAPON, DRIVEBY_WEAPON_COUNT, GARAGE_COUNT,
@@ -21,6 +23,7 @@ use crate::protocol::{
 use crate::protocol::{WORLD_HALF_EXTENT, WORLD_MAX_Z, WORLD_MIN_Z};
 use crate::roster::{RC_MAX_RANGE, ReliableSendError, VEHICLE_TOW_DISTANCE};
 use crate::world_elements::MAX_CHECKPOINTS_PER_PLAYER;
+use crate::world_elements::MAX_ELEMENTS;
 
 use super::body::MAX_ANIM_TIME_MS;
 use super::vehicles::{
@@ -40,10 +43,20 @@ pub enum ApiError {
     LabelNotFound(LabelId),
     BlipNotFound(BlipId),
     GangZoneNotFound(GangZoneId),
+    BuildingRemovalNotFound(BuildingRemovalId),
+    TooManyBuildingRemovals,
+    SeaLevelNotFound(SeaLevelId),
+    TooManySeaLevels,
     ObjectNotFound(ObjectId),
+    TooManyObjects,
+    TooManyVehicles,
+    TooManyPickups,
     ActorNotFound(ActorId),
     TooManyActors,
     InvalidActorHeading(f32),
+    EffectNotFound(EffectId),
+    TooManyEffects(EffectLimit),
+    InvalidEffect(&'static str),
     ObjectAttached(ObjectId),
     ObjectParentInvalid(&'static str),
     CheckpointNotFound(CheckpointId),
@@ -270,13 +283,38 @@ impl fmt::Display for ApiError {
             ApiError::LabelNotFound(id) => write!(f, "no such label id {}", id.0),
             ApiError::BlipNotFound(id) => write!(f, "no such blip id {}", id.0),
             ApiError::GangZoneNotFound(id) => write!(f, "no such gang zone id {}", id.0),
+            ApiError::BuildingRemovalNotFound(id) => write!(f, "no such building removal id {}", id.0),
+            ApiError::TooManyBuildingRemovals => write!(
+                f,
+                "too many building removals (the server holds {})",
+                crate::world_elements::MAX_BUILDING_REMOVALS
+            ),
+            ApiError::SeaLevelNotFound(id) => write!(f, "no such sea level id {}", id.0),
+            ApiError::TooManySeaLevels => write!(
+                f,
+                "too many sea levels (the server holds {})",
+                crate::world_elements::MAX_SEA_LEVELS
+            ),
             ApiError::ObjectNotFound(id) => write!(f, "no such object id {}", id.0),
+            ApiError::TooManyObjects => write!(f, "too many objects (the server holds {MAX_OBJECTS})"),
+            ApiError::TooManyVehicles => write!(f, "too many vehicles (the server holds {MAX_ELEMENTS})"),
+            ApiError::TooManyPickups => write!(f, "too many pickups (the server holds {MAX_ELEMENTS})"),
             ApiError::ActorNotFound(id) => write!(f, "no such actor id {}", id.0),
             ApiError::TooManyActors => write!(f, "too many actors (the server holds {MAX_ACTORS})"),
             ApiError::InvalidActorHeading(h) => write!(
                 f,
                 "actor heading {h} out of range (-{MAX_ACTOR_HEADING}..={MAX_ACTOR_HEADING} degrees)"
             ),
+            ApiError::EffectNotFound(id) => write!(f, "no such effect id {}", id.0),
+            ApiError::TooManyEffects(limit) => {
+                let (whose, max) = match limit {
+                    EffectLimit::Server => ("server", MAX_EFFECTS),
+                    EffectLimit::Owner => ("resource", MAX_EFFECTS_PER_OWNER),
+                    EffectLimit::Entity => ("entity", MAX_EFFECTS_PER_ENTITY),
+                };
+                write!(f, "too many effects (the {whose} holds {max})")
+            }
+            ApiError::InvalidEffect(why) => write!(f, "{why}"),
             ApiError::ObjectAttached(id) => write!(f, "object {} is attached: detach it first", id.0),
             ApiError::ObjectParentInvalid(why) => write!(f, "{why}"),
             ApiError::CheckpointNotFound(id) => write!(f, "no such checkpoint id {}", id.0),
@@ -308,8 +346,8 @@ impl fmt::Display for ApiError {
             ApiError::InvalidPrimitive(why) => write!(f, "invalid primitive: {why}"),
             ApiError::TooManyPrimitives => write!(
                 f,
-                "too many primitives (a family holds {}, a player {MAX_CHECKPOINTS_PER_PLAYER} checkpoints)",
-                crate::world_elements::MAX_ELEMENTS
+                "too many primitives (a family holds {MAX_ELEMENTS}, objects {MAX_OBJECTS}, a player \
+                 {MAX_CHECKPOINTS_PER_PLAYER} checkpoints)"
             ),
             ApiError::InvalidDialog(why) => write!(f, "invalid dialog: {why}"),
             ApiError::InvalidMenu(why) => write!(f, "invalid menu: {why}"),

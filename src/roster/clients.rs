@@ -113,6 +113,8 @@ pub(crate) struct Client {
     pub(super) shown_objects: HashMap<u32, ShownObject>,
     // The actors shown to it and the copy it has of each.
     pub(super) shown_actors: HashMap<u32, HeldActor>,
+    // The effects played for it.
+    pub(super) shown_effects: HashSet<u32>,
     pub(super) held_spawn_grant: Option<HeldSpawnGrant>,
     pub(super) hud: HudState,
     // The resource view on the screen: one at a time, a new one replaces it.
@@ -133,6 +135,7 @@ impl Client {
             Flood::Menu => flood.menu.allow(now),
             Flood::Offer => flood.offer.allow(now),
             Flood::EntityEdit => flood.entity_edit.allow(now),
+            Flood::Studio => flood.studio.allow(now),
             Flood::View => flood.view.allow(now),
             Flood::Auth => flood.auth.allow(now),
             Flood::PlayerFrame => flood.player_frames.allow(now),
@@ -149,6 +152,18 @@ impl Client {
     /// twice (one to learn of the death or report it, one for a lost datagram), and `DEATH_REPORT_WAIT`.
     pub(crate) fn death_wait(&self) -> Duration {
         self.reliable.rtt().unwrap_or(UNMEASURED_RTT).min(HIT_SETTLE_MAX_RTT) * 2 + DEATH_REPORT_WAIT
+    }
+
+    /// `PlayerState::check_movement` with the water the client may show.
+    pub(crate) fn check_movement(
+        &mut self,
+        frame: &mut Frame,
+        seat: Option<([f32; 3], f32)>,
+        carrier: f32,
+        now: Instant,
+    ) -> Option<(SuspicionClass, f32, f32)> {
+        let seas = self.shown_elements.sea_levels(SeaWitness::Frame, now);
+        self.player.check_movement(frame, seat, carrier, seas, now)
     }
 }
 
@@ -203,6 +218,8 @@ pub(crate) enum Flood {
     Offer,
     /// Picks and commits of an edit session, valid or not.
     EntityEdit,
+    /// Actions of a Studio, valid or not.
+    Studio,
     /// Actions of a resource view, valid or not.
     View,
     /// Web auth assertions of a connection in PreAuth, valid or not (ADR 0055).
@@ -249,6 +266,7 @@ pub(super) struct FloodGuard {
     pub(super) menu: RateLimit,
     pub(super) offer: RateLimit,
     pub(super) entity_edit: RateLimit,
+    pub(super) studio: RateLimit,
     pub(super) view: RateLimit,
     pub(super) auth: RateLimit,
     pub(super) waypoint: RateLimit,
@@ -281,6 +299,8 @@ impl FloodGuard {
             offer: RateLimit::new(5.0, 2.0, now),
             // A pick and a commit per drag, far above hands.
             entity_edit: RateLimit::new(20.0, 10.0, now),
+            // An edit on Enter or blur, a page of the list per scroll, a placement per click: far above hands.
+            studio: RateLimit::new(30.0, 20.0, now),
             // A page sends an edit on Enter or blur and a hover per settled item: far above hands.
             view: RateLimit::new(20.0, 10.0, now),
             // A login form submitted by hand: a few at once, then one per two seconds.

@@ -1,11 +1,11 @@
-//! Handles of labels, blips, markers, gang zones, checkpoints and colshapes.
+//! Handles of labels, blips, markers, gang zones, building removals, checkpoints and colshapes.
 
 use mlua::{AnyUserData, MetaMethod, Table, UserData, UserDataMethods, Value};
 
 use crate::resource::actions;
 use crate::resource::args;
 use crate::resource::dispatch::{self, SharedDispatch};
-use crate::sdk::{BlipId, CheckpointId, ColshapeId, GangZoneId, LabelId, MarkerId};
+use crate::sdk::{BlipId, BuildingRemovalId, CheckpointId, ColshapeId, GangZoneId, LabelId, MarkerId, SeaLevelId};
 
 use super::players::{LuaPlayer, player_arg};
 use super::vehicles::LuaVehicle;
@@ -32,6 +32,26 @@ impl UserData for LuaLabel {
         methods.add_method("set_position", |lua, this, (x, y, z): (f32, f32, f32)| {
             actions::act(lua, &this.ctx, |api| api.set_label_position(this.id, [x, y, z]))
         });
+    }
+}
+
+/// `removal:id()`. Destroyed by `dlmp.restore_buildings`.
+pub(crate) struct LuaBuildingRemoval {
+    pub id: BuildingRemovalId,
+}
+
+impl UserData for LuaBuildingRemoval {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other
+                .borrow::<LuaBuildingRemoval>()
+                .map(|o| o.id == this.id)
+                .unwrap_or(false))
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("building_removal:{}", this.id.0))
+        });
+        methods.add_method("id", |_, this, ()| Ok(this.id.0));
     }
 }
 
@@ -273,6 +293,35 @@ pub(crate) fn gang_zone_arg(ud: &AnyUserData) -> mlua::Result<GangZoneId> {
     ud.borrow::<LuaGangZone>()
         .map(|z| z.id)
         .map_err(|_| mlua::Error::RuntimeError("expected a gang zone handle".into()))
+}
+
+/// `sea_level:id()`. Destroyed by `dlmp.reset_sea_level`.
+pub(crate) struct LuaSeaLevel {
+    pub id: SeaLevelId,
+}
+
+impl UserData for LuaSeaLevel {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other.borrow::<LuaSeaLevel>().map(|o| o.id == this.id).unwrap_or(false))
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("sea_level:{}", this.id.0))
+        });
+        methods.add_method("id", |_, this, ()| Ok(this.id.0));
+    }
+}
+
+pub(crate) fn sea_level_arg(ud: &AnyUserData) -> mlua::Result<SeaLevelId> {
+    ud.borrow::<LuaSeaLevel>()
+        .map(|s| s.id)
+        .map_err(|_| mlua::Error::RuntimeError("expected a sea level handle".into()))
+}
+
+pub(crate) fn building_removal_arg(ud: &AnyUserData) -> mlua::Result<BuildingRemovalId> {
+    ud.borrow::<LuaBuildingRemoval>()
+        .map(|r| r.id)
+        .map_err(|_| mlua::Error::RuntimeError("expected a building removal handle".into()))
 }
 
 pub(crate) fn checkpoint_arg(ud: &AnyUserData) -> mlua::Result<CheckpointId> {

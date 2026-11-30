@@ -10,9 +10,11 @@ use crate::client_files::ClientResource;
 use crate::event::{GameEvent, ViewActionEvent, ViewClosed, ViewReady};
 use crate::ids::{PlayerId, ViewId};
 use crate::protocol::{
-    CLIENT_PATH_LEN, MAX_VIEW_DATA_PARTS, Outbound, RESOURCE_FILES_BODY_LEN, RESOURCE_FILES_PER_PACKET,
+    CLIENT_PATH_LEN, MAX_RUNNING_CLIENT_FILES, MAX_RUNNING_CLIENT_RESOURCES, MAX_RUNNING_CLIENT_SIZE,
+    MAX_VIEW_DATA_PARTS, Outbound, RESOURCE_MODEL_NUMBERS, RESOURCE_MODELS_BODY_LEN, RESOURCE_MODELS_PER_PACKET,
     RESOURCE_NAME_LEN, VIEW_DATA_LEN, VIEW_NAME_LEN, VIEW_ORIGINS_LEN, VIEW_STATUS_DOWNLOAD, VIEW_STATUS_INTEGRITY,
-    VIEW_STATUS_PAGE, VIEW_STATUS_READY, VIEW_STATUS_UNAVAILABLE, padded_text, put_client_file_entry, view_name_str_ok,
+    VIEW_STATUS_PAGE, VIEW_STATUS_READY, VIEW_STATUS_UNAVAILABLE, padded_text, put_resource_model_entry,
+    view_name_str_ok,
 };
 use crate::send::Send;
 use crate::views::{OpenView, ViewCloseReason, ViewFieldsError, ViewParams, read_fields};
@@ -53,72 +55,178 @@ fn name_field(name: &str) -> [u8; RESOURCE_NAME_LEN] {
     field
 }
 
-// One `ResourceFiles` worth of entries.
-struct ManifestChunk {
-    total: u8,
-    first: u8,
+// One `ResourceModels` worth of entries.
+struct ModelsPart {
+    first: u16,
     count: u8,
-    entries: [u8; RESOURCE_FILES_BODY_LEN],
-}
-
-fn manifest_chunks(res: &ClientResource) -> Vec<ManifestChunk> {
-    let total = res.files.len() as u8; // <= MAX_CLIENT_FILES, checked at load
-    res.files
-        .chunks(RESOURCE_FILES_PER_PACKET)
-        .enumerate()
-        .map(|(i, files)| {
-            let mut body = Vec::with_capacity(RESOURCE_FILES_BODY_LEN);
-            for f in files {
-                put_client_file_entry(&mut body, &f.path, f.bytes.len() as u32, &f.sha256);
-            }
-            let mut entries = [0u8; RESOURCE_FILES_BODY_LEN];
-            entries[..body.len()].copy_from_slice(&body);
-            ManifestChunk {
-                total,
-                first: (i * RESOURCE_FILES_PER_PACKET) as u8,
-                count: files.len() as u8,
-                entries,
-            }
-        })
-        .collect()
+    entries: Box<[u8; RESOURCE_MODELS_BODY_LEN]>,
 }
 
 impl Roster {
-    // Critical, every chunk: a client missing one has no manifest and cannot open a view of the run.
-    fn enqueue_manifest(
+    // The run's `ResourceModels` parts, after its manifest: none for a run without models.
+    fn models_parts(&self, res: &ClientResource) -> Vec<ModelsPart> {
+        res.models
+            .chunks(RESOURCE_MODELS_PER_PACKET)
+            .enumerate()
+            .map(|(i, models)| {
+                let mut body = Vec::with_capacity(RESOURCE_MODELS_BODY_LEN);
+                for m in models {
+                    let number = self.resource_model(&res.name, &m.name).expect("numbered when added");
+                    put_resource_model_entry(&mut body, number, m.base, m.file);
+                }
+                let mut entries = Box::new([0u8; RESOURCE_MODELS_BODY_LEN]);
+                entries[..body.len()].copy_from_slice(&body);
+                ModelsPart {
+                    // <= MAX_RESOURCE_MODELS, checked by the manifest.
+                    first: (i * RESOURCE_MODELS_PER_PACKET) as u16,
+                    count: models.len() as u8,
+                    entries,
+                }
+            })
+            .collect()
+    }
+
+    fn enqueue_models(
         c: &mut super::Client,
         addr: SocketAddr,
         res: &ClientResource,
-        chunks: &[ManifestChunk],
+        parts: &[ModelsPart],
         now: std::time::Instant,
         out: &mut Vec<Send>,
     ) {
-        let name = name_field(&res.name);
-        for chunk in chunks {
-            let pkt = c.reliable.enqueue_critical(now, |event_id| Outbound::ResourceFiles {
+        for part in parts {
+            let pkt = c.reliable.enqueue_critical(now, |event_id| Outbound::ResourceModels {
                 event_id,
-                name,
+                name: name_field(&res.name),
                 generation: res.generation,
-                total: chunk.total,
-                first: chunk.first,
-                count: chunk.count,
-                entries: Box::new(chunk.entries),
+                total: res.models.len() as u16,
+                first: part.first,
+                count: part.count,
+                entries: part.entries.clone(),
             });
             out.extend(pkt.map(|p| Send::one(addr, p)));
         }
     }
 
-    /// Announces a run's client files to every connection; a newcomer gets them on connect.
-    pub(crate) fn add_client_resource(&mut self, res: Arc<ClientResource>) -> Vec<Send> {
+    /// The number model `model` of the running resource `resource` holds.
+    pub(crate) fn resource_model(&self, resource: &str, model: &str) -> Option<u16> {
+        self.resource_models
+            .iter()
+            .find(|(r, m, _)| r == resource && m == model)
+            .map(|&(_, _, n)| n)
+    }
+
+    /// The (resource, model) names of the running resource model that holds `number`.
+    pub(crate) fn resource_model_name(&self, number: u16) -> Option<(String, String)> {
+        self.resource_models
+            .iter()
+            .find(|&&(_, _, n)| n == number)
+            .map(|(r, m, _)| (r.clone(), m.clone()))
+    }
+
+    /// The numbers the models of the running resource `resource` hold.
+    pub(crate) fn resource_model_numbers(&self, resource: &str) -> Vec<u16> {
+        self.resource_models
+            .iter()
+            .filter(|(r, _, _)| r == resource)
+            .map(|&(_, _, n)| n)
+            .collect()
+    }
+
+    pub(crate) fn is_resource_model(&self, model: u16) -> bool {
+        self.objects.is_resource_model(model)
+    }
+
+    /// The objects of the models of the running resource `resource`.
+    pub(crate) fn objects_of_resource_models(&self, resource: &str) -> Vec<u32> {
+        self.objects.of_models(&self.resource_model_numbers(resource))
+    }
+
+    // Critical: a client without it has no manifest and cannot open a view of the run.
+    fn enqueue_manifest(
+        c: &mut super::Client,
+        addr: SocketAddr,
+        res: &ClientResource,
+        now: std::time::Instant,
+        out: &mut Vec<Send>,
+    ) {
+        let pkt = c.reliable.enqueue_critical(now, |event_id| Outbound::ResourceFiles {
+            event_id,
+            name: name_field(&res.name),
+            generation: res.generation,
+            // <= MAX_CLIENT_FILES, checked at load.
+            files: res.files.len() as u16,
+            size: res.manifest.len() as u32,
+            sha256: res.manifest_sha256,
+        });
+        out.extend(pkt.map(|p| Send::one(addr, p)));
+    }
+
+    // The numbers the models of `res` would take: those no other run holds, in order.
+    fn free_model_numbers(&self, res: &ClientResource) -> Vec<u16> {
+        let held: std::collections::HashSet<u16> = self
+            .resource_models
+            .iter()
+            .filter(|(r, _, _)| *r != res.name)
+            .map(|&(_, _, n)| n)
+            .collect();
+        RESOURCE_MODEL_NUMBERS
+            .iter()
+            .flat_map(|&(first, last)| first..=last)
+            .filter(|n| !held.contains(n))
+            .take(res.models.len())
+            .collect()
+    }
+
+    /// Whether the model numbers and the client file limits other runs leave hold `res`; why not when they do not.
+    pub(crate) fn resource_models_fit(&self, res: &ClientResource) -> Result<(), &'static str> {
+        if self.free_model_numbers(res).len() < res.models.len() {
+            return Err("the running resources hold every resource model number");
+        }
+        let others = || self.client_resources.iter().filter(|r| r.name != res.name);
+        if others().count() + 1 > MAX_RUNNING_CLIENT_RESOURCES {
+            return Err("the server runs as many resources with client files as a client holds");
+        }
+        if others().map(|r| r.files.len()).sum::<usize>() + res.files.len() > MAX_RUNNING_CLIENT_FILES {
+            return Err("the running resources would pass the client file limit of the server");
+        }
+        if others().map(|r| r.size()).sum::<u64>() + res.size() > MAX_RUNNING_CLIENT_SIZE {
+            return Err("the running resources would pass the client file size limit of the server");
+        }
+        Ok(())
+    }
+
+    /// Announces a run's client files to every connection, then its models with the numbers they take; a newcomer gets
+    /// them on connect. A run of the same name must be removed first. None, with nothing announced, when the resource
+    /// models in use leave too few numbers or the running resources too little of the client file limits.
+    pub(crate) fn add_client_resource(&mut self, res: Arc<ClientResource>) -> Option<Vec<Send>> {
+        self.resource_models_fit(&res).ok()?;
+        let free = self.free_model_numbers(&res);
+        debug_assert!(
+            self.resource_model_numbers(&res.name).is_empty(),
+            "the old run was removed"
+        );
+        for (m, &number) in res.models.iter().zip(&free) {
+            self.resource_models.push((res.name.clone(), m.name.clone(), number));
+            self.objects.set_resource_model(number, Some(m.reach));
+        }
         self.client_resources.retain(|r| r.name != res.name);
-        let chunks = manifest_chunks(&res);
+        let models = self.models_parts(&res);
         let now = self.now;
         let mut out = Vec::new();
         for (&addr, c) in self.clients.iter_mut() {
-            Self::enqueue_manifest(c, addr, &res, &chunks, now, &mut out);
+            Self::enqueue_manifest(c, addr, &res, now, &mut out);
+            Self::enqueue_models(c, addr, &res, &models, now, &mut out);
         }
         self.client_resources.push(res);
-        out
+        Some(out)
+    }
+
+    fn release_resource_models(&mut self, resource: &str) {
+        for number in self.resource_model_numbers(resource) {
+            self.objects.set_resource_model(number, None);
+        }
+        self.resource_models.retain(|(r, _, _)| r != resource);
     }
 
     /// Takes a run's client files back: its views close with it, on the client by the same packet.
@@ -127,6 +235,7 @@ impl Roster {
             return Vec::new();
         };
         let res = self.client_resources.remove(at);
+        self.release_resource_models(name);
         let field = name_field(name);
         let now = self.now;
         let mut out = Vec::new();
@@ -148,12 +257,14 @@ impl Roster {
     pub(crate) fn send_client_resources(&mut self, id: u32) -> Vec<Send> {
         let now = self.now;
         let resources = self.client_resources.clone();
+        let models: Vec<_> = resources.iter().map(|res| self.models_parts(res)).collect();
         let Some((&addr, c)) = self.clients.entry_by_id_mut(id) else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for res in &resources {
-            Self::enqueue_manifest(c, addr, res, &manifest_chunks(res), now, &mut out);
+        for (res, models) in resources.iter().zip(&models) {
+            Self::enqueue_manifest(c, addr, res, now, &mut out);
+            Self::enqueue_models(c, addr, res, models, now, &mut out);
         }
         out
     }
@@ -183,7 +294,7 @@ impl Roster {
         let (addr, c) = self.session_by_id_mut(id).ok_or(ViewError::PlayerNotFound)?;
         let mut out = Vec::new();
         if pending {
-            Self::enqueue_manifest(c, addr, &res, &manifest_chunks(&res), now, &mut out);
+            Self::enqueue_manifest(c, addr, &res, now, &mut out);
         }
         let mut entry = [0u8; CLIENT_PATH_LEN];
         entry[..params.entry.len()].copy_from_slice(params.entry.as_bytes());

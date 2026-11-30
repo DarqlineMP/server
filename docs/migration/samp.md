@@ -37,6 +37,7 @@ methods also have a `dlmp.<name>(player, ...)` form; the API reference lists whi
 | `SetTimer`, `SetTimerEx` | [`dlmp.set_timer(ms, repeats, fn, ...)`](../../resources/.types/dlmp.lua#dlmp.set_timer): `repeats` 0 runs until cancelled |
 | `KillTimer` | `timer:cancel()` |
 | `CallRemoteFunction` | an export of the other resource, called through `dlmp.import(name)` |
+| `HTTP` | [`dlmp.http.request`](../../resources/.types/dlmp.lua#DlmpHttp.request): HTTPS to public addresses only; the callback gets the status, headers and body |
 | `SetGameModeText` | `dlmp.set_mode_text` |
 | `SendRconCommand("password ...")` | `dlmp.set_server_password` |
 
@@ -109,10 +110,12 @@ methods also have a `dlmp.<name>(player, ...)` form; the API reference lists whi
 | `Create3DTextLabel` | `dlmp.create_label(spec)` |
 | `SetPlayerMapIcon` | `dlmp.create_blip(spec)` |
 | `GangZoneCreate`, `GangZoneShowForAll` | `dlmp.create_gang_zone(spec)` |
+| `RemoveBuildingForPlayer` | `dlmp.remove_buildings(spec)`: for everyone in a virtual world and interior rather than one player, and undone by `dlmp.restore_buildings(removal)`; model `-1` is a spec without `model`, limited to 250 m |
 | `SetPlayerCheckpoint` | `dlmp.create_checkpoint(spec)` |
 | `CreateObject`, `MoveObject`, `AttachObjectToVehicle` | `dlmp.create_object(spec)`, `object:move(...)`, `object:attach(...)` |
 | `SetPlayerAttachedObject` | `object:attach_bone(player, bone, ...)` |
 | `CreateActor`, `SetActorPos`, `SetActorFacingAngle`, `ApplyActorAnimation`, `ClearActorAnimations` | `dlmp.create_actor(spec)`, `actor:set_position(...)`, `actor:set_heading(...)`, `actor:apply_animation(args)`, `actor:clear_animations()`; an actor takes no damage and has no health. Beyond SA:MP, an actor holds a weapon (`actor:set_weapon`), aims it (`actor:aim_at`) and sits in a vehicle (`actor:put_in_vehicle`) |
+| `CreateObject` of a particle model (18xxx), `AttachObjectToPlayer` of one | `dlmp.create_effect(spec)` with a preset name and `attach_to`; `dlmp.destroy_effect(effect)` |
 | `ShowPlayerDialog` | [`dlmp.show_dialog(player, spec, callback)`](../../resources/.types/dlmp.lua#dlmp.show_dialog) |
 | `CreateMenu`, `ShowMenuForPlayer` | `dlmp.show_menu(...)` |
 | `GameTextForPlayer` | `dlmp.show_announcement(player, spec)` |
@@ -124,6 +127,6 @@ methods also have a `dlmp.<name>(player, ...)` form; the API reference lists whi
 
 | Plugin | DarqlineMP |
 |---|---|
-| MySQL, SQLite | `dlmp.db`, the resource's own SQLite storage: [Storing data](../guides/storage.md) |
+| MySQL, SQLite | `dlmp.db`, the resource's own storage in SQLite, PostgreSQL, MySQL or MariaDB: [Storing data](../guides/storage.md) |
 | Commands (zcmd, Pawn.CMD) | `dlmp.add_command_handler` |
 | Dialogs and menus | `dlmp.show_dialog`, `dlmp.show_menu` |

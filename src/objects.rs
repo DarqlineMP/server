@@ -1,27 +1,36 @@
 //! Server objects: a model with a transform, moved and attached only by the server. A client gets the nearest ones in
 //! its scope and places them itself. See docs/protocol/world.md §ObjectState.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use crate::object_models::{model_breakable, model_reach};
+use crate::object_models::{model_breakable, model_reach, model_scalable, scale_fits};
 use crate::player_set::PlayerSet;
-use crate::protocol::{ATTACH_NONE, ATTACH_OBJECT, ATTACH_PLAYER, ATTACH_VEHICLE, Outbound, object_offset_ok};
+use crate::protocol::{
+    ATTACH_NONE, ATTACH_OBJECT, ATTACH_PLAYER, ATTACH_VEHICLE, ObjectMaterial, Outbound, object_offset_ok,
+};
 use crate::reliable::ReliableEndpoint;
 use crate::roster::{euler_of_rotation, rotation_of_euler};
 use crate::send::Send;
-use crate::world_elements::MAX_ELEMENTS;
 use crate::world_scope::WorldScope;
 
-// Shown to one player at once: what a client holds beside the map's own.
-const MAX_SHOWN_OBJECTS: usize = 1000;
+/// Objects on the server at once.
+pub(crate) const MAX_OBJECTS: usize = 65_536;
+// Shown to one player at once: what a client holds beside the map's own. See docs/protocol/world.md §ObjectState.
+const MAX_SHOWN_OBJECTS: usize = 12_000;
+// The side of a square of the grid a pass finds the objects near a viewer in, meters.
+const PLACE_CELL: f32 = 250.0;
 // Queue room objects leave free: a map shown at once must not refuse the teleport or the chat line behind it.
 const OBJECT_QUEUE_RESERVE: usize = 32;
 // Of what a landing wants, what must fit ahead of the teleport: the nearest are the floor, and less refuses the teleport.
 pub(crate) const LANDING_OBJECTS_REQUIRED: usize = OBJECT_QUEUE_RESERVE - 1;
 // A parent chain longer than this has no use and every placement walks it.
 pub(crate) const MAX_ATTACH_DEPTH: usize = 8;
+// Models at another size in the world at once, each counted once per size: a client keeps a scaled copy of every one.
+pub(crate) const MAX_OBJECT_SIZES: usize = 256;
+// Models whose materials objects in the world wear at once, each counted once: a client loads every one.
+pub(crate) const MAX_MATERIAL_SOURCES: usize = 64;
 
 /// A body bone an object can follow, numbered as on the wire. See docs/protocol/world.md §ObjectState.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -137,6 +146,7 @@ pub struct ObjectSpec {
     pub parent: Option<ObjectParent>,
     pub viewer: Option<u32>, // None = everyone
     pub scope: WorldScope,
+    pub scale: f32, // times the model's size, collision included; 1 = its own size
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -236,6 +246,12 @@ struct Object {
     broken: Option<Instant>,
     // Since when it is whole again: a shot claim never reaches into the time it was broken.
     whole_since: Option<Instant>,
+    // Since when it has its current size: a shot claim reaches by it only from then.
+    sized_since: Option<Instant>,
+    // The slots it wears differently from its model, by ascending slot.
+    materials: Vec<ObjectMaterial>,
+    // Grows when the gamemode places or moves it anew: a copy carries its rider only along one movement.
+    pose_rev: u32,
 }
 
 /// What the chain of an object leads to, for a shot claim: a free object's way, a player or a vehicle.
@@ -259,6 +275,11 @@ struct FormerRoot {
 const FORMER_MAX: usize = 8;
 
 impl Object {
+    // Since when its current reach holds: whole again and at its current size.
+    fn reach_since(&self) -> Option<Instant> {
+        self.whole_since.max(self.sized_since)
+    }
+
     fn pose(&self, now: Instant) -> ([f32; 3], [f32; 3]) {
         match &self.movement {
             Some(m) => {
@@ -360,12 +381,9 @@ pub(crate) enum ShotMark {
     /// A free object's own way, as straight pieces: a teleport leaves a gap between two of them.
     Path(Vec<([f32; 3], [f32; 3])>),
     /// The player the chain hung on, over `from..=until`.
-    Player {
-        id: u32,
-        from: Instant,
-        until: Instant,
-    },
-    Vehicle(u32),
+    Player { id: u32, from: Instant, until: Instant },
+    /// The vehicle the chain hung on, over `from..=until`.
+    Vehicle { id: u32, from: Instant, until: Instant },
 }
 
 /// Where a player or vehicle is now.
@@ -397,7 +415,6 @@ pub(crate) struct ObjectParents {
 /// One object as this pass sees it: where it stands in the world and in which scope.
 #[derive(Clone, Copy)]
 pub(crate) struct Placement {
-    id: u32,
     pos: [f32; 3],
     scope: WorldScope,
 }
@@ -407,9 +424,10 @@ pub(crate) struct Placement {
 pub(crate) enum ObjectPass {
     /// Leaves the reserve free, hides first.
     Regular,
-    /// Ahead of a teleport or spawn: what the player lands on takes the reserve too, all but the place of the teleport, and
-    /// goes before the hides, which still leave the reserve.
-    Landing,
+    /// Ahead of a teleport or spawn: what the player lands on takes the reserve too, all but `keep_free` places for what
+    /// follows it on the stream (the teleport or spawn among them), and goes before the hides, which leave the larger of
+    /// the reserve and `keep_free`.
+    Landing { keep_free: usize },
 }
 
 /// One player, as what it is shown depends on it.
@@ -446,27 +464,119 @@ pub(crate) enum ObjectEditError {
     Broken,
     /// The game never breaks this model.
     Unbreakable,
+    /// The model keeps its own size.
+    FixedSize,
+    /// `MAX_OBJECT_SIZES` models at other sizes are in the world already.
+    TooManySizes,
+    /// Larger than the largest model at its own size.
+    TooLarge,
+    /// Objects in the world wear the materials of `MAX_MATERIAL_SOURCES` models already.
+    TooManyMaterialSources,
+}
+
+/// Where every object is in one pass, and a grid to find those near a point.
+pub(crate) struct ObjectPlaces {
+    by_id: HashMap<u32, Placement>,
+    // By scope too: instanced maps at the same coordinates in other worlds are not walked.
+    cells: HashMap<(WorldScope, i32, i32), Vec<u32>>,
+    // The longest stream distance of any object: a viewer looks this far around it.
+    reach: f32,
+}
+
+impl ObjectPlaces {
+    pub(crate) fn get(&self, id: &u32) -> Option<&Placement> {
+        self.by_id.get(id)
+    }
+
+    // The objects placed in `scope` within `reach` of `pos` across the ground, and some farther.
+    fn near(&self, scope: WorldScope, pos: [f32; 3]) -> impl Iterator<Item = u32> + '_ {
+        let (x0, y0) = cell_of([pos[0] - self.reach, pos[1] - self.reach]);
+        let (x1, y1) = cell_of([pos[0] + self.reach, pos[1] + self.reach]);
+        (x0..=x1)
+            .flat_map(move |x| (y0..=y1).map(move |y| (scope, x, y)))
+            .filter_map(|cell| self.cells.get(&cell))
+            .flatten()
+            .copied()
+    }
+}
+
+fn cell_of(at: [f32; 2]) -> (i32, i32) {
+    // Saturating casts: a place far outside the world still falls in an edge cell.
+    ((at[0] / PLACE_CELL).floor() as i32, (at[1] / PLACE_CELL).floor() as i32)
 }
 
 #[derive(Default)]
 pub(crate) struct Objects {
-    items: Vec<Object>,
+    items: BTreeMap<u32, Object>,
+    // The objects attached to each object, kept in step with their parents.
+    children: HashMap<u32, BTreeSet<u32>>,
+    // The objects that started a movement; `advance` drops those whose movement has ended.
+    moving: BTreeSet<u32>,
+    // Objects at each other size (model, scale bits), and material slots wearing the materials of each model.
+    sizes: HashMap<(u16, u32), usize>,
+    sources: HashMap<u16, usize>,
     next_id: u32,
     move_ends: Vec<u32>,
+    // The models of the running resources (ADR 0074) and how far each reaches; the game's own are in object_models.
+    resource_models: std::collections::HashMap<u16, f32>,
 }
 
 impl Objects {
+    /// Makes `model` a resource model that reaches `reach` meters, or no model with None. Objects of a model that goes
+    /// must have gone first.
+    pub(crate) fn set_resource_model(&mut self, model: u16, reach: Option<f32>) {
+        match reach {
+            Some(reach) => {
+                self.resource_models.insert(model, reach);
+            }
+            None => {
+                debug_assert!(self.items.values().all(|o| o.spec.model != model));
+                self.resource_models.remove(&model);
+            }
+        }
+    }
+
+    pub(crate) fn is_resource_model(&self, model: u16) -> bool {
+        self.resource_models.contains_key(&model)
+    }
+
+    /// The objects of the models `models`.
+    pub(crate) fn of_models(&self, models: &[u16]) -> Vec<u32> {
+        self.items
+            .values()
+            .filter(|o| models.contains(&o.spec.model))
+            .map(|o| o.id)
+            .collect()
+    }
+
+    fn reach_of(&self, model: u16) -> Option<f32> {
+        model_reach(model).or_else(|| self.resource_models.get(&model).copied())
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.items.len()
     }
 
     pub(crate) fn add(&mut self, spec: ObjectSpec) -> Option<u32> {
-        if self.items.len() >= MAX_ELEMENTS {
+        if self.items.len() >= MAX_OBJECTS {
             return None;
         }
-        self.next_id = self.next_id.checked_add(1).unwrap_or(1);
-        let id = self.next_id;
-        self.items.push(Object {
+        // Past u32::MAX ids start over at 1, skipping those still taken.
+        let mut id = self.next_id;
+        loop {
+            id = id.checked_add(1).unwrap_or(1);
+            if !self.items.contains_key(&id) {
+                break;
+            }
+        }
+        self.next_id = id;
+        if let Some(ObjectParent::Object(parent)) = spec.parent {
+            self.children.entry(parent).or_default().insert(id);
+        }
+        if spec.scale != 1.0 {
+            *self.sizes.entry((spec.model, spec.scale.to_bits())).or_default() += 1;
+        }
+        let object = Object {
             id,
             spec,
             movement: None,
@@ -475,24 +585,50 @@ impl Objects {
             former: Vec::new(),
             broken: None,
             whole_since: None,
-        });
+            sized_since: None,
+            materials: Vec::new(),
+            pose_rev: 1,
+        };
+        self.items.insert(id, object);
         Some(id)
     }
 
     pub(crate) fn has_room(&self) -> bool {
-        self.items.len() < MAX_ELEMENTS
+        self.items.len() < MAX_OBJECTS
     }
 
     pub(crate) fn room(&self) -> usize {
-        MAX_ELEMENTS.saturating_sub(self.items.len())
+        MAX_OBJECTS.saturating_sub(self.items.len())
     }
 
     fn find(&self, id: u32) -> Option<&Object> {
-        self.items.iter().find(|o| o.id == id)
+        self.items.get(&id)
     }
 
     fn find_mut(&mut self, id: u32) -> Option<&mut Object> {
-        self.items.iter_mut().find(|o| o.id == id)
+        self.items.get_mut(&id)
+    }
+
+    // The objects attached to `id` now.
+    fn children_of(&self, id: u32) -> impl Iterator<Item = &Object> + '_ {
+        self.children
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter_map(|child| self.items.get(child))
+    }
+
+    // Takes `id` off the children of the object it hangs on, before its parent changes or it goes.
+    fn unlink(&mut self, id: u32) {
+        let Some(ObjectParent::Object(up)) = self.find(id).and_then(|o| o.spec.parent) else {
+            return;
+        };
+        if let Some(children) = self.children.get_mut(&up) {
+            children.remove(&id);
+            if children.is_empty() {
+                self.children.remove(&up);
+            }
+        }
     }
 
     pub(crate) fn contains(&self, id: u32) -> bool {
@@ -505,6 +641,11 @@ impl Objects {
 
     pub(crate) fn rev(&self, id: u32) -> Option<u32> {
         self.find(id).map(|o| o.rev)
+    }
+
+    #[cfg(test)]
+    fn pose_rev(&self, id: u32) -> u32 {
+        self.find(id).map_or(0, |o| o.pose_rev)
     }
 
     pub(crate) fn is_moving(&self, id: u32) -> Option<bool> {
@@ -540,11 +681,148 @@ impl Objects {
         Ok(true)
     }
 
+    pub(crate) fn scale(&self, id: u32) -> Option<f32> {
+        self.find(id).map(|o| o.spec.scale)
+    }
+
+    /// Whether an object of `model` at `scale`, in place of object `except`, keeps the models at other sizes within
+    /// `MAX_OBJECT_SIZES`.
+    pub(crate) fn size_room(&self, model: u16, scale: f32, except: Option<u32>) -> bool {
+        if scale == 1.0 {
+            return true;
+        }
+        let size = (model, scale.to_bits());
+        let mut taken = self.sizes.len();
+        let mut there = self.sizes.contains_key(&size);
+        // The size `except` alone holds is free once it changes.
+        if let Some(o) = except.and_then(|id| self.find(id)).filter(|o| o.spec.scale != 1.0) {
+            let own = (o.spec.model, o.spec.scale.to_bits());
+            if self.sizes.get(&own) == Some(&1) {
+                taken -= 1;
+                there &= own != size;
+            }
+        }
+        there || taken < MAX_OBJECT_SIZES
+    }
+
+    /// The look of slot `slot`: None when it wears its model's.
+    pub(crate) fn material(&self, id: u32, slot: u8) -> Option<Option<ObjectMaterial>> {
+        self.find(id)
+            .map(|o| o.materials.iter().find(|m| m.slot == slot).copied())
+    }
+
+    /// Whether new objects at the sizes `sizes` (model, scale), wearing the materials of the models `sources`, fit with
+    /// the objects there are: within `MAX_OBJECT_SIZES` models at other sizes and `MAX_MATERIAL_SOURCES` material
+    /// models.
+    pub(crate) fn looks_room(
+        &self,
+        sizes: impl IntoIterator<Item = (u16, f32)>,
+        sources: impl IntoIterator<Item = u16>,
+    ) -> bool {
+        let new_sizes: HashSet<(u16, u32)> = sizes
+            .into_iter()
+            .filter(|(_, scale)| *scale != 1.0)
+            .map(|(m, s)| (m, s.to_bits()))
+            .filter(|size| !self.sizes.contains_key(size))
+            .collect();
+        let new_sources: HashSet<u16> = sources
+            .into_iter()
+            .filter(|model| !self.sources.contains_key(model))
+            .collect();
+        self.sizes.len() + new_sizes.len() <= MAX_OBJECT_SIZES
+            && self.sources.len() + new_sources.len() <= MAX_MATERIAL_SOURCES
+    }
+
+    /// Whether objects may wear the materials of `model`, slot `slot` of object `id` taking them: they keep the models
+    /// whose materials they wear within `MAX_MATERIAL_SOURCES`.
+    pub(crate) fn material_source_room(&self, model: u16, id: u32, slot: u8) -> bool {
+        let mut taken = self.sources.len();
+        let mut there = self.sources.contains_key(&model);
+        // The source the slot alone wears is free once it changes.
+        let own = self
+            .find(id)
+            .and_then(|o| o.materials.iter().find(|m| m.slot == slot))
+            .and_then(|m| m.source)
+            .map(|(source, _)| source);
+        if let Some(own) = own
+            && self.sources.get(&own) == Some(&1)
+        {
+            taken -= 1;
+            there &= own != model;
+        }
+        there || taken < MAX_MATERIAL_SOURCES
+    }
+
+    /// Gives slot `slot` the look `look`, or its model's own with None; the caller checks the look. Ok(false) when it
+    /// already is so.
+    pub(crate) fn set_material(
+        &mut self,
+        id: u32,
+        slot: u8,
+        look: Option<ObjectMaterial>,
+    ) -> Result<bool, ObjectEditError> {
+        let o = self.find(id).ok_or(ObjectEditError::NotFound)?;
+        let look = look.map(|m| ObjectMaterial { slot, ..m });
+        if o.materials.iter().find(|m| m.slot == slot).copied() == look {
+            return Ok(false);
+        }
+        if let Some((model, _)) = look.and_then(|m| m.source)
+            && !self.material_source_room(model, id, slot)
+        {
+            return Err(ObjectEditError::TooManyMaterialSources);
+        }
+        let o = self.items.get_mut(&id).ok_or(ObjectEditError::NotFound)?;
+        if let Some((source, _)) = o.materials.iter().find(|m| m.slot == slot).and_then(|m| m.source) {
+            forget(&mut self.sources, source);
+        }
+        o.materials.retain(|m| m.slot != slot);
+        if let Some(look) = look {
+            let at = o.materials.partition_point(|m| m.slot < slot);
+            o.materials.insert(at, look);
+            if let Some((source, _)) = look.source {
+                *self.sources.entry(source).or_default() += 1;
+            }
+        }
+        o.rev = o.rev.wrapping_add(1);
+        Ok(true)
+    }
+
+    /// Shows the object at `scale` times its model's size, its collision included. Ok(false) when it already is so.
+    pub(crate) fn set_scale(&mut self, id: u32, scale: f32, now: Instant) -> Result<bool, ObjectEditError> {
+        let o = self.find(id).ok_or(ObjectEditError::NotFound)?;
+        if o.spec.scale == scale {
+            return Ok(false);
+        }
+        if !model_scalable(o.spec.model) {
+            return Err(ObjectEditError::FixedSize);
+        }
+        if !scale_fits(o.spec.model, scale) {
+            return Err(ObjectEditError::TooLarge);
+        }
+        if !self.size_room(o.spec.model, scale, Some(id)) {
+            return Err(ObjectEditError::TooManySizes);
+        }
+        // A shot claim from before the change reaches as far as the old size did.
+        self.keep_former_root(id, now);
+        let o = self.items.get_mut(&id).ok_or(ObjectEditError::NotFound)?;
+        if o.spec.scale != 1.0 {
+            forget(&mut self.sizes, (o.spec.model, o.spec.scale.to_bits()));
+        }
+        if scale != 1.0 {
+            *self.sizes.entry((o.spec.model, scale.to_bits())).or_default() += 1;
+        }
+        o.spec.scale = scale;
+        o.sized_since = Some(now);
+        o.rev = o.rev.wrapping_add(1);
+        Ok(true)
+    }
+
     /// The speed of the fastest object moving within `radius` of `pos` in `scope`, m/s (0 with none): a player or vehicle
     /// on it goes along.
     pub(crate) fn moving_speed_near(&self, pos: [f32; 3], scope: WorldScope, radius: f32, now: Instant) -> f32 {
-        self.items
+        self.moving
             .iter()
+            .filter_map(|id| self.items.get(id))
             .filter(|o| o.spec.scope == scope)
             .filter_map(|o| {
                 let m = o.movement.as_ref()?;
@@ -571,7 +849,7 @@ impl Objects {
             .map(|(root, reach)| FormerRoot {
                 root,
                 reach,
-                from: object.whole_since,
+                from: object.reach_since(),
                 until: now,
             });
         current
@@ -589,7 +867,11 @@ impl Objects {
                         from,
                         until: f.until,
                     },
-                    Root::Vehicle(v) => ShotMark::Vehicle(*v),
+                    Root::Vehicle(v) => ShotMark::Vehicle {
+                        id: *v,
+                        from,
+                        until: f.until,
+                    },
                 };
                 Some((mark, f.reach))
             })
@@ -601,7 +883,7 @@ impl Objects {
         if on_bone(object) {
             return None;
         }
-        let mut reach = model_reach(object.spec.model)?;
+        let mut reach = self.reach_of(object.spec.model)? * object.spec.scale;
         let mut at = object;
         loop {
             let Some(link) = at.spec.parent else {
@@ -622,12 +904,7 @@ impl Objects {
         let mut chain = vec![id];
         let mut level = vec![id];
         for _ in 0..MAX_ATTACH_DEPTH {
-            level = self
-                .items
-                .iter()
-                .filter(|o| matches!(o.spec.parent, Some(ObjectParent::Object(p)) if level.contains(&p)))
-                .map(|o| o.id)
-                .collect();
+            level = level.iter().flat_map(|&p| self.children_of(p)).map(|o| o.id).collect();
             if level.is_empty() {
                 break;
             }
@@ -644,7 +921,7 @@ impl Objects {
         let Some(object) = self.find(id).filter(|o| o.broken.is_none()) else {
             return;
         };
-        let from = object.whole_since;
+        let from = object.reach_since();
         let Some((root, reach)) = self.root_of(object, now) else {
             return;
         };
@@ -670,29 +947,49 @@ impl Objects {
     }
 
     fn remove_where(&mut self, gone: impl Fn(&Object) -> bool) -> bool {
-        let before = self.items.len();
-        let mut removed: HashSet<u32> = self.items.iter().filter(|o| gone(o)).map(|o| o.id).collect();
+        let gone: Vec<u32> = self.items.values().filter(|o| gone(o)).map(|o| o.id).collect();
+        self.remove_all(gone)
+    }
+
+    // Removes `ids` and what hangs on them.
+    fn remove_all(&mut self, ids: Vec<u32>) -> bool {
+        let mut removed: HashSet<u32> = ids.iter().copied().collect();
         // Down the attach chains: each round takes one level, and chains are at most MAX_ATTACH_DEPTH long.
+        let mut level = ids;
         for _ in 0..=MAX_ATTACH_DEPTH {
-            let children: Vec<u32> = self
-                .items
+            level = level
                 .iter()
-                .filter(|o| !removed.contains(&o.id))
-                .filter(|o| matches!(o.spec.parent, Some(ObjectParent::Object(p)) if removed.contains(&p)))
+                .flat_map(|&p| self.children_of(p))
                 .map(|o| o.id)
+                .filter(|id| !removed.contains(id))
                 .collect();
-            if children.is_empty() {
+            if level.is_empty() {
                 break;
             }
-            removed.extend(children);
+            removed.extend(&level);
         }
-        self.items.retain(|o| !removed.contains(&o.id));
-        self.items.len() != before
+        let mut any = false;
+        for id in removed {
+            self.unlink(id);
+            self.children.remove(&id);
+            self.moving.remove(&id);
+            let Some(o) = self.items.remove(&id) else {
+                continue;
+            };
+            any = true;
+            if o.spec.scale != 1.0 {
+                forget(&mut self.sizes, (o.spec.model, o.spec.scale.to_bits()));
+            }
+            for (source, _) in o.materials.iter().filter_map(|m| m.source) {
+                forget(&mut self.sources, source);
+            }
+        }
+        any
     }
 
     /// Removes the object and what hangs on it.
     pub(crate) fn remove(&mut self, id: u32) -> bool {
-        self.remove_where(|o| o.id == id)
+        self.contains(id) && self.remove_all(vec![id])
     }
 
     /// Takes away what a departed player wore or alone could see.
@@ -719,6 +1016,7 @@ impl Objects {
         o.spec.pos = pos;
         o.movement = None;
         o.rev = o.rev.wrapping_add(1);
+        o.pose_rev = o.pose_rev.wrapping_add(1);
         true
     }
 
@@ -732,6 +1030,7 @@ impl Objects {
         o.spec.rot = rot;
         o.movement = None;
         o.rev = o.rev.wrapping_add(1);
+        o.pose_rev = o.pose_rev.wrapping_add(1);
         true
     }
 
@@ -744,7 +1043,7 @@ impl Objects {
         duration: Duration,
         now: Instant,
     ) -> Result<(), ObjectEditError> {
-        let o = self.find_mut(id).ok_or(ObjectEditError::NotFound)?;
+        let o = self.items.get_mut(&id).ok_or(ObjectEditError::NotFound)?;
         if o.spec.parent.is_some() {
             return Err(ObjectEditError::Attached);
         }
@@ -760,7 +1059,9 @@ impl Objects {
             start: now,
             duration,
         });
+        self.moving.insert(id);
         o.rev = o.rev.wrapping_add(1);
+        o.pose_rev = o.pose_rev.wrapping_add(1);
         Ok(())
     }
 
@@ -774,12 +1075,17 @@ impl Objects {
         (o.spec.pos, o.spec.rot) = o.pose(now);
         o.movement = None;
         o.rev = o.rev.wrapping_add(1);
+        o.pose_rev = o.pose_rev.wrapping_add(1);
         Some(true)
     }
 
     /// Ends the movements past their time. A viewer already holds the end pose, so nothing is sent again.
     pub(crate) fn advance(&mut self, now: Instant) {
-        for o in &mut self.items {
+        let items = &mut self.items;
+        for id in &self.moving {
+            let Some(o) = items.get_mut(id) else {
+                continue;
+            };
             let Some(m) = o.movement else {
                 continue;
             };
@@ -797,6 +1103,8 @@ impl Objects {
                 self.move_ends.push(o.id);
             }
         }
+        self.moving
+            .retain(|id| items.get(id).is_some_and(|o| o.movement.is_some()));
     }
 
     pub(crate) fn drain_move_ends(&mut self) -> Vec<u32> {
@@ -817,9 +1125,7 @@ impl Objects {
         if limit == 0 {
             return 0;
         }
-        self.items
-            .iter()
-            .filter(|o| o.spec.parent == Some(ObjectParent::Object(id)))
+        self.children_of(id)
             .map(|o| 1 + self.levels_below(o.id, limit - 1))
             .max()
             .unwrap_or(0)
@@ -878,6 +1184,10 @@ impl Objects {
             return Err(ObjectEditError::TooDeep);
         }
         self.keep_former_roots(id, now);
+        self.unlink(id);
+        if let ObjectParent::Object(up) = parent {
+            self.children.entry(up).or_default().insert(id);
+        }
         let o = self.find_mut(id).ok_or(ObjectEditError::NotFound)?;
         o.spec.parent = Some(parent);
         o.spec.pos = pos;
@@ -885,6 +1195,7 @@ impl Objects {
         o.movement = None;
         o.trail.clear();
         o.rev = o.rev.wrapping_add(1);
+        o.pose_rev = o.pose_rev.wrapping_add(1);
         Ok(())
     }
 
@@ -937,6 +1248,7 @@ impl Objects {
             return Some(false);
         }
         self.keep_former_roots(id, now);
+        self.unlink(id);
         let o = self.find_mut(id)?;
         if let (Some(at), Some(rot)) = (at, rot) {
             o.spec.pos = at.pos;
@@ -946,6 +1258,7 @@ impl Objects {
         o.spec.parent = None;
         o.trail.clear();
         o.rev = o.rev.wrapping_add(1);
+        o.pose_rev = o.pose_rev.wrapping_add(1);
         Some(true)
     }
 
@@ -999,19 +1312,29 @@ impl Objects {
             scope = above.scope;
             parent = next;
         }
-        Some(Placement {
-            id: object.id,
-            pos,
-            scope,
-        })
+        Some(Placement { pos, scope })
     }
 
-    /// Every object's place of this pass. An object whose parent is unknown has none.
-    pub(crate) fn place_all(&self, parents: &ObjectParents, now: Instant) -> Vec<Placement> {
-        self.items.iter().filter_map(|o| self.place(o, parents, now)).collect()
+    /// Every object's place of this pass, with the grid to find them by. An object whose parent is unknown has none.
+    pub(crate) fn places(&self, parents: &ObjectParents, now: Instant) -> ObjectPlaces {
+        let mut places = ObjectPlaces {
+            by_id: HashMap::with_capacity(self.items.len()),
+            cells: HashMap::new(),
+            reach: 0.0,
+        };
+        for o in self.items.values() {
+            let Some(place) = self.place(o, parents, now) else {
+                continue;
+            };
+            places.reach = places.reach.max(o.spec.stream_distance);
+            let (x, y) = cell_of([place.pos[0], place.pos[1]]);
+            places.cells.entry((place.scope, x, y)).or_default().push(o.id);
+            places.by_id.insert(o.id, place);
+        }
+        places
     }
 
-    fn may_show(&self, object: &Object, viewer: &ObjectViewer<'_>, placed: &HashMap<u32, Placement>) -> bool {
+    fn may_show(&self, object: &Object, viewer: &ObjectViewer<'_>, placed: &ObjectPlaces) -> bool {
         let mut at = Some(object);
         while let Some(o) = at {
             let Some(place) = placed.get(&o.id) else {
@@ -1058,15 +1381,15 @@ impl Objects {
         visible.retain(|(o, _)| keep.contains(&o.id));
     }
 
-    fn visible_to(&self, viewer: &ObjectViewer<'_>, placed: &HashMap<u32, Placement>) -> Vec<(&Object, f32)> {
-        let mut visible: Vec<(&Object, f32)> = self
-            .items
-            .iter()
+    fn visible_to(&self, viewer: &ObjectViewer<'_>, placed: &ObjectPlaces) -> Vec<(&Object, f32)> {
+        let mut visible: Vec<(&Object, f32)> = placed
+            .near(viewer.scope, viewer.pos)
+            .filter_map(|id| self.items.get(&id))
             .filter(|o| self.may_show(o, viewer, placed))
             .filter_map(|o| Some((o, dist2(placed.get(&o.id)?.pos, viewer.pos))))
             .collect();
-        // Always in order, not only over the cap: the queue room goes to the nearest.
-        visible.sort_by(|a, b| a.1.total_cmp(&b.1));
+        // Always in order, not only over the cap: the queue room goes to the nearest, the older first at one distance.
+        visible.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.id.cmp(&b.0.id)));
         self.cap_whole_chains(&mut visible, MAX_SHOWN_OBJECTS);
         visible
     }
@@ -1075,7 +1398,7 @@ impl Objects {
     pub(crate) fn wanted_by(
         &self,
         viewer: &ObjectViewer<'_>,
-        placed: &HashMap<u32, Placement>,
+        placed: &ObjectPlaces,
         shown: &HashMap<u32, ShownObject>,
     ) -> (usize, HashSet<u32>) {
         let visible = self.visible_to(viewer, placed);
@@ -1098,7 +1421,7 @@ impl Objects {
     pub(crate) fn reconcile(
         &self,
         viewer: ObjectViewer<'_>,
-        placed: &HashMap<u32, Placement>,
+        placed: &ObjectPlaces,
         shown: &mut HashMap<u32, ShownObject>,
         reliable: &mut ReliableEndpoint<Outbound>,
         addr: SocketAddr,
@@ -1109,46 +1432,81 @@ impl Objects {
         let visible = self.visible_to(&viewer, placed);
         let keep: HashSet<u32> = visible.iter().map(|(o, _)| o.id).collect();
         let stale: Vec<u32> = shown.keys().copied().filter(|id| !keep.contains(id)).collect();
-        let hide =
-            |shown: &mut HashMap<u32, ShownObject>, reliable: &mut ReliableEndpoint<Outbound>, out: &mut Vec<Send>| {
-                for id in &stale {
-                    if reliable.droppable_room() <= OBJECT_QUEUE_RESERVE {
-                        return false;
-                    }
-                    let Some(packet) = reliable.enqueue(now, |event_id| object_hide(event_id, *id)) else {
-                        return false;
-                    };
-                    shown.remove(id);
-                    out.push(Send::one(addr, packet));
-                }
-                true
+        let mut hidden = 0;
+        // Hides the next of `stale`; false when none is left or the queue has no room for it.
+        let mut hide_one = |shown: &mut HashMap<u32, ShownObject>,
+                            reliable: &mut ReliableEndpoint<Outbound>,
+                            out: &mut Vec<Send>,
+                            keep_free: usize| {
+            let Some(id) = stale.get(hidden) else {
+                return false;
             };
+            if reliable.droppable_room() <= keep_free {
+                return false;
+            }
+            let Some(packet) = reliable.enqueue(now, |event_id| object_hide(event_id, *id)) else {
+                return false;
+            };
+            hidden += 1;
+            shown.remove(id);
+            out.push(Send::one(addr, packet));
+            true
+        };
         match pass {
             ObjectPass::Regular => {
                 // Under the same room: a player leaving a dense map must still get its teleport queued after them.
-                if hide(shown, reliable, out) {
-                    show(&visible, placed, shown, reliable, addr, now, out, OBJECT_QUEUE_RESERVE);
+                while hide_one(shown, reliable, out, OBJECT_QUEUE_RESERVE) {}
+                if hidden == stale.len() {
+                    show(
+                        &visible,
+                        placed,
+                        shown,
+                        reliable,
+                        addr,
+                        now,
+                        out,
+                        OBJECT_QUEUE_RESERVE,
+                        &mut |_, _, _| false,
+                    );
                 }
             }
-            ObjectPass::Landing => {
-                show(&visible, placed, shown, reliable, addr, now, out, 1);
-                hide(shown, reliable, out);
+            ObjectPass::Landing { keep_free } => {
+                // What the player lands on goes first; at the client's cap each new show hides one it leaves behind.
+                let keep_free = keep_free.max(1);
+                show(
+                    &visible,
+                    placed,
+                    shown,
+                    reliable,
+                    addr,
+                    now,
+                    out,
+                    keep_free,
+                    &mut |shown, reliable, out| hide_one(shown, reliable, out, keep_free),
+                );
+                while hide_one(shown, reliable, out, keep_free.max(OBJECT_QUEUE_RESERVE)) {}
             }
         }
     }
 }
 
-// Sends what `shown` lacks of `visible`, in its order, leaving `keep_free` places of the queue.
+// The client's room for one more object: frees a place it holds, or false.
+type MakeRoom<'a> =
+    dyn FnMut(&mut HashMap<u32, ShownObject>, &mut ReliableEndpoint<Outbound>, &mut Vec<Send>) -> bool + 'a;
+
+// Sends what `shown` lacks of `visible`, in its order, leaving `keep_free` places of the queue. A new object past the
+// client's cap needs `make_room` first.
 #[allow(clippy::too_many_arguments)]
 fn show(
     visible: &[(&Object, f32)],
-    placed: &HashMap<u32, Placement>,
+    placed: &ObjectPlaces,
     shown: &mut HashMap<u32, ShownObject>,
     reliable: &mut ReliableEndpoint<Outbound>,
     addr: SocketAddr,
     now: Instant,
     out: &mut Vec<Send>,
     keep_free: usize,
+    make_room: &mut MakeRoom<'_>,
 ) {
     for (o, _) in visible {
         let Some(place) = placed.get(&o.id) else {
@@ -1160,6 +1518,9 @@ fn show(
         };
         if shown.get(&o.id) == Some(&holds) {
             continue;
+        }
+        if !shown.contains_key(&o.id) && shown.len() >= MAX_SHOWN_OBJECTS && !make_room(shown, reliable, out) {
+            return;
         }
         if reliable.droppable_room() <= keep_free {
             return;
@@ -1186,6 +1547,9 @@ fn show(
             rev: o.rev,
             bone,
             broken: o.broken.is_some(),
+            scale: o.spec.scale,
+            pose_rev: o.pose_rev,
+            materials: o.materials.clone(),
         });
         let Some(packet) = packet else {
             return;
@@ -1195,8 +1559,14 @@ fn show(
     }
 }
 
-pub(crate) fn placements_by_id(placed: Vec<Placement>) -> HashMap<u32, Placement> {
-    placed.into_iter().map(|p| (p.id, p)).collect()
+// One fewer of `key`, gone at none.
+fn forget<K: std::hash::Hash + Eq>(counts: &mut HashMap<K, usize>, key: K) {
+    if let Some(n) = counts.get_mut(&key) {
+        *n -= 1;
+        if *n == 0 {
+            counts.remove(&key);
+        }
+    }
 }
 
 fn object_hide(event_id: u32, object_id: u32) -> Outbound {
@@ -1216,6 +1586,9 @@ fn object_hide(event_id: u32, object_id: u32) -> Outbound {
         rev: 0,
         bone: 0,
         broken: false,
+        scale: 1.0,
+        pose_rev: 0,
+        materials: Vec::new(),
     }
 }
 
@@ -1241,6 +1614,7 @@ mod tests {
             parent: None,
             viewer: None,
             scope: WORLD,
+            scale: 1.0,
         }
     }
 
@@ -1287,6 +1661,321 @@ mod tests {
 
     fn barrel() -> ObjectSpec {
         ObjectSpec { model: 1225, ..spec() }
+    }
+
+    #[test]
+    fn only_a_new_place_or_movement_changes_the_pose_revision() {
+        let mut objects = Objects::default();
+        let id = objects.add(spec()).expect("room");
+        let now = Instant::now();
+        let to = [10.0, 0.0, 0.0];
+        objects
+            .start_move(id, to, [0.0; 3], Duration::from_secs(10), now)
+            .expect("free");
+        let moving = objects.pose_rev(id);
+        let look = ObjectMaterial {
+            slot: 0,
+            color: Some(1),
+            source: None,
+        };
+        objects.set_material(id, 0, Some(look)).expect("found");
+        objects.set_scale(id, 2.0, now).expect("scalable");
+        assert_eq!(objects.pose_rev(id), moving, "shown again along the same movement");
+        // Put elsewhere, then sent off to the same end: another way there.
+        objects.set_position(id, [-30.0, 0.0, 0.0], now);
+        objects
+            .start_move(id, to, [0.0; 3], Duration::from_secs(10), now)
+            .expect("free");
+        assert_ne!(objects.pose_rev(id), moving);
+        let rerouted = objects.pose_rev(id);
+        objects.stop_move(id, now);
+        assert_ne!(objects.pose_rev(id), rerouted);
+    }
+
+    #[test]
+    fn a_material_look_replaces_its_slot_and_a_repeat_sends_nothing() {
+        let mut objects = Objects::default();
+        let id = objects.add(spec()).expect("room");
+        let look = |color: u32| ObjectMaterial {
+            slot: 0,
+            color: Some(color),
+            source: None,
+        };
+        let rev = objects.rev(id);
+        assert_eq!(objects.set_material(id, 3, Some(look(1))), Ok(true));
+        assert_eq!(objects.set_material(id, 1, Some(look(2))), Ok(true));
+        assert_ne!(objects.rev(id), rev, "viewers get it again");
+        let worn_rev = objects.rev(id);
+        assert_eq!(objects.set_material(id, 1, Some(look(2))), Ok(false));
+        assert_eq!(objects.rev(id), worn_rev, "a repeat sends nothing");
+        assert_eq!(
+            objects.material(id, 3),
+            Some(Some(ObjectMaterial { slot: 3, ..look(1) })),
+            "the slot is the one it was set at"
+        );
+        let slots: Vec<u8> = objects
+            .find(id)
+            .expect("object")
+            .materials
+            .iter()
+            .map(|m| m.slot)
+            .collect();
+        assert_eq!(slots, [1, 3], "by ascending slot");
+        assert_eq!(objects.set_material(id, 3, None), Ok(true));
+        assert_eq!(objects.material(id, 3), Some(None));
+        assert_eq!(objects.set_material(id, 3, None), Ok(false), "its model's look already");
+        assert_eq!(objects.set_material(99, 0, None), Err(ObjectEditError::NotFound));
+    }
+
+    #[test]
+    fn each_material_source_model_counts_once_against_the_limit() {
+        let mut objects = Objects::default();
+        let source = |model: u16| ObjectMaterial {
+            slot: 0,
+            color: None,
+            source: Some((model, 0)),
+        };
+        for model in 0..MAX_MATERIAL_SOURCES as u16 {
+            let id = objects.add(spec()).expect("room");
+            assert_eq!(objects.set_material(id, 0, Some(source(1000 + model))), Ok(true));
+        }
+        let other = objects.add(spec()).expect("room");
+        assert_eq!(
+            objects.set_material(other, 0, Some(source(5000))),
+            Err(ObjectEditError::TooManyMaterialSources)
+        );
+        assert_eq!(
+            objects.set_material(other, 0, Some(source(1000))),
+            Ok(true),
+            "a model in use already"
+        );
+        let worn = objects.add(spec()).expect("room");
+        assert_eq!(objects.set_material(worn, 0, Some(source(1001))), Ok(true));
+        assert_eq!(objects.set_material(worn, 0, Some(source(1001))), Ok(false));
+        assert_eq!(
+            objects.set_material(worn, 0, Some(source(5000))),
+            Err(ObjectEditError::TooManyMaterialSources)
+        );
+    }
+
+    #[test]
+    fn a_new_scale_is_shown_again_and_a_repeat_sends_nothing() {
+        let mut objects = Objects::default();
+        let id = objects.add(spec()).expect("room");
+        let rev = objects.rev(id);
+        assert_eq!(objects.set_scale(id, 2.0, Instant::now()), Ok(true));
+        assert_eq!(objects.scale(id), Some(2.0));
+        let scaled_rev = objects.rev(id);
+        assert_ne!(rev, scaled_rev, "viewers get it again");
+        assert_eq!(objects.set_scale(id, 2.0, Instant::now()), Ok(false));
+        assert_eq!(objects.rev(id), scaled_rev, "a repeat sends nothing");
+        assert_eq!(
+            objects.set_scale(99, 2.0, Instant::now()),
+            Err(ObjectEditError::NotFound)
+        );
+    }
+
+    #[test]
+    fn a_model_with_a_damaged_look_keeps_its_size() {
+        let mut objects = Objects::default();
+        let tree = objects.add(ObjectSpec { model: 738, ..spec() }).expect("room");
+        assert_eq!(
+            objects.set_scale(tree, 2.0, Instant::now()),
+            Err(ObjectEditError::FixedSize)
+        );
+        assert_eq!(
+            objects.set_scale(tree, 1.0, Instant::now()),
+            Ok(false),
+            "its own size is no change"
+        );
+    }
+
+    #[test]
+    fn each_model_and_size_counts_once_against_the_limit() {
+        let mut objects = Objects::default();
+        let sizes: Vec<u32> = (0..MAX_OBJECT_SIZES)
+            .map(|i| {
+                let id = objects.add(spec()).expect("room");
+                let scale = 1.5 + i as f32 * 0.01;
+                objects.set_scale(id, scale, Instant::now()).expect("within the limit");
+                id
+            })
+            .collect();
+        let more = objects.add(spec()).expect("room");
+        assert_eq!(
+            objects.set_scale(more, 9.0, Instant::now()),
+            Err(ObjectEditError::TooManySizes)
+        );
+        assert_eq!(objects.set_scale(more, 1.5, Instant::now()), Ok(true), "a size in use");
+        assert!(!objects.size_room(1225, 1.5, None), "another model is another count");
+        // The only object at its size takes another one: the count stays.
+        let last = *sizes.last().expect("some");
+        assert_eq!(objects.set_scale(last, 9.0, Instant::now()), Ok(true));
+        assert!(!objects.size_room(3095, 7.0, None));
+        objects.remove(last);
+        assert!(objects.size_room(3095, 7.0, None), "a size goes with its last object");
+        assert!(
+            objects.looks_room([(3095, 7.0), (3095, 1.0)], []),
+            "the free size, and none for its own"
+        );
+        assert!(
+            !objects.looks_room([(3095, 7.0), (3095, 8.0)], []),
+            "two new sizes, one place"
+        );
+    }
+
+    #[test]
+    fn a_removed_object_frees_the_models_its_materials_wear() {
+        let mut objects = Objects::default();
+        let source = |model: u16| ObjectMaterial {
+            slot: 0,
+            color: None,
+            source: Some((model, 0)),
+        };
+        let worn: Vec<u32> = (0..MAX_MATERIAL_SOURCES as u16)
+            .map(|model| {
+                let id = objects.add(spec()).expect("room");
+                objects.set_material(id, 0, Some(source(1000 + model))).expect("room");
+                id
+            })
+            .collect();
+        let other = objects.add(spec()).expect("room");
+        assert_eq!(
+            objects.set_material(other, 0, Some(source(5000))),
+            Err(ObjectEditError::TooManyMaterialSources)
+        );
+        assert!(objects.remove(worn[0]));
+        assert_eq!(objects.set_material(other, 0, Some(source(5000))), Ok(true));
+    }
+
+    #[test]
+    fn an_object_put_on_another_parent_goes_only_with_that_one() {
+        let mut objects = Objects::default();
+        let now = Instant::now();
+        let first = objects.add(spec()).expect("room");
+        let second = objects.add(spec()).expect("room");
+        let child = objects.add(spec()).expect("room");
+        for parent in [first, second] {
+            objects
+                .attach(child, ObjectParent::Object(parent), [0.0; 3], [0.0; 3], now)
+                .expect("free");
+        }
+        assert!(objects.remove(first));
+        assert!(objects.contains(child), "it left the first");
+        assert!(objects.remove(second));
+        assert!(!objects.contains(child), "it went with the second");
+    }
+
+    #[test]
+    fn a_parent_keeps_only_the_children_that_hang_on_it() {
+        let mut objects = Objects::default();
+        let now = Instant::now();
+        let parent = objects.add(spec()).expect("room");
+        let other = objects.add(spec()).expect("room");
+        let put_on = |objects: &mut Objects, child: u32, on: u32| {
+            objects
+                .attach(child, ObjectParent::Object(on), [0.0; 3], [0.0; 3], now)
+                .expect("free");
+        };
+        for _ in 0..100 {
+            let child = objects.add(spec()).expect("room");
+            put_on(&mut objects, child, parent);
+            put_on(&mut objects, child, other);
+            put_on(&mut objects, child, parent);
+            assert!(objects.remove(child));
+        }
+        let kept = objects.add(spec()).expect("room");
+        put_on(&mut objects, kept, parent);
+        assert_eq!(objects.children.get(&parent), Some(&BTreeSet::from([kept])));
+        assert!(!objects.children.contains_key(&other));
+    }
+
+    #[test]
+    fn only_a_moving_object_carries_what_stands_on_it() {
+        let mut objects = Objects::default();
+        let now = Instant::now();
+        let id = objects.add(spec()).expect("room");
+        objects.add(spec()).expect("room");
+        let speed = |objects: &Objects, at: Instant| objects.moving_speed_near([0.0; 3], WORLD, 5.0, at);
+        assert_eq!(speed(&objects, now), 0.0);
+        let way = [10.0, 0.0, 0.0];
+        objects
+            .start_move(id, way, [0.0; 3], Duration::from_secs(1), now)
+            .expect("free");
+        assert_eq!(speed(&objects, now), 10.0);
+        assert_eq!(objects.stop_move(id, now), Some(true));
+        assert_eq!(speed(&objects, now), 0.0);
+        objects
+            .start_move(id, way, [0.0; 3], Duration::from_secs(1), now)
+            .expect("free");
+        let later = now + Duration::from_secs(2);
+        objects.advance(later);
+        assert_eq!(speed(&objects, later), 0.0, "the movement ended");
+        assert!(objects.moving.is_empty());
+    }
+
+    #[test]
+    fn a_set_of_new_looks_fits_only_whole() {
+        let mut objects = Objects::default();
+        for model in 0..MAX_MATERIAL_SOURCES as u16 - 1 {
+            let id = objects.add(spec()).expect("room");
+            let look = ObjectMaterial {
+                slot: 0,
+                color: None,
+                source: Some((1000 + model, 0)),
+            };
+            assert_eq!(objects.set_material(id, 0, Some(look)), Ok(true));
+        }
+        assert!(objects.looks_room([], [1000, 5000]), "one model in use, one new");
+        assert!(!objects.looks_room([], [5000, 5001]), "two new, one place");
+    }
+
+    #[test]
+    fn a_piece_of_the_coast_grows_no_larger_than_the_largest_model() {
+        let mut objects = Objects::default();
+        let coast = objects.add(ObjectSpec { model: 7047, ..spec() }).expect("room");
+        assert_eq!(objects.set_scale(coast, 3.0, Instant::now()), Ok(true));
+        assert_eq!(
+            objects.set_scale(coast, 10.0, Instant::now()),
+            Err(ObjectEditError::TooLarge)
+        );
+        assert_eq!(objects.scale(coast), Some(3.0));
+    }
+
+    #[test]
+    fn a_new_size_reaches_only_from_when_it_was_set() {
+        let mut objects = Objects::default();
+        let start = Instant::now();
+        let id = objects.add(barrel()).expect("room");
+        let moved = start + Duration::from_millis(50);
+        objects.set_position(id, [10.0, 0.0, 0.0], moved);
+        let grown = start + Duration::from_millis(100);
+        objects.set_scale(id, 5.0, grown).expect("scalable");
+        // 2 m from where it stood small (reach 1.1 m) before the move: the 5.5 m of its new size never stood there.
+        assert!(!on_way(&objects, id, [2.0, 0.0, 0.0], start, grown));
+        assert!(
+            on_way(&objects, id, [6.0, 0.0, 0.0], start, grown),
+            "near where it stands grown"
+        );
+    }
+
+    #[test]
+    fn a_shot_reaches_as_far_as_the_size_it_was_fired_at() {
+        let mut objects = Objects::default();
+        let start = Instant::now();
+        let id = objects.add(barrel()).expect("room");
+        // The barrel reaches 1.1 m, at twice its size 2.2 m.
+        assert!(!on_way(&objects, id, [2.0, 0.0, 0.0], start, start));
+        objects.set_scale(id, 2.0, start).expect("scalable");
+        assert!(on_way(&objects, id, [2.0, 0.0, 0.0], start, start));
+        let later = start + Duration::from_millis(100);
+        objects.set_scale(id, 1.0, later).expect("scalable");
+        assert!(
+            on_way(&objects, id, [2.0, 0.0, 0.0], start, later),
+            "fired before the shooter saw it shrink"
+        );
+        let after = later + Duration::from_millis(1);
+        assert!(!on_way(&objects, id, [2.0, 0.0, 0.0], after, after));
     }
 
     #[test]
@@ -1790,7 +2479,7 @@ mod tests {
                     rot: NO_ROTATION,
                 },
             );
-            let placed = placements_by_id(objects.place_all(&parents, now));
+            let placed = objects.places(&parents, now);
             let viewer = ObjectViewer {
                 id: 1,
                 pos: [0.0; 3],
@@ -1832,6 +2521,53 @@ mod tests {
             ),
             "{sent:?}"
         );
+    }
+
+    #[test]
+    fn a_landing_at_the_clients_cap_hides_one_before_each_new_show() {
+        let mut objects = Objects::default();
+        let id = objects.add(spec()).expect("room");
+        let placed = objects.places(&ObjectParents::default(), Instant::now());
+        let place = *placed.get(&id).expect("placed");
+        // The client holds as many as it can, all of them left behind.
+        let mut shown: HashMap<u32, ShownObject> = (0..MAX_SHOWN_OBJECTS as u32)
+            .map(|i| (1_000_000 + i, ShownObject { rev: 1, interior: 0 }))
+            .collect();
+        let players = PlayerSet::default();
+        let vehicles = HashSet::new();
+        let viewer = ObjectViewer {
+            id: 1,
+            pos: place.pos,
+            scope: place.scope,
+            streamed_players: &players,
+            streamed_vehicles: &vehicles,
+        };
+        let mut reliable = ReliableEndpoint::new(Instant::now());
+        let mut out = Vec::new();
+        objects.reconcile(
+            viewer,
+            &placed,
+            &mut shown,
+            &mut reliable,
+            "127.0.0.1:1".parse().expect("valid"),
+            Instant::now(),
+            &mut out,
+            ObjectPass::Landing { keep_free: 1 },
+        );
+        let first: Vec<(u32, bool)> = out
+            .iter()
+            .take(2)
+            .filter_map(|send| match send.packet {
+                Outbound::ObjectState { object_id, active, .. } => Some((object_id, active)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(first.as_slice(), [(_, false), (shown_id, true)] if *shown_id == id),
+            "{first:?}"
+        );
+        assert!(shown.len() <= MAX_SHOWN_OBJECTS);
+        assert!(shown.contains_key(&id));
     }
 
     fn assert_near(a: [f32; 3], b: [f32; 3]) {
@@ -2061,10 +2797,11 @@ mod tests {
             },
         );
         let now = Instant::now();
-        let placed = objects.place_all(&parents, now);
-        assert_eq!(placed.len(), 1);
-        assert_eq!(placed[0].pos, [10.0, 0.0, 2.0]);
-        assert_eq!(placed[0].scope, inside);
+        let placed = objects.places(&parents, now);
+        assert_eq!(placed.by_id.len(), 1);
+        let at = placed.get(&id).expect("placed");
+        assert_eq!(at.pos, [10.0, 0.0, 2.0]);
+        assert_eq!(at.scope, inside);
         assert_eq!(objects.detach(id, &parents, now), Some(true));
         let spec = objects.spec(id).expect("there");
         assert_eq!((spec.pos, spec.scope, spec.parent), ([10.0, 0.0, 2.0], inside, None));
@@ -2122,8 +2859,8 @@ mod tests {
             objects.attach_in_place(base, ObjectParent::PlayerBone(1, PedBone::Head), &parents, now),
             Err(ObjectEditError::OnBone)
         );
-        let placed = objects.place_all(&parents, now);
-        let at = placed.iter().find(|p| p.id == hat).expect("placed");
+        let placed = objects.places(&parents, now);
+        let at = placed.get(&hat).expect("placed");
         assert_eq!(at.pos, [10.0, 0.0, 0.0]);
         assert_eq!(
             ObjectParent::wire(objects.spec(hat).expect("there").parent),
@@ -2142,5 +2879,49 @@ mod tests {
         }
         assert_eq!(PedBone::ALL.len(), crate::protocol::MAX_OBJECT_BONE as usize);
         assert_eq!(PedBone::from_name("jaw"), None);
+    }
+    // The cost of one visibility pass over a full server, or `PASS_COST_OBJECTS` objects:
+    // `cargo test --release --lib pass_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn pass_cost() {
+        const VIEWERS: usize = 100;
+        let count: usize = std::env::var("PASS_COST_OBJECTS").map_or(MAX_OBJECTS, |n| n.parse().expect("a count"));
+        let mut objects = Objects::default();
+        let mut seed = 1u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 * 6000.0 - 3000.0
+        };
+        while objects.len() < count.min(MAX_OBJECTS) {
+            objects.add(ObjectSpec {
+                pos: [next(), next(), 10.0],
+                stream_distance: 300.0,
+                ..spec()
+            });
+        }
+        let viewers: Vec<[f32; 3]> = (0..VIEWERS).map(|_| [next(), next(), 10.0]).collect();
+        let (players, vehicles) = (PlayerSet::default(), HashSet::new());
+        let now = Instant::now();
+        let started = Instant::now();
+        let placed = objects.places(&ObjectParents::default(), now);
+        let placing = started.elapsed();
+        let mut shown = 0;
+        for (i, pos) in viewers.iter().enumerate() {
+            let viewer = ObjectViewer {
+                id: i as u32,
+                pos: *pos,
+                scope: WORLD,
+                streamed_players: &players,
+                streamed_vehicles: &vehicles,
+            };
+            shown += objects.visible_to(&viewer, &placed).len();
+        }
+        println!(
+            "{} objects, {VIEWERS} viewers: placing {placing:?}, pass {:?}, {} shown on average",
+            objects.len(),
+            started.elapsed(),
+            shown / VIEWERS
+        );
     }
 }

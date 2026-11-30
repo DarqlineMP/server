@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::protocol::{
     CLIENT_FILE_HASH_LEN, CLIENT_PATH_LEN, MAX_CLIENT_FILE_SIZE, MAX_CLIENT_FILES, MAX_CLIENT_RESOURCE_SIZE,
-    client_file_mime, client_path_str_ok, resource_name_str_ok,
+    client_file_mime, client_path_str_ok, put_client_file_entry, resource_name_str_ok,
 };
 use crate::resource::files;
 
@@ -29,6 +29,29 @@ pub struct ClientResource {
     pub name: String,
     pub generation: u32,
     pub files: Vec<ClientFile>,
+    /// The entries of `files` in order, as clients fetch them from `MANIFEST_PATH`, and their SHA-256.
+    pub manifest: Arc<[u8]>,
+    pub manifest_sha256: [u8; CLIENT_FILE_HASH_LEN],
+    /// The run's object models (ADR 0074), each with its model file among `files`.
+    pub models: Vec<ClientModel>,
+}
+
+/// Where a run serves its manifest: no client file can have this path, which has no extension.
+pub const MANIFEST_PATH: &str = "manifest";
+
+/// A model of a resource run: the game's object model it behaves as, its model file and how far it reaches.
+#[derive(Debug, Clone)]
+pub struct ClientModel {
+    pub name: String,
+    pub base: u16,
+    /// Index of the model file in `files`.
+    pub file: u16,
+    pub reach: f32,
+}
+
+/// Where a run serves its compiled model `name`; a client file of the resource at that path refuses the start.
+pub(crate) fn model_file_path(name: &str) -> String {
+    format!("_models/{name}.model")
 }
 
 impl ClientResource {
@@ -66,16 +89,59 @@ impl ClientResource {
                 bytes: bytes.into(),
             });
         }
+        let mut manifest = Vec::new();
+        for f in &out {
+            put_client_file_entry(&mut manifest, &f.path, f.bytes.len() as u32, &f.sha256);
+        }
         Ok(Self {
             name: name.to_string(),
             generation,
             files: out,
+            manifest_sha256: Sha256::digest(&manifest).into(),
+            manifest: manifest.into(),
+            models: Vec::new(),
         })
+    }
+
+    /// The set of `from_files` plus the compiled models: each model's file is added under `model_file_path`.
+    pub(crate) fn with_models(
+        name: &str,
+        generation: u32,
+        mut files: Vec<(String, Vec<u8>)>,
+        models: Vec<(String, u16, crate::resource_models::CompiledModel)>,
+    ) -> Result<Self, String> {
+        let mut declared = Vec::with_capacity(models.len());
+        for (model, base, compiled) in models {
+            let path = model_file_path(&model);
+            if files.iter().any(|(p, _)| *p == path) {
+                return Err(format!("client file '{path}' is where model '{model}' is served"));
+            }
+            declared.push((model, base, files.len(), compiled.reach));
+            files.push((path, compiled.bytes));
+        }
+        let mut res = Self::from_files(name, generation, files)?;
+        res.models = declared
+            .into_iter()
+            .map(|(name, base, file, reach)| ClientModel {
+                name,
+                base,
+                // Below MAX_CLIENT_FILES: from_files accepted the set.
+                file: file as u16,
+                reach,
+            })
+            .collect();
+        Ok(res)
     }
 
     /// Reads the declared files from the resource directory. An entry that ends in `/` is a folder and stands for every
     /// file under it; the result is the same explicit set, held to the same rules.
-    pub fn load(dir: &Path, name: &str, generation: u32, entries: &[String]) -> Result<Self, String> {
+    pub(crate) fn load(
+        dir: &Path,
+        name: &str,
+        generation: u32,
+        entries: &[String],
+        models: Vec<(String, u16, crate::resource_models::CompiledModel)>,
+    ) -> Result<Self, String> {
         let mut paths = Vec::new();
         for entry in entries {
             match entry.strip_suffix('/') {
@@ -115,11 +181,16 @@ impl ClientResource {
             let bytes = std::fs::read(&full).map_err(|e| format!("client file '{path}': {e}"))?;
             read.push((path, bytes));
         }
-        Self::from_files(name, generation, read)
+        Self::with_models(name, generation, read, models)
     }
 
     pub fn file(&self, path: &str) -> Option<&ClientFile> {
         self.files.iter().find(|f| f.path == path)
+    }
+
+    /// The bytes of the files together.
+    pub fn size(&self) -> u64 {
+        self.files.iter().map(|f| f.bytes.len() as u64).sum()
     }
 }
 

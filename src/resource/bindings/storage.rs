@@ -1,5 +1,6 @@
 //! `dlmp.db`: the resource's storage namespace (ADR 0054). A call queues its request and returns at once; the answer
-//! reaches the callback in a later step through `ResourceHost::deliver_storage`. Present only with `[storage]`.
+//! reaches the callback, or resumes the task of an await variant (ADR 0068), in a later step through
+//! `ResourceHost::deliver_storage`. Present only with `[storage]`.
 
 use crate::resource::registry::StorageCall;
 use crate::storage::{
@@ -12,60 +13,100 @@ use super::*;
 pub(super) fn install(
     lua: &Lua,
     dlmp: &Table,
-    id: ResourceId,
-    name: &str,
     namespace: Rc<Namespace>,
-    registries: &SharedRegistries,
+    owner: &tasks::Owner,
+    awaiting: &Function,
 ) -> mlua::Result<()> {
     let db = lua.create_table()?;
+    // The resource picks its SQL dialect by it (ADR 0069).
+    db.set("backend", namespace.backend())?;
+    let queue = Rc::new(Queue {
+        namespace,
+        registries: owner.registries.clone(),
+        resource: owner.resource,
+        resource_name: owner.name.clone(),
+        watchdog: owner.watchdog.clone(),
+    });
 
-    let (ns, reg, res_name) = (namespace.clone(), registries.clone(), name.to_string());
+    let q = queue.clone();
     db.set(
         "query",
         lua.create_function(move |lua, (sql, a, b): (String, Value, Value)| {
             let (params, callback) = params_and_callback(a, b)?;
             let callback =
                 callback.ok_or_else(|| mlua::Error::RuntimeError("dlmp.db.query needs a callback".into()))?;
-            let request = Request::Query(statement(sql, params)?);
-            submit(lua, &ns, &reg, id, &res_name, request, Some(callback))
+            q.called_back(lua, Request::Query(statement(sql, params)?), Some(callback))
         })?,
     )?;
-
-    let (ns, reg, res_name) = (namespace.clone(), registries.clone(), name.to_string());
+    let q = queue.clone();
     db.set(
         "exec",
         lua.create_function(move |lua, (sql, a, b): (String, Value, Value)| {
             let (params, callback) = params_and_callback(a, b)?;
-            let request = Request::Exec(statement(sql, params)?);
-            submit(lua, &ns, &reg, id, &res_name, request, callback)
+            q.called_back(lua, Request::Exec(statement(sql, params)?), callback)
         })?,
     )?;
-
-    let (ns, reg, res_name) = (namespace, registries.clone(), name.to_string());
+    let q = queue.clone();
     db.set(
         "transaction",
         lua.create_function(move |lua, (statements, callback): (Table, Option<Function>)| {
-            let count = statements.raw_len();
-            if count == 0 || count > MAX_BATCH {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "a transaction takes 1..{MAX_BATCH} statements, not {count}"
-                )));
-            }
-            let mut batch = Vec::with_capacity(count);
-            for i in 1..=count {
-                let entry: Table = statements.raw_get(i).map_err(|_| {
-                    mlua::Error::RuntimeError(format!("transaction statement {i} must be a {{sql, params?}} table"))
-                })?;
-                let sql: String = entry.raw_get(1).map_err(|_| {
-                    mlua::Error::RuntimeError(format!("transaction statement {i} needs its SQL string first"))
-                })?;
-                batch.push(statement(sql, entry.raw_get::<Option<Table>>(2)?)?);
-            }
-            submit(lua, &ns, &reg, id, &res_name, Request::Transaction(batch), callback)
+            q.called_back(lua, Request::Transaction(batch(&statements)?), callback)
         })?,
     )?;
 
+    // A task suspends on the ticket the submit returns (ADR 0068).
+    let q = queue.clone();
+    let submit = lua.create_function(move |lua, (sql, params): (String, Value)| {
+        q.awaited(lua, Request::Query(statement(sql, params_only(params)?)?))
+    })?;
+    db.set(
+        "query_await",
+        awaiting.call::<Function>(("dlmp.db.query_await", submit))?,
+    )?;
+    let q = queue.clone();
+    let submit = lua.create_function(move |lua, (sql, params): (String, Value)| {
+        q.awaited(lua, Request::Exec(statement(sql, params_only(params)?)?))
+    })?;
+    db.set("exec_await", awaiting.call::<Function>(("dlmp.db.exec_await", submit))?)?;
+    let q = queue;
+    let submit =
+        lua.create_function(move |lua, statements: Table| q.awaited(lua, Request::Transaction(batch(&statements)?)))?;
+    db.set(
+        "transaction_await",
+        awaiting.call::<Function>(("dlmp.db.transaction_await", submit))?,
+    )?;
+
     dlmp.set("db", db)
+}
+
+// The statements of a transaction: `{sql, params?}` each.
+fn batch(statements: &Table) -> mlua::Result<Vec<Statement>> {
+    let count = statements.raw_len();
+    if count == 0 || count > MAX_BATCH {
+        return Err(mlua::Error::RuntimeError(format!(
+            "a transaction takes 1..{MAX_BATCH} statements, not {count}"
+        )));
+    }
+    let mut batch = Vec::with_capacity(count);
+    for i in 1..=count {
+        let entry: Table = statements.raw_get(i).map_err(|_| {
+            mlua::Error::RuntimeError(format!("transaction statement {i} must be a {{sql, params?}} table"))
+        })?;
+        let sql: String = entry
+            .raw_get(1)
+            .map_err(|_| mlua::Error::RuntimeError(format!("transaction statement {i} needs its SQL string first")))?;
+        batch.push(statement(sql, entry.raw_get::<Option<Table>>(2)?)?);
+    }
+    Ok(batch)
+}
+
+// `(sql, params?)` of an await variant.
+fn params_only(params: Value) -> mlua::Result<Option<Table>> {
+    match params {
+        Value::Nil => Ok(None),
+        Value::Table(t) => Ok(Some(t)),
+        _ => Err(mlua::Error::RuntimeError("expected (sql, params?)".into())),
+    }
 }
 
 // `(params?, callback?)`: the parameter table may be left out before the callback.
@@ -151,34 +192,55 @@ fn value(v: Value, position: i64) -> mlua::Result<DbValue> {
     })
 }
 
-fn submit(
-    lua: &Lua,
-    namespace: &Namespace,
-    registries: &SharedRegistries,
+/// The resource's way to queue requests in its namespace.
+struct Queue {
+    namespace: Rc<Namespace>,
+    registries: SharedRegistries,
     resource: ResourceId,
-    resource_name: &str,
-    request: Request,
-    callback: Option<Function>,
-) -> mlua::Result<actions::LuaPair> {
-    let ticket = {
-        let mut reg = registries.borrow_mut();
-        let pending = reg.storage_calls.iter().filter(|c| c.resource == resource).count();
-        if pending >= MAX_PENDING {
-            return fail(lua, &format!("{MAX_PENDING} storage requests are already waiting"));
-        }
-        reg.next_storage_ticket += 1;
-        reg.next_storage_ticket
-    };
-    if let Err(e) = namespace.submit(ticket, request) {
-        return fail(lua, e);
+    resource_name: String,
+    watchdog: Watchdog,
+}
+
+impl Queue {
+    // Queues `request` for `callback`, None for an awaited request or a write nobody waits for; its ticket, or why not.
+    fn submit(&self, request: Request, callback: Option<Function>) -> Result<u64, String> {
+        let ticket = {
+            let mut reg = self.registries.borrow_mut();
+            let pending = reg.storage_calls.iter().filter(|c| c.resource == self.resource).count();
+            if pending >= MAX_PENDING {
+                return Err(format!("{MAX_PENDING} storage requests are already waiting"));
+            }
+            reg.next_ticket += 1;
+            reg.next_ticket
+        };
+        self.namespace.submit(ticket, request)?;
+        self.registries.borrow_mut().storage_calls.push(StorageCall {
+            ticket,
+            resource: self.resource,
+            resource_name: self.resource_name.clone(),
+            callback,
+        });
+        Ok(ticket)
     }
-    registries.borrow_mut().storage_calls.push(StorageCall {
-        ticket,
-        resource,
-        resource_name: resource_name.to_string(),
-        callback,
-    });
-    Ok(ok_true())
+
+    fn called_back(&self, lua: &Lua, request: Request, callback: Option<Function>) -> mlua::Result<actions::LuaPair> {
+        match self.submit(request, callback) {
+            Ok(_) => Ok(ok_true()),
+            Err(e) => fail(lua, &e),
+        }
+    }
+
+    // A task past its deadline queues nothing more: it fails here, where its stack still shows why, also when the
+    // deadline passed while the request was being built.
+    fn awaited(&self, lua: &Lua, request: Request) -> mlua::Result<actions::LuaPair> {
+        if self.watchdog.expired() {
+            return Err(mlua::Error::RuntimeError(dispatch::TIME_LIMIT_ERROR.into()));
+        }
+        match self.submit(request, None) {
+            Ok(ticket) => Ok((Value::Integer(ticket as i64), Value::Nil)),
+            Err(e) => fail(lua, &e),
+        }
+    }
 }
 
 /// The callback arguments of `reply`: rows as a list of `{column = value}`, a change count, `true`, or `nil, err`.

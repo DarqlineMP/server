@@ -8,11 +8,11 @@ use crate::protocol::{
 use crate::protocol::{
     MAX_TABLE_CELL_LEN, MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, TABLE_ALIGN_LEFT, TABLE_ALIGN_RIGHT, TABLE_COLUMN_TITLE_LEN,
 };
-use crate::protocol::{MENU_INPUT_BACK, MENU_INPUT_SELECT, MENU_NO_ITEM};
+use crate::protocol::{MENU_INPUT_BACK, MENU_INPUT_SELECT, MENU_NO_ITEM, ObjectMaterial};
 use crate::reliable::MAX_PENDING_RELIABLE;
 use crate::sdk::{
-    Attach, BlipParams, CheckpointParams, DialogParams, GangZoneParams, LabelParams, ObjectParams, ObjectParentId,
-    TableCell, TableColumn, TableParams,
+    Attach, BlipParams, BuildingRemovalParams, CheckpointParams, DialogParams, GangZoneParams, LabelParams,
+    MaterialLook, ObjectParams, ObjectParentId, SeaLevelParams, TableCell, TableColumn, TableParams,
 };
 
 fn label(pos: [f32; 3]) -> LabelParams {
@@ -91,6 +91,45 @@ fn zone_edges(sends: &[Send]) -> Vec<(SocketAddr, bool)> {
         .iter()
         .filter_map(|send| match send.packet {
             Outbound::GangZone { active, .. } => Some((send.to[0], active)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn removal(model: Option<u16>, radius: f32) -> BuildingRemovalParams {
+    BuildingRemovalParams {
+        model,
+        pos: [2494.3, -1696.2, 17.1],
+        radius,
+        scope: WorldScope::default(),
+    }
+}
+
+fn sea(level: f32, virtual_world: u32) -> SeaLevelParams {
+    SeaLevelParams {
+        level,
+        scope: WorldScope {
+            virtual_world,
+            interior: 0,
+        },
+    }
+}
+
+fn sea_levels(sends: &[Send]) -> Vec<(SocketAddr, Option<f32>)> {
+    sends
+        .iter()
+        .filter_map(|send| match send.packet {
+            Outbound::WaterLevel { sea, .. } => Some((send.to[0], sea)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn removal_edges(sends: &[Send]) -> Vec<(SocketAddr, bool)> {
+    sends
+        .iter()
+        .filter_map(|send| match send.packet {
+            Outbound::BuildingRemoval { active, .. } => Some((send.to[0], active)),
             _ => None,
         })
         .collect()
@@ -612,6 +651,7 @@ fn object(pos: [f32; 3]) -> ObjectParams {
         parent: None,
         viewer: None,
         scope: WorldScope::default(),
+        scale: 1.0,
     }
 }
 
@@ -646,6 +686,41 @@ fn an_object_is_shown_by_distance_and_scope_and_hidden_on_removal() {
         vec![(addr(1), false)]
     );
     assert_eq!(s.api().remove_object(id), Err(ApiError::ObjectNotFound(id)));
+}
+
+#[test]
+fn an_object_comes_back_into_view_with_its_material_look() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    let at = spawn_pos(&mut s);
+    let (id, _) = s.api().add_object(object(offset(at, 50.0))).expect("valid");
+    let look = MaterialLook {
+        color: Some(0x336699),
+        source: Some((1346, 2)),
+    };
+    s.api().set_object_material(id, 1, Some(look)).expect("valid");
+    let worn = vec![ObjectMaterial {
+        slot: 1,
+        color: look.color,
+        source: look.source,
+    }];
+    let shown = |sends: &[Send]| {
+        sends.iter().find_map(|send| match &send.packet {
+            Outbound::ObjectState {
+                active: true,
+                materials,
+                ..
+            } => Some(materials.clone()),
+            _ => None,
+        })
+    };
+    sync_at(&mut s, 1, addr(1), offset(at, 500.0));
+    assert_eq!(object_edges(&s.tick()), vec![(addr(1), false)]);
+    sync_at(&mut s, 2, addr(1), at);
+    assert_eq!(shown(&s.tick()), Some(worn.clone()), "back in range");
+    s.api().set_virtual_world(PlayerId(0), 7).expect("known");
+    let back = s.api().set_virtual_world(PlayerId(0), 0).expect("known");
+    assert_eq!(shown(&back), Some(worn), "back in its scope");
 }
 
 #[test]
@@ -1250,7 +1325,9 @@ fn a_map_with_no_room_for_a_later_family_queues_nothing() {
     };
     let queued = s.sent_events(&addr(1));
     assert_eq!(
-        s.api().load_map(&document, WorldScope::default()).err(),
+        s.api()
+            .load_map(&document, WorldScope::default(), crate::sdk::EffectOwner(1))
+            .err(),
         Some(ApiError::TooManyPrimitives)
     );
     assert_eq!(s.sent_events(&addr(1)), queued, "no zone show waits to be resent");
@@ -1258,9 +1335,119 @@ fn a_map_with_no_room_for_a_later_family_queues_nothing() {
     assert_eq!(zone_edges(&sends).len(), 1);
     // The same map fits once there is room for its colshape too.
     s.api().remove_colshape(last.expect("added")).expect("known");
-    let (loaded, sends) = s.api().load_map(&document, WorldScope::default()).expect("fits");
+    let (loaded, sends) = s
+        .api()
+        .load_map(&document, WorldScope::default(), crate::sdk::EffectOwner(1))
+        .expect("fits");
     assert_eq!((loaded.gang_zones.len(), loaded.colshapes.len()), (1, 1));
     assert_eq!(zone_edges(&sends).len(), 1);
+}
+
+#[test]
+fn a_map_with_a_size_the_world_has_no_room_for_creates_nothing() {
+    use crate::maps::{MapDocument, MapObject};
+    let mut s = session();
+    join(&mut s, addr(1));
+    let mut last = None;
+    for i in 0..crate::objects::MAX_OBJECT_SIZES {
+        let params = ObjectParams {
+            scale: 2.0 + i as f32 * 0.01,
+            ..object([0.0; 3])
+        };
+        last = Some(s.api().add_object(params).expect("room").0);
+    }
+    let at = |x: f32, scale: f32| MapObject {
+        id: format!("o{x}"),
+        model: 3095.into(),
+        pos: [x, 0.0, 3.0],
+        rot: [0.0; 3],
+        interior: 0,
+        parent: None,
+        stream_distance: 100.0,
+        scale,
+        materials: Vec::new(),
+    };
+    let document = MapDocument {
+        objects: vec![at(1.0, 1.0), at(2.0, 0.5)],
+        ..Default::default()
+    };
+    assert_eq!(
+        s.api()
+            .load_map(&document, WorldScope::default(), crate::sdk::EffectOwner(1))
+            .err(),
+        Some(ApiError::TooManyPrimitives)
+    );
+    let placed = |s: &mut Session| {
+        let api = s.api();
+        (1..=1000)
+            .filter(|&id| {
+                api.object_pose(crate::sdk::ObjectId(id))
+                    .is_some_and(|(pos, _)| pos[0] >= 1.0)
+            })
+            .count()
+    };
+    assert_eq!(placed(&mut s), 0, "not even the object of the usual size");
+    s.api().remove_object(last.expect("added")).expect("known");
+    let (loaded, _) = s
+        .api()
+        .load_map(&document, WorldScope::default(), crate::sdk::EffectOwner(1))
+        .expect("fits");
+    assert_eq!(loaded.objects.len(), 2);
+    assert_eq!(placed(&mut s), 2);
+}
+
+#[test]
+fn a_map_object_of_a_resource_model_loads_while_its_resource_runs() {
+    use crate::client_files::ClientResource;
+    use crate::maps::{MapDocument, MapModel, MapObject};
+    use crate::resource_models::CompiledModel;
+    let mut s = session();
+    join(&mut s, addr(1));
+    let object = |model: MapModel| MapObject {
+        id: "ramp".into(),
+        model,
+        pos: [1.0, 0.0, 3.0],
+        rot: [0.0; 3],
+        interior: 0,
+        parent: None,
+        stream_distance: 100.0,
+        scale: 1.0,
+        materials: Vec::new(),
+    };
+    let document = MapDocument {
+        objects: vec![
+            object(3095.into()),
+            object(MapModel::Resource {
+                resource: "props".into(),
+                model: "ramp".into(),
+            }),
+        ],
+        ..Default::default()
+    };
+    let load = |s: &mut Session| {
+        s.api()
+            .load_map(&document, WorldScope::default(), crate::sdk::EffectOwner(1))
+    };
+    assert_eq!(
+        load(&mut s).err(),
+        Some(ApiError::InvalidPrimitive(
+            "a map object names a model of a resource that is not running"
+        ))
+    );
+    assert!(
+        !s.api().object_exists(crate::sdk::ObjectId(1)),
+        "nothing of the map was made"
+    );
+
+    let compiled = CompiledModel {
+        bytes: vec![0; 16],
+        reach: 2.0,
+    };
+    let run = ClientResource::with_models("props", 1, Vec::new(), vec![("ramp".into(), 3095, compiled)]).unwrap();
+    s.api().add_client_resource(std::sync::Arc::new(run)).unwrap();
+    let (loaded, _) = load(&mut s).expect("loads");
+    let number = s.api().resource_model("props", "ramp").expect("running");
+    assert_eq!(s.api().object_model(loaded.objects[1]), Some(number));
 }
 
 #[test]
@@ -1440,6 +1627,226 @@ fn a_bad_gang_zone_is_refused() {
     ] {
         assert!(s.api().add_gang_zone(params).is_err(), "{params:?}");
     }
+}
+
+#[test]
+fn a_building_removal_applies_to_its_scope_at_any_distance() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    join(&mut s, addr(2));
+    let (id, sends) = s.api().add_building_removal(removal(Some(17697), 2.0)).expect("valid");
+    assert_eq!(removal_edges(&sends).len(), 2, "applied at any distance");
+    let hidden = s.api().set_virtual_world(PlayerId(1), 7).expect("known");
+    assert_eq!(
+        removal_edges(&hidden),
+        vec![(addr(2), false)],
+        "another scope sees the original world"
+    );
+    let back = s.api().set_virtual_world(PlayerId(1), 0).expect("known");
+    assert_eq!(removal_edges(&back), vec![(addr(2), true)]);
+    let restored = s.api().remove_building_removal(id).expect("known");
+    assert_eq!(removal_edges(&restored).len(), 2);
+    assert_eq!(
+        s.api().remove_building_removal(id),
+        Err(ApiError::BuildingRemovalNotFound(id))
+    );
+}
+
+#[test]
+fn a_player_joining_later_gets_the_removals_of_its_scope() {
+    let mut s = session();
+    let (_, sends) = s.api().add_building_removal(removal(Some(17697), 2.0)).expect("valid");
+    assert!(removal_edges(&sends).is_empty(), "nobody to apply it to");
+    let elsewhere = BuildingRemovalParams {
+        scope: WorldScope {
+            virtual_world: 7,
+            interior: 0,
+        },
+        ..removal(None, 50.0)
+    };
+    s.api().add_building_removal(elsewhere).expect("valid");
+    join(&mut s, addr(1));
+    // Moving to world 7 lifts the removal the join applied and applies the one of world 7.
+    let moved = s.api().set_virtual_world(PlayerId(0), 7).expect("known");
+    assert_eq!(removal_edges(&moved), vec![(addr(1), false), (addr(1), true)]);
+}
+
+#[test]
+fn a_teleport_brings_the_removals_of_its_destination_ahead_of_itself() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    s.api().add_building_removal(removal(Some(17697), 2.0)).expect("valid");
+    let inside = BuildingRemovalParams {
+        scope: WorldScope {
+            virtual_world: 0,
+            interior: 3,
+        },
+        ..removal(None, 50.0)
+    };
+    s.api().add_building_removal(inside).expect("valid");
+    let sends = s
+        .api()
+        .teleport_to_ground(PlayerId(0), [2494.3, -1696.2, 17.1], 0.0, 3)
+        .expect("room");
+    let teleport = sends
+        .iter()
+        .position(|send| matches!(send.packet, Outbound::TeleportPlayer { .. }))
+        .expect("teleported");
+    let ahead: Vec<bool> = sends[..teleport]
+        .iter()
+        .filter_map(|send| match send.packet {
+            Outbound::BuildingRemoval { active, .. } => Some(active),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ahead.len(),
+        2,
+        "the lift of the old one and the new one, ahead: {ahead:?}"
+    );
+    assert!(ahead.contains(&true) && ahead.contains(&false));
+    assert!(
+        removal_edges(&sends[teleport..]).is_empty(),
+        "nothing left for the pass after it"
+    );
+}
+
+#[test]
+fn a_teleport_brings_every_removal_of_its_destination_ahead_of_itself() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    let land = [2494.3, -1696.2, 17.1];
+    // More than the queue holds as one event a bundle: they share bundles.
+    let count = 600;
+    for i in 0..count {
+        let a = i as f32;
+        let inside = BuildingRemovalParams {
+            pos: [land[0] + a * 0.1, land[1], land[2]],
+            scope: WorldScope {
+                virtual_world: 0,
+                interior: 3,
+            },
+            ..removal(Some(17697), 2.0)
+        };
+        s.api().add_building_removal(inside).expect("valid");
+    }
+    let sends = s.api().teleport_to_ground(PlayerId(0), land, 0.0, 3).expect("room");
+    let teleport = sends
+        .iter()
+        .position(|send| matches!(send.packet, Outbound::TeleportPlayer { .. }))
+        .expect("teleported");
+    assert_eq!(
+        removal_edges(&sends[..teleport]).len(),
+        count,
+        "all ahead of the teleport"
+    );
+    assert!(removal_edges(&sends[teleport..]).is_empty());
+}
+
+#[test]
+fn the_objects_of_a_landing_leave_room_for_its_removals() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(1));
+    let land = [2494.3, -1696.2, 17.1];
+    let scope = WorldScope {
+        virtual_world: 0,
+        interior: 3,
+    };
+    let count = 600;
+    for i in 0..count {
+        let a = i as f32 * 0.1;
+        let inside = BuildingRemovalParams {
+            pos: [land[0] + a, land[1], land[2]],
+            scope,
+            ..removal(Some(17697), 2.0)
+        };
+        s.api().add_building_removal(inside).expect("valid");
+        let obj = ObjectParams {
+            scope,
+            ..object([land[0], land[1] + a * 0.1, land[2]])
+        };
+        s.api().add_object(obj).expect("room");
+    }
+    // What the floor, the removals and the teleport need, and no more.
+    fill_queue_leaving(&mut s, 49);
+    let sends = s.api().teleport_to_ground(PlayerId(0), land, 0.0, 3).expect("room");
+    let teleport = sends
+        .iter()
+        .position(|send| matches!(send.packet, Outbound::TeleportPlayer { .. }))
+        .expect("teleported");
+    assert_eq!(
+        removal_edges(&sends[..teleport]).len(),
+        count,
+        "all ahead of the teleport"
+    );
+    assert!(
+        sends[..teleport]
+            .iter()
+            .any(|send| matches!(send.packet, Outbound::ObjectState { active: true, .. })),
+        "the floor too"
+    );
+}
+
+#[test]
+fn a_building_removal_carries_its_model_and_sphere() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    for (model, wire) in [(Some(17697), 17697), (None, crate::protocol::BUILDING_ANY_MODEL)] {
+        let (id, sends) = s.api().add_building_removal(removal(model, 2.0)).expect("valid");
+        let packet = sends
+            .iter()
+            .find_map(|send| match send.packet {
+                Outbound::BuildingRemoval {
+                    removal_id,
+                    active,
+                    model,
+                    pos,
+                    radius,
+                    ..
+                } => Some((removal_id, active, model, pos, radius)),
+                _ => None,
+            })
+            .expect("shown");
+        assert_eq!(packet, (id.0, true, wire, [2494.3, -1696.2, 17.1], 2.0));
+    }
+}
+
+#[test]
+fn a_bad_building_removal_is_refused() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    let at = |pos| BuildingRemovalParams {
+        pos,
+        ..removal(Some(17697), 2.0)
+    };
+    for params in [
+        removal(Some(411), 2.0),
+        removal(Some(0), 2.0),
+        removal(Some(17697), 0.0),
+        removal(Some(17697), 1000.5),
+        removal(Some(17697), f32::NAN),
+        removal(None, 250.5),
+        at([f32::NAN, 0.0, 0.0]),
+        at([7000.0, 0.0, 0.0]),
+    ] {
+        assert!(s.api().add_building_removal(params).is_err(), "{params:?}");
+    }
+    for params in [removal(Some(17697), 1000.0), removal(None, 250.0)] {
+        assert!(s.api().add_building_removal(params).is_ok(), "{params:?}");
+    }
+}
+
+#[test]
+fn the_server_holds_a_limited_number_of_building_removals() {
+    let mut s = session();
+    for _ in 0..crate::world_elements::MAX_BUILDING_REMOVALS {
+        s.api().add_building_removal(removal(Some(17697), 2.0)).expect("room");
+    }
+    assert_eq!(
+        s.api().add_building_removal(removal(Some(17697), 2.0)).err(),
+        Some(ApiError::TooManyBuildingRemovals)
+    );
 }
 
 #[test]
@@ -3325,4 +3732,124 @@ fn a_dialog_spec_is_validated() {
         s.api().show_dialog(PlayerId(9), dialog(DIALOG_MESSAGE)).err(),
         Some(ApiError::PlayerNotFound(PlayerId(9)))
     );
+}
+
+#[test]
+fn a_sea_level_reaches_the_players_of_its_scope_and_goes_with_them() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    join(&mut s, addr(2));
+    s.api().set_virtual_world(PlayerId(1), 7).expect("known");
+    let (id, sends) = s.api().set_sea_level(sea(15.0, 0)).expect("valid");
+    assert_eq!(sea_levels(&sends), vec![(addr(1), Some(15.0))], "only its scope");
+    assert_eq!(s.api().sea_level(WorldScope::default()), Some(15.0));
+    let left = s.api().set_virtual_world(PlayerId(0), 7).expect("known");
+    assert_eq!(sea_levels(&left), vec![(addr(1), None)], "the game's own sea elsewhere");
+    let back = s.api().set_virtual_world(PlayerId(0), 0).expect("known");
+    assert_eq!(sea_levels(&back), vec![(addr(1), Some(15.0))]);
+    let reset = s.api().reset_sea_level(id).expect("known");
+    assert_eq!(sea_levels(&reset), vec![(addr(1), None)]);
+    assert_eq!(s.api().reset_sea_level(id), Err(ApiError::SeaLevelNotFound(id)));
+}
+
+#[test]
+fn a_player_joining_later_gets_the_sea_level_of_its_scope() {
+    let mut s = session();
+    s.api().set_sea_level(sea(-20.0, 0)).expect("valid");
+    let mut sends = s.client_hello(&crate::test_support::hello_of(nm_at(addr(1))), addr(1));
+    let sp = s.api().spawn_point();
+    s.api()
+        .spawn_player(PlayerId(0), sp, skin_for(0), variant_for(0))
+        .expect("arm connect spawn");
+    sends.extend(s.handle(Inbound::RequestSpawn, addr(1)));
+    assert_eq!(sea_levels(&sends), vec![(addr(1), Some(-20.0))]);
+}
+
+#[test]
+fn the_latest_sea_level_of_a_scope_wins_and_resetting_it_brings_back_the_one_before() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    let (first, _) = s.api().set_sea_level(sea(10.0, 0)).expect("valid");
+    let (second, sends) = s.api().set_sea_level(sea(30.0, 0)).expect("valid");
+    assert_eq!(sea_levels(&sends), vec![(addr(1), Some(30.0))]);
+    let sends = s.api().reset_sea_level(second).expect("known");
+    assert_eq!(sea_levels(&sends), vec![(addr(1), Some(10.0))]);
+    let (_, sends) = s.api().set_sea_level(sea(5.0, 7)).expect("valid");
+    assert!(sea_levels(&sends).is_empty(), "another scope");
+    let sends = s.api().reset_sea_level(first).expect("known");
+    assert_eq!(sea_levels(&sends), vec![(addr(1), None)]);
+}
+
+#[test]
+fn every_sea_level_sent_has_an_event_id_of_its_own() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    // Two changes in one step: the client confirms a level by its event id.
+    let (_, first) = s.api().set_sea_level(sea(10.0, 0)).expect("valid");
+    let (_, second) = s.api().set_sea_level(sea(20.0, 0)).expect("valid");
+    let id = |sends: &[Send]| {
+        sends
+            .iter()
+            .find_map(|x| match x.packet {
+                Outbound::WaterLevel { event_id, .. } => Some(event_id),
+                _ => None,
+            })
+            .expect("sent")
+    };
+    assert_ne!(id(&first), id(&second));
+}
+
+#[test]
+fn a_client_that_does_not_confirm_its_sea_levels_gets_no_more_past_a_bound() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    let mut sent = Vec::new();
+    for i in 0..40 {
+        let (_, sends) = s.api().set_sea_level(sea((i % 2) as f32, 0)).expect("valid");
+        sent.extend(sends.iter().filter_map(|x| match x.packet {
+            Outbound::WaterLevel { event_id, .. } => Some(event_id),
+            _ => None,
+        }));
+    }
+    assert_eq!(sent.len(), 32, "the rest wait for its word");
+    s.api().set_sea_level(sea(7.0, 0)).expect("valid");
+    // It applied the last one it got, right after its ack: once frames from under the earlier ones can no longer come,
+    // the level the scope has now follows on its own.
+    s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(1));
+    let last = *sent.last().expect("sent");
+    s.handle(
+        Inbound::WaterApplied {
+            event_id: 1,
+            level_event: last,
+        },
+        addr(1),
+    );
+    assert!(
+        sea_levels(&s.tick()).is_empty(),
+        "a frame from under an earlier level may still come"
+    );
+    s.advance(Duration::from_secs(1));
+    assert_eq!(sea_levels(&s.tick()), vec![(addr(1), Some(7.0))]);
+}
+
+#[test]
+fn a_sea_level_out_of_range_is_refused() {
+    let mut s = session();
+    for level in [f32::NAN, f32::INFINITY, -100.5, 900.5] {
+        assert!(
+            matches!(s.api().set_sea_level(sea(level, 0)), Err(ApiError::InvalidPrimitive(_))),
+            "{level}"
+        );
+    }
+    assert!(s.api().set_sea_level(sea(-100.0, 0)).is_ok());
+    assert!(s.api().set_sea_level(sea(900.0, 0)).is_ok());
+}
+
+#[test]
+fn sea_levels_are_bounded() {
+    let mut s = session();
+    for _ in 0..crate::world_elements::MAX_SEA_LEVELS {
+        s.api().set_sea_level(sea(1.0, 0)).expect("room");
+    }
+    assert_eq!(s.api().set_sea_level(sea(1.0, 0)), Err(ApiError::TooManySeaLevels));
 }

@@ -1,4 +1,4 @@
-//! `dlmp` bindings: garages, pickups, objects and actors.
+//! `dlmp` bindings: garages, pickups, objects, actors and effects.
 
 use super::*;
 
@@ -124,6 +124,53 @@ pub(super) fn install(
     dlmp.set(
         "destroy_actor",
         lua.create_function(move |lua, a: AnyUserData| destroy_owned(lua, &ctx, &reg, handles::actor_arg(&a)?))?,
+    )?;
+
+    // dlmp.create_effect({effect, x, y, z, attach_to?, duration_ms?, ...}) -> effect | nil, err
+    // The resource's stop removes its effects; they hold no owner record, as one may end by itself any time.
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "create_effect",
+        lua.create_function(move |lua, t: Table| {
+            let params = match args::parse_effect(&t)? {
+                Ok(params) => params,
+                Err(msg) => return fail(lua, &msg),
+            };
+            let result = dispatch::access_deferred(&ctx, |api, sends| {
+                api.add_effect(EffectOwner(id.0), params)
+                    .map(|(eid, v)| {
+                        sends.extend(v);
+                        eid
+                    })
+                    .map_err(|e| e.to_string())
+            })?;
+            match result {
+                Ok(eid) => {
+                    let mut registries = reg.borrow_mut();
+                    if !registries.effect_owners.contains(&id) {
+                        registries.effect_owners.push(id);
+                    }
+                    drop(registries);
+                    let handle = LuaEffect {
+                        id: eid,
+                        ctx: ctx.clone(),
+                    };
+                    Ok((Value::UserData(lua.create_userdata(handle)?), Value::Nil))
+                }
+                Err(msg) => fail(lua, &msg),
+            }
+        })?,
+    )?;
+
+    // dlmp.destroy_effect(effect) -> true | nil, err
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "destroy_effect",
+        lua.create_function(move |lua, e: AnyUserData| {
+            let eid = handles::effect_arg(&e)?;
+            actions::act_deferred(lua, &ctx, |api| api.remove_effect(eid))
+        })?,
     )?;
     Ok(())
 }

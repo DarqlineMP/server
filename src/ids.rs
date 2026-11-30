@@ -18,6 +18,14 @@ pub struct BlipId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GangZoneId(pub u32);
 
+/// Server-domain handle for a removal of the game's buildings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BuildingRemovalId(pub u32);
+
+/// Server-domain handle for a sea level a resource set for a world scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SeaLevelId(pub u32);
+
 /// Server-domain handle for a checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CheckpointId(pub u32);
@@ -29,6 +37,10 @@ pub struct ObjectId(pub u32);
 /// Server-domain handle for a static actor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ActorId(pub u32);
+
+/// Server-domain handle for a preset visual effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EffectId(pub u32);
 
 /// Server-domain handle for a colshape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

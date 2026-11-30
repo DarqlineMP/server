@@ -1,6 +1,8 @@
 # Resources ship web pages as views; the server keeps all authority
 
-Status: Accepted (2026-11-06); amended 2026-11-27: the cache is kept per server; `[client].files` takes folders
+Status: Accepted (2026-11-06); amended 2026-11-27: the cache is kept per server; `[client].files` takes folders;
+amended 2026-11-30 by [ADR 0075](0075-resource-models-at-scale.md): the manifest over HTTP with its hash in the
+session, larger limits and cache
 
 ## Context
 
@@ -18,7 +20,7 @@ download over it would hold up chat messages and deaths until it finishes.
 ### Files
 
 - A resource lists its client files explicitly in `resource.toml` as `[client].files`. Paths, allowed extensions with
-  their fixed MIME types and the limits (64 files, 4 MiB per file, 16 MiB per resource) are in
+  their fixed MIME types and the limits (2048 files, 4 MiB per file, 256 MiB per resource) are in
   [Resource client files](../protocol/resources.md#resource-client-files). A violation refuses the resource's start
   (fail-closed).
 - An entry that ends in `/` is a folder and stands for every file under it, so that the output of a build tool does not
@@ -34,16 +36,17 @@ download over it would hold up chat messages and deaths until it finishes.
   HTTP/1.1 server: only `GET /<resource>/<path>` of declared files of running resources from the in-memory snapshot, no
   listings, one request per connection, with limits on the request head, timeouts and connections in total and per
   address. The files are as public as anything every player receives: they hold no secrets.
-- **The manifest travels over the authenticated game session.** Name, generation, and the path, size and SHA-256 of each
-  file go on the reliable lane ([ResourceFiles](../protocol/resources.md#resourcefiles-0x96)): on connect for every
-  running resource with client files, to everyone on start or reload, and a removal on stop
-  ([ResourceRemove](../protocol/resources.md#resourceremove-0x97)). The HTTP source is therefore untrusted, and the
-  client checks size and hash before using a file. An external CDN base URL is left for when a real consumer needs it;
+- **The manifest is pinned by the authenticated game session.** Name, generation, the file count and the size and
+  SHA-256 of the manifest go on the reliable lane ([ResourceFiles](../protocol/resources.md#resourcefiles-0x96)): on
+  connect for every running resource with client files, to everyone on start or reload, and a removal on stop
+  ([ResourceRemove](../protocol/resources.md#resourceremove-0x97)). The manifest itself, the path, size and SHA-256 of
+  each file, is fetched over HTTP and used only when it matches ([ADR 0075](0075-resource-models-at-scale.md)). The
+  HTTP source is therefore untrusted, and the client checks size and hash before using a file. An external CDN base URL is left for when a real consumer needs it;
   the wire does not carry one.
 - **The client caches by content, per server.** Files are stored by SHA-256 and written under their hash only after the
   hash matches, so a changed resource downloads only the files that changed. Each server identity key has a cache of its
   own: a cache hit sends no request, so a shared cache would let one server mark a player with a set of files and
-  another read the mark, and the player's visits, from its own logs. The cache is bounded (256 MiB) across all servers; a manifest that cannot fit fails with `download`. Downloads start in the background as soon as
+  another read the mark, and the player's visits, from its own logs. The cache is bounded (2 GiB) across all servers; a manifest that cannot fit fails with `download`. Downloads start in the background as soon as
   the manifest arrives, resume interrupted transfers with `Range`, and back off on failures and on the server's `503`;
   the exact client behavior is under [Downloads](../protocol/resources.md#resource-client-files).
 

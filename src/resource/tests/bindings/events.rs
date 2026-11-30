@@ -216,6 +216,7 @@ fn player_weapon_fire_names_an_object_only_to_the_resource_that_owns_it() {
         parent: None,
         viewer: None,
         scope: crate::sdk::WorldScope::default(),
+        scale: 1.0,
     };
     let object = h.session.api().add_object(params).expect("valid").0;
     h.host.registries.borrow_mut().owned.own(owner, object);

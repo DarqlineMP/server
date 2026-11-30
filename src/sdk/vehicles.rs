@@ -233,6 +233,9 @@ impl ServerApi<'_> {
         if let Some(&c) = spec.colors.iter().find(|&&c| c > VEHICLE_MAX_COLOR) {
             return Err(ApiError::InvalidVehicleColor(c));
         }
+        if self.roster.vehicle_room() == 0 {
+            return Err(ApiError::TooManyVehicles);
+        }
         let (id, sends) = self.roster.add_vehicle(spec, scope);
         Ok((VehicleId(id), sends))
     }

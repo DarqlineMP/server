@@ -1103,6 +1103,7 @@ impl Roster {
             c.player.headless = false;
             out.push(Send::one(addr, pkt));
         }
+        c.player.studio = None;
         if c.player.edit.take().is_some()
             && let Some(pkt) = c.reliable.enqueue_critical(now, |event_id| Outbound::EditState {
                 event_id,
@@ -1384,6 +1385,13 @@ impl Roster {
         let Some(c) = self.clients.by_id(id) else {
             return Err(ReliableSendError::PlayerNotFound);
         };
+        let landing_scope = WorldScope {
+            virtual_world: c.player.scope.virtual_world,
+            interior: area,
+        };
+        let landing_removals = self
+            .world_elements
+            .removal_bundles_at(landing_scope, pos, &c.shown_elements);
         // Entering another interior takes the player out of its seat and its RC first, and both precede the teleport on
         // its stream. They are critical and take queue room too, so room for all, and for the floor, is checked before
         // anything changes.
@@ -1391,7 +1399,7 @@ impl Roster {
         let vacate = seated && interior_changes;
         let release_rc = driving_rc && interior_changes;
         if c.reliable.droppable_room()
-            < 1 + usize::from(vacate) + usize::from(release_rc) + landing_objects + actor_hides
+            < 1 + usize::from(vacate) + usize::from(release_rc) + landing_objects + actor_hides + landing_removals
         {
             return Err(ReliableSendError::QueueFull);
         }
@@ -1406,12 +1414,22 @@ impl Roster {
             sends.extend(self.release_remote_vehicle_of(id));
         }
         // On the same ordered stream ahead of the teleport, so the client has the floor when it lands. A landing pass
-        // leaves the teleport its place.
-        sends.extend(self.stream_objects_to(id, pos, area));
+        // leaves their places to the actor hides, the removals and the teleport after it.
+        sends.extend(self.stream_objects_to(id, pos, area, 1 + actor_hides + landing_removals));
         sends.extend(self.hide_actors_away_from(id, pos, area));
         let Some((&addr, c)) = self.clients.entry_by_id_mut(id) else {
             return Err(ReliableSendError::PlayerNotFound);
         };
+        // All the removals of where it lands ahead too: a ground teleport must not stand on a roof they take away.
+        self.world_elements.sync_removals_at(
+            landing_scope,
+            pos,
+            &mut c.shown_elements,
+            &mut c.reliable,
+            addr,
+            now,
+            &mut sends,
+        );
         let mut event = 0;
         let pkt = c
             .reliable

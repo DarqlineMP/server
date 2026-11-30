@@ -1,4 +1,4 @@
-//! World packets: time, weather, pickups, objects, actors and world elements (docs/protocol/world.md).
+//! World packets: time, weather, pickups, objects, actors, effects and world elements (docs/protocol/world.md).
 
 use super::*;
 
@@ -11,6 +11,24 @@ pub const COLSHAPE_BOX: u8 = 2;
 
 /// The largest radius and height of a colshape, m: twice the world's half extent.
 pub const COLSHAPE_MAX_SIZE: f32 = 12_000.0;
+
+/// `BuildingRemoval.model` of a removal that matches every model in its sphere.
+pub const BUILDING_ANY_MODEL: i32 = -1;
+
+/// Model ids a building may have: the game's model table.
+pub const MAX_BUILDING_MODEL: i32 = 19_999;
+
+/// The largest radius of a building removal, m.
+pub const MAX_BUILDING_REMOVAL_RADIUS: f32 = 1000.0;
+
+/// The largest radius of a removal of every model, m: one record must not empty a district.
+pub const MAX_ANY_MODEL_REMOVAL_RADIUS: f32 = 250.0;
+
+/// The lowest sea level a resource may set, m.
+pub const MIN_SEA_LEVEL: f32 = -100.0;
+
+/// The highest sea level a resource may set, m: the game keeps the water of interiors, above 950, apart from the sea.
+pub const MAX_SEA_LEVEL: f32 = 900.0;
 
 const PKT_PICKUP_SYNC: u8 = 0x12;
 
@@ -28,11 +46,18 @@ const PKT_OBJECT_STATE: u8 = 0x8A;
 
 const PKT_COLSHAPE_SHAPE: u8 = 0x95;
 
+const PKT_BUILDING_REMOVAL: u8 = 0xAB;
+
+const PKT_WATER_LEVEL: u8 = 0xAC;
+const PKT_WATER_APPLIED: u8 = 0xAD;
+
 const PKT_PLAYER_WAYPOINT: u8 = 0x9D;
 
 const PKT_SET_WAYPOINT: u8 = 0x9E;
 
 const PKT_ACTOR_STATE: u8 = 0xA8;
+
+const PKT_EFFECT_STATE: u8 = 0xAE;
 
 const PKT_LABEL_3D: u8 = 0x66;
 
@@ -88,6 +113,59 @@ pub const MAX_OBJECT_MOVE_MS: u32 = 3_600_000;
 
 /// `ObjectState.bone`: 0 is the player's root, 1..=MAX_OBJECT_BONE a body bone.
 pub const MAX_OBJECT_BONE: u8 = 17;
+
+/// `ObjectState.scale` bounds, times the model's size.
+pub const MIN_OBJECT_SCALE: f32 = 0.1;
+
+pub const MAX_OBJECT_SCALE: f32 = 10.0;
+
+/// The largest collision sphere an `ObjectState` model reaches at its `scale`, meters: that of the largest object model at
+/// its own size, which every client places.
+pub const MAX_OBJECT_RADIUS: f32 = 927.5;
+
+pub fn object_scale_ok(scale: f32) -> bool {
+    (MIN_OBJECT_SCALE..=MAX_OBJECT_SCALE).contains(&scale)
+}
+
+/// The most material slots an `ObjectState` changes.
+pub const MAX_OBJECT_MATERIALS: usize = 16;
+
+/// The highest material slot of a model an `ObjectState` names.
+pub const MAX_OBJECT_MATERIAL_SLOT: u8 = 15;
+
+/// Model ids an object or its material source may have: the game's model table.
+pub const MAX_OBJECT_MODEL: u16 = 19_999;
+
+/// `ObjectMaterial` flags on the wire: which of its parts it has.
+const OBJECT_MATERIAL_COLOR: u8 = 1;
+const OBJECT_MATERIAL_SOURCE: u8 = 2;
+
+/// A material slot an object wears differently from its model: a color over the slot's material, the material of a
+/// slot of another model, or both, the color then over that material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectMaterial {
+    pub slot: u8,
+    pub color: Option<u32>,        // 0xRRGGBB
+    pub source: Option<(u16, u8)>, // a model and its slot
+}
+
+impl ObjectMaterial {
+    pub fn is_valid(&self) -> bool {
+        self.slot <= MAX_OBJECT_MATERIAL_SLOT
+            && (self.color.is_some() || self.source.is_some())
+            && self.color.is_none_or(|c| c <= 0xFF_FFFF)
+            && self
+                .source
+                .is_none_or(|(model, slot)| (1..=MAX_OBJECT_MODEL).contains(&model) && slot <= MAX_OBJECT_MATERIAL_SLOT)
+    }
+}
+
+/// Whether `materials` can go on the wire: valid, at most `MAX_OBJECT_MATERIALS`, by ascending slot without repeats.
+pub fn object_materials_ok(materials: &[ObjectMaterial]) -> bool {
+    materials.len() <= MAX_OBJECT_MATERIALS
+        && materials.iter().all(ObjectMaterial::is_valid)
+        && materials.windows(2).all(|w| w[0].slot < w[1].slot)
+}
 
 pub const MAX_LABEL_DRAW_DISTANCE: f32 = 300.0;
 
@@ -177,6 +255,26 @@ pub fn colshape_shape_ok(form: u8, a: [f32; 3], b: [f32; 3]) -> bool {
         }
 }
 
+/// Whether a building removal is applicable: a model id of the game or `BUILDING_ANY_MODEL`, a finite center within
+/// the world and a radius above 0 and up to the limit of its kind.
+pub fn building_removal_ok(model: i32, pos: [f32; 3], radius: f32) -> bool {
+    let limit = if model == BUILDING_ANY_MODEL {
+        MAX_ANY_MODEL_REMOVAL_RADIUS
+    } else {
+        MAX_BUILDING_REMOVAL_RADIUS
+    };
+    (model == BUILDING_ANY_MODEL || (0..=MAX_BUILDING_MODEL).contains(&model))
+        && pos.iter().all(|v| v.is_finite())
+        && pos_in_world(pos)
+        && radius > 0.0
+        && radius <= limit
+}
+
+/// Whether a sea level is one a resource may set.
+pub fn sea_level_ok(level: f32) -> bool {
+    level.is_finite() && (MIN_SEA_LEVEL..=MAX_SEA_LEVEL).contains(&level)
+}
+
 pub fn object_rotation_ok(rot: [f32; 3]) -> bool {
     rot.iter().all(|v| v.is_finite() && v.abs() <= MAX_OBJECT_ROTATION)
 }
@@ -199,6 +297,28 @@ pub const ACTOR_AIM_PLAYER: u8 = 2;
 /// tool), all held and aimed the same way on every copy.
 pub const fn is_actor_weapon(weapon: u8) -> bool {
     matches!(weapon, 1..=15 | 22..=33)
+}
+
+/// `EffectState.effect`: the highest preset id; presets run 1..=`MAX_EFFECT`.
+pub const MAX_EFFECT: u8 = 6;
+
+/// How far from its entity an attached effect may stand on each axis, m.
+pub const MAX_EFFECT_OFFSET: f32 = 50.0;
+
+/// The longest duration an effect may have, ms.
+pub const MAX_EFFECT_DURATION_MS: u32 = 3_600_000;
+
+/// Whether an effect's fields are playable: a known preset, a position within the world or an offset in range when
+/// attached, a known attach kind and a duration in range (0 = until hidden).
+pub fn effect_ok(effect: u8, pos: [f32; 3], attach_kind: u8, remaining_ms: u32) -> bool {
+    (1..=MAX_EFFECT).contains(&effect)
+        && pos.iter().all(|v| v.is_finite())
+        && match attach_kind {
+            ATTACH_NONE => pos_in_world(pos),
+            ATTACH_PLAYER | ATTACH_VEHICLE => pos.iter().all(|v| v.abs() <= MAX_EFFECT_OFFSET),
+            _ => false,
+        }
+        && remaining_ms <= MAX_EFFECT_DURATION_MS
 }
 
 /// An offset from an object's parent in range.
@@ -257,6 +377,14 @@ impl Inbound {
                 };
                 r.finish(packet)
             }
+            PKT_WATER_APPLIED => {
+                let mut r = Reader::new(payload);
+                let packet = Inbound::WaterApplied {
+                    event_id: r.u32()?,
+                    level_event: r.u32()?,
+                };
+                r.finish(packet)
+            }
             _ => None,
         }
     }
@@ -274,6 +402,12 @@ impl Inbound {
                 b.u8(active);
                 b.put(pos[0]);
                 b.put(pos[1]);
+                b.finish()
+            }
+            Inbound::WaterApplied { event_id, level_event } => {
+                let mut b = Writer::new(PKT_WATER_APPLIED);
+                b.put(event_id);
+                b.put(level_event);
                 b.finish()
             }
             _ => return None,
@@ -427,6 +561,30 @@ impl Outbound {
                 b.put(rev);
                 b.finish()
             }
+            Outbound::BuildingRemoval {
+                event_id,
+                removal_id,
+                active,
+                model,
+                pos,
+                radius,
+            } => {
+                let mut b = Writer::new(PKT_BUILDING_REMOVAL);
+                b.put(event_id);
+                b.put(removal_id);
+                b.u8(u8::from(active));
+                b.put(model);
+                b.vec3(&pos);
+                b.put(radius);
+                b.finish()
+            }
+            Outbound::WaterLevel { event_id, sea } => {
+                let mut b = Writer::new(PKT_WATER_LEVEL);
+                b.put(event_id);
+                b.u8(u8::from(sea.is_some()));
+                b.put(sea.unwrap_or(0.0));
+                b.finish()
+            }
             Outbound::ObjectState {
                 event_id,
                 object_id,
@@ -443,6 +601,9 @@ impl Outbound {
                 rev,
                 bone,
                 broken,
+                scale,
+                pose_rev,
+                ref materials,
             } => {
                 let mut b = Writer::new(PKT_OBJECT_STATE);
                 b.put(event_id);
@@ -462,6 +623,19 @@ impl Outbound {
                 b.put(rev);
                 b.u8(bone);
                 b.u8(u8::from(broken));
+                b.put(scale);
+                b.put(pose_rev);
+                b.u8(materials.len() as u8);
+                for m in materials {
+                    let flags = if m.color.is_some() { OBJECT_MATERIAL_COLOR } else { 0 }
+                        | if m.source.is_some() { OBJECT_MATERIAL_SOURCE } else { 0 };
+                    let (model, slot) = m.source.unwrap_or((0, 0));
+                    b.u8(m.slot);
+                    b.u8(flags);
+                    b.put(m.color.unwrap_or(0));
+                    b.put(model);
+                    b.u8(slot);
+                }
                 b.finish()
             }
             Outbound::ActorState {
@@ -517,6 +691,29 @@ impl Outbound {
                 b.put(vehicle_id);
                 b.u8(seat);
                 b.u8(u8::from(on_ground));
+                b.finish()
+            }
+            Outbound::EffectState {
+                event_id,
+                effect_id,
+                active,
+                effect,
+                pos,
+                attach_kind,
+                attach_id,
+                remaining_ms,
+            } => {
+                let mut b = Writer::new(PKT_EFFECT_STATE);
+                b.put(event_id);
+                b.put(effect_id);
+                b.u8(u8::from(active));
+                b.u8(effect);
+                for v in pos {
+                    b.put(v);
+                }
+                b.u8(attach_kind);
+                b.put(attach_id);
+                b.put(remaining_ms);
                 b.finish()
             }
             Outbound::SetTime {
@@ -688,9 +885,36 @@ impl Outbound {
                 let rev = r.u32()?;
                 let bone = r.u8()?;
                 let broken = r.flag()?;
+                let scale = r.f32()?;
+                let pose_rev = r.u32()?;
+                let count = usize::from(r.u8()?);
+                if count > MAX_OBJECT_MATERIALS {
+                    return None;
+                }
+                let mut materials = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let (slot, flags) = (r.u8()?, r.u8()?);
+                    let (color, model, source_slot) = (r.u32()?, r.u16()?, r.u8()?);
+                    // Absent parts are zero, so one look has one encoding.
+                    if flags & !(OBJECT_MATERIAL_COLOR | OBJECT_MATERIAL_SOURCE) != 0
+                        || (flags & OBJECT_MATERIAL_COLOR == 0 && color != 0)
+                        || (flags & OBJECT_MATERIAL_SOURCE == 0 && (model != 0 || source_slot != 0))
+                    {
+                        return None;
+                    }
+                    materials.push(ObjectMaterial {
+                        slot,
+                        color: (flags & OBJECT_MATERIAL_COLOR != 0).then_some(color),
+                        source: (flags & OBJECT_MATERIAL_SOURCE != 0).then_some((model, source_slot)),
+                    });
+                }
+                if !object_materials_ok(&materials) || (!active && !materials.is_empty()) {
+                    return None;
+                }
                 if active
                     && (attach_kind > ATTACH_OBJECT
                         || bone > MAX_OBJECT_BONE
+                        || !object_scale_ok(scale)
                         || (bone != 0 && attach_kind != ATTACH_PLAYER)
                         || move_ms > MAX_OBJECT_MOVE_MS
                         || !object_rotation_ok(rot)
@@ -715,6 +939,9 @@ impl Outbound {
                     rev,
                     bone,
                     broken,
+                    scale,
+                    pose_rev,
+                    materials,
                 })
             }
             PKT_ACTOR_STATE => {
@@ -775,6 +1002,28 @@ impl Outbound {
                     on_ground,
                 })
             }
+            PKT_EFFECT_STATE => {
+                let mut r = Reader::new(payload);
+                let (event_id, effect_id) = (r.u32()?, r.u32()?);
+                let active = r.flag()?;
+                let effect = r.u8()?;
+                let pos = r.vec3()?;
+                let attach_kind = r.u8()?;
+                let (attach_id, remaining_ms) = (r.u32()?, r.u32()?);
+                if active && !effect_ok(effect, pos, attach_kind, remaining_ms) {
+                    return None;
+                }
+                r.finish(Outbound::EffectState {
+                    event_id,
+                    effect_id,
+                    active,
+                    effect,
+                    pos,
+                    attach_kind,
+                    attach_id,
+                    remaining_ms,
+                })
+            }
             PKT_GANG_ZONE => {
                 let mut r = Reader::new(payload);
                 let event_id = r.u32()?;
@@ -826,6 +1075,40 @@ impl Outbound {
                     rev,
                 };
                 r.finish(packet)
+            }
+            PKT_BUILDING_REMOVAL => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let removal_id = r.u32()?;
+                let active = r.flag()?;
+                let model = r.i32()?;
+                let pos = [r.f32()?, r.f32()?, r.f32()?];
+                let radius = r.f32()?;
+                if active && !building_removal_ok(model, pos, radius) {
+                    return None;
+                }
+                let packet = Outbound::BuildingRemoval {
+                    event_id,
+                    removal_id,
+                    active,
+                    model,
+                    pos,
+                    radius,
+                };
+                r.finish(packet)
+            }
+            PKT_WATER_LEVEL => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let set = r.flag()?;
+                let level = r.f32()?;
+                if set && !sea_level_ok(level) {
+                    return None;
+                }
+                r.finish(Outbound::WaterLevel {
+                    event_id,
+                    sea: set.then_some(level),
+                })
             }
             PKT_SET_TIME => {
                 let mut r = Reader::new(payload);

@@ -9,6 +9,10 @@ ignore-dev-dependencies = true
 private = { ignore = true }
 workarounds = ["ring"]
 
+# Mozilla's root certificates, for resources' HTTPS requests and the MySQL client; deny.toml makes the same exception.
+[webpki-roots]
+accepted = ["CDLA-Permissive-2.0"]
+
 # Its LICENSE holds the crate's MIT license and Lua's, which a plain MIT match would replace with the template text.
 [lua-src.clarify]
 license = "MIT"

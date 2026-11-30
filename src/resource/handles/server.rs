@@ -41,6 +41,13 @@ impl LuaPending {
         }
     }
 
+    // After a decision the resource's tasks go on without signing the connection in (ADR 0068).
+    fn decided(&self, answer: &actions::LuaPair) {
+        if !answer.0.is_nil() {
+            crate::resource::tasks::decided(&self.registries, (self.id, self.token));
+        }
+    }
+
     pub(super) fn read<R: IntoLua>(
         &self,
         lua: &mlua::Lua,
@@ -72,11 +79,15 @@ impl UserData for LuaPending {
         // The opaque server-scoped credential id, nil without one: the pending handle is the only place it shows.
         methods.add_method("credential", |lua, this, ()| this.read(lua, |v| v.credential));
         methods.add_method("accept", |lua, this, ()| {
-            actions::act(lua, &this.ctx, |api| api.accept_pending(this.id, this.token))
+            let answer = actions::act(lua, &this.ctx, |api| api.accept_pending(this.id, this.token))?;
+            this.decided(&answer);
+            Ok(answer)
         });
         methods.add_method("reject", |lua, this, reason: Option<String>| {
             let reason = reason.unwrap_or_default();
-            actions::act(lua, &this.ctx, |api| api.reject_pending(this.id, this.token, &reason))
+            let answer = actions::act(lua, &this.ctx, |api| api.reject_pending(this.id, this.token, &reason))?;
+            this.decided(&answer);
+            Ok(answer)
         });
         // The auth resource's own screen while the connection waits (ADR 0055): as `dlmp.open_view`, and the page may
         // `fetch` the configured auth sites until the accept.

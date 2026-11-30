@@ -1,5 +1,11 @@
 //! The SQLite namespace through the backend-neutral service: migrations, answers, atomicity and the boundary.
 
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::{Completion, Migration, Namespace, Reply, Request, Rows, Statement, Storage, Value};
@@ -7,25 +13,27 @@ use crate::test_support::TempDir;
 
 const SCHEMA: &str = "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, count INTEGER NOT NULL);";
 
-fn migrations(sqls: &[&str]) -> Vec<Migration> {
+pub(super) fn migrations(sqls: &[&str]) -> Vec<Migration> {
     sqls.iter()
         .enumerate()
         .map(|(i, sql)| Migration::new(format!("{:03}.sql", i + 1), (*sql).to_string()))
         .collect()
 }
 
-fn stmt(sql: &str, params: Vec<Value>) -> Statement {
+pub(super) fn stmt(sql: &str, params: Vec<Value>) -> Statement {
     Statement {
         sql: sql.into(),
         params,
     }
 }
 
-struct Fixture {
-    storage: Storage,
-    answers: UnboundedReceiver<Completion>,
+/// A storage and its answers, asked one request at a time.
+pub(super) struct Fixture {
+    pub(super) storage: Storage,
+    pub(super) answers: UnboundedReceiver<Completion>,
     next: u64,
-    _dir: TempDir,
+    // Kept so the directory outlives the storage.
+    _dir: Option<TempDir>,
 }
 
 impl Fixture {
@@ -33,18 +41,25 @@ impl Fixture {
         let dir = TempDir::new("storage");
         let (storage, answers) = Storage::new(dir.0.clone());
         Fixture {
-            storage,
-            answers,
-            next: 0,
-            _dir: dir,
+            _dir: Some(dir),
+            ..Fixture::of(storage, answers)
         }
     }
 
-    fn open(&mut self, name: &str, sqls: &[&str]) -> Namespace {
+    pub(super) fn of(storage: Storage, answers: UnboundedReceiver<Completion>) -> Fixture {
+        Fixture {
+            storage,
+            answers,
+            next: 0,
+            _dir: None,
+        }
+    }
+
+    pub(super) fn open(&mut self, name: &str, sqls: &[&str]) -> Namespace {
         self.storage.open(name, migrations(sqls)).expect("namespace opens")
     }
 
-    fn ask(&mut self, ns: &Namespace, request: Request) -> Reply {
+    pub(super) fn ask(&mut self, ns: &Namespace, request: Request) -> Reply {
         self.next += 1;
         ns.submit(self.next, request).expect("submit");
         let done = self.answers.blocking_recv().expect("an answer");
@@ -52,15 +67,15 @@ impl Fixture {
         done.reply
     }
 
-    fn query(&mut self, ns: &Namespace, sql: &str, params: Vec<Value>) -> Reply {
+    pub(super) fn query(&mut self, ns: &Namespace, sql: &str, params: Vec<Value>) -> Reply {
         self.ask(ns, Request::Query(stmt(sql, params)))
     }
 
-    fn exec(&mut self, ns: &Namespace, sql: &str, params: Vec<Value>) -> Reply {
+    pub(super) fn exec(&mut self, ns: &Namespace, sql: &str, params: Vec<Value>) -> Reply {
         self.ask(ns, Request::Exec(stmt(sql, params)))
     }
 
-    fn count(&mut self, ns: &Namespace) -> i64 {
+    pub(super) fn count(&mut self, ns: &Namespace) -> i64 {
         match self.query(ns, "SELECT count(*) AS n FROM items", vec![]) {
             Reply::Rows(Rows { rows, .. }) => match rows[0][0] {
                 Value::Int(n) => n,
@@ -71,7 +86,128 @@ impl Fixture {
     }
 }
 
-fn failed(reply: Reply) -> String {
+/// A TCP proxy to a database server for the tests of the network backends. It can hold the bytes it carries, as a
+/// database that stalls; cut every connection and refuse new ones, as a database that went away; sever the connections
+/// it carries and take new ones, as a network that dropped them; pass a `COMMIT` on and lose its answer; or take two
+/// seconds to open each new connection, as a slow network.
+pub(super) struct Proxy {
+    pub(super) port: u16,
+    pub(super) frozen: Arc<AtomicBool>,
+    pub(super) cut: Arc<AtomicBool>,
+    pub(super) lose_commit: Arc<AtomicBool>,
+    pub(super) slow: Arc<AtomicBool>,
+    pub(super) accepted: Arc<AtomicUsize>,
+    open: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl Proxy {
+    pub(super) fn start(upstream_host: &str, upstream_port: u16) -> Proxy {
+        let upstream = (upstream_host.to_string(), upstream_port);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a proxy port");
+        let proxy = Proxy {
+            port: listener.local_addr().expect("its address").port(),
+            frozen: Arc::default(),
+            cut: Arc::default(),
+            lose_commit: Arc::default(),
+            slow: Arc::default(),
+            accepted: Arc::default(),
+            open: Arc::default(),
+        };
+        let (frozen, cut, lose_commit, slow, accepted, open) = (
+            proxy.frozen.clone(),
+            proxy.cut.clone(),
+            proxy.lose_commit.clone(),
+            proxy.slow.clone(),
+            proxy.accepted.clone(),
+            proxy.open.clone(),
+        );
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else { continue };
+                accepted.fetch_add(1, Ordering::SeqCst);
+                if cut.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if slow.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                let Ok(server) = TcpStream::connect((upstream.0.as_str(), upstream.1)) else {
+                    continue;
+                };
+                let mut open = open.lock().unwrap_or_else(|e| e.into_inner());
+                for stream in [&client, &server] {
+                    open.push(stream.try_clone().expect("a clone"));
+                }
+                let to_server = Pump {
+                    frozen: frozen.clone(),
+                    lose_commit: Some(lose_commit.clone()),
+                };
+                let to_client = Pump {
+                    frozen: frozen.clone(),
+                    lose_commit: None,
+                };
+                let (c, s) = (
+                    client.try_clone().expect("a clone"),
+                    server.try_clone().expect("a clone"),
+                );
+                std::thread::spawn(move || to_server.run(c, s));
+                std::thread::spawn(move || to_client.run(server, client));
+            }
+        });
+        proxy
+    }
+
+    pub(super) fn cut(&self) {
+        self.cut.store(true, Ordering::SeqCst);
+        self.sever();
+    }
+
+    pub(super) fn sever(&self) {
+        for stream in self.open.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// One direction of a proxied connection.
+struct Pump {
+    frozen: Arc<AtomicBool>,
+    /// Toward the server only: when set, a `COMMIT` goes on and the connection ends before its answer comes back.
+    lose_commit: Option<Arc<AtomicBool>>,
+}
+
+impl Pump {
+    fn run(self, mut from: TcpStream, mut to: TcpStream) {
+        let mut buf = [0u8; 16 * 1024];
+        while let Ok(n @ 1..) = from.read(&mut buf) {
+            let commit = buf[..n].windows(6).any(|w| w == b"COMMIT");
+            if commit
+                && self
+                    .lose_commit
+                    .as_ref()
+                    .is_some_and(|lose| lose.load(Ordering::SeqCst))
+            {
+                // Holds the answer back, lets the database commit, then ends both sides.
+                self.frozen.store(true, Ordering::SeqCst);
+                let _ = to.write_all(&buf[..n]);
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = from.shutdown(Shutdown::Both);
+                let _ = to.shutdown(Shutdown::Both);
+                self.frozen.store(false, Ordering::SeqCst);
+                return;
+            }
+            while self.frozen.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if to.write_all(&buf[..n]).is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown(Shutdown::Both);
+    }
+}
+
+pub(super) fn failed(reply: Reply) -> String {
     match reply {
         Reply::Failed(e) => e,
         other => panic!("expected a failure, got {other:?}"),
@@ -84,7 +220,7 @@ fn only_the_server_user_opens_a_new_storage_directory() {
     use std::os::unix::fs::PermissionsExt;
     let mut f = Fixture::new();
     f.open("shop", &[SCHEMA]);
-    let mode = std::fs::metadata(&f._dir.0)
+    let mode = std::fs::metadata(&f._dir.as_ref().expect("a directory").0)
         .expect("the directory")
         .permissions()
         .mode();

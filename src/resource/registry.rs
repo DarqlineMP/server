@@ -197,6 +197,17 @@ pub(crate) struct StorageCall {
     pub callback: Option<Function>,
 }
 
+/// A running `dlmp.http` request and the callback its answer goes to; none for a task's request or one nobody waits for.
+pub(crate) struct HttpCall {
+    pub ticket: u64,
+    pub resource: ResourceId,
+    pub resource_name: String,
+    /// For the log line of a failure nobody waits for; the URL's path and query may hold secrets.
+    pub host: String,
+    pub callback: Option<Function>,
+    pub abort: tokio::task::AbortHandle,
+}
+
 /// A password job waiting for the worker's answer.
 pub(crate) struct SecretCall {
     pub ticket: u64,
@@ -236,6 +247,8 @@ pub(crate) struct Registries {
     pub mode_text: Option<(ResourceId, String)>,
     /// Resources that wrote to the HUD: a stop takes down the entries still theirs.
     pub hud_writers: Vec<ResourceId>,
+    /// Resources that created effects: a stop removes the ones still playing.
+    pub effect_owners: Vec<ResourceId>,
     /// Input actions declared through `dlmp.register_action`; taken back from every client on stop.
     pub owned_actions: Vec<(ResourceId, String)>,
     /// Platform actions whose default key a resource holds moved; a stop puts the stock key back.
@@ -248,7 +261,12 @@ pub(crate) struct Registries {
     pub storage_calls: Vec<StorageCall>,
     /// The latest web auth ticket of each waiting connection, by the auth resource.
     pub web_auth: Vec<WebAuthEntry>,
-    pub next_storage_ticket: u64,
+    /// The ticket of the latest storage or HTTP request: one sequence, so a task waits on a ticket nothing else answers.
+    pub next_ticket: u64,
+    /// The server's HTTP client; None on a host that was given none.
+    pub http: Option<std::sync::Arc<crate::fetch::Fetcher>>,
+    /// HTTP requests waiting for their answer; a stop aborts its resource's, and their callbacks never run.
+    pub http_calls: Vec<HttpCall>,
     /// The server's secret primitives; None on a host that was given none.
     pub secrets: Option<std::sync::Arc<crate::secrets::Secrets>>,
     /// Password jobs waiting for their answer; a stop drops its resource's, and their callbacks never run.
@@ -256,6 +274,12 @@ pub(crate) struct Registries {
     pub next_secret_ticket: u64,
     /// The address of the auth request being dispatched, for the share of its password jobs.
     pub auth_address: Option<std::net::IpAddr>,
+    /// Tasks waiting for an answer (ADR 0068). A stop drops its resource's; they never resume.
+    pub tasks: Vec<super::tasks::TaskEntry>,
+    /// The resource whose task started now signs a waiting connection in, and that connection: set while `player_auth`
+    /// runs and while a task of that connection runs. A task another resource starts meanwhile, through an export,
+    /// signs nothing in.
+    pub task_binding: Option<(ResourceId, super::tasks::PendingKey)>,
     seq: u64,
 }
 
@@ -359,6 +383,7 @@ impl Registries {
             || self.client_resources.iter().any(|(r, _)| *r == id)
             || self.ui_theme_owner == Some(id)
             || self.hud_writers.contains(&id)
+            || self.effect_owners.contains(&id)
             || self.owned_actions.iter().any(|(r, _)| *r == id)
             || self.owned_platform_keys.iter().any(|(r, _)| *r == id)
     }
@@ -389,6 +414,7 @@ impl Registries {
         self.owned_actions.retain(|(r, _)| *r != id);
         self.owned_platform_keys.retain(|(r, _)| *r != id);
         self.hud_writers.retain(|r| *r != id);
+        self.effect_owners.retain(|r| *r != id);
         if self.ui_theme_owner == Some(id) {
             self.ui_theme_owner = None;
         }
@@ -401,5 +427,12 @@ impl Registries {
         self.storage_calls.retain(|c| c.resource != id || c.callback.is_none());
         self.web_auth.retain(|w| w.resource != id);
         self.secret_calls.retain(|c| c.resource != id);
+        self.http_calls.retain(|c| {
+            if c.resource == id {
+                c.abort.abort();
+            }
+            c.resource != id
+        });
+        self.tasks.retain(|t| t.resource != id);
     }
 }

@@ -43,7 +43,8 @@ resource changes it: [`dlmp.freeze_clock`](../../resources/.types/dlmp.lua#dlmp.
 `player:set_time` overrides the time for one player while the clock is frozen. Weather is set per player; loop over
 [`dlmp.players`](../../resources/.types/dlmp.lua#dlmp.players) to set it for everyone.
 
-**Built-in storage.** A resource declares its SQLite schema and queries it through `dlmp.db`, with no database plugin.
+**Built-in storage.** A resource declares its schema and queries it through `dlmp.db`, with no database plugin; the
+server keeps the data in SQLite files, PostgreSQL, MySQL or MariaDB.
 See [Storing data](../guides/storage.md).
 
 ## How to port

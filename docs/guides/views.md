@@ -112,16 +112,16 @@ A page runs isolated from the game, the network and the player's files. The rule
   template sets Vite's `assetsInlineLimit` to 0 for this reason.
 - **No workers, frames, popups, JavaScript dialogs, file pickers, clipboard writes or printing.**
 - **Web storage lasts as long as the view.** Keep state on the server.
-- **WebGL 2 works** on the player's graphics card, so a page can draw 3D, for example with three.js. Ship the geometry
-  as client files of the listed types: `.glb` files are not accepted yet.
+- **WebGL 2 works** on the player's graphics card, so a page can draw 3D, for example with three.js. Ship models as
+  `.glb` client files and load them by relative URL, for example with three.js `GLTFLoader`.
 
 ## Files a build may produce
 
 The limits of [Resource client files](../protocol/resources.md#resource-client-files) apply to every file of a declared
 folder, and a file that breaks them refuses the resource's start with its name in the error:
 
-- up to 64 files, 4 MiB each and 16 MiB together;
-- extensions `html`, `js`, `css`, `json`, `png`, `jpg`, `webp`, `svg`, `woff2`, `ttf`: turn source maps off or write
+- up to 2048 files, 4 MiB each and 256 MiB together;
+- extensions `html`, `js`, `css`, `json`, `png`, `jpg`, `webp`, `svg`, `woff2`, `ttf`, `glb`: turn source maps off or write
   them elsewhere;
 - names of lowercase letters, digits, `_`, `.` and `-`: name source assets in lowercase, since a bundler copies their
   names;

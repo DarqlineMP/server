@@ -2,12 +2,18 @@
 //! empty script list or an unsafe script path all reject the manifest — resource
 //! startup is fail-closed, so a typo aborts loudly instead of half-starting.
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
 use serde::Deserialize;
 
 use super::ResourceError;
-use crate::protocol::{CLIENT_PATH_LEN, MAX_CLIENT_FILES, client_path_str_ok, resource_name_str_ok};
+use crate::protocol::{
+    CLIENT_PATH_LEN, MAX_CLIENT_FILES, MAX_RESOURCE_MODELS, client_path_str_ok, resource_name_str_ok,
+};
+
+/// The bytes of a resource's name and a model's name together: `model:` and `/` take the rest of a 64-byte catalog key.
+const MAX_MODEL_KEY_NAMES: usize = 57;
 
 /// Resource kinds the runtime accepts. `library` has the same runtime behavior
 /// as `gamemode`; it documents intent for export-only/helper resources.
@@ -25,6 +31,18 @@ pub(crate) struct Manifest {
     pub client: ClientSection,
     /// The resource's namespace in the server storage (ADR 0054); none without the section.
     pub storage: Option<StorageSection>,
+    /// Object models the resource ships (ADR 0074), by name.
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelSection>,
+}
+
+/// One model: a glTF binary mesh, an optional COL3 collision file, and the game's object model it behaves as.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ModelSection {
+    pub mesh: String,
+    pub collision: Option<String>,
+    pub base: u16,
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,11 +51,27 @@ pub(crate) struct StorageSection {
     pub migrations: MigrationsSection,
 }
 
-/// Migration files per backend, applied in list order. SQLite is the only backend.
+/// Migration files per backend, applied in list order; a resource lists those of the backends it supports.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MigrationsSection {
-    pub sqlite: Vec<String>,
+    pub sqlite: Option<Vec<String>>,
+    pub postgres: Option<Vec<String>>,
+    pub mysql: Option<Vec<String>>,
+    pub mariadb: Option<Vec<String>>,
+}
+
+impl MigrationsSection {
+    /// The list for `backend` (`Storage::backend`), None when the resource has none for it.
+    pub(crate) fn of(&self, backend: &str) -> Option<&[String]> {
+        match backend {
+            "sqlite" => self.sqlite.as_deref(),
+            "postgres" => self.postgres.as_deref(),
+            "mysql" => self.mysql.as_deref(),
+            "mariadb" => self.mariadb.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -117,6 +151,37 @@ pub(crate) fn parse(text: &str) -> Result<Manifest, ResourceError> {
             "[client].files takes at most {MAX_CLIENT_FILES} files"
         )));
     }
+    if !manifest.models.is_empty() && !resource_name_str_ok(&manifest.name) {
+        return Err(ResourceError::Manifest(format!(
+            "a resource with [models] needs a name of [a-z0-9_-], 1..31 bytes, not '{}'",
+            manifest.name
+        )));
+    }
+    if manifest.models.len() > MAX_RESOURCE_MODELS {
+        return Err(ResourceError::Manifest(format!(
+            "[models] takes at most {MAX_RESOURCE_MODELS} models"
+        )));
+    }
+    for (name, model) in &manifest.models {
+        if !resource_name_str_ok(name) {
+            return Err(ResourceError::Manifest(format!(
+                "model '{name}' needs a name of [a-z0-9_-], 1..31 bytes"
+            )));
+        }
+        // The Studio names it `model:<resource>/<model>`, which a catalog key holds in 64 bytes.
+        if manifest.name.len() + name.len() > MAX_MODEL_KEY_NAMES {
+            return Err(ResourceError::Manifest(format!(
+                "model '{name}': the resource and model names together take up to {MAX_MODEL_KEY_NAMES} bytes"
+            )));
+        }
+        for file in std::iter::once(&model.mesh).chain(&model.collision) {
+            if !is_safe_relative(file) {
+                return Err(ResourceError::Manifest(format!(
+                    "model '{name}': path '{file}' must be a plain relative path inside the resource"
+                )));
+            }
+        }
+    }
     for (i, name) in manifest.server.exports.iter().enumerate() {
         if name.is_empty() {
             return Err(ResourceError::Manifest("export name must not be empty".into()));
@@ -150,22 +215,35 @@ pub(crate) fn parse(text: &str) -> Result<Manifest, ResourceError> {
                 manifest.name
             )));
         }
-        let files = &storage.migrations.sqlite;
-        if files.is_empty() {
+        let lists = [
+            ("sqlite", &storage.migrations.sqlite),
+            ("postgres", &storage.migrations.postgres),
+            ("mysql", &storage.migrations.mysql),
+            ("mariadb", &storage.migrations.mariadb),
+        ];
+        if lists.iter().all(|(_, files)| files.is_none()) {
             return Err(ResourceError::Manifest(
-                "[storage.migrations].sqlite must not be empty".into(),
+                "[storage.migrations] needs a list for at least one of sqlite, postgres, mysql and mariadb".into(),
             ));
         }
-        for (i, file) in files.iter().enumerate() {
-            if !is_safe_relative(file) {
+        for (backend, files) in lists {
+            let Some(files) = files else { continue };
+            if files.is_empty() {
                 return Err(ResourceError::Manifest(format!(
-                    "migration path '{file}' must be a plain relative path inside the resource"
+                    "[storage.migrations].{backend} must not be empty"
                 )));
             }
-            if files[..i].contains(file) {
-                return Err(ResourceError::Manifest(format!(
-                    "migration '{file}' is listed more than once"
-                )));
+            for (i, file) in files.iter().enumerate() {
+                if !is_safe_relative(file) {
+                    return Err(ResourceError::Manifest(format!(
+                        "migration path '{file}' must be a plain relative path inside the resource"
+                    )));
+                }
+                if files[..i].contains(file) {
+                    return Err(ResourceError::Manifest(format!(
+                        "migration '{file}' is listed more than once"
+                    )));
+                }
             }
         }
     }

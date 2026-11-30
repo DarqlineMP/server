@@ -40,6 +40,7 @@ pub enum GameEvent {
     DialogResponse(DialogResponse),
     Menu(MenuEvent),
     Edit(EditEvent),
+    Studio(Box<StudioEvent>),
     Offer(OfferEvent),
     PickupTouch(PickupInteracted),
     Damage(PlayerDamage),
@@ -302,6 +303,37 @@ pub enum EditEventKind {
     },
     /// The player died, which ends its session.
     Ended,
+}
+
+/// A value of a Studio action, typed as its field takes it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StudioValueArg {
+    None,
+    Number(f64),
+    Integer(i64),
+    Toggle(bool),
+    Text(String),
+    /// 0xRRGGBB, or none.
+    Color(Option<u32>),
+}
+
+/// What a player did in the Studio of its edit session, as the core accepted it. See docs/protocol/editor.md
+/// §StudioAction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StudioAction {
+    pub action: &'static str,
+    pub target: String,
+    pub key: String,
+    pub value: StudioValueArg,
+    pub models: Vec<u16>,
+    pub pos: [f32; 3],
+    pub rot: [f32; 3],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StudioEvent {
+    pub player: PlayerId,
+    pub action: StudioAction,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

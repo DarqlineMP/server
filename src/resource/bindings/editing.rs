@@ -9,8 +9,8 @@ use mlua::{AnyUserData, IntoLuaMulti, Lua, MultiValue, Table, UserData, UserData
 
 use crate::maps::{self, CHECKPOINT_KINDS, MapCheckpoint, MapPoint};
 use crate::sdk::{
-    BlipId, CheckpointId, CheckpointParams, ColshapeId, GangZoneId, LabelId, MarkerId, ObjectId, PickupId, VehicleId,
-    WorldScope,
+    BlipId, BuildingRemovalId, CheckpointId, CheckpointParams, ColshapeId, EffectId, GangZoneId, LabelId, MarkerId,
+    ObjectId, PickupId, VehicleId, WorldScope,
 };
 
 use crate::resource::ResourceId;
@@ -19,7 +19,8 @@ use crate::resource::args;
 use crate::resource::dispatch::{self, SharedDispatch};
 use crate::resource::handles;
 use crate::resource::handles::{
-    LuaBlip, LuaCheckpoint, LuaColshape, LuaGangZone, LuaLabel, LuaMarker, LuaObject, LuaPickup, LuaVehicle,
+    LuaBlip, LuaBuildingRemoval, LuaCheckpoint, LuaColshape, LuaEffect, LuaGangZone, LuaLabel, LuaMarker, LuaObject,
+    LuaPickup, LuaVehicle,
 };
 use crate::resource::ownership::Owned;
 use crate::resource::registry::SharedRegistries;
@@ -176,7 +177,9 @@ struct LuaMap {
     blips: MapEntries<BlipId>,
     markers: MapEntries<MarkerId>,
     gang_zones: MapEntries<GangZoneId>,
+    building_removals: MapEntries<BuildingRemovalId>,
     colshapes: MapEntries<ColshapeId>,
+    effects: MapEntries<EffectId>,
     points: Vec<MapPoint>,
     checkpoints: Vec<MapCheckpoint>,
     // Handed out by `give_checkpoint`: `unload` takes them along.
@@ -365,6 +368,13 @@ impl UserData for LuaMap {
         add_entry_methods(methods, "blip", "blips", |m| &m.blips, |id, ctx| LuaBlip { id, ctx });
         add_entry_methods(
             methods,
+            "effect",
+            "effects",
+            |m| &m.effects,
+            |id, ctx| LuaEffect { id, ctx },
+        );
+        add_entry_methods(
+            methods,
             "marker",
             "markers",
             |m| &m.markers,
@@ -376,6 +386,13 @@ impl UserData for LuaMap {
             "gang_zones",
             |m| &m.gang_zones,
             |id, ctx| LuaGangZone { id, ctx },
+        );
+        add_entry_methods(
+            methods,
+            "building_removal",
+            "building_removals",
+            |m| &m.building_removals,
+            |id, _| LuaBuildingRemoval { id },
         );
         add_entry_methods(
             methods,
@@ -398,11 +415,22 @@ impl UserData for LuaMap {
             let gone_blips = drain(&this.blips);
             let gone_markers = drain(&this.markers);
             let gone_zones = drain(&this.gang_zones);
+            let gone_removals = drain(&this.building_removals);
             let gone_colshapes = drain(&this.colshapes);
             let gone_checkpoints: Vec<CheckpointId> = this.given.borrow_mut().drain(..).collect();
+            // Effects are their owner's, not in the registry: they go by themselves.
+            let gone_effects = drain(&this.effects);
+            dispatch::access(&this.ctx, |api, sends| {
+                for &effect in &gone_effects {
+                    if let Ok(v) = api.remove_effect(effect) {
+                        sends.extend(v);
+                    }
+                }
+            })?;
             // Objects in reverse load order: a child goes before the object it hangs on.
             let gone: Vec<Owned> = (gone_checkpoints.iter().map(|&e| e.into()))
                 .chain(gone_colshapes.iter().map(|&e| e.into()))
+                .chain(gone_removals.iter().map(|&e| e.into()))
                 .chain(gone_zones.iter().map(|&e| e.into()))
                 .chain(gone_markers.iter().map(|&e| e.into()))
                 .chain(gone_blips.iter().map(|&e| e.into()))
@@ -527,7 +555,7 @@ pub(super) fn install(
                     interior: 0,
                 };
                 let loaded = dispatch::access(&ctx, |api, sends| {
-                    api.load_map(&document, scope)
+                    api.load_map(&document, scope, crate::sdk::EffectOwner(id.0))
                         .map(|(loaded, v)| {
                             sends.extend(v);
                             loaded
@@ -546,7 +574,12 @@ pub(super) fn install(
                 reg_mut.owned.own_all(id, &loaded.blips);
                 reg_mut.owned.own_all(id, &loaded.markers);
                 reg_mut.owned.own_all(id, &loaded.gang_zones);
+                reg_mut.owned.own_all(id, &loaded.building_removals);
                 reg_mut.owned.own_all(id, &loaded.colshapes);
+                // A stop removes the effects of the resources listed here, as for `dlmp.create_effect`.
+                if !loaded.effects.is_empty() && !reg_mut.effect_owners.contains(&id) {
+                    reg_mut.effect_owners.push(id);
+                }
                 drop(reg_mut);
                 let objects = document
                     .objects
@@ -577,10 +610,15 @@ pub(super) fn install(
                         document.gang_zones.iter().map(|z| named(&z.id, &z.attrs)),
                         &loaded.gang_zones,
                     ),
+                    building_removals: map_entries(
+                        document.building_removals.iter().map(|r| named(&r.id, &r.attrs)),
+                        &loaded.building_removals,
+                    ),
                     colshapes: map_entries(
                         document.colshapes.iter().map(|c| named(&c.id, &c.attrs)),
                         &loaded.colshapes,
                     ),
+                    effects: map_entries(document.effects.iter().map(|e| named(&e.id, &e.attrs)), &loaded.effects),
                     points: document.points,
                     checkpoints: document.checkpoints,
                     given: Rc::new(RefCell::new(Vec::new())),
@@ -639,6 +677,73 @@ pub(super) fn install(
             let params = args::parse_edit(Some(opts))?;
             actions::act(lua, &ctx, |api| api.update_edit(player, params))
         })?,
+    )?;
+
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "studio_state",
+        lua.create_function(move |lua, (p, state): (AnyUserData, Option<Table>)| {
+            let player = handles::player_arg(&p)?;
+            if !reg.borrow().edit_sessions.contains(&(id, player)) {
+                return fail(lua, "this resource holds no session of the player");
+            }
+            let state = args::parse_studio_state(state)?;
+            actions::act(lua, &ctx, |api| api.studio_state(player, state))
+        })?,
+    )?;
+
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "studio_rows",
+        lua.create_function(move |lua, (p, page): (AnyUserData, Table)| {
+            let player = handles::player_arg(&p)?;
+            if !reg.borrow().edit_sessions.contains(&(id, player)) {
+                return fail(lua, "this resource holds no session of the player");
+            }
+            let (head, keyed) = args::parse_studio_rows(page)?;
+            let groups = dispatch::read(&ctx, |api| api.studio_groups(player))?;
+            let mut rows = Vec::with_capacity(keyed.len());
+            for (group, mut row) in keyed {
+                let Some(at) = groups.iter().position(|g| *g == group) else {
+                    return fail(lua, &format!("studio_rows: no group '{group}' in the Studio's state"));
+                };
+                row.group = u8::try_from(at).unwrap_or(u8::MAX);
+                rows.push(row);
+            }
+            actions::act(lua, &ctx, |api| api.studio_rows(player, head, rows))
+        })?,
+    )?;
+
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "studio_form",
+        lua.create_function(move |lua, (p, form): (AnyUserData, Option<Table>)| {
+            let player = handles::player_arg(&p)?;
+            if !reg.borrow().edit_sessions.contains(&(id, player)) {
+                return fail(lua, "this resource holds no session of the player");
+            }
+            let (head, items) = args::parse_studio_form(form)?;
+            actions::act(lua, &ctx, |api| api.studio_form(player, head, items))
+        })?,
+    )?;
+
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "studio_answer",
+        lua.create_function(
+            move |lua, (p, key, ok, text): (AnyUserData, String, bool, Option<String>)| {
+                let player = handles::player_arg(&p)?;
+                if !reg.borrow().edit_sessions.contains(&(id, player)) {
+                    return fail(lua, "this resource holds no session of the player");
+                }
+                let text = text.unwrap_or_default();
+                actions::act(lua, &ctx, |api| api.studio_answer(player, &key, ok, &text))
+            },
+        )?,
     )?;
     Ok(())
 }

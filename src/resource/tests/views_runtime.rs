@@ -282,7 +282,8 @@ fn client_folder_resource(tag: &str, entries: &str, files: &[(&str, usize)]) -> 
     for (path, size) in files {
         let path = res.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, vec![b'1'; *size]).unwrap();
+        // Set, not written: the limits are checked by size before any file is read.
+        std::fs::File::create(path).unwrap().set_len(*size as u64).unwrap();
     }
     res
 }
@@ -306,6 +307,7 @@ fn a_client_folder_stands_for_every_file_under_it() {
             ("ui/assets/app.js", 2),
             ("ui/assets/fonts/a.woff2", 3),
             ("ui/app.css", 4),
+            ("ui/models/ship.glb", 7),
             ("logo.png", 5),
             ("notes.txt", 6),
         ],
@@ -323,6 +325,7 @@ fn a_client_folder_stands_for_every_file_under_it() {
             "ui/assets/app.js",
             "ui/assets/fonts/a.woff2",
             "ui/index.html",
+            "ui/models/ship.glb",
             "logo.png"
         ]
     );
@@ -348,8 +351,8 @@ fn a_client_folder_is_held_to_the_rules_of_listed_files() {
         (
             "count",
             "\"ui/\"",
-            (0..65).map(|i| (format!("ui/f{i:02}.js"), 1)).collect(),
-            "'ui/f64.js' is one too many",
+            (0..2049).map(|i| (format!("ui/f{i:04}.js"), 1)).collect(),
+            "'ui/f2048.js' is one too many",
         ),
         (
             "file_size",
@@ -360,8 +363,8 @@ fn a_client_folder_is_held_to_the_rules_of_listed_files() {
         (
             "total_size",
             "\"ui/\"",
-            (0..5).map(|i| (format!("ui/f{i}.js"), 4 * 1024 * 1024)).collect(),
-            "'ui/f4.js' takes the client files over",
+            (0..65).map(|i| (format!("ui/f{i:02}.js"), 4 * 1024 * 1024)).collect(),
+            "'ui/f64.js' takes the client files over",
         ),
         (
             "no_extension",

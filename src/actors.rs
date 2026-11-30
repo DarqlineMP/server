@@ -15,7 +15,7 @@ use crate::world_scope::WorldScope;
 /// Actors on the server at once.
 pub const MAX_ACTORS: usize = 1000;
 /// Shown to one player at once: each one is a character of the client's own pool, which remote players share.
-pub const MAX_SHOWN_ACTORS: usize = 32;
+pub const MAX_SHOWN_ACTORS: usize = 100;
 /// How far from a player's view an actor is shown.
 pub const ACTOR_STREAM_DISTANCE: f32 = 150.0;
 // Queue room actors leave free: a crowd shown at once must not refuse the teleport or the chat line behind it.

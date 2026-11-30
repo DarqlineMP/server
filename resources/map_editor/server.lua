@@ -1,23 +1,16 @@
 -- The map editor: builds map documents in-game with the public SDK. Not started by default: `resource start map_editor`,
 -- then on the server console `editor <player id> <map name>` hands one player a session. `editor_end <player id>` takes it back.
--- The session's panels, the Studio, are this resource's page in `ui/`: the player needs a client build with the browser.
+-- The session's workspace, the Studio, is drawn by the client from what this resource sends (`dlmp.studio_*`).
 -- A mode loads what it makes with `dlmp.load_map` after the file is copied to its own `maps/` folder.
 
-local catalog = require("catalog")
-local vehicle_catalog = require("vehicles")
-local pickup_catalog = require("pickups")
-
 local MAX_UNDO = 256
+local MAX_MODEL = 0xFFFF -- a model number of the wire
+-- Resource models take the numbers from here on (docs/protocol/resources.md §ResourceModels); a map names them by name.
 local AUTOSAVE_MS = 60000
 local FIRST_WORLD = 1000000 -- out of the way of any mode's worlds: a session's drafts are seen by nobody
 local DEFAULT_GRID = 1.0
 local GRID_STEPS = { 1.0, 0.1, 0.01 } -- the grid key goes down this list and wraps; the Snap form sets any other step
 local DEFAULT_ANGLE = 15.0
-local PREVIEW_MIN = 3.0
-local PREVIEW_RADII = 1.3 -- just outside the model
-local PREVIEW_MAX = 40.0 -- a big model further than this may be past its own draw distance: better inside it than none
-local PREVIEW_TURN_MS = 7000
-local PREVIEW_ASIDE = 0.15 -- of its distance, to the right: the menu takes the screen's left
 local POINT_MODEL = 1318 -- a floating arrow: a point, a label, a blip and a marker have no model of their own
 local POINT_VEHICLE = 560 -- what stands on every vehicle spawn point: the map keeps no model for one
 local POINT_VEHICLE_COLOR = 1
@@ -37,9 +30,11 @@ local KNOWN_SECTIONS = {
     gang_zone = true,
     colshape = true,
     checkpoint = true,
+    building_removal = true,
+    effect = true,
 }
 local LIMITS = {
-    object = 2000,
+    object = 65536,
     point = 512,
     vehicle = 256,
     pickup = 256,
@@ -49,6 +44,8 @@ local LIMITS = {
     gang_zone = 256,
     colshape = 256,
     checkpoint = 512,
+    building_removal = 256,
+    effect = 1024,
 }
 -- A label, a blip and a marker: the arrow is the handle, and the copy of what the map shows moves with it.
 local MARKS = { "label", "blip", "marker" }
@@ -105,7 +102,6 @@ local MARK_DEFAULTS = {
     blip = { icon = 0, color = WHITE, size = 1, pulse = false, short_range = false }, -- no draw_distance: any distance
     marker = { icon = "pin", text = "" }, -- no color: the theme's
 }
-local VEHICLE_REACH = 8.0 -- a model's size is unknown until it loads: most fit at this distance
 local MAX_VEHICLE_COLOR = 127
 local MAX_VEHICLE_HEALTH = 100000
 local FULL_VEHICLE_HEALTH = 1000
@@ -115,27 +111,34 @@ local BEHAVIORS = { "collectible", "static" }
 local MIN_PICKUP_SCALE = 0.1
 local MAX_PICKUP_SCALE = 10
 local PICKUP_EXTENT = 4095 -- the client holds a pickup's place in an int16 of 1/8 m
-local PICKUP_RADIUS = 0.5
 local SIRENS = { "the model's own", "yes", "no" }
 local MAX_MAP_NAME = 64
 local WORLD_EXTENT = 6000
 local WORLD_MIN_Z = -200
 local WORLD_MAX_Z = 4000
 local MAX_ATTACH_OFFSET = 1000
+local MIN_OBJECT_SCALE = 0.1
+local MAX_OBJECT_SCALE = 10
+local MAX_MATERIAL_SLOT = 15
+local MAX_OBJECT_MODEL = 20000
+local DEFAULT_REMOVAL_RADIUS = 5
+-- A building picked in the world: its origin comes exact, its neighbours of the model stay.
+local PICKED_REMOVAL_RADIUS = 1
+local MAX_REMOVAL_RADIUS = 1000
+local MAX_REMOVAL_ALL_RADIUS = 250 -- without a model every building goes, roads and ground included
+local EFFECT_PRESETS = { "smoke", "smoke_small", "flare", "dust", "fountain", "hydrant" }
+local EFFECT_HANDLE = 1.0 -- meters, the radius of the sphere an effect is picked by
+local SHOWN_EFFECTS = 128 -- what a player sees of them, the nearest
 
 -- Sessions by player id; locks[map name] = the player's name.
 local sessions = {}
 local locks = {}
 
--- The Studio view: a page of this resource's client files beside the native tool. See push_studio.
+-- Sends the Studio what changed. See the Studio's part below.
 local push_studio
 
 local function round(v)
     return math.floor(v * 10000 + 0.5) / 10000
-end
-
-local function say(player, text)
-    player:send_message("[editor] " .. text)
 end
 
 -- A dialog outlives its session: the player can answer one after death or after the map went to someone else. Hiding
@@ -169,10 +172,24 @@ local function strip_controls(text)
     return (text:gsub("%c", ""):gsub("\xC2[\x80-\x9F]", ""))
 end
 
+-- What the player should know: a note in its Studio while one is open, else a chat line. `refused` marks a refusal.
+local function say(player, text, refused)
+    local session = sessions[player:id()]
+    if session and session.started then
+        local note = fit(strip_controls(text), 160)
+        if dlmp.studio_answer(player, "note", not refused, note) then
+            return
+        end
+    end
+    player:send_message("[editor] " .. text)
+end
+
 local function kind_of(record)
     return record.gang_zone and "gang_zone"
         or record.colshape and "colshape"
         or record.checkpoint and "checkpoint"
+        or record.removal and "building_removal"
+        or record.effect and "effect"
         or record.mark
         or record.point and "point"
         or record.vehicle and "vehicle"
@@ -196,6 +213,8 @@ local ID_PREFIX = {
     gang_zone = "z",
     colshape = "c",
     checkpoint = "r",
+    building_removal = "w",
+    effect = "e",
 }
 
 local function has_room(session, kind)
@@ -206,15 +225,19 @@ local function has_room(session, kind)
         end
     end
     if count >= LIMITS[kind] then
-        say(session.player, "the map is at its limit of " .. LIMITS[kind] .. " " .. kind .. "s")
         return false
     end
     return true
 end
 
+-- An id no entity of the map has, the sections the editor keeps as they are included.
 local function next_id(session, prefix)
-    session.next_number = session.next_number + 1
-    return prefix .. session.next_number
+    local id
+    repeat
+        session.next_number = session.next_number + 1
+        id = prefix .. session.next_number
+    until not session.records[id] and not session.extra_ids[id]
+    return id
 end
 
 -- Entities ---------------------------------------------------------------------------------------------------------
@@ -486,6 +509,15 @@ local function place_point_vehicle(session, record)
     return handle
 end
 
+-- The number an object of `model` is created with: the game's model itself, or the running resource model it names.
+local function model_number(model)
+    if type(model) ~= "string" then
+        return model
+    end
+    local resource, name = model:match("^([%w_-]+)/([%w_-]+)$")
+    return resource and dlmp.get_model(name, resource) or nil
+end
+
 -- The record takes its handle, and a name where the handle alone does not tell what it is.
 ---@param handle Object|Vehicle
 local function hold_handle(session, record, handle)
@@ -508,7 +540,117 @@ local function hold_handle(session, record, handle)
     return true
 end
 
+local function removal_tag(record)
+    return record.model and ("removes " .. record.model) or "removes every building"
+end
+
+-- A removal's handle is the sphere its buildings go in, outlined to the player alone; in the session's world they are
+-- gone at once.
+local function place_removal(session, record)
+    local shape, err = dlmp.create_colshape({
+        kind = "sphere",
+        x = record.pos[1],
+        y = record.pos[2],
+        z = record.pos[3],
+        radius = record.radius,
+        virtual_world = session.world,
+        interior = record.interior,
+    })
+    if not shape then
+        return nil, err
+    end
+    local shown, why = shape:show(session.player)
+    if not shown then
+        dlmp.destroy_colshape(shape)
+        return nil, why
+    end
+    local removed, refused = dlmp.remove_buildings({
+        model = record.model,
+        x = record.pos[1],
+        y = record.pos[2],
+        z = record.pos[3],
+        radius = record.radius,
+        virtual_world = session.world,
+        interior = record.interior,
+    })
+    if not removed then
+        dlmp.destroy_colshape(shape)
+        return nil, refused
+    end
+    record.handle = shape
+    record.removed = removed
+    session.by_handle[tostring(shape)] = record
+    record.label = dlmp.create_label({
+        text = removal_tag(record),
+        x = record.pos[1],
+        y = record.pos[2],
+        z = record.pos[3] + 1.0,
+        draw_distance = TAG_DISTANCE,
+        player = session.player,
+        virtual_world = session.world,
+        interior = record.interior,
+    })
+    return true
+end
+
+local function play_effect(session, record, pos)
+    return dlmp.create_effect({
+        effect = record.preset,
+        x = pos[1],
+        y = pos[2],
+        z = pos[3],
+        virtual_world = session.world,
+        interior = record.interior,
+    })
+end
+
+-- An effect plays in the session's world; its handle is a small sphere outlined to the player alone.
+local function place_effect(session, record)
+    local shape, err = dlmp.create_colshape({
+        kind = "sphere",
+        x = record.pos[1],
+        y = record.pos[2],
+        z = record.pos[3],
+        radius = EFFECT_HANDLE,
+        virtual_world = session.world,
+        interior = record.interior,
+    })
+    if not shape then
+        return nil, err
+    end
+    local shown, why = shape:show(session.player)
+    if not shown then
+        dlmp.destroy_colshape(shape)
+        return nil, why
+    end
+    local played, refused = play_effect(session, record, record.pos)
+    if not played then
+        dlmp.destroy_colshape(shape)
+        return nil, refused
+    end
+    record.handle = shape
+    record.played = played
+    session.by_handle[tostring(shape)] = record
+    record.label = dlmp.create_label({
+        text = record.preset,
+        x = record.pos[1],
+        y = record.pos[2],
+        z = record.pos[3] + 1.0,
+        draw_distance = TAG_DISTANCE,
+        player = session.player,
+        virtual_world = session.world,
+        interior = record.interior,
+    })
+    return true
+end
+
 local function place_record(session, record)
+    if record.effect then
+        return place_effect(session, record)
+    end
+    if record.removal then
+        return place_removal(session, record)
+    end
     if record.gang_zone then
         return place_zone(session, record)
     end
@@ -532,8 +674,12 @@ local function place_record(session, record)
         return hold_handle(session, record, vehicle)
     end
     local parent = record.parent and session.records[record.parent]
+    local model = (record.point or record.mark) and POINT_MODEL or model_number(record.model)
+    if not model then
+        return nil, "model " .. tostring(record.model) .. " of a resource that is not running"
+    end
     local spec = {
-        model = (record.point or record.mark) and POINT_MODEL or record.model,
+        model = model,
         x = record.pos[1],
         y = record.pos[2],
         z = record.pos[3],
@@ -541,6 +687,7 @@ local function place_record(session, record)
         ry = record.rot[2],
         rz = record.rot[3],
         stream_distance = record.stream_distance,
+        scale = not (record.point or record.mark) and record.scale or nil,
     }
     if parent then
         spec.attach_to = parent.handle
@@ -551,6 +698,14 @@ local function place_record(session, record)
     local handle, err = dlmp.create_object(spec)
     if not handle then
         return nil, err
+    end
+    for _, look in ipairs(record.materials or {}) do
+        local ok, why =
+            handle:set_material(look.slot, { color = look.color, model = look.model, model_slot = look.model_slot })
+        if not ok then
+            dlmp.destroy_object(handle)
+            return nil, why
+        end
     end
     -- A spawn point's second arrow lies flat and points where the player will look. It turns with the handle.
     if record.point and record.kind == "spawn" then
@@ -587,7 +742,7 @@ local function unplace_record(session, record)
             dlmp.destroy_pickup(record.handle)
         elseif record.gang_zone then
             dlmp.destroy_gang_zone(record.handle)
-        elseif record.colshape or record.checkpoint then
+        elseif record.colshape or record.checkpoint or record.removal or record.effect then
             dlmp.destroy_colshape(record.handle)
         else
             dlmp.destroy_object(record.handle)
@@ -595,6 +750,14 @@ local function unplace_record(session, record)
         record.handle = nil
     end
     drop_native(record)
+    if record.removed then
+        dlmp.restore_buildings(record.removed)
+        record.removed = nil
+    end
+    if record.played then
+        dlmp.destroy_effect(record.played)
+        record.played = nil
+    end
     if record.label then
         dlmp.destroy_label(record.label)
         record.label = nil
@@ -628,7 +791,15 @@ end
 local function copy_record(record)
     local copy = {}
     for k, v in pairs(record) do
-        if k ~= "handle" and k ~= "label" and k ~= "shown" and k ~= "native" and k ~= "facing" then
+        if
+            k ~= "handle"
+            and k ~= "label"
+            and k ~= "shown"
+            and k ~= "native"
+            and k ~= "facing"
+            and k ~= "removed"
+            and k ~= "played"
+        then
             copy[k] = v
         end
     end
@@ -641,7 +812,7 @@ local function copy_record(record)
         copy.form = copy_form(record.form)
         return copy
     end
-    if record.checkpoint then
+    if record.checkpoint or record.removal or record.effect then
         copy.pos = { record.pos[1], record.pos[2], record.pos[3] }
         return copy
     end
@@ -667,10 +838,15 @@ local function remove_tree(session, record)
     end
 end
 
+-- All or nothing: a member the server refuses takes back the ones placed before it.
 local function restore_tree(session, snapshot)
     for _, saved in ipairs(snapshot) do
         local ok, err = add_record(session, copy_record(saved))
         if not ok then
+            local root = session.records[snapshot[1].id]
+            if root then
+                remove_tree(session, root)
+            end
             return nil, err
         end
     end
@@ -685,12 +861,78 @@ local function select_record(session, record)
     end
     local result, err = dlmp.update_edit(session.player, { selected = record and record.handle or false })
     if not result then
-        say(session.player, "cannot select: " .. tostring(err))
+        say(session.player, "cannot select: " .. tostring(err), true)
     end
 end
 
 -- A zone's pose is its two corners, a colshape's its form; one the server refuses leaves it as it was.
 local function apply_pose(session, record, pose)
+    if record.effect then
+        -- An effect has no size: its sphere stays as it is, the effect plays again at the new place. The old one goes
+        -- first: at the resource's or the server's limit of effects there is no room for both.
+        local function sphere_at(pos)
+            return record.handle:set_form({
+                kind = "sphere",
+                x = pos[1],
+                y = pos[2],
+                z = pos[3],
+                radius = EFFECT_HANDLE,
+            })
+        end
+        local ok, why = sphere_at(pose.pos)
+        if not ok then
+            return nil, why
+        end
+        dlmp.destroy_effect(record.played)
+        local played, err = play_effect(session, record, pose.pos)
+        if not played then
+            sphere_at(record.pos)
+            record.played = play_effect(session, record, record.pos)
+            return nil, err
+        end
+        record.played = played
+        record.pos = { pose.pos[1], pose.pos[2], pose.pos[3] }
+        if record.label then
+            record.label:set_position(pose.pos[1], pose.pos[2], pose.pos[3] + 1.0)
+        end
+        return true
+    end
+    if record.removal then
+        local high = record.model and MAX_REMOVAL_RADIUS or MAX_REMOVAL_ALL_RADIUS
+        local moved = { removal = true, model = record.model, pos = pose.pos, radius = math.min(high, pose.radius) }
+        moved.interior = record.interior
+        local removed, err = dlmp.remove_buildings({
+            model = moved.model,
+            x = moved.pos[1],
+            y = moved.pos[2],
+            z = moved.pos[3],
+            radius = moved.radius,
+            virtual_world = session.world,
+            interior = moved.interior,
+        })
+        if not removed then
+            return nil, err
+        end
+        local ok, why = record.handle:set_form({
+            kind = "sphere",
+            x = moved.pos[1],
+            y = moved.pos[2],
+            z = moved.pos[3],
+            radius = moved.radius,
+        })
+        if not ok then
+            dlmp.restore_buildings(removed)
+            return nil, why
+        end
+        dlmp.restore_buildings(record.removed)
+        record.removed = removed
+        record.pos = { moved.pos[1], moved.pos[2], moved.pos[3] }
+        record.radius = moved.radius
+        if record.label then
+            record.label:set_position(moved.pos[1], moved.pos[2], moved.pos[3] + 1.0)
+        end
+        return true
+    end
     if record.checkpoint then
         local radius = math.min(MAX_CHECKPOINT_RADIUS, math.max(MIN_CHECKPOINT_RADIUS, pose.radius))
         local ok, err = record.handle:set_form({
@@ -775,7 +1017,10 @@ local function apply_pose(session, record, pose)
 end
 
 local function pose_of(record)
-    if record.checkpoint then
+    if record.effect then
+        return { pos = { record.pos[1], record.pos[2], record.pos[3] }, radius = EFFECT_HANDLE }
+    end
+    if record.checkpoint or record.removal then
         return { pos = { record.pos[1], record.pos[2], record.pos[3] }, radius = record.radius }
     end
     if record.colshape then
@@ -801,6 +1046,8 @@ local PARAMS = {
     gang_zone = { "color", "alpha" },
     colshape = {},
     checkpoint = { "kind", "radius", "color", "next" },
+    building_removal = { "model", "radius" },
+    effect = { "preset" },
 }
 
 local function params_of(record)
@@ -856,34 +1103,134 @@ local function push_undo(session, step)
     end
 end
 
+local function look_of(record)
+    return { scale = record.scale or 1, materials = record.materials or {} }
+end
+
+local function slot_look(materials, slot)
+    for _, look in ipairs(materials) do
+        if look.slot == slot then
+            return look
+        end
+    end
+end
+
+-- The object's size and slots as `look` says, on its copy in place: what hangs on it stays. One the server refuses
+-- leaves the rest as it was set.
+local function apply_look(record, look)
+    local handle = record.handle
+    if not handle then
+        return nil, "it is not in the world"
+    end
+    if (record.scale or 1) ~= look.scale then
+        local ok, err = handle:set_scale(look.scale)
+        if not ok then
+            return nil, err
+        end
+        record.scale = look.scale ~= 1 and look.scale or nil
+    end
+    local before = record.materials or {}
+    for slot = 0, MAX_MATERIAL_SLOT do
+        local was, now = slot_look(before, slot), slot_look(look.materials, slot)
+        if was ~= now then
+            local ok, err = handle:set_material(
+                slot,
+                now and { color = now.color, model = now.model, model_slot = now.model_slot } or nil
+            )
+            if not ok then
+                return nil, err
+            end
+        end
+    end
+    record.materials = #look.materials > 0 and look.materials or nil
+    return true
+end
+
+-- A new model goes on a new copy of the entity and of what hangs on it: the server sets no object's model in place. The
+-- entity and what hangs on it must be able to come back as they are, so a tree with a resource model whose resource
+-- stopped is not touched.
+local function swap_model(session, record, model)
+    local function placeable(member)
+        return member.model == nil or model_number(member.model) ~= nil
+    end
+    -- What it hangs on as well: the new copy is attached to the parent's object.
+    local above = record.parent and session.records[record.parent]
+    while above do
+        if not placeable(above) then
+            return nil, above.id .. ": its model " .. tostring(above.model) .. " is of a resource that is not running"
+        end
+        above = above.parent and session.records[above.parent]
+    end
+    for _, member in ipairs(subtree(session, record)) do
+        if not placeable(member) then
+            return nil, member.id .. ": its model " .. tostring(member.model) .. " is of a resource that is not running"
+        end
+    end
+    local snapshot = {}
+    for _, member in ipairs(subtree(session, record)) do
+        snapshot[#snapshot + 1] = copy_record(member)
+    end
+    local selected = session.selected == record
+    local before = snapshot[1].model
+    remove_tree(session, record)
+    snapshot[1].model = model
+    local ok, err = restore_tree(session, snapshot)
+    if not ok then
+        snapshot[1].model = before
+        restore_tree(session, snapshot)
+    end
+    if selected then
+        select_record(session, session.records[snapshot[1].id])
+    end
+    return ok, err
+end
+
+-- Takes a step back or forth. Why the server refused it, or nil: a refused step changed nothing it could not undo.
 local function run_step(session, step, direction)
-    if step.kind == "pose" then
-        local record = session.records[step.id]
+    local side = direction == "undo" and "before" or "after"
+    local record = step.id and session.records[step.id]
+    ---@type boolean|nil
+    local ok = true
+    ---@type string|nil
+    local err = nil
+    if step.kind == "look" then
         if record then
-            apply_pose(session, record, direction == "undo" and step.before or step.after)
+            ok, err = apply_look(record, step[side])
+        end
+    elseif step.kind == "model" then
+        if record then
+            ok, err = swap_model(session, record, step[side])
+        end
+    elseif step.kind == "pose" then
+        if record then
+            -- An object, a vehicle, a pickup or a point moves without an answer.
+            local moved, why = apply_pose(session, record, step[side])
+            ok, err = moved or why == nil, why
         end
     elseif step.kind == "attrs" then
-        local record = session.records[step.id]
         if record then
-            record.attrs = direction == "undo" and step.before or step.after
+            record.attrs = step[side]
         end
     elseif step.kind == "params" then
-        local record = session.records[step.id]
         if record then
-            set_params(session, record, direction == "undo" and step.before or step.after)
+            ok, err = set_params(session, record, step[side])
         end
     elseif (step.kind == "add") == (direction == "redo") then
-        if restore_tree(session, step.snapshot) then
+        ok, err = restore_tree(session, step.snapshot)
+        if ok then
             select_record(session, session.records[step.snapshot[1].id])
         end
     else
-        local record = session.records[step.snapshot[1].id]
-        if record then
-            if session.selected == record then
+        local root = session.records[step.snapshot[1].id]
+        if root then
+            if session.selected == root then
                 select_record(session, nil)
             end
-            remove_tree(session, record)
+            remove_tree(session, root)
         end
+    end
+    if not ok then
+        return err or "the server refused it"
     end
     session.dirty = true
     session.draft_dirty = true
@@ -893,20 +1240,33 @@ local function run_step(session, step, direction)
     end
 end
 
+-- A step the server refuses stays where it was, and the player is told why.
 local function undo(session)
     local step = table.remove(session.undo)
-    if step then
-        run_step(session, step, "undo")
-        session.redo[#session.redo + 1] = step
+    if not step then
+        return
     end
+    local why = run_step(session, step, "undo")
+    if why then
+        session.undo[#session.undo + 1] = step
+        say(session.player, "cannot undo: " .. tostring(why), true)
+        return
+    end
+    session.redo[#session.redo + 1] = step
 end
 
 local function redo(session)
     local step = table.remove(session.redo)
-    if step then
-        run_step(session, step, "redo")
-        session.undo[#session.undo + 1] = step
+    if not step then
+        return
     end
+    local why = run_step(session, step, "redo")
+    if why then
+        session.redo[#session.redo + 1] = step
+        say(session.player, "cannot redo: " .. tostring(why), true)
+        return
+    end
+    session.undo[#session.undo + 1] = step
 end
 
 local function snapshot_of(session, record)
@@ -934,6 +1294,11 @@ local function duplicate_selected(session)
         return
     end
     if not has_room(session, kind_of(source)) then
+        say(
+            session.player,
+            "the map is at its limit of " .. LIMITS[kind_of(source)] .. " " .. kind_of(source) .. "s",
+            true
+        )
         return
     end
     local copy = copy_record(source)
@@ -950,7 +1315,7 @@ local function duplicate_selected(session)
     end
     local ok, err = add_record(session, copy)
     if not ok then
-        say(session.player, "cannot duplicate: " .. tostring(err))
+        say(session.player, "cannot duplicate: " .. tostring(err), true)
         return
     end
     push_undo(session, { kind = "add", snapshot = { copy_record(copy) } })
@@ -967,9 +1332,27 @@ local function document_of(session)
     end
     local objects, points, vehicles, pickups, zones, shapes, checkpoints = {}, {}, {}, {}, {}, {}, {}
     local marks = { label = {}, blip = {}, marker = {} }
+    local removals, effects = {}, {}
     for _, record in pairs(session.records) do
         local pos = record.pos and { round(record.pos[1]), round(record.pos[2]), round(record.pos[3]) }
-        if record.checkpoint then
+        if record.effect then
+            effects[#effects + 1] = {
+                id = record.id,
+                preset = record.preset,
+                pos = pos,
+                interior = record.interior,
+                attrs = record.attrs,
+            }
+        elseif record.removal then
+            removals[#removals + 1] = {
+                id = record.id,
+                model = record.model,
+                pos = pos,
+                radius = round(record.radius),
+                interior = record.interior,
+                attrs = record.attrs,
+            }
+        elseif record.checkpoint then
             -- A deleted checkpoint leaves nothing to point at.
             local next = record.next and session.records[record.next]
             checkpoints[#checkpoints + 1] = {
@@ -1063,6 +1446,8 @@ local function document_of(session)
                 pos = pos,
                 rot = { round(record.rot[1]), round(record.rot[2]), round(record.rot[3]) },
                 stream_distance = record.stream_distance,
+                scale = record.scale and record.scale ~= 1 and round(record.scale) or nil,
+                materials = record.materials and #record.materials > 0 and record.materials or nil,
             }
             if record.parent then
                 entry.parent = record.parent
@@ -1109,19 +1494,40 @@ local function document_of(session)
         table.sort(checkpoints, by_id)
         doc.checkpoint = checkpoints
     end
+    if #removals > 0 then
+        table.sort(removals, by_id)
+        doc.building_removal = removals
+    end
+    if #effects > 0 then
+        table.sort(effects, by_id)
+        doc.effect = effects
+    end
     return doc
 end
 
+-- The number an id ends in. A longer tail than 9 digits would come back as a float that +1 no longer moves, and the
+-- generated ids never reach it: it counts as none.
 local function number_of(id)
-    return tonumber(id:match("(%d+)$")) or 0
+    local digits = id:match("(%d+)$")
+    return digits and #digits <= 9 and tonumber(digits) or 0
 end
 
 -- Fills the session from a document, parents ahead of children. All or nothing: a later save would drop what is left out.
 local function load_document(session, doc)
     session.extra = {}
+    session.extra_ids = {}
     for key, value in pairs(doc) do
         if not KNOWN_SECTIONS[key] then
             session.extra[key] = value
+            -- Ids are one namespace across a map, building removals included: a new entity's id must miss them too.
+            if type(value) == "table" then
+                for _, entry in ipairs(value) do
+                    if type(entry) == "table" and type(entry.id) == "string" then
+                        session.extra_ids[entry.id] = true
+                        session.next_number = math.max(session.next_number, number_of(entry.id))
+                    end
+                end
+            end
         end
     end
     local pending = {}
@@ -1134,6 +1540,8 @@ local function load_document(session, doc)
             interior = entry.interior or 0,
             parent = entry.parent,
             stream_distance = entry.stream_distance,
+            scale = entry.scale,
+            materials = entry.materials,
         }
     end
     for _, entry in ipairs(doc.vehicle or {}) do
@@ -1205,6 +1613,27 @@ local function load_document(session, doc)
             max = entry.max,
             color = entry.color or WHITE,
             alpha = entry.alpha or DEFAULT_ZONE_ALPHA,
+            interior = entry.interior or 0,
+            attrs = entry.attrs,
+        }
+    end
+    for _, entry in ipairs(doc.effect or {}) do
+        pending[#pending + 1] = {
+            id = entry.id,
+            effect = true,
+            preset = entry.preset,
+            pos = entry.pos,
+            interior = entry.interior or 0,
+            attrs = entry.attrs,
+        }
+    end
+    for _, entry in ipairs(doc.building_removal or {}) do
+        pending[#pending + 1] = {
+            id = entry.id,
+            removal = true,
+            model = entry.model,
+            pos = entry.pos,
+            radius = entry.radius,
             interior = entry.interior or 0,
             attrs = entry.attrs,
         }
@@ -1281,18 +1710,24 @@ end
 local function retire_draft(session)
     local ok, err = dlmp.save_map(session.map, { version = 1, discarded = true }, { autosave = true })
     if not ok then
-        say(session.player, "the old autosave stays and may be offered again: " .. tostring(err))
+        say(session.player, "the old autosave stays and may be offered again: " .. tostring(err), true)
     end
 end
 
 local function save(session)
+    -- The file holds it all already: a write per request would only hold the server's step.
+    if not session.dirty and session.on_disk then
+        say(session.player, session.map .. " has no unsaved changes")
+        return true
+    end
     local ok, err = dlmp.save_map(session.map, document_of(session))
     if not ok then
-        say(session.player, "NOT saved: " .. tostring(err))
+        say(session.player, "NOT saved: " .. tostring(err), true)
         return false
     end
     session.dirty = false
     session.draft_dirty = false
+    session.on_disk = true
     say(session.player, "saved " .. session.map)
     -- The map holds all of it now. Any draft after this is newer, also within the same second of `saved_at`.
     retire_draft(session)
@@ -1307,29 +1742,11 @@ local function autosave(session)
     if ok then
         session.draft_dirty = false
     else
-        say(session.player, "autosave failed: " .. tostring(err))
+        say(session.player, "autosave failed: " .. tostring(err), true)
     end
 end
 
 -- Ending a session -------------------------------------------------------------------------------------------------
-
-local function clear_preview(session)
-    if session.preview_timer then
-        session.preview_timer:cancel()
-        session.preview_timer = nil
-    end
-    if session.preview then
-        if session.preview_at.vehicle then
-            dlmp.destroy_vehicle(session.preview)
-        elseif session.preview_at.pickup then
-            dlmp.destroy_pickup(session.preview)
-        else
-            dlmp.destroy_object(session.preview)
-        end
-        session.preview = nil
-        session.preview_at = nil
-    end
-end
 
 -- Everything goes: the map stays in its file and the draft. The player may be gone already.
 local function close_session(session)
@@ -1337,11 +1754,6 @@ local function close_session(session)
     if session.dialog_shown then
         dlmp.hide_dialog(session.player)
     end
-    if session.view then
-        session.view:close()
-        session.view = nil
-    end
-    clear_preview(session)
     if session.timer then
         session.timer:cancel()
     end
@@ -1353,6 +1765,12 @@ local function close_session(session)
             dlmp.destroy_label(record.label)
         end
         drop_native(record)
+        if record.removed then
+            dlmp.restore_buildings(record.removed)
+        end
+        if record.played then
+            dlmp.destroy_effect(record.played)
+        end
         if record.shown then
             DESTROY_MARK[record.mark](record.shown)
         end
@@ -1365,7 +1783,7 @@ local function close_session(session)
             dlmp.destroy_pickup(record.handle)
         elseif record.handle and record.gang_zone then
             dlmp.destroy_gang_zone(record.handle)
-        elseif record.handle and (record.colshape or record.checkpoint) then
+        elseif record.handle and (record.colshape or record.checkpoint or record.removal or record.effect) then
             dlmp.destroy_colshape(record.handle)
         elseif record.handle and not record.parent then
             dlmp.destroy_object(record.handle)
@@ -1388,410 +1806,150 @@ end
 
 -- Adding ----------------------------------------------------------------------------------------------------------
 
-local function reach_of(radius)
-    return math.min(PREVIEW_MAX, math.max(PREVIEW_MIN, radius * PREVIEW_RADII))
+local function one_of(list, value)
+    for _, item in ipairs(list) do
+        if item == value then
+            return true
+        end
+    end
+    return false
 end
 
-local function ahead_of_camera(session, radius)
-    local x, y, z, fx, fy, fz = session.player:edit_camera()
-    if not x then
+local function on_grid(session, v)
+    local step = session.grid > 0 and session.grid or 1.0
+    return math.floor(v / step + 0.5) * step
+end
+
+-- The model a library key names. The core checks only the key's letters: a number past what a model field holds would
+-- raise in the call that creates the entity instead of refusing, halfway through the action.
+local function catalog_model(name)
+    local model = math.tointeger(tonumber(name))
+    return model and model >= 1 and model <= MAX_MODEL and model or nil
+end
+
+-- A model of the game a `game` key names: a resource model's number is valid for its run only, so a map never holds it.
+local function game_model(name)
+    local model = catalog_model(name)
+    return model and not dlmp.get_model_name(model) and model or nil
+end
+
+-- A resource model as a map names it, "resource/model", while that resource runs; nil otherwise.
+local function resource_model(name)
+    local resource, model = tostring(name):match("^([%w_-]+)/([%w_-]+)$")
+    return resource and dlmp.get_model(model, resource) and name or nil
+end
+
+-- What a library entry makes at the pose the player proposed: the core checked the pose, and the server checks the
+-- model when it creates the entity. Nil for an entry this editor does not make. See docs/protocol/editor.md §The Studio.
+local function record_for(session, key, pos, rot)
+    local source, name = key:match("^(%a+):(.+)$")
+    local model = catalog_model(name)
+    if source == "game" and game_model(name) then
+        return { model = model, pos = pos, rot = rot }
+    elseif source == "model" and resource_model(name) then
+        return { model = name, pos = pos, rot = rot }
+    elseif source == "vehicle" and model then
+        return {
+            vehicle = true,
+            model = model,
+            pos = pos,
+            rot = { 0, 0, round(rot[3]) },
+            colors = { 0, 0 },
+            components = {},
+            locked = false,
+            health = FULL_VEHICLE_HEALTH,
+            frozen = false,
+            respawn_delay = 0,
+        }
+    elseif source == "pickup" and model then
+        return {
+            pickup = true,
+            model = model,
+            pos = pos,
+            rot = { 0, 0, 0 },
+            behavior = "collectible",
+            respawn_delay = 0,
+            scale = 1,
+            highlight = true,
+        }
+    elseif source == "effect" then
+        return one_of(EFFECT_PRESETS, name) and { effect = true, preset = name, pos = pos } or nil
+    elseif source == "building" and model then
+        -- The building the player picked in the world, at its origin: the removal of that model there alone.
+        return { removal = true, model = model, pos = pos, radius = PICKED_REMOVAL_RADIUS }
+    elseif source ~= "logic" then
         return nil
     end
-    local reach = reach_of(radius)
-    return x + fx * reach, y + fy * reach, z + fz * reach
+    local point = name:match("^point%.(.+)$")
+    local shape = name:match("^colshape%.(.+)$")
+    if point and one_of(POINT_KINDS, point) then
+        return { point = true, kind = point, pos = pos, rot = { 0, 0, round(rot[3]) } }
+    elseif one_of(MARKS, name) then
+        local record = { mark = name, pos = pos, rot = { 0, 0, 0 } }
+        for k, v in pairs(MARK_DEFAULTS[name]) do
+            record[k] = v
+        end
+        return record
+    elseif name == "gang_zone" then
+        -- Its corners on every step of the zone map's grid: the map (the M key) shows where it is.
+        local step = ZONE_SIZE / 2
+        local x, y = math.floor(pos[1] / step + 0.5) * step, math.floor(pos[2] / step + 0.5) * step
+        return {
+            gang_zone = true,
+            min = { x - step, y - step },
+            max = { x + step, y + step },
+            color = WHITE,
+            alpha = DEFAULT_ZONE_ALPHA,
+        }
+    elseif name == "building_removal" then
+        return { removal = true, pos = pos, radius = DEFAULT_REMOVAL_RADIUS }
+    elseif name == "checkpoint" then
+        return {
+            checkpoint = true,
+            pos = { on_grid(session, pos[1]), on_grid(session, pos[2]), on_grid(session, pos[3]) },
+            kind = "normal",
+            radius = DEFAULT_CHECKPOINT_RADIUS,
+            color = DEFAULT_CHECKPOINT_COLOR,
+        }
+    elseif shape and one_of(SHAPE_KINDS, shape) then
+        local x, y, z = on_grid(session, pos[1]), on_grid(session, pos[2]), on_grid(session, pos[3])
+        local half = SHAPE_SIZE / 2
+        local form
+        if shape == "box" then
+            form = {
+                kind = "box",
+                min_x = x - half,
+                min_y = y - half,
+                min_z = z - half,
+                max_x = x + half,
+                max_y = y + half,
+                max_z = z + half,
+            }
+        elseif shape == "sphere" then
+            form = { kind = "sphere", x = x, y = y, z = z, radius = half }
+        else
+            form = { kind = "cylinder", x = x, y = y, z = z - half, radius = half, height = SHAPE_SIZE }
+        end
+        return { colshape = true, form = form }
+    end
+    return nil
 end
 
--- Where a model of this size is shown and then placed: ahead of the camera, clear of the menu.
-local function preview_spot(session, radius)
-    local x, y, z = ahead_of_camera(session, radius)
-    if not x then
-        return nil
-    end
-    local _, _, _, fx, fy = session.player:edit_camera()
-    local flat = math.sqrt(fx * fx + fy * fy)
-    if flat < 0.001 then
-        return x, y, z
-    end
-    local aside = reach_of(radius) * PREVIEW_ASIDE / flat
-    return x + fy * aside, y - fx * aside, z
-end
-
-local function spin_preview(session)
-    local at = session.preview_at
-    session.preview:set_rotation(0, 0, 0)
-    session.preview:move(at.x, at.y, at.z, PREVIEW_TURN_MS, 0, 0, 360)
-end
-
-local function preview_model(session, entry)
-    clear_preview(session)
-    local x, y, z = preview_spot(session, entry.radius)
-    if not x then
-        return
-    end
-    session.preview = dlmp.create_object({
-        model = entry.id,
-        x = x,
-        y = y,
-        z = z,
-        player = session.player,
-        virtual_world = session.world,
-        interior = session.interior,
-    })
-    if session.preview then
-        session.preview_at = { model = entry.id, x = x, y = y, z = z }
-        spin_preview(session)
-    end
-end
-
--- Seen from its side, nose to the right: the menu covers the screen's left.
-local function vehicle_heading(session)
-    local _, _, _, fx, fy = session.player:edit_camera()
-    return math.deg(math.atan(-fx, fy)) - 90
-end
-
-local function preview_vehicle(session, entry)
-    clear_preview(session)
-    local x, y, z = preview_spot(session, VEHICLE_REACH / PREVIEW_RADII)
-    if not (x and y and z) then
-        return
-    end
-    local vehicle = dlmp.create_vehicle({
-        model = entry.id,
-        x = x,
-        y = y,
-        z = z,
-        heading = vehicle_heading(session),
-        virtual_world = session.world,
-        interior = session.interior,
-    })
-    if not vehicle then
-        return
-    end
-    dlmp.set_vehicle_frozen(vehicle, true)
-    session.preview = vehicle
-    session.preview_at = { model = entry.id, vehicle = true, x = x, y = y, z = z }
-end
-
-local function preview_pickup(session, entry)
-    clear_preview(session)
-    local x, y, z = preview_spot(session, PICKUP_RADIUS)
-    if not (x and y and z) then
-        return
-    end
-    local pickup = dlmp.create_pickup({
-        model = entry.id,
-        x = x,
-        y = y,
-        z = z,
-        behavior = "static",
-        virtual_world = session.world,
-        interior = session.interior,
-    })
-    if pickup then
-        session.preview = pickup
-        session.preview_at = { model = entry.id, pickup = true, x = x, y = y, z = z }
-    end
-end
-
-local function preview_now(session, entry)
-    if entry.vehicle then
-        preview_vehicle(session, entry)
-    elseif entry.pickup then
-        preview_pickup(session, entry)
-    else
-        preview_model(session, entry)
-    end
-end
-
-local function add_object(session, model, radius)
-    if not has_room(session, "object") then
-        return
-    end
-    local at = session.preview_at
-    local x, y, z
-    if at and not at.vehicle and not at.pickup and at.model == model then
-        x, y, z = at.x, at.y, at.z
-    else
-        x, y, z = preview_spot(session, radius)
-    end
-    clear_preview(session)
-    if not x then
-        return
-    end
-    local record = {
-        id = next_id(session, "o"),
-        model = model,
-        pos = { x, y, z },
-        rot = { 0, 0, 0 },
-        interior = session.interior,
-    }
-    local ok, err = add_record(session, record)
-    if not ok then
-        say(session.player, "cannot add: " .. tostring(err))
-        return
-    end
-    push_undo(session, { kind = "add", snapshot = { copy_record(record) } })
-    select_record(session, record)
-end
-
-local function add_vehicle(session, model)
-    if not has_room(session, "vehicle") then
-        return
-    end
-    local at = session.preview_at
-    local x, y, z
-    if at and at.vehicle and at.model == model then
-        x, y, z = at.x, at.y, at.z
-    else
-        x, y, z = preview_spot(session, VEHICLE_REACH / PREVIEW_RADII)
-    end
-    local heading = x and vehicle_heading(session)
-    clear_preview(session)
-    if not x then
-        return
-    end
-    local record = {
-        id = next_id(session, "v"),
-        vehicle = true,
-        model = model,
-        pos = { x, y, z },
-        rot = { 0, 0, round(heading) },
-        interior = session.interior,
-        colors = { 0, 0 },
-        components = {},
-        locked = false,
-        health = FULL_VEHICLE_HEALTH,
-        frozen = false,
-        respawn_delay = 0,
-    }
-    local ok, err = add_record(session, record)
-    if not ok then
-        say(session.player, "cannot add: " .. tostring(err))
-        return
-    end
-    push_undo(session, { kind = "add", snapshot = { copy_record(record) } })
-    select_record(session, record)
-end
-
-local function add_pickup(session, model)
-    if not has_room(session, "pickup") then
-        return
-    end
-    local at = session.preview_at
-    local x, y, z
-    if at and at.pickup and at.model == model then
-        x, y, z = at.x, at.y, at.z
-    else
-        x, y, z = preview_spot(session, PICKUP_RADIUS)
-    end
-    clear_preview(session)
-    if not x then
-        return
-    end
-    local record = {
-        id = next_id(session, ID_PREFIX.pickup),
-        pickup = true,
-        model = model,
-        pos = { x, y, z },
-        rot = { 0, 0, 0 },
-        interior = session.interior,
-        behavior = "collectible",
-        respawn_delay = 0,
-        scale = 1,
-        highlight = true,
-    }
-    local ok, err = add_record(session, record)
-    if not ok then
-        say(session.player, "cannot add: " .. tostring(err))
-        return
-    end
-    push_undo(session, { kind = "add", snapshot = { copy_record(record) } })
-    select_record(session, record)
-end
-
--- A point or a mark has no size: it goes just ahead of the camera, or as far as `radius` asks. True when it is added.
-local function add_ahead(session, record, radius)
+-- A new record goes into the map as one step of the undo and becomes the selection. Why it did not, or nil.
+local function add_new(session, record)
     local kind = kind_of(record)
     if not has_room(session, kind) then
-        return false
-    end
-    local x, y, z = ahead_of_camera(session, radius or 1.0)
-    if not x then
-        return false
+        return "the map is at its limit of " .. LIMITS[kind] .. " " .. kind .. "s"
     end
     record.id = next_id(session, ID_PREFIX[kind])
-    record.pos = { x, y, z }
-    record.rot = { 0, 0, 0 }
     record.interior = session.interior
     local ok, err = add_record(session, record)
     if not ok then
-        say(session.player, "cannot add: " .. tostring(err))
-        return false
+        return "cannot add: " .. tostring(err)
     end
     push_undo(session, { kind = "add", snapshot = { copy_record(record) } })
     select_record(session, record)
-    return true
-end
-
-local function add_point(session, kind)
-    add_ahead(session, { point = true, kind = kind }, kind == "vehicle_spawn" and VEHICLE_REACH / PREVIEW_RADII or nil)
-end
-
-local function add_mark(session, mark)
-    local record = { mark = mark }
-    for key, value in pairs(MARK_DEFAULTS[mark]) do
-        record[key] = value
-    end
-    return add_ahead(session, record)
-end
-
--- Under the camera, its corners on every step of the map's grid: the map (the M key) shows where it is.
-local function add_zone(session)
-    if not has_room(session, "gang_zone") then
-        return false
-    end
-    local x, y = ahead_of_camera(session, 1.0)
-    if not x then
-        return false
-    end
-    local step = ZONE_SIZE / 2
-    x, y = math.floor(x / step + 0.5) * step, math.floor(y / step + 0.5) * step
-    local half = ZONE_SIZE / 2
-    local record = {
-        gang_zone = true,
-        id = next_id(session, ID_PREFIX.gang_zone),
-        min = { x - half, y - half },
-        max = { x + half, y + half },
-        color = WHITE,
-        alpha = DEFAULT_ZONE_ALPHA,
-        interior = session.interior,
-    }
-    local ok, err = add_record(session, record)
-    if not ok then
-        say(session.player, "cannot add: " .. tostring(err))
-        return false
-    end
-    push_undo(session, { kind = "add", snapshot = { copy_record(record) } })
-    select_record(session, record)
-    say(session.player, "gang zone " .. record.id .. ": press M for the map, where you move and resize it")
-    return true
-end
-
--- Ahead of the camera on the session's grid, a normal one of the default radius.
-local function add_checkpoint(session)
-    if not has_room(session, "checkpoint") then
-        return false
-    end
-    local x, y, z = ahead_of_camera(session, DEFAULT_CHECKPOINT_RADIUS)
-    if not x then
-        return false
-    end
-    local step = session.grid > 0 and session.grid or 1.0
-    local record = {
-        checkpoint = true,
-        id = next_id(session, ID_PREFIX.checkpoint),
-        pos = {
-            math.floor(x / step + 0.5) * step,
-            math.floor(y / step + 0.5) * step,
-            math.floor(z / step + 0.5) * step,
-        },
-        kind = "normal",
-        radius = DEFAULT_CHECKPOINT_RADIUS,
-        color = DEFAULT_CHECKPOINT_COLOR,
-        interior = session.interior,
-    }
-    local ok, err = add_record(session, record)
-    if not ok then
-        say(session.player, "cannot add: " .. tostring(err))
-        return false
-    end
-    push_undo(session, { kind = "add", snapshot = { copy_record(record) } })
-    select_record(session, record)
-    return true
-end
-
--- Ahead of the camera on the session's grid, SHAPE_SIZE across.
-local function add_shape(session, kind)
-    if not has_room(session, "colshape") then
-        return false
-    end
-    local x, y, z = ahead_of_camera(session, SHAPE_SIZE)
-    if not x then
-        return false
-    end
-    local step = session.grid > 0 and session.grid or 1.0
-    x, y, z = math.floor(x / step + 0.5) * step, math.floor(y / step + 0.5) * step, math.floor(z / step + 0.5) * step
-    local half = SHAPE_SIZE / 2
-    local form
-    if kind == "box" then
-        form = {
-            kind = "box",
-            min_x = x - half,
-            min_y = y - half,
-            min_z = z - half,
-            max_x = x + half,
-            max_y = y + half,
-            max_z = z + half,
-        }
-    elseif kind == "sphere" then
-        form = { kind = "sphere", x = x, y = y, z = z, radius = half }
-    else
-        form = { kind = "cylinder", x = x, y = y, z = z - half, radius = half, height = SHAPE_SIZE }
-    end
-    local record = {
-        colshape = true,
-        id = next_id(session, ID_PREFIX.colshape),
-        form = form,
-        interior = session.interior,
-    }
-    local ok, err = add_record(session, record)
-    if not ok then
-        say(session.player, "cannot add: " .. tostring(err))
-        return false
-    end
-    push_undo(session, { kind = "add", snapshot = { copy_record(record) } })
-    select_record(session, record)
-    say(session.player, "colshape " .. record.id .. ": the move tool moves it, the rotate tool sizes it by its faces")
-    return true
-end
-
-local function models_of(category)
-    if category.list then
-        return category.list
-    end
-    local list = {}
-    for i = 1, #category.models, 3 do
-        list[#list + 1] = { id = category.models[i], name = category.models[i + 1], radius = category.models[i + 2] }
-    end
-    category.list = list
-    return list
-end
-
-local vehicle_list
-
-local function vehicles_of()
-    if not vehicle_list then
-        vehicle_list = {}
-        for i = 1, #vehicle_catalog, 2 do
-            vehicle_list[#vehicle_list + 1] = { id = vehicle_catalog[i], name = vehicle_catalog[i + 1], vehicle = true }
-        end
-    end
-    return vehicle_list
-end
-
-local pickup_lists = {}
-
--- `group` is "items" or "weapons" of the pickup catalog.
-local function pickups_of(group)
-    if not pickup_lists[group] then
-        local list = {}
-        local source = pickup_catalog[group]
-        for i = 1, #source, 2 do
-            list[#list + 1] = { id = source[i], name = source[i + 1], pickup = true }
-        end
-        pickup_lists[group] = list
-    end
-    return pickup_lists[group]
+    return nil
 end
 
 local SHAPE_LABELS = {
@@ -1821,21 +1979,6 @@ local function parse_components(text)
     return components
 end
 
-local function color_text(color)
-    return color and string.format("%06X", color) or ""
-end
-
--- False when the text is not RRGGBB in hex; an empty one is no color.
-local function parse_color(text)
-    if text == "" then
-        return true, nil
-    end
-    if not text:match("^%x%x%x%x%x%x$") then
-        return false
-    end
-    return true, tonumber(text, 16)
-end
-
 local function index_of(list, value)
     for i, item in ipairs(list) do
         if item == value then
@@ -1860,11 +2003,11 @@ end
 
 local function start_attach(session)
     if not session.selected then
-        say(session.player, "select the object to attach first")
+        say(session.player, "select the object to attach first", true)
         return
     end
     if kind_of(session.selected) ~= "object" then
-        say(session.player, "only an object can be attached")
+        say(session.player, "only an object can be attached", true)
         return
     end
     session.attaching = session.selected
@@ -1895,17 +2038,17 @@ local function finish_attach(session, parent)
         return
     end
     if kind_of(parent) ~= "object" then
-        say(session.player, "only an object can carry an object")
+        say(session.player, "only an object can carry an object", true)
         return
     end
     if not can_carry(session, parent, record) then
-        say(session.player, "an object cannot hang on itself or on what hangs on it")
+        say(session.player, "an object cannot hang on itself or on what hangs on it", true)
         return
     end
     local before = pose_of(record)
     local ok, err = record.handle:attach_in_place(parent.handle)
     if not ok then
-        say(session.player, "cannot attach: " .. tostring(err))
+        say(session.player, "cannot attach: " .. tostring(err), true)
         return
     end
     record.parent = parent.id
@@ -1918,7 +2061,7 @@ end
 local function detach_selected(session)
     local record = session.selected
     if not record or not record.parent then
-        say(session.player, "the selection is not attached")
+        say(session.player, "the selection is not attached", true)
         return
     end
     local before = pose_of(record)
@@ -1931,63 +2074,61 @@ end
 
 -- The Studio -------------------------------------------------------------------------------------------------------
 
--- The page beside the native tool: it shows the session and proposes actions, each checked here against the session.
+-- The client draws the session's workspace from what this part sends (`dlmp.studio_state`, `studio_rows`,
+-- `studio_form`) and proposes the player's actions back (`studio_action`): each is checked here against the session.
 -- One table holds this part: the main chunk is at Lua's limit of 200 locals.
 local studio = {
-    -- What the page may propose. `end` asks before it drops changes.
-    ACTIONS = {
-        undo = {},
-        redo = {},
-        save = {},
-        ["end"] = {},
-        set_snap = { grid = { type = "number", min = 0, max = 1000 }, angle = { type = "number", min = 0, max = 360 } },
-        select = { id = { type = "string", max_len = 16 } },
-        attach_to = { id = { type = "string", max_len = 16 } },
-        tree_page = {
-            group = { type = "string", optional = true, max_len = 16 },
-            page = { type = "integer", optional = true, min = 0, max = 1000 },
-            around = { type = "string", optional = true, max_len = 16 },
-        },
-        tree_search = { text = { type = "string", max_len = 32 } },
-        add = {
-            kind = { type = "string", max_len = 16 },
-            model = { type = "integer", optional = true, min = 0, max = 65535 },
-            form = { type = "string", optional = true, max_len = 16 },
-        },
-        catalog_hover = { kind = { type = "string", max_len = 16 }, model = { type = "integer", min = 0, max = 65535 } },
-        catalog_leave = {},
-        set_field = {
-            id = { type = "string", max_len = 16 },
-            field = { type = "string", max_len = 16 },
-            number = { type = "number", optional = true },
-            text = { type = "string", optional = true, max_len = 255 },
-            flag = { type = "boolean", optional = true },
-        },
-        set_attr = {
-            id = { type = "string", max_len = 16 },
-            key = { type = "string", max_len = 32 },
-            value = { type = "string", max_len = 64 },
-        },
-        remove_attr = { id = { type = "string", max_len = 16 }, key = { type = "string", max_len = 32 } },
-        duplicate = { id = { type = "string", max_len = 16 } },
-        delete = { id = { type = "string", max_len = 16 } },
-        attach_begin = { id = { type = "string", max_len = 16 } },
-        attach_cancel = {},
-        detach = { id = { type = "string", max_len = 16 } },
-        set_interior = { interior = { type = "integer", min = 0, max = 255 } },
+    -- The scene list's groups, in its order.
+    KINDS = {
+        "object",
+        "vehicle",
+        "pickup",
+        "point",
+        "label",
+        "blip",
+        "marker",
+        "gang_zone",
+        "colshape",
+        "checkpoint",
+        "building_removal",
+        "effect",
     },
-    CLOSED = {
-        replaced = "another view took the screen",
-        download = "its files could not be fetched",
-        integrity = "its files did not match",
-        unavailable = "this client build has no browser",
-        page = "its page failed",
+    GROUPS = {
+        object = "Objects",
+        vehicle = "Vehicles",
+        pickup = "Pickups",
+        point = "Points",
+        label = "Labels",
+        blip = "Blips",
+        marker = "Markers",
+        gang_zone = "Gang zones",
+        colshape = "Colshapes",
+        checkpoint = "Checkpoints",
+        building_removal = "Building removals",
+        effect = "Effects",
     },
-    -- The tree's groups, in its order.
-    KINDS = { "object", "vehicle", "pickup", "point", "label", "blip", "marker", "gang_zone", "colshape", "checkpoint" },
-    PAGE = 50, -- rows of a tree page, also of a search
-    NAME = 48, -- bytes of a row's name: a page stays well under a snapshot's 16 KiB
-    catalog = {}, -- by kind, then model id
+    NAMES = {
+        object = "Object",
+        vehicle = "Vehicle",
+        pickup = "Pickup",
+        point = "Point",
+        label = "Label",
+        blip = "Blip",
+        marker = "Marker",
+        gang_zone = "Gang zone",
+        colshape = "Colshape",
+        checkpoint = "Checkpoint",
+        building_removal = "Building removal",
+        effect = "Effect",
+    },
+    -- The library catalog a kind's model is of: the client names its rows by it.
+    CATALOGS = { object = "game", vehicle = "vehicle", pickup = "pickup" },
+    -- What the tool picks and drags in the world; the rest is edited in the inspector, a gang zone on the zone map.
+    IN_WORLD = { object = true, vehicle = true, pickup = true, colshape = true, building_removal = true, effect = true },
+    SOURCES = { "game", "vehicle", "pickup", "logic", "effect", "building", "model" },
+    PAGE = 50, -- rows of a page of the scene list, also of a search
+    NAME = 48, -- bytes of a row's name
+    LABEL = 32, -- bytes of a field's group and label
     -- The inspector's group of a kind's own parameters.
     TITLES = {
         vehicle = "Vehicle",
@@ -1997,60 +2138,16 @@ local studio = {
         marker = "Marker",
         gang_zone = "Gang zone",
         checkpoint = "Checkpoint",
+        building_removal = "Removal",
+        effect = "Effect",
     },
     ATTRS = 32, -- attributes of one entity
 }
 
-local function one_of(list, value)
-    for _, item in ipairs(list) do
-        if item == value then
-            return true
-        end
-    end
-    return false
-end
-
--- A model the page may add or preview: one of the Lua catalogs, whatever the page lists. Any object model makes a
--- pickup too.
-function studio.entry(kind, model)
-    local index = studio.catalog[kind]
-    if not index then
-        index = {}
-        if kind == "object" then
-            for _, category in ipairs(catalog) do
-                for _, entry in ipairs(models_of(category)) do
-                    index[entry.id] = entry
-                end
-            end
-        elseif kind == "vehicle" then
-            for _, entry in ipairs(vehicles_of()) do
-                index[entry.id] = entry
-            end
-        elseif kind == "pickup" then
-            for _, group in ipairs({ "items", "weapons" }) do
-                for _, entry in ipairs(pickups_of(group)) do
-                    index[entry.id] = entry
-                end
-            end
-        else
-            return nil
-        end
-        studio.catalog[kind] = index
-    end
-    local entry = model and index[model]
-    if not entry and kind == "pickup" and model then
-        local object = studio.entry("object", model)
-        entry = object and { id = object.id, name = object.name, pickup = true }
-    end
-    return entry
-end
-
+-- What a row shows besides its model: the client names an object, a vehicle and a pickup by its catalog.
 function studio.name_of(record)
     local kind = kind_of(record)
-    if kind == "object" or kind == "vehicle" or kind == "pickup" then
-        local entry = studio.entry(kind, record.model)
-        return entry and entry.name or tostring(record.model)
-    elseif kind == "label" or kind == "marker" then
+    if kind == "label" or kind == "marker" then
         return record.text or ""
     elseif kind == "blip" then
         return "icon " .. tostring(record.icon)
@@ -2058,46 +2155,69 @@ function studio.name_of(record)
         return record.kind or ""
     elseif kind == "colshape" then
         return record.form.kind
+    elseif kind == "building_removal" then
+        return record.model and ("model " .. record.model) or "every building"
+    elseif kind == "effect" then
+        return record.preset
     end
     return ""
 end
 
-function studio.state(session)
-    local groups = {}
-    for _, kind in ipairs(studio.KINDS) do
-        groups[kind] = 0
+-- What to do next, by the state of the session.
+function studio.hint(session, count)
+    local record = session.selected
+    local effects = 0
+    for _, other in pairs(session.records) do
+        effects = effects + (other.effect and 1 or 0)
     end
-    local count = 0
+    if record and record.effect and effects > SHOWN_EFFECTS then
+        return "A player sees the " .. SHOWN_EFFECTS .. " nearest effects; this map has " .. effects
+    end
+    if session.attaching then
+        return "Click the object to attach to, in the world or in the scene list"
+    elseif count == 0 then
+        return "Pick something in the library and place it in the world"
+    elseif record and record.gang_zone then
+        return "Open the zone map to move or resize this zone"
+    elseif record and studio.IN_WORLD[kind_of(record)] then
+        return "Drag a handle of the gizmo, or change the fields of the inspector"
+    elseif record then
+        return "Change its fields in the inspector"
+    end
+    return "Click an entity in the world or in the scene list to select it"
+end
+
+function studio.state(session)
+    local counts, count = {}, 0
+    for _, kind in ipairs(studio.KINDS) do
+        counts[kind] = 0
+    end
     for _, record in pairs(session.records) do
         local kind = kind_of(record)
-        groups[kind] = groups[kind] + 1
+        counts[kind] = counts[kind] + 1
         count = count + 1
+    end
+    local groups = {}
+    for _, kind in ipairs(studio.KINDS) do
+        groups[#groups + 1] = { key = kind, label = studio.GROUPS[kind], count = counts[kind] }
     end
     local record = session.selected
     return {
-        map = session.map,
-        started = session.started == true,
-        dirty = session.dirty,
-        undo = #session.undo,
-        redo = #session.redo,
-        grid = session.grid,
-        angle = session.angle,
+        title = session.map,
+        unsaved = session.dirty,
+        picking = session.attaching ~= nil,
+        rev = session.doc_rev,
+        undo = math.min(#session.undo, 65535),
+        redo = math.min(#session.redo, 65535),
         interior = session.interior,
-        count = count,
+        selected = record and record.id or nil,
+        hint = studio.hint(session, count),
+        sources = studio.SOURCES,
         groups = groups,
-        -- F2 hides the panels: the whole screen is the tool's.
-        studio_hidden = session.studio_hidden == true,
-        pick_parent = session.attaching ~= nil,
-        selected = record and {
-            kind = kind_of(record),
-            id = record.id,
-            name = studio.name_of(record),
-            parent = record.parent or false,
-        } or false,
     }
 end
 
--- Plain data as one text, its keys in order: a snapshot goes only when it changed.
+-- Plain data as one text, its keys in order: a message goes only when it changed.
 function studio.key(value)
     if type(value) == "string" then
         return string.format("%q", value)
@@ -2116,35 +2236,32 @@ function studio.key(value)
     return "{" .. table.concat(parts, ",") .. "}"
 end
 
--- Each entry point ends with this. The session goes at the document's revision: an action made on a page that has not
--- seen a change of the document is refused, while the selection leaves the revision as it is. The client gives the page
--- the theme.
+-- Each entry point ends with this: the state and the inspector go to the client when they changed.
 push_studio = function(session)
-    local view = session.view
-    if not view or sessions[session.id] ~= session then
+    if sessions[session.id] ~= session or not session.started then
         return
     end
     local state = studio.state(session)
-    local state_key = studio.key(state) .. "@" .. session.doc_rev
+    local state_key = studio.key(state)
     if state_key ~= session.sent_state then
-        local ok, err = view:send("session", state, session.doc_rev)
+        local ok, err = dlmp.studio_state(session.player, state)
         session.sent_state = ok and state_key or nil
         if not ok then
-            print("editor: the Studio's session did not go: " .. tostring(err))
+            print("editor: the Studio's state did not go: " .. tostring(err))
         end
     end
-    local inspector = studio.inspector(session)
-    local inspector_key = studio.key(inspector)
-    if inspector_key ~= session.sent_inspector then
-        local ok, err = view:send("inspector", inspector)
-        session.sent_inspector = ok and inspector_key or nil
+    local form = studio.form(session)
+    local form_key = studio.key(form or false)
+    if form_key ~= session.sent_form then
+        local ok, err = dlmp.studio_form(session.player, form)
+        session.sent_form = ok and form_key or nil
         if not ok then
             print("editor: the Studio's inspector did not go: " .. tostring(err))
         end
     end
 end
 
--- A group in the tree's order: by number, an object's children right after it.
+-- A group in the list's order: by number, an object's children right after it.
 function studio.group(session, kind)
     local roots, children = {}, {}
     for _, record in pairs(session.records) do
@@ -2182,33 +2299,43 @@ function studio.group(session, kind)
     return rows
 end
 
--- A row as the page shows it; while a parent is picked, one that cannot carry the attached is off.
+-- The catalog and model number a row or a form shows for the record: a resource model's while its resource runs.
+function studio.model_of(record)
+    local catalog = studio.CATALOGS[kind_of(record)]
+    if type(record.model) == "string" then
+        local number = model_number(record.model)
+        return number and "model" or nil, number
+    end
+    return catalog, catalog and record.model or nil
+end
+
+-- A row as the client shows it; while a parent is picked, one that cannot carry the attached is off.
 function studio.row(session, row)
     local record = row.record
+    local kind = kind_of(record)
+    local catalog, model = studio.model_of(record)
     return {
         id = record.id,
-        kind = kind_of(record),
-        name = fit((studio.name_of(record):gsub("%c", " ")), studio.NAME),
-        depth = row.depth > 0 and row.depth or nil,
+        group = kind,
+        catalog = catalog,
+        model = model,
+        name = fit((strip_controls((studio.name_of(record):gsub("\n", " ")))), studio.NAME),
+        depth = math.min(row.depth, 64),
         off = session.attaching and not can_carry(session, record, session.attaching) or nil,
     }
 end
 
-function studio.send_tree(session, data)
-    data.picking = session.attaching ~= nil
-    local ok, err = session.view:send("tree", data)
+function studio.send_rows(session, page)
+    local ok, err = dlmp.studio_rows(session.player, page)
     if not ok then
-        print("editor: the Studio's tree did not go: " .. tostring(err))
+        print("editor: the Studio's rows did not go: " .. tostring(err))
     end
 end
 
 -- One page of a group, or the page of the group that holds `around`.
-function studio.tree_page(session, args)
+function studio.rows(session, args)
     local kind, page = args.group, args.page or 0
     local around = args.around and session.records[args.around]
-    if args.around and not around then
-        return
-    end
     if around then
         kind = kind_of(around)
     elseif not one_of(studio.KINDS, kind) then
@@ -2228,20 +2355,35 @@ function studio.tree_page(session, args)
     for i = page * studio.PAGE + 1, math.min(#rows, (page + 1) * studio.PAGE) do
         out[#out + 1] = studio.row(session, rows[i])
     end
-    studio.send_tree(session, { group = kind, page = page, total = #rows, rows = out, around = args.around })
+    studio.send_rows(session, { group = kind, page = page, total = #rows, around = around and around.id, rows = out })
 end
 
--- The first page of what matches a part of the name or the whole id, and how many match in all.
-function studio.tree_search(session, text)
+-- The first page of what matches: a part of the name, the whole id or model number, or a model the client found by the
+-- name in its library.
+function studio.search(session, text, models)
     local needle = text:lower():match("^%s*(.-)%s*$")
     if needle == "" then
         return
     end
+    local wanted = {}
+    for _, model in ipairs(models or {}) do
+        wanted[model] = true
+    end
+    local number = math.tointeger(tonumber(needle))
     local out, total = {}, 0
     for _, kind in ipairs(studio.KINDS) do
+        local catalog = studio.CATALOGS[kind]
         for _, row in ipairs(studio.group(session, kind)) do
             local record = row.record
-            if record.id == needle or studio.name_of(record):lower():find(needle, 1, true) then
+            -- A resource model's row shows its number while it runs, and the map holds its name.
+            local shown = type(record.model) == "string" and model_number(record.model) or record.model
+            local by_model = catalog
+                and (
+                    wanted[shown]
+                    or shown == number
+                    or (type(record.model) == "string" and record.model:find(needle, 1, true))
+                )
+            if by_model or record.id:lower() == needle or studio.name_of(record):lower():find(needle, 1, true) then
                 total = total + 1
                 if #out < studio.PAGE then
                     out[#out + 1] = studio.row(session, { record = record, depth = 0 })
@@ -2249,60 +2391,7 @@ function studio.tree_search(session, text)
             end
         end
     end
-    studio.send_tree(session, { search = text, total = total, rows = out })
-end
-
--- The pickup catalog goes once, at the open: it is short and has no file of its own.
-function studio.pickups()
-    local out = {}
-    for _, group in ipairs({ "items", "weapons" }) do
-        local list = {}
-        for _, entry in ipairs(pickups_of(group)) do
-            list[#list + 1] = { entry.id, entry.name }
-        end
-        out[group] = list
-    end
-    return out
-end
-
-function studio.add(session, args)
-    local kind, form = args.kind, args.form
-    if kind == "object" or kind == "vehicle" or kind == "pickup" then
-        local entry = studio.entry(kind, args.model)
-        if not entry then
-            return
-        end
-        if kind == "object" then
-            add_object(session, entry.id, entry.radius)
-        elseif kind == "vehicle" then
-            add_vehicle(session, entry.id)
-        else
-            add_pickup(session, entry.id)
-        end
-    elseif kind == "point" and one_of(POINT_KINDS, form) then
-        add_point(session, form)
-    elseif one_of(MARKS, kind) then
-        add_mark(session, kind)
-    elseif kind == "gang_zone" then
-        add_zone(session)
-    elseif kind == "colshape" and one_of(SHAPE_KINDS, form) then
-        add_shape(session, form)
-    elseif kind == "checkpoint" then
-        add_checkpoint(session)
-    end
-end
-
--- The preview stands where a click on the row then adds the model; the same one again stays as it is.
-function studio.hover(session, args)
-    local entry = studio.entry(args.kind, args.model)
-    local at = session.preview_at
-    if not entry then
-        return
-    end
-    if at and at.model == entry.id and not at.vehicle == not entry.vehicle and not at.pickup == not entry.pickup then
-        return
-    end
-    preview_now(session, entry)
+    studio.send_rows(session, { search = text, total = total, rows = out })
 end
 
 -- A change of one value of the pose, the rest as it is. The returned setter gives why it was not applied, or nothing.
@@ -2431,7 +2520,7 @@ function studio.fields(session, record)
             )
         end
         -- A pickup, a mark and a checkpoint have no turn; a point has its heading only.
-        if not (record.pickup or record.mark or record.checkpoint) then
+        if not (record.pickup or record.mark or record.checkpoint or record.removal or record.effect) then
             for i, axis in ipairs({ "x", "y", "z" }) do
                 if not record.point or i == 3 then
                     local label = record.vehicle and ({ "Pitch", "Roll", "Heading" })[i]
@@ -2456,6 +2545,9 @@ function studio.fields(session, record)
     end
 
     local kind = kind_of(record)
+    if kind == "object" then
+        studio.look_fields(session, record, number, add)
+    end
     local group = studio.TITLES[kind]
     local function whole(name, label, value, max, change)
         local field = number(group, name, label, value, 0, max, param(change))
@@ -2484,8 +2576,8 @@ function studio.fields(session, record)
             name = name,
             label = label,
             type = "color",
-            value = color_text(value),
-            max_len = 6,
+            color = value,
+            none = empty == nil,
             set = param(function(after, picked)
                 after[name] = picked or empty
             end),
@@ -2675,6 +2767,37 @@ function studio.fields(session, record)
         whole("alpha", "Opacity", record.alpha, MAX_ZONE_ALPHA, function(after, value)
             after.alpha = value
         end)
+    elseif kind == "effect" then
+        choice("preset", "Preset", EFFECT_PRESETS, record.preset, function(after, value)
+            after.preset = value
+        end)
+    elseif kind == "building_removal" then
+        local field = number(
+            group,
+            "model",
+            "Model, 0 all",
+            record.model or 0,
+            0,
+            MAX_OBJECT_MODEL,
+            studio.params_set(session, record, function(after, value)
+                after.model = value ~= 0 and value or nil
+                if not after.model and after.radius > MAX_REMOVAL_ALL_RADIUS then
+                    return "without a model the radius is up to " .. MAX_REMOVAL_ALL_RADIUS
+                end
+            end)
+        )
+        field.int = true
+        number(
+            group,
+            "radius",
+            "Radius, m",
+            record.radius,
+            0.1,
+            record.model and MAX_REMOVAL_RADIUS or MAX_REMOVAL_ALL_RADIUS,
+            param(function(after, value)
+                after.radius = value
+            end)
+        )
     elseif kind == "checkpoint" then
         choice("kind", "Kind", CHECKPOINT_KINDS, record.kind, function(after, value)
             after.kind = value
@@ -2711,43 +2834,193 @@ function studio.fields(session, record)
     return out
 end
 
--- The selected record as the inspector shows it: its fields, and the attributes of what is not an object.
-function studio.inspector(session)
-    local record = session.selected
-    if not record then
-        return { id = false }
-    end
-    local fields = {}
-    for i, field in ipairs(studio.fields(session, record)) do
-        fields[i] = {
-            group = field.group,
-            name = field.name,
-            label = field.label,
-            type = field.type,
-            value = field.value,
-            min = field.min,
-            max = field.max,
-            int = field.int,
-            axis = field.axis,
-            max_len = field.max_len,
-            options = field.options,
-        }
-    end
-    ---@type table|false
-    local attrs = false
-    if kind_of(record) ~= "object" then
-        attrs = {}
-        for key, value in pairs(record.attrs or {}) do
-            attrs[#attrs + 1] = { key, tostring(value) }
+-- A change of the object's look: `change` sets it on a copy of the look. One undo step.
+function studio.look_set(session, record, change)
+    return function(value)
+        local before = look_of(record)
+        local after = { scale = before.scale, materials = {} }
+        for i, look in ipairs(before.materials) do
+            after.materials[i] = look
         end
-        table.sort(attrs, function(a, b)
-            return a[1] < b[1]
-        end)
+        local why = change(after, value)
+        if why then
+            return why
+        end
+        local ok, err = apply_look(record, after)
+        if not ok then
+            apply_look(record, before)
+            return tostring(err)
+        end
+        push_undo(session, { kind = "look", id = record.id, before = before, after = look_of(record) })
     end
-    return { id = record.id, kind = kind_of(record), fields = fields, attrs = attrs }
 end
 
--- An edit of the selected record only: the page names it, so an edit made on a page behind the selection is refused.
+-- The look of one slot replaced: nil takes the slot back to its model's own.
+local function with_slot(materials, slot, look)
+    local out = {}
+    for _, other in ipairs(materials) do
+        if other.slot ~= slot then
+            out[#out + 1] = other
+        end
+    end
+    if look then
+        out[#out + 1] = look
+        table.sort(out, function(a, b)
+            return a.slot < b.slot
+        end)
+    end
+    return out
+end
+
+-- An object's size and the look of the slot the form edits; the slot to edit is the session's, not the map's. A resource
+-- model keeps its size.
+function studio.look_fields(session, record, number, add)
+    local slot = session.look_slot or 0
+    local current = slot_look(record.materials or {}, slot) or {}
+    local function slot_set(change)
+        return studio.look_set(session, record, function(after, value)
+            local look = { slot = slot, color = current.color, model = current.model, model_slot = current.model_slot }
+            change(look, value)
+            if look.model == nil then
+                look.model_slot = nil
+            end
+            after.materials = with_slot(after.materials, slot, (look.color or look.model) and look or nil)
+        end)
+    end
+    if type(record.model) ~= "string" then
+        number(
+            "Look",
+            "scale",
+            "Size",
+            record.scale or 1,
+            MIN_OBJECT_SCALE,
+            MAX_OBJECT_SCALE,
+            studio.look_set(session, record, function(after, value)
+                after.scale = value
+            end)
+        )
+    end
+    local field = number("Look", "look_slot", "Material slot", slot, 0, MAX_MATERIAL_SLOT, function(value)
+        session.look_slot = value
+        -- The slot fields now mean another slot: an edit made on the form of the last one is stale.
+        session.doc_rev = session.doc_rev + 1
+    end)
+    field.int = true
+    add({
+        group = "Look",
+        name = "slot_color",
+        label = "Slot color",
+        type = "color",
+        color = current.color,
+        none = true,
+        set = slot_set(function(look, value)
+            look.color = value
+        end),
+    })
+    field = number(
+        "Look",
+        "slot_model",
+        "Material of model",
+        current.model or 0,
+        0,
+        MAX_OBJECT_MODEL,
+        slot_set(function(look, value)
+            look.model = value ~= 0 and value or nil
+        end)
+    )
+    field.int = true
+    field = number(
+        "Look",
+        "slot_model_slot",
+        "Its slot",
+        current.model_slot or 0,
+        0,
+        MAX_MATERIAL_SLOT,
+        slot_set(function(look, value)
+            look.model_slot = look.model and value or nil
+        end)
+    )
+    field.int = true
+end
+
+-- A field as `dlmp.studio_form` takes it: within its limits, whatever an older document holds.
+function studio.wire_field(field)
+    local out = { group = fit(field.group, studio.LABEL), key = field.name, label = fit(field.label, studio.LABEL) }
+    if field.type == "number" then
+        out.type = "number"
+        out.min, out.max, out.whole, out.axis = field.min, field.max, field.int, field.axis
+        out.value = math.min(field.max, math.max(field.min, field.value))
+    elseif field.type == "flag" then
+        out.type = "toggle"
+        out.value = field.value
+    elseif field.type == "select" then
+        out.type = "choice"
+        out.options = field.options
+        out.value = field.value
+        if not one_of(field.options, field.value) then
+            out.value = field.options[1]
+        end
+    elseif field.type == "color" then
+        out.type = "color"
+        out.value = field.color
+        out.none = field.none
+    else
+        out.type = "text"
+        out.max_len = math.min(255, field.max_len)
+        out.value = fit(strip_controls(field.value), out.max_len)
+    end
+    return out
+end
+
+-- The selected record as the inspector shows it: its fields, and the attributes of what is not an object.
+function studio.form(session)
+    local record = session.selected
+    if not record then
+        return nil
+    end
+    local kind = kind_of(record)
+    local fields = {}
+    for i, field in ipairs(studio.fields(session, record)) do
+        fields[i] = studio.wire_field(field)
+    end
+    local attrs = {}
+    if kind ~= "object" then
+        for key, value in pairs(record.attrs or {}) do
+            local text = fit(strip_controls(tostring(value)), 64)
+            -- What the Studio cannot edit stays in the document as it is.
+            if type(key) == "string" and #key <= 32 and key:match("^[%a_][%w_]*$") and text ~= "" then
+                attrs[#attrs + 1] = { key = key, value = text }
+            end
+        end
+        table.sort(attrs, function(a, b)
+            return a.key < b.key
+        end)
+        -- A document may hold more than a form shows: the rest stay in it as they are.
+        for i = #attrs, studio.ATTRS + 1, -1 do
+            attrs[i] = nil
+        end
+    end
+    local catalog, model = studio.model_of(record)
+    local name = studio.name_of(record)
+    return {
+        rev = session.doc_rev,
+        id = record.id,
+        title = fit(strip_controls((studio.NAMES[kind] .. (name ~= "" and (" " .. name) or "")):gsub("\n", " ")), 48),
+        catalog = catalog,
+        model = model,
+        parent = record.parent,
+        attributes = kind ~= "object",
+        duplicate = true,
+        delete = true,
+        attach = kind == "object" and not session.attaching,
+        detach = record.parent ~= nil,
+        replace = studio.CATALOGS[kind] ~= nil,
+        fields = fields,
+        attrs = attrs,
+    }
+end
+
+-- An edit of the selected record only: the client names it, so an edit made behind the selection is refused.
 function studio.target(session, id)
     local record = session.selected
     if record and record.id == id and session.records[id] == record then
@@ -2755,7 +3028,8 @@ function studio.target(session, id)
     end
 end
 
--- Why the value was not applied, or nothing.
+-- Why the value was not applied, or nothing. The core checked its type and limits against the form; this checks it
+-- against the record as it is now.
 function studio.set_field(session, args)
     local record = studio.target(session, args.id)
     if not record then
@@ -2763,17 +3037,16 @@ function studio.set_field(session, args)
     end
     local field
     for _, candidate in ipairs(studio.fields(session, record)) do
-        if candidate.name == args.field then
+        if candidate.name == args.key then
             field = candidate
             break
         end
     end
     if not field then
-        return "it has no " .. args.field
+        return "it has no " .. args.key
     end
-    local value
+    local value = args.value
     if field.type == "number" then
-        value = args.number
         if type(value) ~= "number" then
             return "a number"
         end
@@ -2790,22 +3063,27 @@ function studio.set_field(session, args)
             return nil
         end
     elseif field.type == "flag" then
-        value = args.flag
         if type(value) ~= "boolean" then
             return "on or off"
         end
         if value == field.value then
             return nil
         end
+    elseif field.type == "color" then
+        if value ~= nil and math.type(value) ~= "integer" then
+            return "a color"
+        end
+        if value == nil and not field.none then
+            return "a color"
+        end
+        if value == field.color then
+            return nil
+        end
     else
-        value = args.text
         if type(value) ~= "string" then
             return "a text"
         end
         value = strip_controls(value)
-        if field.type == "color" then
-            value = value:upper()
-        end
         if value == field.value then
             return nil
         end
@@ -2814,13 +3092,6 @@ function studio.set_field(session, args)
         end
         if field.max_len and #value > field.max_len then
             return "up to " .. field.max_len .. " bytes"
-        end
-        if field.type == "color" then
-            local valid, color = parse_color(value)
-            if not valid then
-                return "a color is RRGGBB in hex, for example FF8000"
-            end
-            value = color
         end
     end
     return field.set(value)
@@ -2835,7 +3106,7 @@ function studio.set_attr(session, args)
     if not args.key:match("^[%a_][%w_]*$") then
         return "a name is letters, digits and _, not first a digit"
     end
-    local text = strip_controls(args.value):match("^%s*(.-)%s*$")
+    local text = strip_controls(args.value or ""):match("^%s*(.-)%s*$")
     if text == "" then
         return "a value"
     end
@@ -2881,6 +3152,68 @@ function studio.set_interior(session, interior)
     session.interior = interior
 end
 
+function studio.setting(session, key, value)
+    if key == "interior" then
+        return studio.set_interior(session, math.tointeger(value) or 0)
+    elseif key == "grid" then
+        session.grid = value
+    else
+        session.angle = value
+    end
+    local ok, err = dlmp.update_edit(session.player, { grid = session.grid, angle = session.angle })
+    if not ok then
+        return tostring(err)
+    end
+end
+
+-- A library entry at the pose the player proposed. Why it was not placed, or nothing and what was.
+function studio.place(session, args)
+    if session.attaching then
+        return "pick the parent first, or cancel it"
+    end
+    local record = record_for(session, args.key, { args.x, args.y, args.z }, { args.rx, args.ry, args.rz })
+    if not record then
+        return "this map has nothing of " .. args.key
+    end
+    local why = add_new(session, record)
+    if why then
+        return why
+    end
+    return nil, "Placed " .. record.id
+end
+
+-- Another model of the same catalog, where the entity stands, its parameters as they are.
+function studio.replace(session, args)
+    local record = studio.target(session, args.id)
+    if not record then
+        return "select it first"
+    end
+    local source, name = args.key:match("^(%a+):(.+)$")
+    local kind = kind_of(record)
+    -- An object takes a resource model as well as one of the game's.
+    local model
+    if source == "model" then
+        model = kind == "object" and resource_model(name) or nil
+    elseif source == "game" and source == studio.CATALOGS[kind] then
+        model = game_model(name)
+    elseif source == studio.CATALOGS[kind] then
+        model = catalog_model(name)
+    end
+    if not model then
+        return "a model of the same kind, a " .. studio.NAMES[kind]:lower()
+    end
+    if model == record.model then
+        return nil
+    end
+    local before = record.model
+    local ok, err = swap_model(session, record, model)
+    if not ok then
+        return "cannot use it: " .. tostring(err)
+    end
+    push_undo(session, { kind = "model", id = record.id, before = before, after = model })
+    return nil, "Replaced the model of " .. record.id
+end
+
 function studio.ask_end(session)
     if not session.dirty then
         end_session(session)
@@ -2899,21 +3232,18 @@ function studio.ask_end(session)
     end)
 end
 
+-- What an action answers: the key it answers to, why it was refused (or nil) and a note of what was done.
 function studio.action(session, name, args)
-    if not session.started then
-        return
-    end
     if name == "undo" then
         undo(session)
     elseif name == "redo" then
         redo(session)
     elseif name == "save" then
         save(session)
-    elseif name == "end" then
+    elseif name == "exit" then
         studio.ask_end(session)
-    elseif name == "set_snap" then
-        session.grid, session.angle = args.grid, args.angle
-        dlmp.update_edit(session.player, { grid = session.grid, angle = session.angle })
+    elseif name == "setting" then
+        return args.key, studio.setting(session, args.key, args.value)
     elseif name == "select" then
         local record = session.records[args.id]
         if record then
@@ -2926,29 +3256,23 @@ function studio.action(session, name, args)
             dlmp.update_edit(session.player, { pick_parent = false })
             finish_attach(session, parent)
         end
-    elseif name == "tree_page" then
-        studio.tree_page(session, args)
-    elseif name == "tree_search" then
-        studio.tree_search(session, args.text)
-    elseif name == "add" then
-        studio.add(session, args)
-    elseif name == "catalog_hover" then
-        studio.hover(session, args)
-    elseif name == "catalog_leave" then
-        clear_preview(session)
-    elseif name == "set_field" then
-        return args.field, studio.set_field(session, args)
-    elseif name == "set_attr" then
-        return "attr:" .. args.key, studio.set_attr(session, args)
-    elseif name == "remove_attr" then
-        return "attr:" .. args.key, studio.remove_attr(session, args)
-    elseif name == "set_interior" then
-        return "interior", studio.set_interior(session, args.interior)
     elseif name == "attach_cancel" then
         if session.attaching then
             session.attaching = nil
             dlmp.update_edit(session.player, { pick_parent = false })
         end
+    elseif name == "rows" then
+        studio.rows(session, args)
+    elseif name == "search" then
+        studio.search(session, args.text or "", args.models)
+    elseif name == "place" then
+        return "place", studio.place(session, args)
+    elseif name == "set_field" then
+        return args.key, studio.set_field(session, args)
+    elseif name == "set_attr" then
+        return "attr:" .. args.key, studio.set_attr(session, args)
+    elseif name == "remove_attr" then
+        return "attr:" .. args.key, studio.remove_attr(session, args)
     elseif studio.target(session, args.id) then
         if name == "duplicate" then
             duplicate_selected(session)
@@ -2958,73 +3282,10 @@ function studio.action(session, name, args)
             start_attach(session)
         elseif name == "detach" then
             detach_selected(session)
+        elseif name == "replace" then
+            return "replace", studio.replace(session, args)
         end
     end
-end
-
--- The answer to an edit, after the snapshots it changed: the page shows the server's value, or why there is none.
-function studio.answer(session, field, why)
-    session.answers = (session.answers or 0) + 1
-    local ok, err = session.view:send("result", { seq = session.answers, field = field, error = why or false })
-    if not ok then
-        print("editor: the Studio's answer did not go: " .. tostring(err))
-    end
-end
-
--- Before the session starts a closed page refuses it; after, the session goes on and F2 brings the page back.
-function studio.closed(session, reason)
-    session.view = nil
-    clear_preview(session)
-    local why = studio.CLOSED[reason] or reason
-    local player = session.player
-    if session.phase ~= "opening" then
-        say(player, "the Studio closed: " .. why .. "; F2 opens it again")
-        return
-    end
-    print("editor: no session for " .. player:name() .. ": the Studio closed, " .. why)
-    say(player, reason == "unavailable" and "Map Editor needs the full client build" or ("cannot start: " .. why))
-    close_session(session)
-    player:set_virtual_world(session.previous_world)
-end
-
-function studio.open(session)
-    local view, err = dlmp.open_view(session.player, {
-        entry = "ui/index.html",
-        input = "regions",
-        actions = studio.ACTIONS,
-    }, {
-        on_ready = function(ready)
-            if session.view == ready and sessions[session.id] == session then
-                studio.start(session)
-                push_studio(session)
-            end
-        end,
-        on_action = function(from, name, args)
-            if session.view == from and sessions[session.id] == session then
-                local field, why = studio.action(session, name, args)
-                push_studio(session)
-                if field and session.view == from then
-                    studio.answer(session, field, why)
-                end
-            end
-        end,
-        on_close = function(closed, reason)
-            if session.view == closed and sessions[session.id] == session then
-                studio.closed(session, reason)
-            end
-        end,
-    })
-    if not view then
-        return nil, err
-    end
-    session.view = view
-    session.sent_state = nil
-    session.sent_inspector = nil
-    local ok, why = view:send("pickups", studio.pickups())
-    if not ok then
-        print("editor: the Studio's pickups did not go: " .. tostring(why))
-    end
-    return true
 end
 
 -- Starting a session -----------------------------------------------------------------------------------------------
@@ -3032,7 +3293,7 @@ end
 local function refuse_session(session, why)
     local player = session.player
     print("editor: no session for " .. player:name() .. ": " .. tostring(why))
-    say(player, "cannot start: " .. tostring(why))
+    say(player, "cannot start: " .. tostring(why), true)
     close_session(session)
     player:set_virtual_world(session.previous_world)
 end
@@ -3061,14 +3322,12 @@ local function start_tool(session, doc)
         refresh_checkpoints(session, false)
     end)
     refresh_checkpoints(session, false)
+    push_studio(session)
     say(player, "hold the right mouse button to fly, click to select, F2 hides the Studio")
 end
 
--- The page is up: the session starts, after the question of a newer autosave if there is one.
+-- The session starts, after the question of a newer autosave if there is one.
 function studio.start(session)
-    if session.phase ~= "opening" then
-        return
-    end
     local main, draft = session.main, session.draft
     session.main, session.draft = nil, nil
     if not (draft and not draft.discarded and (not main or (draft.saved_at or 0) >= (main.saved_at or 0))) then
@@ -3125,6 +3384,7 @@ local function open_session(player, map)
         previous_interior = player:interior(),
         interior = player:interior(),
         records = {},
+        extra_ids = {},
         by_handle = {},
         undo = {},
         redo = {},
@@ -3134,9 +3394,10 @@ local function open_session(player, map)
         angle = DEFAULT_ANGLE,
         dirty = false,
         draft_dirty = false,
+        on_disk = main ~= nil,
         doc_rev = 0,
-        -- "opening" while the page loads, "asking" about a newer autosave, then "started".
-        phase = "opening",
+        -- "asking" about a newer autosave, then "started".
+        phase = "asking",
         main = main,
         draft = dlmp.read_map(map, { autosave = true }),
     }
@@ -3146,11 +3407,7 @@ local function open_session(player, map)
     end
     sessions[session.id] = session
     locks[map] = player:name()
-    local opened, why = studio.open(session)
-    if not opened then
-        refuse_session(session, why)
-        return nil, why
-    end
+    studio.start(session)
     return true
 end
 
@@ -3210,33 +3467,40 @@ dlmp.add_event_handler("entity_edit", dlmp.resource_root, function(player, entit
         return
     end
     local before = pose_of(record)
-    if record.checkpoint then
+    local moved, err
+    if record.checkpoint or record.removal or record.effect then
         -- Its handle's edit is a sphere: where it is and its radius.
-        if not apply_pose(session, record, { pos = { x.x, x.y, x.z }, radius = x.radius }) then
-            return
-        end
+        moved, err = apply_pose(session, record, { pos = { x.x, x.y, x.z }, radius = x.radius })
     elseif record.colshape then
         -- A colshape's edit is its form, as create_colshape takes it.
-        if not apply_pose(session, record, { form = x }) then
-            return
-        end
+        moved, err = apply_pose(session, record, { form = x })
     elseif record.gang_zone then
         -- A zone's edit is its two corners: min_x, min_y, max_x, max_y.
-        if not apply_pose(session, record, { min = { x, y }, max = { z, rx } }) then
-            return
-        end
+        moved, err = apply_pose(session, record, { min = { x, y }, max = { z, rx } })
     else
-        apply_pose(session, record, { pos = { x, y, z }, rot = { rx, ry, rz }, parent = record.parent })
+        moved, err = apply_pose(session, record, { pos = { x, y, z }, rot = { rx, ry, rz }, parent = record.parent })
+    end
+    -- An object, a vehicle, a pickup or a point moves without an answer; a sphere, a colshape or a zone the server
+    -- refused gives why.
+    if not moved and err ~= nil then
+        say(session.player, "cannot move " .. record.id .. ": " .. tostring(err), true)
+        return
     end
     push_undo(session, { kind = "pose", id = record.id, before = before, after = pose_of(record) })
     push_studio(session)
 end)
 
-dlmp.add_event_handler("object_move_end", dlmp.resource_root, function(object)
-    for _, session in pairs(sessions) do
-        if session.preview and tostring(session.preview) == tostring(object) then
-            spin_preview(session)
-        end
+-- The answer goes after what the action changed: the client shows the server's value, or why there is none.
+dlmp.add_event_handler("studio_action", dlmp.resource_root, function(player, name, args)
+    local session = sessions[player:id()]
+    if not session or not session.started then
+        return
+    end
+    local key, why, note = studio.action(session, name, args)
+    push_studio(session)
+    if key and sessions[session.id] == session then
+        local text = why or note
+        dlmp.studio_answer(player, key, why == nil, text and fit(strip_controls(text), 160) or nil)
     end
 end)
 
@@ -3257,23 +3521,23 @@ dlmp.add_event_handler("player_disconnect", dlmp.root, function(player)
     end
 end)
 
--- The keys: all of them the player can change.
+-- The keys: all of them the player can change. A list, so the keys screen and the key guide show them in this order.
 local ACTIONS = {
-    editor_menu = { "Editor: show or hide the Studio", "F2" },
-    editor_delete = { "Editor: delete", "Delete" },
-    editor_duplicate = { "Editor: duplicate", "Ctrl+D" },
-    editor_undo = { "Editor: undo", "Ctrl+Z" },
-    editor_redo = { "Editor: redo", "Ctrl+Y" },
-    editor_save = { "Editor: save", "Ctrl+S" },
-    editor_grid = { "Editor: grid 1 / 0.1 / 0.01 m", "Ctrl+G" },
+    { "editor_undo", "Editor: undo", "Ctrl+Z" },
+    { "editor_redo", "Editor: redo", "Ctrl+Y" },
+    { "editor_duplicate", "Editor: duplicate", "Ctrl+D" },
+    { "editor_delete", "Editor: delete", "Delete" },
+    { "editor_save", "Editor: save", "Ctrl+S" },
+    { "editor_grid", "Editor: grid 1 / 0.1 / 0.01 m", "Ctrl+G" },
 }
 
 dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
-    for name, action in pairs(ACTIONS) do
-        local ok, err = dlmp.register_action(name, action[1], action[2])
+    for _, action in ipairs(ACTIONS) do
+        local name = action[1]
+        local ok, err = dlmp.register_action(name, action[2], action[3])
         if not ok then
             print("editor: " .. name .. " has no default key: " .. tostring(err))
-            ok, err = dlmp.register_action(name, action[1])
+            ok, err = dlmp.register_action(name, action[2])
             if not ok then
                 print("editor: " .. name .. " is not declared: " .. tostring(err))
             end
@@ -3287,18 +3551,7 @@ dlmp.add_event_handler("player_action", dlmp.root, function(player, name, presse
     if not session or not session.started or not pressed then
         return
     end
-    if name == "editor_menu" then
-        -- A Studio another view took, or one that failed, comes back shown.
-        if session.view then
-            session.studio_hidden = not session.studio_hidden
-        else
-            session.studio_hidden = false
-            local ok, err = studio.open(session)
-            if not ok then
-                say(player, "cannot open the Studio: " .. tostring(err))
-            end
-        end
-    elseif name == "editor_delete" then
+    if name == "editor_delete" then
         delete_selected(session)
     elseif name == "editor_duplicate" then
         duplicate_selected(session)

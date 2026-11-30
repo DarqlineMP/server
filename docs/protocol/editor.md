@@ -114,3 +114,194 @@ Total: 20 bytes. The decoder rejects steps out of range, non-finite values, an u
 [EntityEdit](#entityedit-0x8d), not against the grid.
 
 Example: [`edit_state.bin`](../fixtures/protocol/edit_state.bin).
+
+## The Studio
+
+The Studio is the editing workspace the client draws in its own interface: the library of what can be placed, the
+scene list, the inspector, the toolbar and the hints. The session's resource drives it with the messages below and
+receives the player's actions; the client draws only what the resource sent and proposes. Decisions are in
+[ADR 0073](../adr/0073-native-studio-driven-by-the-editing-resource.md).
+
+Common encodings:
+
+- `str8`: `[u8 len][len bytes of UTF-8]`, no NUL and no control characters (C0, DEL, C1); each field states its most
+  bytes. An **id** is 1 to 64 bytes of `A-Z a-z 0-9 _ . -`, as the ids of a map document; a **group key** 1 to 16
+  bytes of `a-z 0-9 _`.
+- A **catalog key** names an entry of the Studio's library: `source:name`, 3 to 64 bytes, the source one of the names
+  below and the name 1 or more bytes of `A-Z a-z 0-9 _ . / -`. The sources: `game` (an object model of the game, the
+  name its number), `vehicle` (a vehicle model), `pickup` (a pickup model), `logic` (an entity of a map document:
+  `point.spawn`, `point.vehicle_spawn`, `point.checkpoint`, `point.zone`, `label`, `blip`, `marker`, `gang_zone`,
+  `colshape.box`, `colshape.sphere`, `colshape.cylinder`, `checkpoint`, `building_removal`), `effect` (a preset
+  effect by its name), `building` (a building of the game's map the player picked in the world, the name its
+  model number; placed at the building's origin, it removes that building) and `model` (an object model of a running
+  resource, the name `<resource>/<model>`, as [ResourceModels](resources.md#resourcemodels-0xb4) loads it). The client lists only the models the installed game can draw.
+- A message too long for one packet goes in **parts**: `[u16 serial][u8 part][u8 parts]` at the start of each, `part`
+  below `parts`. The client keeps the parts of the newest serial and shows the message once it has all of them; the
+  parts of an older serial are dropped. Serials grow by one per message of that kind, wrapping through 0.
+
+### StudioState (0xAF)
+
+Opens, updates and closes the recipient's Studio. Server → Client, reliable event lane, critical. Sent only within an
+edit session; the end of the session closes the Studio too.
+
+```
+[u8  packet_id = 0xAF]
+[u32 event_id]
+[u8  flags]            // bit 0 open (0: closed, every other field zero or empty), bit 1 unsaved changes,
+                       // bit 2 the next pick is a parent (the scene list offers parents)
+[u32 rev]              // the document's revision: a field edit carries the one its form had
+[str8 title]           // the document's name, up to 64 bytes
+[u16 undo]             // steps that can be undone
+[u16 redo]
+[u8  interior]         // the interior the session shows
+[str8 selected]        // the selected scene row's id, empty for none
+[str8 hint]            // what to do next, up to 160 bytes
+[u8  sources]          // the library sources the resource takes: bit 0 game, 1 vehicle, 2 pickup, 3 logic, 4 effect,
+                       // 5 building, 6 model
+[u8  group_count]      // up to 16
+group_count × {
+  [str8 key]           // group key
+  [str8 label]         // up to 32 bytes
+  [u32 count]          // rows in the group
+}
+```
+
+The decoder rejects unknown flag or source bits, a closed state with any field set, a malformed `str8`, an id or key
+out of its alphabet and two groups with one key.
+
+Example: [`studio_state.bin`](../fixtures/protocol/studio_state.bin).
+
+### StudioRows (0xB0)
+
+A page of the scene list: the rows of one group, or what a search found. Server → Client, reliable event lane, in
+parts; every part repeats the header.
+
+```
+[u8  packet_id = 0xB0]
+[u32 event_id]
+[u16 serial][u8 part][u8 parts]  // parts: 1 to 8
+[u8  flags]            // bit 0 a search result
+[str8 group]           // its group key; empty for a search
+[str8 search]          // the search text, up to 32 bytes; empty unless a search
+[u16 page]             // of the group, from 0; 0 for a search
+[u32 total]            // rows of the group, or found
+[str8 around]          // the id the client scrolls to, empty for none
+[u8  row_count]        // in this part, up to 50 in all parts together
+row_count × {
+  [str8 id]
+  [u8  group]          // index of its group in the last StudioState
+  [u8  catalog]        // 0 none, 1 game, 2 vehicle, 3 pickup, 4 model (a resource model's number): what `model` is
+  [u16 model]          // 0 with catalog 0
+  [str8 name]          // up to 48 bytes; empty: the client names it by its model
+  [u8  depth]          // 0 to 64: levels it hangs under another row
+  [u8  row_flags]      // bit 0 off: it cannot be picked now (a parent that cannot carry the attached)
+}
+```
+
+Example: [`studio_rows.bin`](../fixtures/protocol/studio_rows.bin).
+
+### StudioForm (0xB1)
+
+The inspector: the selected scene row's typed fields and attributes. Server → Client, reliable event lane, in parts;
+every part repeats the header, the items follow in order across the parts.
+
+```
+[u8  packet_id = 0xB1]
+[u32 event_id]
+[u16 serial][u8 part][u8 parts]  // parts: 1 to 16
+[u32 rev]              // the document's revision the form shows
+[str8 id]              // the row it edits; empty: nothing is selected and no item follows
+[str8 title]           // up to 48 bytes; empty: the client names it by its model
+[u8  catalog][u16 model]  // as a row's
+[str8 parent]          // the id of the row it hangs on, empty for none
+[u8  form_flags]       // bit 0 it has attributes, bit 1 duplicate, bit 2 delete, bit 3 attach, bit 4 detach,
+                       // bit 5 replace model: the actions the resource offers
+[u8  item_count]       // in this part, up to 64 in all parts together
+item_count × {
+  [u8  tag]
+  tag 1..5, a field: [str8 group][str8 key][str8 label]  // group and label up to 32 bytes, key a group key
+  tag 1 number:  [u8 number_flags][f64 value][f64 min][f64 max]
+                 // bit 0 whole, bits 1-2 the axis it shows as (0 none, 1 x, 2 y, 3 z); finite, min <= value <= max
+  tag 2 toggle:  [u8 value]                  // 0 / 1
+  tag 3 text:    [u8 max_len][str8 value]    // max_len 1..255, the value within it
+  tag 4 color:   [u8 color_flags][u24 rgb]   // bit 0 none is allowed, bit 1 it is none now (rgb 0)
+  tag 5 choice:  [u8 count][u8 value][count × str8 option]  // 1..32 options of 1..32 bytes, value below count
+  tag 6 attribute: [str8 key][str8 value]    // key 1..32 bytes of A-Z a-z 0-9 _, not a digit first;
+                                             // value 1..64 bytes
+}
+```
+
+The decoder rejects a field key or an attribute key that repeats, an item with an empty `id`, an unknown tag or bit
+and a value out of its limits.
+
+Example: [`studio_form.bin`](../fixtures/protocol/studio_form.bin).
+
+### StudioAnswer (0xB2)
+
+The resource's answer to an action, after the messages the action changed. Server → Client, reliable event lane.
+
+```
+[u8  packet_id = 0xB2]
+[u32 event_id]
+[str8 key]             // what it answers: a field key, `attr:<key>`, an action's name (`place`, `save`, ...),
+                       // up to 40 bytes
+[u8  ok]               // 1 applied, 0 refused
+[str8 text]            // why it was refused, or a note of what was done; up to 160 bytes, may be empty
+```
+
+The core answers a field edit made on an older form itself, and the resource never sees it: `ok` 0 and the text
+`the map changed meanwhile; try again`.
+
+Example: [`studio_answer.bin`](../fixtures/protocol/studio_answer.bin).
+
+### StudioAction (0xB3)
+
+A player's action in the Studio. Client → Server, reliable event lane.
+
+```
+[u8  packet_id = 0xB3]
+[u32 event_id]
+[u8  action]
+[u32 rev]              // set_field: the form's `rev`; otherwise 0
+[str8 target]          // a row id, as the action says; otherwise empty
+[str8 key]             // as the action says, up to 64 bytes; otherwise empty
+[u8  value_kind]       // 0 none, 1 number, 2 toggle, 3 text
+  1: [f64 number]  2: [u8 0/1]  3: [str8 text]   // text up to 255 bytes
+[u8  model_count]      // search only, up to 64; otherwise 0
+model_count × [u16 model]
+[f32 x, y, z][f32 rx, ry, rz]  // place only; otherwise zeros
+```
+
+| `action` | Name | Target | Key | Value | Checked by the core |
+|---|---|---|---|---|---|
+| 0 | `undo` | — | — | none | |
+| 1 | `redo` | — | — | none | |
+| 2 | `save` | — | — | none | |
+| 3 | `exit` | — | — | none | |
+| 4 | `select` | row id | — | none | |
+| 5 | `rows` | row id or empty (`around`) | group key | number: page | the group is in the last StudioState; page whole, 0..10000 |
+| 6 | `search` | — | — | text, up to 32 bytes | the models: library entries whose names match the text, as the client found them |
+| 7 | `set_field` | the form's id | a field key | as the field's type | the form is the last StudioForm and `rev` its own; number finite, whole when the field is, within its limits; toggle; text within `max_len`; color: a whole number 0..0xFFFFFF, or none where allowed; choice: text, one of its options |
+| 8 | `set_attr` | the form's id | attribute key | text, 1..64 bytes | the form has attributes; at most 32 of them, counting a new one |
+| 9 | `remove_attr` | the form's id | attribute key | none | the form holds that attribute |
+| 10 | `duplicate` | the form's id | — | none | the form offers it |
+| 11 | `delete` | the form's id | — | none | the form offers it |
+| 12 | `attach_begin` | the form's id | — | none | the form offers attach |
+| 13 | `attach_to` | row id | — | none | the state asks for a parent |
+| 14 | `attach_cancel` | — | — | none | the state asks for a parent |
+| 15 | `detach` | the form's id | — | none | the form offers detach |
+| 16 | `place` | — | catalog key | none | the source is one the state takes; the position in the world, a rotation's absolute value up to 3600 |
+| 17 | `replace` | the form's id | catalog key | none | the form offers replace; the source is one the state takes |
+| 18 | `setting` | — | `grid`, `angle` or `interior` | number | grid 0..1000, angle 0..360, interior whole 0..255 |
+
+A color set to none is sent as value kind 0. Dropped silently (but acknowledged) when there is no edit session or no
+open Studio, the action is unknown, a field is set that the action does not use, a text is malformed, a check above
+fails, or the per-connection limit of 30 at once and 20 per second is exceeded; rejected actions spend the limit as
+well. "The last StudioForm" is the last one the resource sent: when a form fails to go (the reliable queue is
+full), the core drops the one before it as well, and every action on a form is dropped until the next form goes.
+
+The session's resource, and no other, gets `studio_action(player, name, args)` with what the action carries: `args.id`
+(the target), `args.key`, `args.value` (a number, a boolean, a string, or nil for a color set to none), `args.page`,
+`args.around`, `args.text`, `args.models` (a list), and `args.x`, `args.y`, `args.z`, `args.rx`, `args.ry`, `args.rz`.
+
+Example: [`studio_action.bin`](../fixtures/protocol/studio_action.bin).

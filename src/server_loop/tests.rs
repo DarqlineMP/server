@@ -123,6 +123,7 @@ async fn drive<T: std::marker::Send + 'static>(
         tokio::select! {
             done = &mut job => return done.expect("the client panicked"),
             Some(input) = server.control.recv() => server.control_input(input),
+            Some(done) = server.loaded_rx.recv() => server.loaded(done),
         }
     }
 }
@@ -246,9 +247,141 @@ async fn a_remote_shutdown_stops_the_server_only_for_an_operator_allowed_to() {
     assert_eq!(done.shutdown.as_deref(), Some("update (operator 'owner')"));
 }
 
+// A resources root with the resource `demo`, whose script sets a global.
+fn demo_root(tag: &str) -> crate::test_support::TempDir {
+    let root = crate::test_support::TempDir::new(tag);
+    let dir = root.0.join("demo");
+    std::fs::create_dir_all(&dir).expect("make resource dir");
+    std::fs::write(
+        dir.join("resource.toml"),
+        "name = \"demo\"\ntype = \"gamemode\"\n\n[server]\nscripts = [\"s.lua\"]\n",
+    )
+    .expect("write manifest");
+    std::fs::write(dir.join("s.lua"), "started = true").expect("write script");
+    root
+}
+
+#[tokio::test]
+async fn a_console_start_reads_the_folder_off_the_loop_and_starts_when_it_is_read() {
+    let root = demo_root("console-start");
+    let (mut server, _) = server(Vec::new()).await;
+    server.resources_dir = root.0.clone();
+
+    server.console_line("resource start demo");
+    assert!(
+        server.resources.resource_id("demo").is_none(),
+        "not before the folder is read"
+    );
+    server.console_line("resource start demo");
+    assert_eq!(
+        server.loading,
+        ["demo"],
+        "a second line for the resource begins nothing"
+    );
+
+    let done = server.loaded_rx.recv().await.expect("the folder is read");
+    server.loaded(done);
+    assert!(server.resources.resource_id("demo").is_some());
+    assert!(server.loading.is_empty());
+    assert!(server.loaded_rx.try_recv().is_err(), "one load");
+}
+
+#[tokio::test]
+async fn a_reload_whose_folder_is_broken_leaves_the_resource_running() {
+    let root = demo_root("console-reload");
+    let (mut server, _) = server(Vec::new()).await;
+    server.resources_dir = root.0.clone();
+    server.console_line("resource start demo");
+    let done = server.loaded_rx.recv().await.expect("read");
+    server.loaded(done);
+    let id = server.resources.resource_id("demo").expect("running");
+
+    std::fs::write(root.0.join("demo").join("resource.toml"), "name = ").expect("break the manifest");
+    server.console_line("resource reload demo");
+    let done = server.loaded_rx.recv().await.expect("read");
+    server.loaded(done);
+    assert_eq!(server.resources.resource_id("demo"), Some(id), "the running one stays");
+}
+
+#[tokio::test]
+async fn a_remote_start_is_answered_and_audited_when_the_resource_starts() {
+    let log = AuditLog::default();
+    let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
+    let root = demo_root("remote-start");
+    let (mut server, addr) = server(vec![Operator {
+        name: "admin".into(),
+        token_hash: Sha256::digest(TOKEN).into(),
+        allow: vec!["resource".into()],
+    }])
+    .await;
+    server.resources_dir = root.0.clone();
+    let key = server.session.identity().public_key();
+
+    let reply = drive(&mut server, move || {
+        let mut conn = Connection::connect(addr, &key, Duration::from_secs(5)).expect("connect");
+        let role = Role::Operator {
+            name: "admin".into(),
+            token: TOKEN,
+            session: [1; 16],
+        };
+        conn.send(&ClientFrame::Open { version: VERSION, role }).expect("open");
+        assert!(matches!(conn.recv(), Ok(ServerFrame::OpenOk { .. })));
+        let request = ClientFrame::Request {
+            request_id: 1,
+            consumer: Consumer::Operator as u8,
+            version: OPERATOR_VERSION,
+            body: OperatorRequest {
+                line: "resource start demo".into(),
+            }
+            .encode(),
+        };
+        conn.send(&request).expect("send");
+        match conn.recv() {
+            Ok(ServerFrame::Reply { status, body, .. }) => (status, WireReply::decode(&body)),
+            other => panic!("expected a reply, got {other:?}"),
+        }
+    })
+    .await;
+
+    let id = server.resources.resource_id("demo").expect("started").0;
+    let (status, reply) = reply;
+    assert_eq!(status, Status::Done);
+    let reply = reply.expect("a console reply");
+    assert_eq!(reply.outcome, OperatorOutcome::Success);
+    assert_eq!(reply.text, format!("resource started name=demo id={id}"));
+    assert_eq!(
+        *log.0.lock().unwrap(),
+        vec![(
+            "admin".to_string(),
+            format!("{:?}", "resource start demo"),
+            "Success".to_string()
+        )]
+    );
+}
+
 #[tokio::test]
 async fn a_shutdown_line_on_the_local_console_ends_the_loop() {
     let (mut server, _) = server(Vec::new()).await;
     server.console_line("shutdown maintenance");
     assert_eq!(server.shutdown.as_deref(), Some("maintenance"));
+}
+
+#[tokio::test]
+async fn a_storage_step_hands_over_at_most_its_share_of_answers() {
+    let (mut server, _) = server(Vec::new()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    for ticket in 1..=100 {
+        tx.send(crate::storage::Completion {
+            ticket,
+            reply: crate::storage::Reply::Committed,
+        })
+        .expect("send");
+    }
+    let first = rx.try_recv().expect("an answer");
+    server.storage(first, &mut rx);
+    assert_eq!(
+        rx.len(),
+        100 - crate::storage::MAX_ANSWERS_PER_STEP,
+        "the rest wait in order"
+    );
 }

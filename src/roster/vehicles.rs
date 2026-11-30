@@ -1107,6 +1107,7 @@ impl Roster {
         self.vehicles.remove(idx);
         self.vehicle_poses.remove(&id);
         self.actors.forget_vehicle(id);
+        self.effects.forget(Attach::Vehicle(id));
         self.world_elements.forget_vehicle(id);
         self.objects.forget_vehicle(id);
         self.colshapes.forget_vehicle(id);
@@ -1542,6 +1543,12 @@ impl Roster {
             return Err(VehicleExplodeError::NotController);
         }
         let driver_inactive = self.driver_inactive(vehicle_id);
+        // It drowned under a sea its client showed.
+        let shown = self
+            .clients
+            .values()
+            .find(|c| c.player.id == player_id)
+            .map(|c| &c.shown_elements);
         let v = self
             .vehicles
             .iter_mut()
@@ -1556,7 +1563,13 @@ impl Roster {
         if v.train.is_some() {
             return Err(VehicleExplodeError::Train);
         }
-        if cause == VEHICLE_DEATH_DROWNED && !water::may_be_in_water(v.pos) {
+        if cause == VEHICLE_DEATH_DROWNED
+            && !shown.is_some_and(|shown| {
+                shown
+                    .sea_levels(SeaWitness::Report, self.now)
+                    .any(|sea| water::may_be_in_water(v.pos, sea))
+            })
+        {
             return Err(VehicleExplodeError::NotInWater);
         }
         if !controls(v, player_id, driver_inactive) {
@@ -1946,7 +1959,7 @@ impl Roster {
     // frame from before can carry on.
     pub(super) fn restart_vehicle_path(&mut self, v: &Vehicle) {
         let history = self.vehicle_poses.entry(v.id).or_default();
-        history.clear();
+        history.restart(self.now);
         history.push(Pose { pos: v.pos, rot: v.rot }, self.now);
     }
 
@@ -2155,11 +2168,14 @@ impl Roster {
                 .reliable
                 .enqueue(now, |event_id| vehicle_event(event_id, v, mine.as_ref()))
             {
-                Some(pkt) => out.push(Send::one(addr, pkt)),
+                Some(pkt) => {
+                    c.player.owed_respawns.remove(&id);
+                    out.push(Send::one(addr, pkt));
+                }
                 None => {
-                    // Not streamed any more, so the next reconcile shows the new life afresh.
-                    c.player.streamed_vehicles.remove(&id);
-                    warn!(from = %addr, "reliable tx queue full - vehicle respawn dropped for this recipient");
+                    // Still held by the client in its old life: the next reconcile shows the new one or hides it.
+                    c.player.owed_respawns.insert(id);
+                    warn!(from = %addr, "reliable tx queue full - vehicle respawn delayed for this recipient");
                     continue;
                 }
             }

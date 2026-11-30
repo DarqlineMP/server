@@ -808,6 +808,22 @@ function GangZone:show(player) end
 ---@return boolean|nil ok, string|nil err
 function GangZone:hide(player) end
 
+---A removal of the game's own buildings, owned by the resource that created it (the buildings come back when that
+---resource stops). `dlmp.restore_buildings` destroys it.
+---@class BuildingRemoval
+local BuildingRemoval = {}
+
+---@return integer id
+function BuildingRemoval:id() end
+
+---A sea level of a world scope, owned by the resource that set it (the sea goes back when that resource stops).
+---`dlmp.reset_sea_level` destroys it.
+---@class SeaLevel
+local SeaLevel = {}
+
+---@return integer id
+function SeaLevel:id() end
+
 ---A checkpoint for one player, owned by the resource that created it (removed when that resource stops or the player
 ---leaves). Raises `checkpoint_enter` and `checkpoint_leave`. Reads on a removed checkpoint return `nil, err`.
 ---@class Checkpoint
@@ -1017,6 +1033,46 @@ function Object:is_broken() end
 ---@param on boolean
 ---@return boolean|nil ok, string|nil err
 function Object:set_broken(on) end
+
+---@return number|nil scale, string|nil err
+function Object:scale() end
+
+---Shows the object at `scale` times its model's size on every client, from 0.1 to 10, around the model's origin. Its
+---collision takes the same size: players stand on it and shots stop at it there, and `hit_object` counts hits within
+---the new size. The game's lights and particles of the model are not shown while it is scaled. Objects attached to it
+---keep their offsets, which do not scale. Fails for a model that keeps its own size (one with a damaged look of its own
+---or shown only at a time of day), when the object would be larger than the largest model of the game at its own size,
+---and when 256 models at other sizes are in the world already: each model and size counts once, however many objects
+---share them. Setting the current scale succeeds and sends nothing.
+---@param scale number
+---@return boolean|nil ok, string|nil err
+function Object:set_scale(scale) end
+
+---How a material slot of an object looks instead of its model's.
+---@class ObjectMaterialLook
+---@field color? integer 0xRRGGBB over the slot's material, as the game tints its own
+---@field model? integer an object model whose material the slot wears
+---@field model_slot? integer the slot of `model` it takes, 0..15; default 0, and only with `model`
+
+---The look of material slot `slot` (0..15) of the object, or nil while it wears its model's own. Fails once the object
+---is gone.
+---@param slot integer
+---@return ObjectMaterialLook|nil look, string|nil err
+function Object:material(slot) end
+
+---Gives material slot `slot` (0..15) of the object `look` on every client, or its model's own look with nil. A slot is
+---one part of the model drawn with one material, numbered as the game's mesh numbers them; a crate has one, a vending
+---machine five. With `model`, the slot wears that model's material of `model_slot` whole (texture, relief, shine) on its
+---own shape; with `color`, its material is tinted, multiplying the texture as the game's colored materials do. Both
+---tint the borrowed material. A glowing material (a sign, a screen) takes no color. A slot the object's model lacks, or
+---a `model_slot` the source model lacks, keeps the model's own look. Other objects of the same model keep theirs. Fails
+---for a slot above 15, a look with neither part, a color above 0xFFFFFF, a source that is not an object model, and when
+---objects wear the materials of 64 models already: each source model counts once, however many objects share it. Setting
+---the current look succeeds and sends nothing. A `model_slot` without `model` is a Lua error.
+---@param slot integer
+---@param look ObjectMaterialLook|nil
+---@return boolean|nil ok, string|nil err
+function Object:set_material(slot, look) end
 
 ---Moves the object instantly and ends any movement without raising `object_move_end`. While attached, sets the offset
 ---from the parent.
@@ -1361,6 +1417,24 @@ function Map:colshape(id) end
 ---@return table[] colshapes
 function Map:colshapes() end
 
+---The effect with document id `id`, playing until `unload`; nil if unknown or already unloaded.
+---@param id string
+---@return Effect|nil effect
+function Map:effect(id) end
+
+---The map's effects as `{ id, effect, attrs }`.
+---@return table[] effects
+function Map:effects() end
+
+---The building removal with document id `id`; nil if unknown or already unloaded.
+---@param id string
+---@return BuildingRemoval|nil removal
+function Map:building_removal(id) end
+
+---The map's building removals as `{ id, building_removal, attrs }`.
+---@return table[] building_removals
+function Map:building_removals() end
+
 ---The map's checkpoint templates as `{ id, kind, x, y, z, radius, color, next, interior, attrs }`: `next` is the id of
 ---the template a race checkpoint points to, or nil. The map places none of them; `give_checkpoint` gives one to a
 ---player.
@@ -1391,6 +1465,27 @@ function Timer:cancel() end
 
 ---@return boolean active
 function Timer:is_active() end
+
+---A preset visual effect: smoke, a flare, dust or water, at a point or on a player or vehicle. Each client plays it
+---only for show: it causes no damage or fire, has no collision and stops nothing. It is removed when its duration ends,
+---when the player or vehicle it is on goes away, and when its creating resource stops. Reads return `nil, err` once it
+---is gone.
+---@class Effect
+local Effect = {}
+
+---@return integer id
+function Effect:id() end
+
+---@return EffectName|nil name, string|nil err
+function Effect:name() end
+
+---Where it plays, or its offset from the player or vehicle it is on.
+---@return number|nil x_or_nil, number|string|nil y_or_err, number|nil z
+function Effect:position() end
+
+---How long it still plays, in milliseconds; nil for an effect that plays until it is destroyed.
+---@return integer|nil ms, string|nil err
+function Effect:remaining_ms() end
 
 ---A character placed in the world by the server. It stands where the server puts it or sits in a vehicle, plays the
 ---animation the server sets, holds and aims a weapon without firing and takes no damage. It is removed when its creating
@@ -1517,6 +1612,7 @@ function Marker:set_position(x, y, z) end
 ---@field source Element|nil Source element of the current event.
 ---@field this_resource Element The resource whose callback is running.
 ---@field db DlmpDb|nil This resource's storage; present only when `resource.toml` has `[storage]`.
+---@field http DlmpHttp HTTPS requests to other services.
 dlmp = {}
 
 ---Loads a resource-local Lua module by name and returns its value.
@@ -1542,24 +1638,44 @@ function require(name) end
 ---@return table<string, fun(...):...> exports
 function dlmp.import(resource) end
 
+---The model number that object model `model` of this resource, or of the running resource `resource`, holds: the
+---models a resource declares under `[models]` in `resource.toml`. The number is valid while that resource runs and can
+---differ on its next start, so store the name, not the number.
+---@param model string
+---@param resource? string
+---@return integer|nil
+function dlmp.get_model(model, resource) end
+
+---The model and resource names of the running resource model that holds model number `number`, the reverse of
+---`dlmp.get_model`; nil for a number no running resource model holds, such as a model of the game.
+---@param number integer
+---@return string|nil model
+---@return string|nil resource
+function dlmp.get_model_name(number) end
+
 -- --- Storage ---
 
 ---@alias DlmpDbValue nil|boolean|integer|number|string
 ---@alias DlmpDbParams DlmpDbValue[] Positions 1..n, where n is the `n` field (`table.pack`) or the highest index; a nil in between is NULL.
 ---@alias DlmpDbRow table<string, DlmpDbValue> One row by column name; a NULL column is absent. Use `AS` to rename duplicate columns.
 
----The resource's own storage namespace. The server keeps one per resource and applies the resource's migrations
----(`[storage.migrations] sqlite = ["migrations/sqlite/001_init.sql", ...]`, in order, each once; a migration must not
----be edited after it has run) before its scripts run. No resource can access another's. SQL is the dialect of the
----server's backend (SQLite: `?` placeholders, `RETURNING`, `ON CONFLICT`); a statement may read and change rows, but
----the schema changes only in a migration.
+---The resource's own storage namespace. The server keeps one per resource and applies the resource's migrations for
+---its backend (`[storage.migrations] sqlite = [...]`, `postgres`, `mysql`, `mariadb`, in order, each once; a migration
+---must not be edited after it has run) before its scripts run. No resource can access another's. SQL is the dialect of
+---the server's backend, named by `backend` (SQLite: `?` placeholders; PostgreSQL 16+: `$1`, `$2`..., and a result
+---column other than a boolean, integer, floating-point, text or `bytea` type must be cast, as `created_at::text`; MySQL
+---8.4+ and MariaDB 10.11+: `?`, no boolean type, and a result column other than an integer, floating-point, text, enum
+---or binary type must be cast, as `CAST(created_at AS CHAR)`); a statement may read and change rows, but the schema
+---changes only in a migration.
 ---
 ---Every call queues its request and returns immediately: `true`, or `nil, err` when 256 requests are already waiting.
 ---The result reaches the callback in a later server step, in request order; a stopped resource receives no callbacks,
----but its queued writes still run. A malformed argument (a table or non-UTF-8 string parameter, SQL over 64 KiB, more
----than 256 parameters) raises an error. Limits: 10 000 rows and 16 MiB per result, 1 MiB per value, 5 s per statement
----or transaction.
+---but its queued writes still run. Inside a `dlmp.async` task, the `_await` variants queue the same requests and
+---return the result instead. A malformed argument (a table or non-UTF-8 string parameter, SQL over 64 KiB, more than
+---256 parameters) raises an error. Limits: 10 000 rows and 16 MiB per result, 1 MiB per value, 5 s per statement or
+---transaction.
 ---@class DlmpDb
+---@field backend "sqlite"|"postgres"|"mysql"|"mariadb" The server's storage backend, whose SQL dialect the statements use.
 local DlmpDb = {}
 
 ---Runs one statement and passes its rows to `callback(rows)`, or calls `callback(nil, err)`.
@@ -1571,7 +1687,9 @@ local DlmpDb = {}
 function DlmpDb.query(sql, params, callback) end
 
 ---Runs one statement that returns no rows and calls `callback(changed_rows)` or `callback(nil, err)`. Without a
----callback, a failure is written to the server log.
+---callback, a failure is written to the server log. A row the statement matched counts even when its values stay the
+---same; on MySQL and MariaDB, `INSERT ... ON DUPLICATE KEY UPDATE` counts 2 for each row it updates, and `REPLACE` 2
+---for each row it replaces.
 ---@param sql string
 ---@param params? DlmpDbParams
 ---@param callback? fun(changes: integer|nil, err: string|nil)
@@ -1587,6 +1705,97 @@ function DlmpDb.exec(sql, params, callback) end
 ---@return true|nil ok
 ---@return string|nil err
 function DlmpDb.transaction(statements, callback) end
+
+---`query` for a `dlmp.async` task: suspends the task until the statement has run and returns its rows, or `nil, err`.
+---A full queue returns `nil, err` at once. Raises outside a task and where the task cannot suspend: inside a function
+---the server or a library calls back, such as an export or a `table.sort` comparator.
+---@param sql string
+---@param params? DlmpDbParams
+---@return DlmpDbRow[]|nil rows
+---@return string|nil err
+function DlmpDb.query_await(sql, params) end
+
+---`exec` for a `dlmp.async` task: suspends the task and returns the number of changed rows, or `nil, err`. Where it
+---can be called is as for `query_await`.
+---@param sql string
+---@param params? DlmpDbParams
+---@return integer|nil changes
+---@return string|nil err
+function DlmpDb.exec_await(sql, params) end
+
+---`transaction` for a `dlmp.async` task: suspends the task and returns `true` once the batch committed, or `nil, err`
+---when nothing of it was applied. Where it can be called is as for `query_await`.
+---@param statements { [1]: string, [2]: DlmpDbParams|nil }[]
+---@return true|nil ok
+---@return string|nil err
+function DlmpDb.transaction_await(statements) end
+
+-- --- Tasks ---
+
+---Starts a task: runs `fn(...)` at once, until it first waits in an `_await` call (`dlmp.db.query_await`,
+---`dlmp.http.request_await`) or ends.
+---The server resumes the task with each answer in a later step, as a callback of its own: a fresh 1 s time limit, no
+---`dlmp.event_name` or `dlmp.source`. The world may change while the task waits, so check again what it relies on;
+---a handle of an element that is gone answers `nil, err`.
+---
+---An error that escapes the task ends it and is logged with a traceback; it never reaches the caller. A task started
+---while the auth resource handles `player_auth`, or by such a task, signs that connection in: its error turns the
+---connection away, and the task is dropped when the connection ends first. Once the resource accepts or rejects the
+---connection, the task goes on without signing it in.
+---Nothing waits for a task: a refusable event, an export, `resource_start` and `resource_stop` finish without it. A
+---stop or reload drops the resource's tasks; they never resume. The storage requests they queued still run; their HTTP
+---requests are aborted.
+---@param fn fun(...)
+---@param ... any Passed to `fn`.
+---@return true|nil ok
+---@return string|nil err When 256 tasks of the resource are already waiting.
+function dlmp.async(fn, ...) end
+
+-- --- HTTP ---
+
+---@class DlmpHttpRequest
+---@field url string `https://host[:port]/path?query`, at most 2048 bytes. The path and query are ASCII, percent-encoded where needed; the fragment is not sent.
+---@field method? "GET"|"HEAD"|"POST"|"PUT"|"PATCH"|"DELETE" Defaults to `"GET"`.
+---@field headers? table<string, string> Up to 32 headers by name, each of printable ASCII and at most 4 KiB. `User-Agent` defaults to `DarqlineMP-server/<version>`.
+---@field body? string Up to 1 MiB of bytes; GET and HEAD take none.
+---@field timeout? number Seconds the whole request may take, over 0 and at most 60. Defaults to 10.
+
+---@class DlmpHttpResponse
+---@field status integer The HTTP status. Every status is a response: a `404` or a `302` is not an error.
+---@field headers table<string, string> By lowercase name, as the bytes the server sent; a repeated header is joined with `", "`.
+---@field body string The body as bytes, up to 4 MiB; empty for HEAD, `204` and `304`.
+
+---HTTPS requests to other services: webhooks, web APIs, a backend of your own. A request goes only to an `https://` URL
+---and only to a public internet address: the server resolves the host and connects only to its public addresses, so a
+---host that is loopback (`localhost`), private, link-local (cloud metadata) or otherwise not public fails with
+---`<host> has no public address`. The server checks the certificate against the usual web roots, speaks HTTP/1.1 and
+---does not follow redirects: a `3xx` response comes back with its `location` header.
+---
+---Every call starts its request and returns immediately: `true`, or `nil, err` when 16 requests of the resource are
+---already waiting. The response reaches the callback in a later server step, with no `dlmp.event_name` or
+---`dlmp.source`; a network or TLS failure, a timeout or a response over the limits gives `nil, err`. Inside a
+---`dlmp.async` task, `request_await` starts the same request and returns the response instead. A malformed request (an
+---unknown field, a URL that is not `https://`, a value over its limit) raises an error. The server sets
+---`Host`, `Content-Length` and `Connection` and refuses them in `headers`, with `Transfer-Encoding`, `TE`, `Trailer`,
+---`Upgrade`, `Keep-Alive`, `Expect` and `Proxy-Connection`. A stop or reload aborts the resource's requests: their
+---callbacks never run.
+---@class DlmpHttp
+local DlmpHttp = {}
+
+---Starts `request` and calls `callback(response)`, or `callback(nil, err)` when there is no response. Without a
+---callback, a failure is written to the server log with the host, never the path or query.
+---@param request DlmpHttpRequest
+---@param callback? fun(response: DlmpHttpResponse|nil, err: string|nil)
+---@return true|nil ok
+---@return string|nil err
+function DlmpHttp.request(request, callback) end
+
+---`request` for a `dlmp.async` task: suspends the task until the response and returns it, or `nil, err`. A full queue
+---returns `nil, err` at once. Where it can be called is as for `dlmp.db.query_await`.
+---@param request DlmpHttpRequest
+---@return DlmpHttpResponse|nil response
+---@return string|nil err
+function DlmpHttp.request_await(request) end
 
 -- --- Events, commands and timers ---
 
@@ -2564,7 +2773,8 @@ function dlmp.is_garage_open(id) end
 ---@field virtual_world? integer
 ---@field interior? integer
 
----Creates a world pickup owned by this resource (removed when the resource stops).
+---Creates a world pickup owned by this resource (removed when the resource stops). Each player sees the nearest 620
+---within 100 units; the server holds up to 4096 pickups.
 ---@param spec PickupSpec
 ---@return Pickup|nil pickup, string|nil err
 function dlmp.create_pickup(spec) end
@@ -2649,6 +2859,46 @@ function dlmp.create_gang_zone(spec) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_gang_zone(zone) end
 
+---@class BuildingRemovalSpec
+---@field model? integer A model of the game's map, as `create_object` accepts; without one every building in the
+---sphere is removed, the ground and roads included.
+---@field x number Center of the sphere; a building matches when its origin is inside.
+---@field y number
+---@field z number
+---@field radius number Above 0, up to 1000 m; up to 250 m without a model.
+---@field virtual_world? integer
+---@field interior? integer
+
+---Removes the game's own buildings, their look and collision, for the players in the spec's world; players elsewhere
+---see them. Buildings stay removed while any removal covers them. A low-detail model is a model of its own. From
+---about 0.5 km away the game draws the area from prebuilt meshes, which still show the building. At most 1024 exist.
+---@param spec BuildingRemovalSpec
+---@return BuildingRemoval|nil removal, string|nil err
+function dlmp.remove_buildings(spec) end
+
+---Destroys a removal: the buildings no other removal covers come back.
+---@param removal BuildingRemoval
+---@return boolean|nil ok, string|nil err
+function dlmp.restore_buildings(removal) end
+
+---@class SeaLevelSpec
+---@field level number The sea's height, -100 to 900 m; the game's sea is at about 0.
+---@field virtual_world? integer
+---@field interior? integer
+
+---Moves the game's sea within the map to `level` for the players in the spec's world, look and gameplay alike: they swim,
+---drown and float boats at the new height, and a lower sea leaves its bed dry. The sea beyond the map's edge, lakes,
+---rivers and pools and the water of interiors keep their heights. The latest level set for a world is its sea; resetting
+---it gives the world the level set before it, or the game's own. At most 256 exist.
+---@param spec SeaLevelSpec
+---@return SeaLevel|nil sea_level, string|nil err
+function dlmp.set_sea_level(spec) end
+
+---Destroys a sea level: its world gets the level set before it, or the game's own sea.
+---@param sea_level SeaLevel
+---@return boolean|nil ok, string|nil err
+function dlmp.reset_sea_level(sea_level) end
+
 ---@class CheckpointSpec
 ---@field player Player The player the checkpoint is for; a player can have up to 16 at once.
 ---@field x number
@@ -2711,15 +2961,17 @@ function dlmp.create_colshape(spec) end
 function dlmp.destroy_colshape(colshape) end
 
 ---@class ObjectSpec
----@field model integer A game object model. LOD, vehicle and ped models are rejected.
+---@field model integer A game object model, or a resource model from `dlmp.get_model`. LOD, vehicle and ped models are
+---rejected. A resource model keeps its size and goes, with its objects, when its resource stops.
 ---@field x? number Required unless attached; when attached, the offset (default 0).
 ---@field y? number
 ---@field z? number
 ---@field rx? number Degrees, default 0; relative to the parent when attached.
 ---@field ry? number
 ---@field rz? number
+---@field scale? number Times the model's size, as `Object:set_scale`; default 1.
 ---@field stream_distance? number Maximum distance from a player's view at which it is shown; default 300, up to 1500.
----Each player sees the nearest 1000.
+---Each player sees the nearest 12000.
 ---@field attach_to? Player|Vehicle|Object The object inherits the parent's scope.
 ---@field bone? PedBone Attaches to this bone of an `attach_to` player, as `Object:attach_bone`; rejected for any other
 ---parent.
@@ -2728,6 +2980,7 @@ function dlmp.destroy_colshape(colshape) end
 ---@field interior? integer
 
 ---Creates an object. A player teleported or spawned onto objects finds the nearest of them in place at the destination.
+---Each player sees the nearest 12000; the server holds up to 65536 objects.
 ---@param spec ObjectSpec
 ---@return Object|nil object, string|nil err
 function dlmp.create_object(spec) end
@@ -2748,7 +3001,7 @@ function dlmp.destroy_object(object) end
 ---@field virtual_world? integer
 ---@field interior? integer
 
----Creates an actor. Players in its virtual world and interior see it within 150 units; each player sees the nearest 32.
+---Creates an actor. Players in its virtual world and interior see it within 150 units; each player sees the nearest 100.
 ---The server holds up to 1000 actors.
 ---@param spec ActorSpec
 ---@return Actor|nil actor, string|nil err
@@ -2757,6 +3010,32 @@ function dlmp.create_actor(spec) end
 ---@param actor Actor
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_actor(actor) end
+
+---@alias EffectName "smoke"|"smoke_small"|"flare"|"dust"|"fountain"|"hydrant"
+
+---@class EffectSpec
+---@field effect EffectName `smoke` is a large cloud, `smoke_small` a small puff, `flare` a red signal flare with dark
+---smoke, `dust` blowing sand, `fountain` and `hydrant` jets of water.
+---@field x? number Required without `attach_to`; with it, the offset from that entity's origin, default 0 and at most 50 on
+---each axis, which turns with the entity.
+---@field y? number
+---@field z? number
+---@field attach_to? Player|Vehicle The effect follows it and is in its virtual world and interior.
+---@field duration_ms? integer How long it plays, from 1 to 3600000; without it, until it is destroyed.
+---@field virtual_world? integer
+---@field interior? integer
+
+---Creates an effect. Players in its virtual world and interior see it within 200 units (of its player or vehicle when
+---attached); each player sees the nearest 128. A player who comes into range later sees it for the rest of its
+---duration, and an ended effect is never shown again. The server holds up to 4096 effects, a resource up to 1024 and a
+---player or vehicle up to 4.
+---@param spec EffectSpec
+---@return Effect|nil effect, string|nil err
+function dlmp.create_effect(spec) end
+
+---@param effect Effect
+---@return boolean|nil ok, string|nil err
+function dlmp.destroy_effect(effect) end
 
 ---@alias UiIcon "pin"|"target"|"flag"|"star"|"skull"|"person"|"car"|"house"|"money"|"heart"|"shield"|"food"|"water"|"energy"|"fuel"|"warning"|"lock"|"unlock"
 
@@ -2801,15 +3080,21 @@ function dlmp.read_map(name, opts) end
 ---Validates the document and replaces the whole file; on any failure the previous map is kept. Sets `saved_at`.
 ---@param name string
 ---@param document table `version = 1` and the lists `object`, `vehicle`, `pickup`, `point`, `label`, `blip`, `marker`,
----`gang_zone`, `colshape` and `checkpoint`; other sections are kept as is.
+---`gang_zone`, `building_removal`, `colshape`, `checkpoint` and `effect`; other sections are kept as is. An object's
+---`model` is a game model number or `"resource/model"`, a model a resource ships, which `load_map` finds among the
+---running resources and which keeps its size. An object takes `scale` (0.1..10, as `Object:set_scale`) and
+---`materials`, a list of `{ slot, color?, model?, model_slot? }` that `Object:set_material` takes, each slot once; past the world's 64 source models the document is refused. An
+---`effect` entry plays its `preset` (an `EffectName`) at `pos` with `interior` until the map is unloaded, as
+---`dlmp.create_effect` makes it for this resource; past the resource's 1024 effects the load is refused.
 ---@param opts { autosave: boolean|nil }|nil
 ---@return boolean|nil ok, string|nil err
 function dlmp.save_map(name, document, opts) end
 
 ---Creates a map's contents in a virtual world: objects, vehicles, pickups, labels, blips and markers at their
----coordinates and gang zones, shown to everyone in that world, and colshapes, whose outlines are shown to nobody.
+---coordinates, gang zones and building removals for everyone in that world, and colshapes, whose outlines are shown
+---to nobody.
 ---Checkpoints remain templates (`Map:give_checkpoint`). Creation is all or nothing: nothing is created if the server
----has no room for everything. The created elements belong to this resource. Never reads an autosave.
+---has no room for everything or an object names a model of a resource that is not running. The created elements belong to this resource. Never reads an autosave.
 ---@param name string
 ---@param opts { virtual_world: integer|nil }|nil
 ---@return Map|nil map, string|nil err
@@ -2829,6 +3114,8 @@ function dlmp.load_map(name, opts) end
 ---or when the player leaves or dies (`edit_end`). The player must be alive and on foot. The camera is the player's
 ---stream center: in a shared world it lets the player see whatever is around any point, so give each session its own
 ---world. A menu or dialog the resource showed stays open after the session ends; guard its callbacks.
+---The client's Studio, the session's workspace, is driven with `dlmp.studio_state`, `studio_rows` and `studio_form`;
+---the player's actions in it come as `studio_action(player, name, args)` (docs/protocol/editor.md §StudioAction).
 ---@param player Player
 ---@param opts { grid: number|nil, angle: number|nil }|nil Snap steps: meters 0..1000 and degrees 0..360, 0 = none.
 ---@return boolean|nil ok, string|nil err
@@ -2844,6 +3131,107 @@ function dlmp.end_edit(player) end
 ---@param opts { grid: number|nil, angle: number|nil, pick_parent: boolean|nil, selected: Object|Vehicle|Pickup|GangZone|Colshape|false|nil }
 ---@return boolean|nil ok, string|nil err
 function dlmp.update_edit(player, opts) end
+
+---@class StudioGroup
+---@field key string 1..16 of a-z, 0-9 and _.
+---@field label string Up to 32 bytes.
+---@field count integer|nil Rows in the group.
+
+---@class StudioStateSpec
+---@field title string|nil The document's name, up to 64 bytes.
+---@field unsaved boolean|nil
+---@field picking boolean|nil The next pick is a parent: the scene list offers parents.
+---@field rev integer|nil The document's revision; a field edit carries the revision of its form.
+---@field undo integer|nil Steps that can be undone.
+---@field redo integer|nil
+---@field interior integer|nil The interior the session shows.
+---@field selected string|nil The selected row's id.
+---@field hint string|nil What to do next, up to 160 bytes.
+---@field sources ("game"|"vehicle"|"pickup"|"logic"|"effect"|"building"|"model")[]|nil The library sources taken;
+---`building`: a picked building of the game's map; `model`: the models of the running resources, keyed
+---`model:<resource>/<model>`.
+---@field groups StudioGroup[]|nil The scene list's groups, up to 16, in order.
+
+---Opens or updates the Studio of the player's edit session: the workspace the client draws (the library, the scene
+---list, the inspector, the toolbar and the hints). `nil` closes it; the end of the session closes it too. The player's
+---actions in it come as `studio_action(player, name, args)`. Only the resource that opened the session can drive it.
+---An id is 1 to 64 bytes of `A-Z a-z 0-9 _ . -`. Fails on a field past its limit.
+---@param player Player
+---@param state StudioStateSpec|nil
+---@return boolean|nil ok, string|nil err
+function dlmp.studio_state(player, state) end
+
+---@class StudioRowSpec
+---@field id string
+---@field group string The key of its group in the last state.
+---@field catalog "game"|"vehicle"|"pickup"|"model"|nil The library its model is of: the client names the row by it;
+---`model`: a resource model by the number `dlmp.get_model` gives.
+---@field model integer|nil
+---@field name string|nil Up to 48 bytes; empty or nil: the client names it by its model.
+---@field depth integer|nil 0..64: the levels it hangs under another row.
+---@field off boolean|nil It cannot be picked now.
+
+---@class StudioRowsSpec
+---@field group string|nil Its group's key; nil for a search.
+---@field search string|nil The search text this answers, up to 32 bytes.
+---@field page integer|nil Of the group, from 0.
+---@field total integer|nil Rows of the group, or found.
+---@field around string|nil The id the client scrolls to.
+---@field rows StudioRowSpec[]|nil Up to 50.
+
+---Sends the player's Studio a page of its scene list: the answer to a `rows` or `search` action.
+---@param player Player
+---@param page StudioRowsSpec
+---@return boolean|nil ok, string|nil err
+function dlmp.studio_rows(player, page) end
+
+---@class StudioFieldSpec
+---@field type "number"|"toggle"|"text"|"color"|"choice"
+---@field key string 1..16 of a-z, 0-9 and _: what `set_field` names.
+---@field group string|nil The inspector's group, up to 32 bytes.
+---@field label string|nil Up to 32 bytes.
+---@field value number|boolean|string|integer|nil A number within min..max, a toggle, a text within max_len, a color 0xRRGGBB (nil for none where `none` allows), a choice among `options`.
+---@field min number|nil Number: required.
+---@field max number|nil Number: required.
+---@field whole boolean|nil Number: whole values only.
+---@field axis "x"|"y"|"z"|nil Number: shown as that axis of a triple.
+---@field max_len integer|nil Text: 1..255, required.
+---@field none boolean|nil Color: none is allowed.
+---@field options string[]|nil Choice: 1..32 of 1..32 bytes.
+
+---@class StudioFormSpec
+---@field id string The row it edits.
+---@field rev integer|nil The document's revision the form shows.
+---@field title string|nil Up to 48 bytes.
+---@field catalog "game"|"vehicle"|"pickup"|"model"|nil
+---@field model integer|nil
+---@field parent string|nil The id of the row it hangs on.
+---@field attributes boolean|nil It has attributes the player may edit.
+---@field duplicate boolean|nil The actions offered.
+---@field delete boolean|nil
+---@field attach boolean|nil
+---@field detach boolean|nil
+---@field replace boolean|nil Replace its model with another library entry.
+---@field fields StudioFieldSpec[]|nil In order; with the attributes, up to 64.
+---@field attrs { key: string, value: string }[]|nil Keys of A-Z a-z 0-9 _ up to 32 bytes, values of 1..64 bytes.
+
+---Sends the inspector of the player's Studio; `nil` clears it. The core checks every `set_field`, `set_attr`,
+---`remove_attr`, `duplicate`, `delete`, `attach_begin`, `detach` and `replace` against the last form sent: its id,
+---revision, keys, types and limits. An edit made on an older revision is answered by the core and never reaches this
+---resource. When a form fails to go, the core drops the last one too and takes no action on a form until one goes.
+---@param player Player
+---@param form StudioFormSpec|nil
+---@return boolean|nil ok, string|nil err
+function dlmp.studio_form(player, form) end
+
+---Answers an action of the player's Studio after the messages it changed: `key` is what it answers (a field's key,
+---`attr:<key>`, an action's name), `text` why it was refused or what was done, up to 160 bytes.
+---@param player Player
+---@param key string Up to 40 bytes.
+---@param ok boolean
+---@param text string|nil
+---@return boolean|nil ok, string|nil err
+function dlmp.studio_answer(player, key, ok, text) end
 
 -- --- Dialogs, menus and views ---
 
@@ -3342,7 +3730,9 @@ function dlmp.hide_action_prompt(player) end
 ---@return Vehicle[]
 function dlmp.vehicles() end
 
----Creates a vehicle owned by this resource (removed when the resource stops) and streams it to players in range.
+---Creates a vehicle owned by this resource (removed when the resource stops) and streams it to players in range. Each
+---player sees the vehicles it sits in and the nearest others within 200 units, 1000 in all; the server holds up to 4096
+---vehicles.
 ---@param spec VehicleSpec
 ---@return Vehicle|nil vehicle, string|nil err
 function dlmp.create_vehicle(spec) end

@@ -9,6 +9,8 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use mlua::{Debug, HookTriggers, Lua, Thread, VmState};
+
 use crate::sdk::ServerApi;
 use crate::session::Send;
 
@@ -282,6 +284,31 @@ impl Watchdog {
             cell: self.0.clone(),
             previous,
             deadline,
+        }
+    }
+}
+
+/// Enforces `watchdog` on the thread running now: the main thread outside Lua, the calling thread inside a binding.
+pub(crate) fn hook_running(lua: &Lua, watchdog: &Watchdog) {
+    lua.set_hook(watchdog_triggers(), watchdog_hook(watchdog.clone()));
+}
+
+/// Enforces `watchdog` on a task's thread. mlua runs its hook on one thread at a time and removes it from any other
+/// thread that reaches it, so a resume moves the hook here and `hook_running` moves it back after.
+pub(crate) fn hook_thread(thread: &Thread, watchdog: &Watchdog) {
+    thread.set_hook(watchdog_triggers(), watchdog_hook(watchdog.clone()));
+}
+
+fn watchdog_triggers() -> HookTriggers {
+    HookTriggers::new().every_nth_instruction(WATCHDOG_STRIDE)
+}
+
+fn watchdog_hook(watchdog: Watchdog) -> impl Fn(&Lua, Debug) -> mlua::Result<VmState> {
+    move |_, _| {
+        if watchdog.expired() {
+            Err(mlua::Error::RuntimeError(TIME_LIMIT_ERROR.into()))
+        } else {
+            Ok(VmState::Continue)
         }
     }
 }

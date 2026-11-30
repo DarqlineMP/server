@@ -25,6 +25,7 @@ use crate::dialogs::{
     OfferResponseError, OfferShowError, OpenDialog, OpenMenu, OpenOffer, ShownTable, TableContent, parse_form_values,
     table_row_chunks,
 };
+use crate::effects::{EffectLimit, EffectOwner, EffectSpec, Effects};
 use crate::event::{
     CheckpointEvent, ColshapeEntity, ColshapeEvent, DisconnectReason, OfferEvent, PlayerActionInput, PlayerDeath,
     PlayerStreamChange, PlayerSuspicion, PlayerWaypoint, ServerEvent, SpectateLoss, VehicleSyncerChange,
@@ -36,9 +37,7 @@ use crate::hud::{HudOwner, HudPacket, HudState, HudTarget};
 use crate::ids::{CheckpointId, ColshapeId, ObjectId, OfferId, PlayerId, VehicleId};
 use crate::input_actions::DEFAULT_PLATFORM_KEYS;
 use crate::objects::{LANDING_OBJECTS_REQUIRED, ObjectPass, ParentPlace, ShotMark, ShownObject};
-use crate::objects::{
-    ObjectEditError, ObjectParent, ObjectParents, ObjectSpec, ObjectViewer, Objects, placements_by_id,
-};
+use crate::objects::{ObjectEditError, ObjectParent, ObjectParents, ObjectSpec, ObjectViewer, Objects};
 use crate::perf::{Census, LaneStats};
 use crate::pickups::{PickupBehavior, PickupSpec};
 use crate::player_set::PlayerSet;
@@ -63,7 +62,7 @@ use crate::protocol::{
     WEAPON_SKILL_STD, WEAPON_SPRAYCAN, is_area_damage_weapon, is_continuous_damage_weapon,
     is_environment_damage_weapon, is_hitscan_weapon, is_melee_weapon, is_vehicle_damage_weapon, is_vehicle_ordnance,
 };
-use crate::protocol::{DEFAULT_GRAVITY, MAX_PLAYER_STAT};
+use crate::protocol::{DEFAULT_GRAVITY, MAX_PLAYER_STAT, ObjectMaterial};
 use crate::protocol::{
     EDIT_COMMIT, EDIT_DESELECT, EDIT_KIND_COLSHAPE, EDIT_KIND_GANG_ZONE, EDIT_KIND_OBJECT, EDIT_KIND_PICKUP,
     EDIT_KIND_VEHICLE, EDIT_PICK_PARENT, EDIT_SELECT, edit_kind_ok, object_offset_ok, object_rotation_ok,
@@ -92,8 +91,8 @@ use crate::weapons::{
 };
 use crate::world_elements::MAX_ELEMENTS;
 use crate::world_elements::{
-    Attach, BlipSpec, CheckpointSpec, Entities, GangZoneSpec, LabelSpec, MarkerSpec, Shown, Viewer, WorldElements,
-    reconcile_colshapes,
+    Attach, BlipSpec, BuildingRemovalSpec, CheckpointSpec, Entities, GangZoneSpec, LabelSpec, MarkerSpec, SeaWitness,
+    Shown, Viewer, WorldElements, reconcile_colshapes,
 };
 use crate::world_scope::WorldScope;
 
@@ -109,6 +108,7 @@ mod lane;
 mod player_state;
 mod players;
 mod streaming;
+mod studio;
 mod syncers;
 mod teams;
 mod test_seams;
@@ -132,6 +132,7 @@ pub(crate) use input::*;
 pub(crate) use player_state::*;
 pub(crate) use players::*;
 pub(crate) use streaming::*;
+pub(crate) use studio::*;
 pub(crate) use syncers::*;
 pub(crate) use teams::*;
 pub(crate) use towing::*;
@@ -205,6 +206,7 @@ pub(crate) struct Roster {
     world_elements: WorldElements,
     objects: Objects,
     actors: Actors,
+    effects: Effects,
     // Whether frames are held to the movement limits: always, but for tests that place a body by its frames to reach
     // some other rule. New players and frames read it.
     strict_checks: bool,
@@ -221,6 +223,8 @@ pub(crate) struct Roster {
     next_offer_id: u32,
     // The client parts of the running resources: every connection has their manifests.
     client_resources: Vec<Arc<ClientResource>>,
+    // The number each model of a running resource holds: resource, model name, number (ADR 0074).
+    resource_models: Vec<(String, String, u16)>,
     // Monotonic like dialogs: input of a view gone can never match the open one.
     next_view_id: u32,
     // The game event stream (ADR 0048), next to the step time: Session, ServerApi and Roster write it, `event_dispatch` takes it.
@@ -246,6 +250,7 @@ impl Roster {
         self.tell_waypoints();
         self.advance_objects();
         self.expire_actor_anims();
+        self.effects.expire(self.now);
         let mut sends = self.reconcile_streaming();
         sends.extend(self.release_spawn_grants());
         self.clear_static_latches();
@@ -301,6 +306,7 @@ impl Roster {
             world_elements: WorldElements::new(),
             objects: Objects::default(),
             actors: Actors::default(),
+            effects: Effects::default(),
             strict_checks: !cfg!(test),
             colshapes: Colshapes::new(),
             teams: BTreeMap::new(),
@@ -310,6 +316,7 @@ impl Roster {
             next_menu_id: 1,
             next_offer_id: 1,
             client_resources: Vec::new(),
+            resource_models: Vec::new(),
             next_view_id: 1,
             events: EventStream::default(),
             ended: Vec::new(),
@@ -638,6 +645,7 @@ impl Roster {
                 owed_list_rows: PlayerSet::default(),
                 color: None,
                 owed_occupied_hides: Vec::new(),
+                owed_respawns: HashSet::new(),
                 owed_nametags: PlayerSet::default(),
                 owed_chat_bubbles: PlayerSet::default(),
                 nametag: Nametag::default(),
@@ -654,6 +662,7 @@ impl Roster {
                 camera: Camera::Own,
                 camera_move: None,
                 edit: None,
+                studio: None,
                 freeze_anchor: [0.0; 3],
                 team: None,
                 damage_group: NO_DAMAGE_GROUP,
@@ -693,6 +702,7 @@ impl Roster {
             shown_elements: Shown::default(),
             shown_objects: HashMap::new(),
             shown_actors: HashMap::new(),
+            shown_effects: HashSet::new(),
             held_spawn_grant: None,
             hud: HudState::default(),
             view: None,
@@ -819,6 +829,7 @@ impl Roster {
         self.colshapes.forget_player(id);
         self.forget_player_latches(id);
         self.actors.forget_player(id);
+        self.effects.forget(Attach::Player(id));
         for c in self.clients.values_mut() {
             c.player.streamed_players.remove(id);
             c.player.owed_stream_outs.remove(id);
@@ -1079,6 +1090,8 @@ impl Roster {
             blips: primitives.blips,
             markers: primitives.markers,
             gang_zones: primitives.gang_zones,
+            building_removals: primitives.building_removals,
+            sea_levels: primitives.sea_levels,
             checkpoints: primitives.checkpoints,
             colshapes: self.colshapes.len(),
             teams: self.teams.len(),

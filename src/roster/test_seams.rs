@@ -8,7 +8,7 @@ impl Roster {
     pub(crate) fn set_path_for_test(&mut self, addr: &SocketAddr, path: &[(Duration, [f32; 3])]) {
         let c = self.clients.get_mut(addr).expect("connected");
         let now = self.now;
-        c.player.history.clear();
+        c.player.history = PositionHistory::default();
         for &(ago, pos) in path {
             c.player.history.push(pos, now.checked_sub(ago).expect("uptime"));
             c.player.last_pos = pos;
@@ -20,7 +20,7 @@ impl Roster {
     pub(crate) fn set_vehicle_path_for_test(&mut self, id: u32, path: &[(Duration, [f32; 3], [f32; 4])]) {
         let now = self.now;
         let history = self.vehicle_poses.entry(id).or_default();
-        history.clear();
+        *history = PoseHistory::default();
         for &(ago, pos, rot) in path {
             history.push(Pose { pos, rot }, now.checked_sub(ago).expect("uptime"));
         }

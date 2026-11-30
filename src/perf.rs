@@ -105,6 +105,8 @@ pub enum StepKind {
     Timer,
     /// Resource storage answers.
     Storage,
+    /// Answers to resources' HTTP requests.
+    Http,
     /// A console command other than `resource`.
     Console,
     /// `resource start | stop | reload`.
@@ -114,13 +116,14 @@ pub enum StepKind {
 }
 
 impl StepKind {
-    pub const ALL: [StepKind; 9] = [
+    pub const ALL: [StepKind; 10] = [
         StepKind::Packet,
         StepKind::Query,
         StepKind::Tick,
         StepKind::Reliable,
         StepKind::Timer,
         StepKind::Storage,
+        StepKind::Http,
         StepKind::Console,
         StepKind::Resource,
         StepKind::Control,
@@ -134,6 +137,7 @@ impl StepKind {
             StepKind::Reliable => "reliable",
             StepKind::Timer => "timer",
             StepKind::Storage => "storage",
+            StepKind::Http => "http",
             StepKind::Console => "console",
             StepKind::Resource => "resource",
             StepKind::Control => "control",
@@ -170,6 +174,8 @@ pub struct Census {
     pub blips: usize,
     pub markers: usize,
     pub gang_zones: usize,
+    pub building_removals: usize,
+    pub sea_levels: usize,
     pub checkpoints: usize,
     pub colshapes: usize,
     pub teams: usize,
@@ -403,6 +409,8 @@ impl PerfReport {
             ("blips", c.blips),
             ("markers", c.markers),
             ("gang_zones", c.gang_zones),
+            ("building_removals", c.building_removals),
+            ("sea_levels", c.sea_levels),
             ("checkpoints", c.checkpoints),
             ("colshapes", c.colshapes),
             ("teams", c.teams),

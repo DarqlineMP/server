@@ -15,6 +15,10 @@ allow = [
     # rustls and ring (TLS of the secure control channel).
     "ISC",
 ]
+# Mozilla's root certificates, published under CDLA: resources' HTTPS requests check servers against them, and the MySQL
+# client's TLS feature builds them in (a database's certificate is checked against the operator's CA file only).
+# packaging/about.toml accepts the same license for this crate.
+exceptions = [{ crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] }]
 
 [bans]
 multiple-versions = "allow"
@@ -25,3 +29,8 @@ unknown-registry = "deny"
 unknown-git = "deny"
 
 [advisories]
+ignore = [
+    # snow 0.10 still pins curve25519-dalek 4 and uses it only for X25519 (Montgomery, x-only), which the advisory lists
+    # as unaffected; signatures go through ed25519-dalek 3 on the patched curve25519-dalek 5.1.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4 is used by snow for X25519 only" },
+]

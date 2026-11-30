@@ -10,8 +10,49 @@ use crate::session::{Send, Session};
 use crate::test_support::{Harness, connect};
 
 // The sandbox's surface: every module's handlers and commands.
-const SANDBOX_EVENT_HANDLERS: usize = 53;
-const SANDBOX_COMMANDS: usize = 141;
+const SANDBOX_EVENT_HANDLERS: usize = 54;
+const SANDBOX_COMMANDS: usize = 145;
+
+#[test]
+fn rmb_removes_buildings_around_the_caller_and_off_brings_them_back() {
+    let (mut h, _token) = world_with("sandbox");
+    let removals = |sends: &[Send], active: bool| {
+        sends
+            .iter()
+            .filter(|s| matches!(s.packet, Outbound::BuildingRemoval { active: a, .. } if a == active))
+            .count()
+    };
+    let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "rmb 17697 30"));
+    assert_eq!(removals(&sends, true), 1);
+    let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "rmb any 50"));
+    assert_eq!(removals(&sends, true), 1);
+    let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "rmb any 300"));
+    assert_eq!(removals(&sends, true), 0, "past the limit of every model");
+    let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "rmb off"));
+    assert_eq!(removals(&sends, false), 2);
+}
+
+#[test]
+fn sea_sets_the_sea_of_the_callers_world_and_reset_gives_it_back() {
+    let (mut h, _token) = world_with("sandbox");
+    let levels = |sends: &[Send]| {
+        sends
+            .iter()
+            .filter_map(|s| match s.packet {
+                Outbound::WaterLevel { sea, .. } => Some(sea),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "sea 15"));
+    assert_eq!(levels(&sends), vec![Some(15.0)]);
+    let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "sea -20"));
+    assert_eq!(levels(&sends), vec![Some(-20.0)], "replaces the caller's level");
+    let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "sea 1000"));
+    assert!(levels(&sends).is_empty(), "out of range");
+    let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "sea reset"));
+    assert_eq!(levels(&sends), vec![None]);
+}
 
 #[test]
 fn the_demo_capture_point_falls_to_a_player_standing_in_it_alone() {

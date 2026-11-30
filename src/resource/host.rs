@@ -102,6 +102,23 @@ impl ResourceHost {
     /// Starts a resource from disk. Fail-closed: a manifest, load or `resource_start` error rolls back every registration
     /// and returns the error.
     pub fn start_resource_from_dir(&mut self, dir: &Path) -> Result<ResourceId, ResourceError> {
+        let prepared = Self::prepare(dir, self.storage_backend())?;
+        self.start_prepared(prepared)
+    }
+
+    /// The backend whose migrations a resource with `[storage]` runs; None on a server without storage.
+    pub fn storage_backend(&self) -> Option<&'static str> {
+        self.storage.as_ref().map(|s| s.backend())
+    }
+
+    /// Where the running resource `id` was started from; None for one started from memory.
+    pub fn resource_dir(&self, id: ResourceId) -> Option<PathBuf> {
+        self.entry_of(id).and_then(|e| e.dir.clone())
+    }
+
+    /// Reads, checks and compiles the resource in `dir` without the host, so it may run off the loop: a resource with
+    /// many models takes seconds here. Every file error fails here, before anything of the resource runs.
+    pub fn prepare(dir: &Path, storage_backend: Option<&'static str>) -> Result<Prepared, ResourceError> {
         let manifest = manifest::load(dir)?;
         let mut scripts = Vec::new();
         let read = |file: &str| {
@@ -113,33 +130,59 @@ impl ResourceHost {
             scripts.push((script.clone(), read(script)?));
         }
         // Read and hashed before anything runs: the files announced are the files served.
-        let client = if manifest.client.files.is_empty() {
+        let models = compile_models(dir, &manifest.models)?;
+        let client = if manifest.client.files.is_empty() && models.is_empty() {
             None
         } else {
-            let generation = self.take_generation();
+            // The generation is given at the start: see `start_prepared`.
             Some(
-                ClientResource::load(dir, &manifest.name, generation, &manifest.client.files)
+                ClientResource::load(dir, &manifest.name, 0, &manifest.client.files, models)
                     .map_err(ResourceError::Manifest)?,
             )
         };
         let storage = match &manifest.storage {
             None => None,
             Some(section) => {
+                let backend =
+                    storage_backend.ok_or_else(|| ResourceError::Storage("this server runs without storage".into()))?;
+                let files = section.migrations.of(backend).ok_or_else(|| {
+                    ResourceError::Storage(format!(
+                        "{}: no [storage.migrations] {backend} list for this server's storage",
+                        manifest.name
+                    ))
+                })?;
                 let mut migrations = Vec::new();
-                for file in &section.migrations.sqlite {
+                for file in files {
                     migrations.push(Migration::new(file.clone(), read(file)?));
                 }
                 Some(migrations)
             }
         };
-        let spec = StartSpec {
-            dependencies: manifest.server.dependencies,
-            exports: manifest.server.exports,
-            dir: Some(dir.to_path_buf()),
-            client,
-            storage,
-        };
-        self.start_resource_with(&manifest.name, scripts, spec, |_| {})
+        Ok(Prepared {
+            name: manifest.name,
+            scripts,
+            spec: StartSpec {
+                dependencies: manifest.server.dependencies,
+                exports: manifest.server.exports,
+                dir: Some(dir.to_path_buf()),
+                client,
+                storage,
+            },
+        })
+    }
+
+    /// Starts a prepared resource; fail-closed as `start_resource_from_dir`.
+    pub fn start_prepared(&mut self, prepared: Prepared) -> Result<ResourceId, ResourceError> {
+        let Prepared {
+            name,
+            scripts,
+            mut spec,
+        } = prepared;
+        // Taken here, not when the files were read: generations follow the order of the starts.
+        if let Some(client) = &mut spec.client {
+            client.generation = self.take_generation();
+        }
+        self.start_resource_with(&name, scripts, spec, |_| {})
     }
 
     /// In-memory start with client files — the test entry point for views.
@@ -231,9 +274,11 @@ impl ResourceHost {
         let id = ResourceId(self.next_id);
         self.next_id += 1;
 
-        // Base library is always loaded; everything else is opt-in. No os/io/package/debug.
-        let lua = Lua::new_with(StdLib::TABLE | StdLib::STRING | StdLib::MATH, LuaOptions::default())
-            .map_err(|e| ResourceError::Script(format!("vm init: {e}")))?;
+        // Base library is always loaded; everything else is opt-in. No os/io/package/debug; `coroutine` only for the
+        // bindings, which take it out of the globals.
+        let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::COROUTINE;
+        let lua =
+            Lua::new_with(libs, LuaOptions::default()).map_err(|e| ResourceError::Script(format!("vm init: {e}")))?;
         lua.set_memory_limit(dispatch::memory_limit())
             .map_err(|e| ResourceError::Script(format!("vm init: {e}")))?;
         let watchdog = Watchdog::new();
@@ -314,9 +359,13 @@ impl ResourceHost {
                 .borrow_mut()
                 .client_resources
                 .push((id, name.to_string()));
-            if let Err(e) = dispatch::access(&self.dispatch, |api, sends| {
-                sends.extend(api.add_client_resource(client))
-            }) {
+            let added = dispatch::access(&self.dispatch, |api, sends| {
+                api.add_client_resource(client).map(|v| sends.extend(v))
+            });
+            if let Err(e) = added
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()))
+            {
                 self.client_store
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
@@ -438,15 +487,24 @@ impl ResourceHost {
         Ok(())
     }
 
-    /// Reload = full stop then a fresh start from disk; needs `with_api` when entities are owned. Dependencies must still run.
-    /// Returns the new id.
+    /// Reload = the resource's folder read again, then a full stop and a fresh start; needs `with_api` when entities are
+    /// owned. Dependencies must still run. A file error leaves the running resource as it is. Returns the new id.
     pub fn reload_resource(&mut self, id: ResourceId) -> Result<ResourceId, ResourceError> {
-        let Some(entry) = self.entry_of(id) else {
+        if self.entry_of(id).is_none() {
             return Err(ResourceError::UnknownResource);
-        };
-        let dir = entry.dir.clone().ok_or(ResourceError::NotReloadable)?;
+        }
+        let dir = self.resource_dir(id).ok_or(ResourceError::NotReloadable)?;
+        let prepared = Self::prepare(&dir, self.storage_backend())?;
+        self.reload_prepared(id, prepared)
+    }
+
+    /// `reload_resource` with the folder already read (`prepare`).
+    pub fn reload_prepared(&mut self, id: ResourceId, prepared: Prepared) -> Result<ResourceId, ResourceError> {
+        if self.entry_of(id).is_none() {
+            return Err(ResourceError::UnknownResource);
+        }
         self.stop_resource(id)?;
-        self.start_resource_from_dir(&dir)
+        self.start_prepared(prepared)
     }
 
     /// Orders a startup batch topologically by `dependencies`; a dependency outside the batch or a cycle fails the boot.
@@ -526,6 +584,7 @@ impl ResourceHost {
         let entities = self.registries.borrow().owned.of(id);
         let theme = self.registries.borrow().ui_theme_owner == Some(id);
         let hud = self.registries.borrow().hud_writers.contains(&id);
+        let effects = self.registries.borrow().effect_owners.contains(&id);
         let actions = self.registries.borrow().owned_actions_of(id);
         let platform_keys = self.registries.borrow().owned_platform_keys_of(id);
         let offers = self.registries.borrow().offers_of(id);
@@ -546,6 +605,7 @@ impl ResourceHost {
         if entities.is_empty()
             && !theme
             && !hud
+            && !effects
             && actions.is_empty()
             && platform_keys.is_empty()
             && offers.is_empty()
@@ -575,6 +635,9 @@ impl ResourceHost {
             }
             if hud {
                 sends.extend(api.remove_hud_owner(crate::sdk::HudOwner(id.0)));
+            }
+            if effects {
+                sends.extend(api.remove_effects_of(crate::sdk::EffectOwner(id.0)));
             }
             for name in &actions {
                 if let Ok(v) = api.unregister_action(name) {
@@ -617,6 +680,7 @@ impl ResourceHost {
             entities.len()
                 + usize::from(theme)
                 + usize::from(hud)
+                + usize::from(effects)
                 + actions.len()
                 + platform_keys.len()
                 + usize::from(voice_distances)
@@ -695,7 +759,7 @@ impl ResourceHost {
             .retain(|t| t.control.active.get() && !t.control.cancelled.get());
     }
 
-    /// Hands each answer to the callback of its request; a callback of a stopped resource never runs, a failed write
+    /// Hands each answer to the task or the callback that waits for it; a stopped resource hears nothing, a failed write
     /// nobody waits for is logged, also after its resource stopped.
     pub fn deliver_storage(&mut self, completions: Vec<Completion>) {
         for done in completions {
@@ -705,25 +769,99 @@ impl ResourceHost {
                 at.map(|i| reg.storage_calls.remove(i))
             };
             let Some(call) = call else { continue };
-            let Some(callback) = call.callback else {
-                if let Reply::Failed(e) = &done.reply {
-                    warn!("resource '{}': storage request failed: {e}", call.resource_name);
-                }
-                continue;
+            let name = call.resource_name;
+            self.answer(
+                call.resource,
+                done.ticket,
+                call.callback,
+                done.reply,
+                bindings::storage_reply_args,
+                |reply| unanswered(&name, &reply),
+                "storage",
+            );
+        }
+    }
+
+    /// Gives the resources the server's HTTP client (`dlmp.http`); without it every request fails.
+    pub fn set_http(&mut self, fetcher: crate::fetch::Fetcher) {
+        self.registries.borrow_mut().http = Some(Arc::new(fetcher));
+    }
+
+    /// Hands each HTTP answer to the task or the callback that waits for it; a request a stop aborted is not answered,
+    /// and a failure nobody waits for is logged.
+    pub fn deliver_http(&mut self, done: Vec<crate::fetch::Done>) {
+        for done in done {
+            let call = {
+                let mut reg = self.registries.borrow_mut();
+                let at = reg.http_calls.iter().position(|c| c.ticket == done.ticket);
+                at.map(|i| reg.http_calls.remove(i))
             };
-            let rid = call.resource;
-            let Some(entry) = self.entry_of(rid) else { continue };
-            set_context(&entry.lua, None, None);
-            let guard = entry.watchdog.arm();
-            let result =
-                bindings::storage_reply_args(&entry.lua, done.reply).and_then(|args| callback.call::<()>(args));
-            drop(guard);
-            if let Some(entry) = self.entry_of(rid) {
-                if let Err(e) = result {
-                    warn!("resource '{}': storage callback error: {e}", entry.name);
+            let Some(call) = call else { continue };
+            let (name, host) = (call.resource_name, call.host);
+            self.answer(
+                call.resource,
+                done.ticket,
+                call.callback,
+                done.result,
+                bindings::http_reply_args,
+                |result| {
+                    if let Err(e) = result {
+                        warn!("resource '{name}': HTTP request to {host} failed: {e}");
+                    }
+                },
+                "HTTP",
+            );
+        }
+    }
+
+    // Resumes the task waiting for `ticket` with `answer`, or else calls `callback` with it; with neither, or when the
+    // task's connection ended, `unanswered` gets it. A stopped resource hears nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn answer<A>(
+        &mut self,
+        resource: ResourceId,
+        ticket: u64,
+        callback: Option<mlua::Function>,
+        answer: A,
+        args: fn(&Lua, A) -> mlua::Result<MultiValue>,
+        unanswered: impl FnOnce(A),
+        kind: &str,
+    ) {
+        if let Some(task) = tasks::take_waiting(&self.registries, ticket)
+            && let Some(entry) = self.entry_of(task.resource)
+        {
+            let owner = tasks::Owner {
+                resource: entry.id,
+                name: entry.name.clone(),
+                watchdog: entry.watchdog.clone(),
+                registries: self.registries.clone(),
+                dispatch: self.dispatch.clone(),
+            };
+            // Otherwise the task is dropped, and nobody waits for the answer any more.
+            if tasks::may_resume(&owner, &task) {
+                set_context(&entry.lua, None, None);
+                let answer = args(&entry.lua, answer);
+                tasks::resume(&entry.lua, &owner, task, answer);
+                if let Some(entry) = self.entry_of(owner.resource) {
+                    clear_context(&entry.lua);
                 }
-                clear_context(&entry.lua);
+                return;
             }
+        }
+        let Some(callback) = callback else {
+            unanswered(answer);
+            return;
+        };
+        let Some(entry) = self.entry_of(resource) else { return };
+        set_context(&entry.lua, None, None);
+        let guard = entry.watchdog.arm();
+        let result = args(&entry.lua, answer).and_then(|args| callback.call::<()>(args));
+        drop(guard);
+        if let Some(entry) = self.entry_of(resource) {
+            if let Err(e) = result {
+                warn!("resource '{}': {kind} callback error: {e}", entry.name);
+            }
+            clear_context(&entry.lua);
         }
     }
 
@@ -731,6 +869,18 @@ impl ResourceHost {
     #[cfg(test)]
     pub(crate) fn storage_pending(&self) -> usize {
         self.registries.borrow().storage_calls.len()
+    }
+
+    /// HTTP requests still waiting for their answer.
+    #[cfg(test)]
+    pub(crate) fn http_pending(&self) -> usize {
+        self.registries.borrow().http_calls.len()
+    }
+
+    /// Tasks waiting for an answer.
+    #[cfg(test)]
+    pub(crate) fn tasks_waiting(&self) -> usize {
+        self.registries.borrow().tasks.len()
     }
 
     pub(super) fn entry_of(&self, id: ResourceId) -> Option<&ResourceEntry> {
@@ -795,9 +945,69 @@ impl ResourceHost {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static UNANSWERED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The failures of storage requests nobody waited for, logged on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_unanswered_failures() -> Vec<String> {
+    UNANSWERED.take()
+}
+
+// Logs the failure of a request whose answer nobody waits for any more.
+fn unanswered(resource_name: &str, reply: &Reply) {
+    if let Reply::Failed(e) = reply {
+        warn!("resource '{resource_name}': storage request failed: {e}");
+        #[cfg(test)]
+        UNANSWERED.with_borrow_mut(|failures| failures.push(e.clone()));
+    }
+}
+
 fn live_lua_bytes(lua: &Lua) -> usize {
     // Twice: a userdata's finalizer runs in the first collection, and its memory is freed in the second.
     let _ = lua.gc_collect();
     let _ = lua.gc_collect();
     lua.used_memory()
+}
+
+/// Reads and compiles the resource's models (ADR 0074): a model whose base is not a plain object model the game keeps
+/// whole, or whose files break a limit, refuses the start.
+fn compile_models(
+    dir: &Path,
+    models: &std::collections::BTreeMap<String, super::manifest::ModelSection>,
+) -> Result<Vec<(String, u16, crate::resource_models::CompiledModel)>, ResourceError> {
+    use crate::object_models::{is_object_model, model_breakable, model_scalable};
+    use crate::resource_models::{MAX_COLLISION_FILE, MAX_MESH_FILE, compile};
+    let read = |name: &str, file: &str, limit: usize| -> Result<Vec<u8>, ResourceError> {
+        let failed = |e: &dyn std::fmt::Display| ResourceError::Manifest(format!("model '{name}': '{file}': {e}"));
+        let path = files::file(dir, file).map_err(|e| failed(&e))?;
+        // Before the read: a file over the limit is not held in memory first.
+        if std::fs::metadata(&path).map_err(|e| failed(&e))?.len() > limit as u64 {
+            return Err(failed(&format!("over {limit} bytes")));
+        }
+        std::fs::read(&path).map_err(|e| failed(&e))
+    };
+    let mut out = Vec::with_capacity(models.len());
+    for (name, model) in models {
+        // Clients copy a plain object model only: one without a damaged look or a time of day, which is what keeps a
+        // model at its own size.
+        if !is_object_model(model.base) || model_breakable(model.base) || !model_scalable(model.base) {
+            return Err(ResourceError::Manifest(format!(
+                "model '{name}': base {} must be a plain object model the game does not break, without a damaged look \
+                 or a time of day",
+                model.base
+            )));
+        }
+        let mesh = read(name, &model.mesh, MAX_MESH_FILE)?;
+        let collision = match &model.collision {
+            Some(file) => Some(read(name, file, MAX_COLLISION_FILE)?),
+            None => None,
+        };
+        let compiled = compile(&mesh, collision.as_deref())
+            .map_err(|e| ResourceError::Manifest(format!("model '{name}': {e}")))?;
+        out.push((name.clone(), model.base, compiled));
+    }
+    Ok(out)
 }

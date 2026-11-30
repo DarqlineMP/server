@@ -190,7 +190,7 @@ impl Session {
         // Ahead of the grant, so the client has the floor when it lands.
         let mut sends: Vec<Send> = self
             .roster
-            .stream_objects_to(subject_id, spawn.pos, spawn.interior)
+            .stream_objects_to(subject_id, spawn.pos, spawn.interior, 1)
             .into_iter()
             .collect();
         let grant = Outbound::RespawnPlayer {
@@ -246,7 +246,7 @@ impl Session {
         // Ahead of the grant, so the client has the floor when it lands.
         let mut sends: Vec<Send> = self
             .roster
-            .stream_objects_to(player, cs.spawn.pos, cs.spawn.interior)
+            .stream_objects_to(player, cs.spawn.pos, cs.spawn.interior, 1)
             .into_iter()
             .collect();
         // The other players' current animations reach the newcomer with their stream-in (`stream_on_join`).

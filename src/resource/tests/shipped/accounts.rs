@@ -9,7 +9,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::super::super::StartSpec;
 use super::super::ResourceId;
 use super::super::auth_runtime::{credential_hello, hello, hello_packet, kick_reason, secret_of};
-use super::super::storage_runtime::{settle, with_storage};
+use super::super::storage_runtime::{settle, with_mysql, with_postgres, with_storage};
 use super::{host_addr, start_shipped};
 use crate::event_dispatch;
 use crate::protocol::Outbound;
@@ -26,7 +26,24 @@ struct Server {
 
 // A server whose auth resource is `accounts`, storing in `dir`.
 fn server(dir: &Path) -> Server {
-    let (mut h, answers) = with_storage(dir);
+    let (h, answers) = with_storage(dir);
+    serving(h, answers)
+}
+
+// A server whose auth resource is `accounts`, storing in the PostgreSQL server of `DLMP_TEST_POSTGRES`; a fresh one
+// starts from an empty namespace, a restart keeps what the last one stored.
+fn postgres_server(fresh: bool) -> Server {
+    let (h, answers) = with_postgres(if fresh { &["accounts"] } else { &[] });
+    serving(h, answers)
+}
+
+// The same on the MySQL or MariaDB server of `DLMP_TEST_MYSQL`.
+fn mysql_server(fresh: bool) -> Server {
+    let (h, answers) = with_mysql(if fresh { &["accounts"] } else { &[] });
+    serving(h, answers)
+}
+
+fn serving(mut h: Harness, answers: UnboundedReceiver<Completion>) -> Server {
     h.session.set_auth(Some(Duration::from_secs(120)));
     h.host.set_auth_resource(Some("accounts".into()));
     let accounts = start_shipped(&mut h, "accounts");
@@ -97,8 +114,31 @@ fn accepted(sends: &[Send]) -> bool {
 #[test]
 fn a_device_gets_its_account_back_after_a_restart_and_another_device_its_own() {
     let dir = TempDir::new("accounts");
+    devices_keep_their_accounts(&|_| server(&dir.0));
+}
+
+#[test]
+#[ignore = "needs a PostgreSQL server in DLMP_TEST_POSTGRES"]
+fn on_postgres_a_device_gets_its_account_back_after_a_restart_and_another_device_its_own() {
+    let _one = ONE_POSTGRES_ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    devices_keep_their_accounts(&postgres_server);
+}
+
+#[test]
+#[ignore = "needs a MySQL or MariaDB server in DLMP_TEST_MYSQL"]
+fn on_mysql_a_device_gets_its_account_back_after_a_restart_and_another_device_its_own() {
+    let _one = ONE_MYSQL_ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    devices_keep_their_accounts(&mysql_server);
+}
+
+// The tests of each database server share the `accounts` namespace of the test server.
+static ONE_POSTGRES_ACCOUNTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static ONE_MYSQL_ACCOUNTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+// `start(true)` starts a server on empty storage, `start(false)` restarts it on what the last one stored.
+fn devices_keep_their_accounts(start: &dyn Fn(bool) -> Server) {
     {
-        let mut s = server(&dir.0);
+        let mut s = start(true);
         let gangs = consumer(&mut s);
         let neo = s.sign_in(1, "neo", 1);
         assert!(accepted(&neo), "the storage answer accepts the device");
@@ -115,7 +155,7 @@ fn a_device_gets_its_account_back_after_a_restart_and_another_device_its_own() {
         s.leave(1, &neo);
         assert_eq!(s.account_id(0), None, "a departed player has no account");
     }
-    let mut s = server(&dir.0);
+    let mut s = start(false);
     let back = s.sign_in(3, "neo-renamed", 1);
     assert!(accepted(&back));
     assert_eq!(
@@ -130,7 +170,24 @@ fn a_device_gets_its_account_back_after_a_restart_and_another_device_its_own() {
 #[test]
 fn two_first_sign_ins_of_one_device_share_one_account() {
     let dir = TempDir::new("accounts-race");
-    let mut s = server(&dir.0);
+    first_sign_ins_race(server(&dir.0));
+}
+
+#[test]
+#[ignore = "needs a PostgreSQL server in DLMP_TEST_POSTGRES"]
+fn on_postgres_two_first_sign_ins_of_one_device_share_one_account() {
+    let _one = ONE_POSTGRES_ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    first_sign_ins_race(postgres_server(true));
+}
+
+#[test]
+#[ignore = "needs a MySQL or MariaDB server in DLMP_TEST_MYSQL"]
+fn on_mysql_two_first_sign_ins_of_one_device_share_one_account() {
+    let _one = ONE_MYSQL_ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    first_sign_ins_race(mysql_server(true));
+}
+
+fn first_sign_ins_race(mut s: Server) {
     let mut sends = Vec::new();
     for (n, name) in [(1, "neo"), (2, "neo-2")] {
         let a = host_addr(n);
@@ -171,4 +228,64 @@ fn a_connection_without_a_credential_is_turned_away() {
     );
     assert!(s.h.session.api().players().is_empty());
     assert_eq!(s.h.host.storage_pending(), 0, "nothing was asked of the storage");
+}
+
+#[test]
+fn a_sign_in_that_leaves_while_the_storage_answers_is_dropped_and_its_write_still_lands() {
+    let dir = TempDir::new("accounts-leave");
+    let mut s = server(&dir.0);
+    let first = s.sign_in(1, "neo", 1);
+    s.leave(1, &first);
+    let a = host_addr(2);
+    let packet = credential_hello(&s.h.session, a, "neo", 1, [2; 32]);
+    secret_of(&hello_packet(&mut s.h, a, packet));
+    super::super::auth_runtime::closed(&mut s.h, a);
+    assert_eq!(s.h.host.tasks_waiting(), 0, "the sign-in went with its connection");
+    settle(&mut s.h, &mut s.answers);
+    assert!(s.h.session.api().players().is_empty());
+    let db = rusqlite::Connection::open(dir.0.join("accounts.sqlite3")).expect("open");
+    let (id, sign_ins): (i64, i64) = db
+        .query_row("SELECT id, sign_ins FROM accounts", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("one account");
+    assert_eq!((id, sign_ins), (1, 2), "the queued update of the dropped sign-in ran");
+}
+
+#[test]
+fn a_storage_failure_turns_the_sign_in_away() {
+    let dir = TempDir::new("accounts-failure");
+    let (mut h, _answers) = with_storage(&dir.0);
+    h.session.set_auth(Some(Duration::from_secs(120)));
+    h.host.set_auth_resource(Some("accounts".into()));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources").join("accounts");
+    let read = |file: &str| std::fs::read_to_string(root.join(file)).expect("shipped file");
+    let spec = StartSpec {
+        exports: vec!["account_id".into()],
+        storage: Some(vec![crate::storage::Migration::new(
+            "migrations/sqlite/001_accounts.sql".into(),
+            read("migrations/sqlite/001_accounts.sql"),
+        )]),
+        ..StartSpec::default()
+    };
+    h.run_in_dispatch(|h| {
+        h.start_resource_with(
+            "accounts",
+            vec![("server.lua".into(), read("server.lua"))],
+            spec,
+            |lua| {
+                lua.load(r#"dlmp.db.query_await = function() return nil, "disk full" end"#)
+                    .exec()
+                    .expect("failing storage");
+            },
+        )
+    })
+    .0
+    .expect("accounts starts");
+    let a = host_addr(1);
+    let packet = credential_hello(&h.session, a, "neo", 1, [1; 32]);
+    let sends = hello_packet(&mut h, a, packet);
+    assert_eq!(
+        kick_reason(&sends, a).as_deref(),
+        Some("Sign-in failed, try again later.")
+    );
+    assert!(h.session.api().players().is_empty());
 }

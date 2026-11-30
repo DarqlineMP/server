@@ -45,7 +45,9 @@ cleanup owner of its vehicles, and stopping it removes them. The packet rides th
 
 **Streaming.** As with pickups, the server keeps a per-player streamed set. A vehicle is shown when it comes within 200 m
 of the player's last known position while both share `virtual_world` and `interior` (the scope is not sent on the wire),
-and hidden when it leaves that distance, the scope changes or it is removed. On connect the client gets the vehicles
+and hidden when it leaves that distance, the scope changes or it is removed. A player is shown at most 1000 vehicles:
+the ones it sits in, then the nearest. Hides go out before shows, so a client never holds more than 1000; vehicles
+with someone in them show first, then the rest, each nearest first. On connect the client gets the vehicles
 visible from its spawn point, then deltas every tick. The client mirrors the set: it creates a vehicle on a show and
 removes it on a hide; a vehicle the local player sits in is removed only after the player has left it. A packet of the
 wrong length or with NaN/Inf in the position, heading or health is dropped.
@@ -54,7 +56,8 @@ wrong length or with NaN/Inf in the position, heading or health is dropped.
 a wreck), the wrecked flag and `epoch`. A wreck appears as a burnt-out hulk at once, without fire or an explosion. A
 show whose `epoch` differs from the recipient's existing copy is a respawn: the client removes the old vehicle (after
 the local player has left it) and creates the new one. A respawn (`dlmp.respawn_vehicle`) sends such a show to everyone
-the vehicle is streamed to, after a `VehicleOccupancy` `exit` for everyone who sat in it. A show also carries the
+the vehicle is streamed to, after a `VehicleOccupancy` `exit` for everyone who sat in it. A recipient whose queue has
+no room keeps the old life until a later pass shows the new one or hides it. A show also carries the
 damage: the vehicle appears dented, without parts flying off; a respawn clears the damage.
 
 **Revisions.** `relay_seq` is the vehicle's serial (see [`RemoteVehicleFrame`](#remotevehicleframe-0x3b)) at which the

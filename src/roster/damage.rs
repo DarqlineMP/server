@@ -975,6 +975,27 @@ impl Roster {
                 .find(|v| v.id == id)
                 .is_some_and(|v| dist2(v.pos) <= reach * reach)
         };
+        // Within `reach` of the end of the ray over `from..=until` alone of a player's or vehicle's way: an object mark's
+        // reach holds only there, as its size or parent changed at the ends.
+        let player_way_near = |id: u32, reach: f32, from: Instant, until: Instant| {
+            self.clients.by_id(id).is_some_and(|t| {
+                t.player.in_world()
+                    && t.player
+                        .history
+                        .distance_to_ray_within(end, end, from, until, t.player.last_pos)
+                        .is_some_and(|d| d <= reach)
+            })
+        };
+        let vehicle_way_near = |id: u32, reach: f32, from: Instant, until: Instant| {
+            self.vehicles.iter().find(|v| v.id == id).is_some_and(|v| {
+                self.vehicle_poses
+                    .get(&id)
+                    .map_or(Some(dist2(v.pos).sqrt()), |h| {
+                        h.distance_to_ray_within(end, end, from, until, v.pos)
+                    })
+                    .is_some_and(|d| d <= reach)
+            })
+        };
         let checked = match hit {
             ShotHit::None => true,
             ShotHit::Player { id, token } => {
@@ -999,9 +1020,11 @@ impl Roster {
                                 .iter()
                                 .any(|&(a, b)| dist2_segments(a, b, end, end).sqrt() <= reach + SHOT_HIT_OBJECT_SLACK),
                             ShotMark::Player { id, from, until } => {
-                                player_near(id, reach + SHOT_CLAIM_REACH, from, until)
+                                player_way_near(id, reach + SHOT_CLAIM_REACH, from, until)
                             }
-                            ShotMark::Vehicle(v) => vehicle_near(v, reach + SHOT_HIT_VEHICLE_REACH),
+                            ShotMark::Vehicle { id, from, until } => {
+                                vehicle_way_near(id, reach + SHOT_HIT_VEHICLE_REACH, from, until)
+                            }
                         })
             }
         };

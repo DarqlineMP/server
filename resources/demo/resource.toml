@@ -7,3 +7,6 @@ dependencies = ["accounts"]
 
 [storage.migrations]
 sqlite = ["migrations/sqlite/001_records.sql"]
+postgres = ["migrations/postgres/001_records.sql"]
+mysql = ["migrations/mysql/001_records.sql"]
+mariadb = ["migrations/mysql/001_records.sql"]

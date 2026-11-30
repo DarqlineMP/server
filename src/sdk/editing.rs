@@ -2,21 +2,28 @@
 
 use std::time::Duration;
 
+use crate::effects::EffectOwner;
+
 use crate::event::EditEntity;
-use crate::ids::{BlipId, ColshapeId, GangZoneId, LabelId, MarkerId, ObjectId, PickupId, PlayerId, VehicleId};
-use crate::maps::{MapDocument, MapVehicle};
+use crate::ids::{
+    BlipId, BuildingRemovalId, ColshapeId, EffectId, GangZoneId, LabelId, MarkerId, ObjectId, PickupId, PlayerId,
+    VehicleId,
+};
+use crate::maps::{MapDocument, MapModel, MapVehicle};
 use crate::objects::{ObjectParent, ObjectSpec};
 use crate::pickups::PickupSpec;
 use crate::protocol::VEHICLE_FULL_HEALTH;
 use crate::protocol::edit_snap_ok;
-use crate::roster::{EditError, EditTarget, EditUpdate};
+use crate::protocol::{StudioFormHead, StudioItem, StudioRow, StudioRowsHead, StudioState};
+use crate::roster::{EditError, EditTarget, EditUpdate, StudioError};
 use crate::send::Send;
 use crate::vehicles::{VehicleParam, VehicleSpec};
 use crate::world_elements::Attach;
 use crate::world_scope::WorldScope;
 
 use super::ServerApi;
-use super::elements::{BlipParams, GangZoneParams, LabelParams, MarkerParams};
+use super::effects::EffectParams;
+use super::elements::{BlipParams, BuildingRemovalParams, GangZoneParams, LabelParams, MarkerParams};
 use super::error::ApiError;
 
 /// What `load_map` created, in the document's order of each section.
@@ -29,6 +36,8 @@ pub struct LoadedMap {
     pub blips: Vec<BlipId>,
     pub markers: Vec<MarkerId>,
     pub gang_zones: Vec<GangZoneId>,
+    pub building_removals: Vec<BuildingRemovalId>,
+    pub effects: Vec<EffectId>,
     pub colshapes: Vec<ColshapeId>,
 }
 
@@ -168,6 +177,59 @@ impl ServerApi<'_> {
         self.roster.colshape_rev(id.0)
     }
 
+    /// Opens, updates or closes the Studio of the player's session (docs/protocol/editor.md §StudioState).
+    pub fn studio_state(&mut self, id: PlayerId, state: StudioState) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .studio_state(id.0, state)
+            .map_err(|e| Self::studio_error(id, e))
+    }
+
+    /// Sends a page of the scene list of the player's Studio (§StudioRows).
+    pub fn studio_rows(
+        &mut self,
+        id: PlayerId,
+        head: StudioRowsHead,
+        rows: Vec<StudioRow>,
+    ) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .studio_rows(id.0, head, rows)
+            .map_err(|e| Self::studio_error(id, e))
+    }
+
+    /// Sends the inspector's form of the player's Studio (§StudioForm); an empty id clears it.
+    pub fn studio_form(
+        &mut self,
+        id: PlayerId,
+        head: StudioFormHead,
+        items: Vec<StudioItem>,
+    ) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .studio_form(id.0, head, items)
+            .map_err(|e| Self::studio_error(id, e))
+    }
+
+    /// Answers an action of the player's Studio (§StudioAnswer).
+    pub fn studio_answer(&mut self, id: PlayerId, key: &str, ok: bool, text: &str) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .studio_answer(id.0, key, ok, text)
+            .map_err(|e| Self::studio_error(id, e))
+    }
+
+    /// The keys of the scene list's groups the player's Studio was last told; empty while it is not open.
+    pub fn studio_groups(&self, id: PlayerId) -> Vec<String> {
+        self.roster.studio_groups(id.0)
+    }
+
+    fn studio_error(id: PlayerId, error: StudioError) -> ApiError {
+        match error {
+            StudioError::PlayerNotFound => ApiError::PlayerNotFound(id),
+            StudioError::NoSession => ApiError::InvalidEdit("the player has no session"),
+            StudioError::NotOpen => ApiError::InvalidEdit("the player's Studio is not open"),
+            StudioError::Invalid => ApiError::InvalidEdit("the Studio message breaks a limit of the protocol"),
+            StudioError::QueueFull => ApiError::ReliableQueueFull,
+        }
+    }
+
     fn edit_error(id: PlayerId, error: EditError) -> ApiError {
         match error {
             EditError::PlayerNotFound => ApiError::PlayerNotFound(id),
@@ -189,23 +251,51 @@ impl ServerApi<'_> {
     }
 
     /// Creates what a checked map document places in `scope`, whose interior each entity replaces: all of it or none.
-    pub fn load_map(&mut self, document: &MapDocument, scope: WorldScope) -> Result<(LoadedMap, Vec<Send>), ApiError> {
+    pub fn load_map(
+        &mut self,
+        document: &MapDocument,
+        scope: WorldScope,
+        owner: EffectOwner,
+    ) -> Result<(LoadedMap, Vec<Send>), ApiError> {
+        // A resource model is found among the running resources before anything is made, as every other check.
+        let models = document
+            .objects
+            .iter()
+            .map(|o| match &o.model {
+                MapModel::Game(model) => Some(*model),
+                MapModel::Resource { resource, model } => self.roster.resource_model(resource, model),
+            })
+            .collect::<Option<Vec<u16>>>()
+            .ok_or(ApiError::InvalidPrimitive(
+                "a map object names a model of a resource that is not running",
+            ))?;
         // Every limited family is checked before anything is made: each add queues its reliable shows at once, and a
         // rollback could not take those back, so the clients would see part of the map come and go.
         let room = self.roster.element_room();
         let fits = self.roster.object_room() >= document.objects.len()
+            && self.roster.vehicle_room() >= document.vehicles.len()
+            && self.roster.pickup_room() >= document.pickups.len()
             && room.labels >= document.labels.len()
             && room.blips >= document.blips.len()
             && room.markers >= document.markers.len()
             && room.gang_zones >= document.gang_zones.len()
-            && self.roster.colshape_room() >= document.colshapes.len();
+            && room.building_removals >= document.building_removals.len()
+            && self.roster.colshape_room() >= document.colshapes.len()
+            && self.roster.effect_room(owner) >= document.effects.len()
+            && self.roster.object_looks_room(
+                document.objects.iter().zip(&models).map(|(o, &model)| (model, o.scale)),
+                document
+                    .objects
+                    .iter()
+                    .flat_map(|o| o.materials.iter().filter_map(|m| m.source.map(|(model, _)| model))),
+            );
         if !fits {
             return Err(ApiError::TooManyPrimitives);
         }
         let mut ids: Vec<ObjectId> = Vec::with_capacity(document.objects.len());
-        for object in &document.objects {
+        for (object, &model) in document.objects.iter().zip(&models) {
             let spec = ObjectSpec {
-                model: object.model,
+                model,
                 pos: object.pos,
                 rot: object.rot,
                 stream_distance: object.stream_distance,
@@ -215,11 +305,20 @@ impl ServerApi<'_> {
                     virtual_world: scope.virtual_world,
                     interior: object.interior,
                 },
+                scale: object.scale,
             };
             let added = self.roster.add_objects([spec]).ok_or(ApiError::TooManyPrimitives)?;
             ids.extend(added.into_iter().map(ObjectId));
         }
         let mut sends = Vec::new();
+        // The document passed its material checks and the world has room for its looks: checked above.
+        for (object, id) in document.objects.iter().zip(&ids) {
+            for material in &object.materials {
+                if let Ok((_, out)) = self.roster.set_object_material(id.0, material.slot, Some(*material)) {
+                    sends.extend(out);
+                }
+            }
+        }
         let mut loaded = LoadedMap {
             objects: ids,
             vehicles: Vec::with_capacity(document.vehicles.len()),
@@ -228,7 +327,9 @@ impl ServerApi<'_> {
             blips: Vec::with_capacity(document.blips.len()),
             markers: Vec::with_capacity(document.markers.len()),
             gang_zones: Vec::with_capacity(document.gang_zones.len()),
+            building_removals: Vec::with_capacity(document.building_removals.len()),
             colshapes: Vec::with_capacity(document.colshapes.len()),
+            effects: Vec::with_capacity(document.effects.len()),
         };
         let mut place = |api: &mut Self, loaded: &mut LoadedMap| -> Result<(), ApiError> {
             for vehicle in &document.vehicles {
@@ -311,17 +412,47 @@ impl ServerApi<'_> {
                 loaded.gang_zones.push(id);
                 sends.extend(v);
             }
+            for removal in &document.building_removals {
+                let (id, v) = api.add_building_removal(BuildingRemovalParams {
+                    model: removal.model,
+                    pos: removal.pos,
+                    radius: removal.radius,
+                    scope: scope_of(removal.interior),
+                })?;
+                loaded.building_removals.push(id);
+                sends.extend(v);
+            }
             for shape in &document.colshapes {
                 loaded
                     .colshapes
                     .push(api.add_colshape(shape.form, scope_of(shape.interior))?);
             }
+            for effect in &document.effects {
+                let (id, v) = api.add_effect(
+                    owner,
+                    EffectParams {
+                        kind: effect.kind,
+                        pos: effect.pos,
+                        attach: Attach::None,
+                        duration_ms: None,
+                        scope: scope_of(effect.interior),
+                    },
+                )?;
+                loaded.effects.push(id);
+                sends.extend(v);
+            }
             Ok(())
         };
         if let Err(e) = place(self, &mut loaded) {
             // The document and the room were checked: only a bug gets here, and a half-made map is worse than none.
+            for id in &loaded.effects {
+                let _ = self.roster.remove_effect(id.0);
+            }
             for id in &loaded.colshapes {
                 let _ = self.roster.remove_colshape(id.0);
+            }
+            for id in &loaded.building_removals {
+                let _ = self.roster.remove_building_removal(id.0);
             }
             for id in &loaded.gang_zones {
                 let _ = self.roster.remove_gang_zone(id.0);

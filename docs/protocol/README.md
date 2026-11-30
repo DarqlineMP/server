@@ -2,7 +2,7 @@
 
 DarqlineMP runs over an encrypted UDP connection on the game's UDP port ([Connection](connection.md#transport)): after
 its handshake, `ClientHello` and `ServerHello` travel in hello frames and every other packet is one datagram. Every multi-byte value is little-endian,
-and every packet starts with `packet_id: u8`. The current wire revision is **`PROTOCOL_VERSION = 165`** (`u16`). The
+and every packet starts with `packet_id: u8`. The current wire revision is **`PROTOCOL_VERSION = 178`** (`u16`). The
 server compares it only during the [handshake](connection.md#handshake), by strict equality: a `ClientHello` with any
 other revision gets no `ServerHello`. The revision is unrelated to the release versions of the client and the server;
 those are not sent on the wire and do not decide compatibility. The connection authenticates and encrypts every packet
@@ -28,7 +28,7 @@ examples.
 - [Chat, HUD and dialogs](ui.md): chat and commands, nametags, the player list, actions, dialogs, menus, offers and HUD
   elements.
 - [Resource files and views](resources.md): resource client files and resource views.
-- [Map editing](editor.md): the in-game map editor.
+- [Map editing](editor.md): the in-game map editor and its Studio.
 - [Secure control channel](control-channel.md): the TLS connection next to the game connection, for login requests and
   the remote console. It has a revision of its own.
 - [Voice](voice.md): the voice frames of the game connection, and the packets that tell a player its voice policy and
@@ -206,6 +206,16 @@ examples.
 | 0xA8 | [ActorState](world.md#actorstate-0xa8) | Server → Client | [World](world.md) |
 | 0xA9 | [VoicePolicy](voice.md#voicepolicy-0xa9) | Server → Client | [Voice](voice.md) |
 | 0xAA | [VoiceChannels](voice.md#voicechannels-0xaa) | Server → Client | [Voice](voice.md) |
+| 0xAB | [BuildingRemoval](world.md#buildingremoval-0xab) | Server → Client | [World](world.md) |
+| 0xAC | [WaterLevel](world.md#waterlevel-0xac) | Server → Client | [World](world.md) |
+| 0xAD | [WaterApplied](world.md#waterapplied-0xad) | Client → Server | [World](world.md) |
+| 0xAE | [EffectState](world.md#effectstate-0xae) | Server → Client | [World](world.md) |
+| 0xAF | [StudioState](editor.md#studiostate-0xaf) | Server → Client | [Map editing](editor.md) |
+| 0xB0 | [StudioRows](editor.md#studiorows-0xb0) | Server → Client | [Map editing](editor.md) |
+| 0xB1 | [StudioForm](editor.md#studioform-0xb1) | Server → Client | [Map editing](editor.md) |
+| 0xB2 | [StudioAnswer](editor.md#studioanswer-0xb2) | Server → Client | [Map editing](editor.md) |
+| 0xB3 | [StudioAction](editor.md#studioaction-0xb3) | Client → Server | [Map editing](editor.md) |
+| 0xB4 | [ResourceModels](resources.md#resourcemodels-0xb4) | Server → Client | [Resource files and views](resources.md) |
 | 0xFF | [Server query](connection.md#server-query) | Both directions | [Connection](connection.md) |
 
 `0xFF` is outside the revision: the server query keeps its own frozen format, so a launcher of any revision can read it.
@@ -333,7 +343,7 @@ Both sides decode strictly: a malformed packet is dropped whole, never partially
   towed by, lifted by or attached to itself. A seat past the model's seats and remote control of a model other than an
   RC vehicle are not applied.
 - **Server state limits.** A client keeps no more of each kind than an honest server shows it, and drops a packet that
-  would show one more: a player id at `MAX_PLAYERS` or above; past 1000 vehicles, 620 pickups, 1000 objects, 32 actors,
+  would show one more: a player id at `MAX_PLAYERS` or above; past 1000 vehicles, 620 pickups, 12000 objects, 100 actors,
   256 3D text labels, 100 blips, 32 objective markers and 16 checkpoints at once. A voice frame in a channel comes only
   from a player id and only in one of the channels of the last
   [`VoiceChannels`](voice.md#voicechannels-0xaa). A relayed vehicle frame counts only for a vehicle shown: one that

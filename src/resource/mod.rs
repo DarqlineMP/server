@@ -17,6 +17,7 @@ mod manifest;
 mod marshal;
 mod ownership;
 mod registry;
+mod tasks;
 
 #[cfg(test)]
 mod tests;
@@ -48,6 +49,7 @@ use crate::sdk::{
 };
 use crate::sdk::{
     EditEntity, EditEvent, EditEventKind, MenuEvent, MenuEventKind, ObjectId, OfferAnswer, OfferEvent, PickupId,
+    StudioEvent, StudioValueArg,
 };
 use crate::session::Send;
 use crate::storage::{Completion, Migration, Reply, Storage};
@@ -152,6 +154,14 @@ struct StartSpec {
     client: Option<ClientResource>,
     /// The migrations of a resource with `[storage]`.
     storage: Option<Vec<Migration>>,
+}
+
+/// A resource read from disk and checked, ready to start (`ResourceHost::prepare`); it holds no Lua, so it may be made on
+/// another thread.
+pub struct Prepared {
+    name: String,
+    scripts: Vec<(String, String)>,
+    spec: StartSpec,
 }
 
 /// What the handlers of a refusable event decided; `reason` is the first one a refusing handler gave.

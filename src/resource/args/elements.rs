@@ -7,8 +7,8 @@ use crate::protocol::{
 };
 use crate::resource::handles::vehicle_arg;
 use crate::sdk::{
-    Attach, BlipParams, CheckpointParams, ColshapeForm, DEFAULT_GANG_ZONE_ALPHA, DEFAULT_LABEL_DRAW_DISTANCE,
-    GangZoneParams, LabelParams, MarkerParams, WorldScope,
+    Attach, BlipParams, BuildingRemovalParams, CheckpointParams, ColshapeForm, DEFAULT_GANG_ZONE_ALPHA,
+    DEFAULT_LABEL_DRAW_DISTANCE, GangZoneParams, LabelParams, MarkerParams, SeaLevelParams, WorldScope,
 };
 
 use super::{icon_by_name, opt, opt_player, parse_pos, parse_scope, req};
@@ -21,6 +21,24 @@ pub(crate) fn parse_gang_zone(t: &Table) -> mlua::Result<GangZoneParams> {
         color: opt::<u32>(t, "color", 0xFF_FFFF)?,
         alpha: opt::<u8>(t, "alpha", DEFAULT_GANG_ZONE_ALPHA)?,
         visible: opt::<bool>(t, "visible", true)?,
+        scope: parse_scope(t)?,
+    })
+}
+
+/// `{model?, x, y, z, radius, virtual_world?, interior?}`; no model removes every model in the sphere.
+pub(crate) fn parse_building_removal(t: &Table) -> mlua::Result<BuildingRemovalParams> {
+    Ok(BuildingRemovalParams {
+        model: t.get::<Option<u16>>("model")?,
+        pos: [req(t, "x")?, req(t, "y")?, req(t, "z")?],
+        radius: req(t, "radius")?,
+        scope: parse_scope(t)?,
+    })
+}
+
+/// `{level, virtual_world?, interior?}`.
+pub(crate) fn parse_sea_level(t: &Table) -> mlua::Result<SeaLevelParams> {
+    Ok(SeaLevelParams {
+        level: req(t, "level")?,
         scope: parse_scope(t)?,
     })
 }

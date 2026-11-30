@@ -13,8 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::debug;
 
-use crate::client_files::ClientFileStore;
-use crate::protocol::MAX_CLIENT_FILES;
+use crate::client_files::{ClientFileStore, MANIFEST_PATH};
 use crate::tcp::{ConnectionRates, FIRST_BYTE, Slot, Slots, UNDECIDED, UNDECIDED_PER_IP, peer_key};
 
 /// The request line and headers; a client sends a short GET.
@@ -57,7 +56,7 @@ impl Limits {
         connections_per_ip: 4,
         waiting: UNDECIDED,
         waiting_per_ip: UNDECIDED_PER_IP,
-        connection_rate: (MAX_CLIENT_FILES as f32, 16.0),
+        connection_rate: (64.0, 64.0),
         refusal_rate: (16.0, 4.0),
         request: FIRST_BYTE,
         write_stall: Duration::from_secs(10),
@@ -125,21 +124,25 @@ pub(crate) fn respond(store: &ClientFileStore, head: &[u8]) -> Response {
         return Response::Status(404, "Not Found");
     };
     let store = store.read().unwrap_or_else(|e| e.into_inner());
-    let Some(file) = store.get(resource).and_then(|r| r.file(path)) else {
+    let Some(res) = store.get(resource) else {
         return Response::Status(404, "Not Found");
+    };
+    let (mime, bytes) = if path == MANIFEST_PATH {
+        ("application/octet-stream", res.manifest.clone())
+    } else {
+        let Some(file) = res.file(path) else {
+            return Response::Status(404, "Not Found");
+        };
+        (file.mime, file.bytes.clone())
     };
     let start = match range {
         None => None,
-        Some(value) => match range_start(value, file.bytes.len()) {
+        Some(value) => match range_start(value, bytes.len()) {
             Some(start) if !repeated => Some(start),
-            _ => return Response::Unsatisfiable(file.bytes.len()),
+            _ => return Response::Unsatisfiable(bytes.len()),
         },
     };
-    Response::File {
-        mime: file.mime,
-        bytes: file.bytes.clone(),
-        start,
-    }
+    Response::File { mime, bytes, start }
 }
 
 /// Takes accepted TCP connections as client file requests.
@@ -342,6 +345,7 @@ mod tests {
             vec![
                 ("index.html".into(), b"<html></html>".to_vec()),
                 ("js/app.js".into(), b"1".to_vec()),
+                ("models/ship.glb".into(), b"glTF".to_vec()),
                 ("big.png".into(), (0..BIG).map(|i| (i % 251) as u8).collect()),
             ],
         )
@@ -367,6 +371,28 @@ mod tests {
                 assert_eq!(mime, "text/javascript; charset=utf-8");
                 assert_eq!(&*bytes, b"1");
                 assert_eq!(start, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        match respond(&store, b"GET /ui_test/models/ship.glb HTTP/1.1") {
+            Response::File { mime, .. } => assert_eq!(mime, "model/gltf-binary"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_manifest_of_a_running_resource_is_served_as_announced() {
+        let store = store();
+        let res = store.read().unwrap()["ui_test"].clone();
+        match respond(&store, b"GET /ui_test/manifest HTTP/1.1") {
+            Response::File { mime, bytes, start } => {
+                assert_eq!(mime, "application/octet-stream");
+                assert_eq!(&*bytes, &*res.manifest);
+                assert_eq!(start, None);
+                let entries = crate::protocol::read_client_manifest(&bytes).expect("a manifest");
+                let paths: Vec<&str> = entries.iter().map(|e| e.0).collect();
+                assert_eq!(paths, ["index.html", "js/app.js", "models/ship.glb", "big.png"]);
+                assert_eq!(entries[1].2, res.files[1].sha256);
             }
             other => panic!("{other:?}"),
         }

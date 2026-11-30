@@ -90,6 +90,41 @@ timeout_seconds = 120
 # token_sha256 = "..."
 # allow = ["players", "status", "resource"]
 
+[storage]
+# Where resources keep their data (`dlmp.db`): "sqlite" keeps one file per resource in `data/` next to `resources/`;
+# "postgres" keeps a schema per resource in the PostgreSQL 16+ database below; "mysql" keeps a database per resource on
+# the MySQL 8.4+ or MariaDB 10.11+ server below. A resource needs migrations for the backend chosen here, or it does not
+# start.
+# Env: DARQLINEMP_STORAGE_BACKEND
+backend = "sqlite"
+
+# The PostgreSQL database, with backend = "postgres". The server connects as `user`, a role with CREATEROLE that owns
+# `database`, and makes a schema and two roles for each resource itself. `tls = "verify"` (the default) checks the
+# server's certificate against the CA certificates in `ca_file`, relative to this folder; "off" connects without TLS,
+# for a database on this host or a private network. Keep the password in the environment rather than in this file.
+# Env: DARQLINEMP_STORAGE_POSTGRES_HOST, _PORT, _DATABASE, _USER, _PASSWORD, _TLS, _CA_FILE
+# [storage.postgres]
+# host = "127.0.0.1"
+# port = 5432
+# database = "darqlinemp"
+# user = "darqlinemp"
+# password = "..."
+# tls = "verify"
+# ca_file = "postgres-ca.pem"
+
+# The MySQL or MariaDB server, with backend = "mysql". The server connects as `user`, which may create users and owns
+# `database` and every database whose name starts with `database` and an underscore, and makes a database and two users
+# for each resource itself. TLS works as for PostgreSQL above.
+# Env: DARQLINEMP_STORAGE_MYSQL_HOST, _PORT, _DATABASE, _USER, _PASSWORD, _TLS, _CA_FILE
+# [storage.mysql]
+# host = "127.0.0.1"
+# port = 3306
+# database = "darqlinemp"
+# user = "darqlinemp"
+# password = "..."
+# tls = "verify"
+# ca_file = "mysql-ca.pem"
+
 [voice]
 # Voice chat: players hold a key to talk, and players nearby in the same virtual world and interior hear them. The
 # server relays the encrypted audio on the game port and neither records nor decodes it. `false` turns it off; players

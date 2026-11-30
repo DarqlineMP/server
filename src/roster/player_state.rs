@@ -394,6 +394,9 @@ pub(crate) struct PlayerState {
     pub(super) owed_stream_outs: PlayerSet,
     // Occupied vehicles that left `streamed_vehicles` with their occupants and whose packets did not fit yet.
     pub(super) owed_occupied_hides: Vec<OwedOccupiedHide>,
+    // Streamed vehicles whose respawn did not fit the queue: the client still holds the old life, which counts toward its
+    // pool until the next reconcile shows the new one or hides it.
+    pub(super) owed_respawns: HashSet<u32>,
     // Shown players whose nametag change did not fit the queue yet; the next reconcile sends their current state.
     pub(super) owed_nametags: PlayerSet,
     // Shown players whose chat bubble change did not fit the queue yet; the next reconcile sends their current state.
@@ -440,6 +443,8 @@ pub(crate) struct PlayerState {
     pub(super) camera_move: Option<CameraMove>,
     // Its edit session: gone with its death, departure or the end the resource asks for.
     pub(super) edit: Option<EditSession>,
+    // What its Studio was last sent, to check its actions by: gone with the session.
+    pub(super) studio: Option<Box<StudioCheck>>,
     // Where a frozen player stands: its position at the freeze, a teleport or a spawn; its vehicle's while seated.
     pub(super) freeze_anchor: [f32; 3],
     // Source of truth for membership: gone with the player on a departure, so a reused id starts teamless.
@@ -797,6 +802,7 @@ impl PlayerState {
         frame: &mut Frame,
         seat: Option<([f32; 3], f32)>,
         carrier: f32,
+        seas: impl IntoIterator<Item = Option<f32>>,
         now: Instant,
     ) -> Option<(SuspicionClass, f32, f32)> {
         if !self.judges_movement() {
@@ -823,7 +829,7 @@ impl PlayerState {
         self.limit_speed = limits.speed;
         let moved = self.mover.step(frame.pos, frame.on_ground, &limits, carrier, now);
         frame.pos = moved.pos;
-        let hung = self.observe_air(frame, carrier, now);
+        let hung = self.observe_air(frame, carrier, seas, now);
         if moved.jump >= TELEPORT_OVERRUN {
             Some((SuspicionClass::Teleport, moved.jump, TELEPORT_OVERRUN))
         } else if moved.overrun >= SPEED_OVERRUN {
@@ -836,8 +842,14 @@ impl PlayerState {
     }
 
     // How long this body has hung in the air with nothing to hold it up, once that is too long. A frame that says it stands
-    // on the ground is taken at its word: the server has no collision world.
-    pub(super) fn observe_air(&mut self, frame: &Frame, carrier: f32, now: Instant) -> Option<f32> {
+    // on the ground is taken at its word: the server has no collision world. `seas` are the sea levels its client may show.
+    pub(super) fn observe_air(
+        &mut self,
+        frame: &Frame,
+        carrier: f32,
+        seas: impl IntoIterator<Item = Option<f32>>,
+        now: Instant,
+    ) -> Option<f32> {
         // A warp on its way holds the frame at its target, wherever the body is: a ground warp's in the air.
         let held = frame.on_ground
             || self.mover.warping()
@@ -845,7 +857,7 @@ impl PlayerState {
             || self.frozen
             || self.anim.as_ref().is_some_and(|anim| !anim.expired(now))
             || carrier > 0.0
-            || water::may_be_in_water(frame.pos);
+            || seas.into_iter().any(|sea| water::may_be_in_water(frame.pos, sea));
         if held {
             self.airborne = None;
             return None;
@@ -923,7 +935,7 @@ impl PlayerState {
         } else {
             self.mover.warp(pos, now);
         }
-        self.history.clear();
+        self.history.restart(now);
         self.seat_speed = None;
         self.limit_speed = 0.0;
         self.blow_claim = None;

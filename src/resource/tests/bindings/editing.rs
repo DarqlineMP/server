@@ -1338,6 +1338,9 @@ const MAP_SCRIPT: &str = r#"
                 blip = { { id = "dot", pos = { 130, 100, 10 }, icon = 5, color = 0xFF0000 } },
                 marker = { { id = "goal", pos = { 140, 100, 10 }, icon = "flag", text = "Goal" } },
                 gang_zone = { { id = "turf", min = { 100, 100 }, max = { 150, 120 }, alpha = 200, attrs = { team = 3 } } },
+                building_removal = {
+                    { id = "house", model = 17697, pos = { 2494.3, -1696.2, 17.1 }, radius = 2, attrs = { note = "arena" } },
+                },
                 colshape = {
                     { id = "gate", kind = "box", min = { 100, 100, 5 }, max = { 110, 104, 9 }, attrs = { opens = "door" } },
                 },
@@ -1372,6 +1375,8 @@ const MAP_SCRIPT: &str = r#"
                 and map:gang_zone("goal") == nil and map:gang_zone("turf"):set_area(90, 90, 160, 130) == true
                 and map:colshape("gate") == map:colshapes()[1].colshape and map:colshapes()[1].attrs.opens == "door"
                 and map:colshape("turf") == nil and map:colshape("gate"):form().max_z == 9
+                and map:building_removal("house") == map:building_removals()[1].building_removal
+                and map:building_removals()[1].attrs.note == "arena" and map:building_removal("turf") == nil
         end
         function hp_id() return map:pickup("hp"):id() end
         function car_id() return map:vehicle("car"):id() end
@@ -1379,7 +1384,7 @@ const MAP_SCRIPT: &str = r#"
         function child_id() return map:object("child"):id() end
         function unload()
             local sign, dot, goal, turf = map:label("sign"), map:blip("dot"), map:marker("goal"), map:gang_zone("turf")
-            local gate = map:colshape("gate")
+            local gate, house = map:colshape("gate"), map:building_removal("house")
             map:unload()
             map:unload()
             return map:object("base") == nil and map:vehicle("car") == nil and map:pickup("hp") == nil
@@ -1387,6 +1392,7 @@ const MAP_SCRIPT: &str = r#"
                 and sign:set_text("x") == nil and dot:set_color(0) == nil and goal:set_text("x") == nil
                 and #map:gang_zones() == 0 and turf:set_color(0) == nil
                 and #map:colshapes() == 0 and gate:form() == nil
+                and #map:building_removals() == 0 and dlmp.restore_buildings(house) == nil
         end
         function failed_reason() return err end
     "#;
@@ -1559,7 +1565,36 @@ fn a_map_saves_reads_loads_and_unloads_with_its_extra_sections() {
     assert!(h.session.api().vehicle(car).is_none());
     assert!(eval(&mut h, id, "return load()"), "again after an unload");
     h.run_in_dispatch(|h| h.stop_resource(id)).0.expect("stopped");
-    assert_eq!(h.session.api().object_room(), crate::world_elements::MAX_ELEMENTS);
+    assert_eq!(h.session.api().object_room(), crate::objects::MAX_OBJECTS);
+}
+
+#[test]
+fn a_maps_effects_stop_with_the_resource_that_loaded_it() {
+    let dir = map_resource(
+        "fx_map",
+        r#"
+        function load()
+            assert(dlmp.save_map("fx", { version = 1, effect = { { id = "jet", preset = "fountain", pos = { 1, 2, 3 } } } }))
+            map = assert(dlmp.load_map("fx"))
+            return map:effect("jet"):id()
+        end
+    "#,
+    );
+    let mut h = Harness::new();
+    let id = { h.run_in_dispatch(|h| h.start_resource_from_dir(&dir)).0.expect("start") };
+    let effect = crate::sdk::EffectId(
+        h.run_in_dispatch(|h| {
+            h.vm_of(id)
+                .expect("vm")
+                .load("return load()")
+                .eval::<u32>()
+                .expect("id")
+        })
+        .0,
+    );
+    assert!(h.session.api().effect(effect).is_some(), "the map plays it");
+    h.run_in_dispatch(|h| h.stop_resource(id)).0.expect("stopped");
+    assert!(h.session.api().effect(effect).is_none(), "the stop takes it");
 }
 
 #[test]
@@ -1602,7 +1637,8 @@ fn a_bad_save_or_load_refuses_and_keeps_what_there_is() {
     assert!(!eval(&mut h, id, "return load()"));
     std::fs::write(&path, &good).expect("fixture");
 
-    // No room for the whole map: nothing of it.
+    // No room for the whole map: nothing of it. One streaming pass for the lot, as a resource dispatch runs.
+    h.session.api().begin_stream_batch();
     for i in 0..room - 1 {
         h.session
             .api()
@@ -1614,9 +1650,11 @@ fn a_bad_save_or_load_refuses_and_keeps_what_there_is() {
                 parent: None,
                 viewer: None,
                 scope: crate::sdk::WorldScope::default(),
+                scale: 1.0,
             })
             .expect("room");
     }
+    h.session.api().end_stream_batch();
     assert!(!eval(&mut h, id, "return load()"));
     assert_eq!(h.session.api().object_room(), 1);
 }

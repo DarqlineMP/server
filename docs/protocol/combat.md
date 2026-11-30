@@ -116,12 +116,15 @@ event names a target only when the claim checks out:
   copies have no collision), not broken before the window starts (a broken object counts only for the part of the window
   before it broke, at the place and parent recorded when it broke; a restored one only from the moment it was restored),
   and `end` within the same window is no further than the model's reach (the far corner of its collision from the model
-  origin, a server table) + 0.5 m from the object's path, including the moves that ended or were replaced within this
-  window (a teleport does not join the path). For an attached object the path is that of the root of its chain, with the
-  offsets along the chain summed and the root's own margin: a player — 4 m from its path, a vehicle — 40 m from its last
-  center. A change of parent (attach, detach) or of an attached object's offset within the window keeps the previous
-  root with its previous reach valid until the moment of the change, for the object and everything attached to it: the
-  `ObjectState` may not have reached the shooter yet. RTT within the window counts as at most 1 s.
+  origin, a server table) times the object's `scale` + 0.5 m from the object's path, including the moves that ended or
+  were replaced within this window (a teleport does not join the path). For an attached object the path is that of the
+  root of its chain over the same part of the window, with the offsets along the chain summed and the root's own margin:
+  a player — 4 m from its path, a vehicle — 40 m from its path. A teleport of the root restarts its path: the part of
+  the window before the teleport does not count. A change of parent (attach, detach) or of an attached object's offset
+  within the window keeps the previous root with its previous reach valid until the moment of the change, for the object
+  and everything attached to it: the `ObjectState` may not have reached the shooter yet. A change of `scale` keeps the
+  previous reach for the path up to the change, and the new reach counts only from it. RTT within the window counts as
+  at most 1 s.
 
 Otherwise the event goes out without a target.
 

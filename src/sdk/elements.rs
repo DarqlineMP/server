@@ -1,14 +1,19 @@
-//! World elements: labels, blips, markers, gang zones, checkpoints and colshapes.
+//! World elements: labels, blips, markers, gang zones, building removals, checkpoints and colshapes.
 
 use crate::colshapes::ColshapeForm;
-use crate::ids::{BlipId, CheckpointId, ColshapeId, GangZoneId, LabelId, MarkerId, PlayerId, VehicleId};
+use crate::ids::{
+    BlipId, BuildingRemovalId, CheckpointId, ColshapeId, GangZoneId, LabelId, MarkerId, PlayerId, SeaLevelId, VehicleId,
+};
+use crate::object_models::is_object_model;
 use crate::protocol::{
     ATTACH_NONE, ATTACH_PLAYER, ATTACH_VEHICLE, LABEL_TEXT_LEN, MARKER_TEXT_LEN, MAX_BLIP_SIZE, MIN_BLIP_SIZE,
-    UI_COLOR_MAX, blip_ok, checkpoint_ok, gang_zone_ok, label_ok, marker_ok,
+    UI_COLOR_MAX, blip_ok, building_removal_ok, checkpoint_ok, gang_zone_ok, label_ok, marker_ok, sea_level_ok,
 };
 use crate::protocol::{gang_zone_area_ok, pos_in_world};
 use crate::send::Send;
-use crate::world_elements::{Attach, BlipSpec, CheckpointSpec, GangZoneSpec, LabelSpec, MarkerSpec};
+use crate::world_elements::{
+    Attach, BlipSpec, BuildingRemovalSpec, CheckpointSpec, GangZoneSpec, LabelSpec, MarkerSpec,
+};
 use crate::world_scope::WorldScope;
 
 use super::error::ApiError;
@@ -72,6 +77,23 @@ pub struct GangZoneParams {
     pub color: u32,
     pub alpha: u8,
     pub visible: bool,
+    pub scope: WorldScope,
+}
+
+/// A removal of the game's buildings to create: those of `model` (every model when None) whose origin lies within
+/// `radius` of `pos`, for the players in `scope` (ADR 0071).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BuildingRemovalParams {
+    pub model: Option<u16>,
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub scope: WorldScope,
+}
+
+/// A sea level to set: the height of the game's sea for the players in `scope` (ADR 0072).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeaLevelParams {
+    pub level: f32,
     pub scope: WorldScope,
 }
 
@@ -339,6 +361,67 @@ impl ServerApi<'_> {
             .add_gang_zone(spec, params.visible)
             .ok_or(ApiError::TooManyPrimitives)?;
         Ok((GangZoneId(id), sends))
+    }
+
+    /// Removes the game's buildings that match for the players in the removal's scope; they come back when it is
+    /// destroyed and no other removal covers them.
+    pub fn add_building_removal(
+        &mut self,
+        params: BuildingRemovalParams,
+    ) -> Result<(BuildingRemovalId, Vec<Send>), ApiError> {
+        if params.model.is_some_and(|m| !is_object_model(m)) {
+            return Err(ApiError::InvalidPrimitive(
+                "a building removal needs a model of the game's map",
+            ));
+        }
+        if !params.pos.iter().all(|v| v.is_finite()) || !pos_in_world(params.pos) {
+            return Err(ApiError::InvalidPosition);
+        }
+        let model = params.model.map_or(crate::protocol::BUILDING_ANY_MODEL, i32::from);
+        if !building_removal_ok(model, params.pos, params.radius) {
+            return Err(ApiError::InvalidPrimitive(
+                "a building removal radius is above 0 and up to 1000 m, up to 250 m without a model",
+            ));
+        }
+        let spec = BuildingRemovalSpec {
+            model: params.model,
+            pos: params.pos,
+            radius: params.radius,
+            scope: params.scope,
+        };
+        let (id, sends) = self
+            .roster
+            .add_building_removal(spec)
+            .ok_or(ApiError::TooManyBuildingRemovals)?;
+        Ok((BuildingRemovalId(id), sends))
+    }
+
+    /// Sets the sea of the scope to the level, look and gameplay alike, until this one is reset; a later one set for the
+    /// same scope takes over while it exists.
+    pub fn set_sea_level(&mut self, params: SeaLevelParams) -> Result<(SeaLevelId, Vec<Send>), ApiError> {
+        if !sea_level_ok(params.level) {
+            return Err(ApiError::InvalidPrimitive("a sea level is -100 to 900 m"));
+        }
+        let (id, sends) = self
+            .roster
+            .add_sea_level(params.level, params.scope)
+            .ok_or(ApiError::TooManySeaLevels)?;
+        Ok((SeaLevelId(id), sends))
+    }
+
+    pub fn reset_sea_level(&mut self, id: SeaLevelId) -> Result<Vec<Send>, ApiError> {
+        self.roster.remove_sea_level(id.0).ok_or(ApiError::SeaLevelNotFound(id))
+    }
+
+    /// The sea level of a world scope, None for the game's own.
+    pub fn sea_level(&self, scope: WorldScope) -> Option<f32> {
+        self.roster.sea_level(scope)
+    }
+
+    pub fn remove_building_removal(&mut self, id: BuildingRemovalId) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .remove_building_removal(id.0)
+            .ok_or(ApiError::BuildingRemovalNotFound(id))
     }
 
     pub fn remove_gang_zone(&mut self, id: GangZoneId) -> Result<Vec<Send>, ApiError> {

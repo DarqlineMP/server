@@ -344,6 +344,9 @@ fn a_file_behind_a_link_out_of_the_resource_fails_its_start_and_stays_unread() {
             return;
         };
         let mut host = ResourceHost::new();
+        // The migration list is read for the server's backend, so the host has storage.
+        let (storage, _answers) = crate::storage::Storage::new(root.join("data"));
+        host.set_storage(storage);
         let error = host.start_resource_from_dir(&dir).expect_err(name).to_string();
         assert!(error.contains("outside the resource folder"), "{name}: {error}");
         assert!(!error.contains("THE-SECRET-CONTENT"), "{name}: {error}");

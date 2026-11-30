@@ -7,42 +7,74 @@ local NO_CREDENTIAL = "Join through the DarqlineMP launcher to keep a profile he
 local SIGN_IN_FAILED = "Sign-in failed, try again later."
 
 -- A returning device finds its account by the update; only a new one costs the second statement. Not an upsert: that
--- spends an AUTOINCREMENT id on every sign-in. NEW creates nothing when a parallel sign-in of the same device already
--- has, and that sign-in's account is then found by the update again.
-local RETURNING = [[
+-- spends an id on every sign-in. NEW creates nothing when a parallel sign-in of the same device already has, and that
+-- sign-in's account is then found by the update again. The SQL is the dialect of the server's storage backend; MySQL
+-- and MariaDB return no rows from a change, so there the account is read after it.
+local SQL = {
+    sqlite = {
+        returning = [[
 UPDATE accounts SET name = ?, sign_ins = sign_ins + 1, last_seen_at = unixepoch() WHERE credential = ?
 RETURNING id, sign_ins
-]]
-local NEW = [[
+]],
+        new = [[
 INSERT INTO accounts (credential, name) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM accounts WHERE credential = ?)
 RETURNING id, sign_ins
-]]
+]],
+    },
+    postgres = {
+        returning = [[
+UPDATE accounts SET name = $1, sign_ins = sign_ins + 1, last_seen_at = now() WHERE credential = $2
+RETURNING id, sign_ins
+]],
+        new = [[
+INSERT INTO accounts (credential, name) SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM accounts WHERE credential = $3)
+RETURNING id, sign_ins
+]],
+    },
+    mysql = {
+        returning = [[
+UPDATE accounts SET name = ?, sign_ins = sign_ins + 1, last_seen_at = CURRENT_TIMESTAMP WHERE credential = ?
+]],
+        new = [[
+INSERT INTO accounts (credential, name) SELECT ?, ? FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM accounts WHERE credential = ?)
+]],
+        read = "SELECT id, sign_ins FROM accounts WHERE credential = ?",
+    },
+}
+SQL.mariadb = SQL.mysql
+local RETURNING = SQL[dlmp.db.backend].returning
+local NEW = SQL[dlmp.db.backend].new
+local READ = SQL[dlmp.db.backend].read
 
 local account_of = {} -- player id -> account id, from the accept to the disconnect
 
--- Lets `pending` in as the account in `rows`, or turns it away when the storage failed or found none.
-local function admit(pending, name, rows, err)
-    local account = rows and rows[1]
-    if not account then
-        print(("accounts: sign-in of %s failed: %s"):format(name, err or "no account"))
-        pending:reject(SIGN_IN_FAILED)
-        return
+-- The account row of `credential` signing in as `name`, created on its first sign-in; nil and why when the storage
+-- failed. Runs in a task: every query suspends it until the answer.
+local function sign_in(credential, name)
+    if READ then
+        local changed, err = dlmp.db.exec_await(RETURNING, { name, credential })
+        if changed == 0 then
+            changed, err = dlmp.db.exec_await(NEW, { credential, name, credential })
+            if changed == 0 then
+                changed, err = dlmp.db.exec_await(RETURNING, { name, credential })
+            end
+        end
+        if not changed then
+            return nil, err
+        end
+        local rows
+        rows, err = dlmp.db.query_await(READ, { credential })
+        return rows and rows[1], err or "no account"
     end
-    if not pending:accept() then
-        return -- left or timed out while the storage answered
+    local rows, err = dlmp.db.query_await(RETURNING, { name, credential })
+    if rows and #rows == 0 then
+        rows, err = dlmp.db.query_await(NEW, { credential, name, credential })
+        if rows and #rows == 0 then
+            rows, err = dlmp.db.query_await(RETURNING, { name, credential })
+        end
     end
-    account_of[pending:id()] = account.id
-    local kind = account.sign_ins == 1 and "new" or "returning"
-    print(("accounts: %s is account %d (%s)"):format(name, account.id, kind))
-end
-
--- Queues `sql`; a full queue turns the connection away at once.
-local function ask(pending, name, sql, params, callback)
-    local queued, err = dlmp.db.query(sql, params, callback)
-    if not queued then
-        print(("accounts: sign-in of %s not queued: %s"):format(name, err))
-        pending:reject(SIGN_IN_FAILED)
-    end
+    return rows and rows[1], err or "no account"
 end
 
 dlmp.add_event_handler("player_auth", dlmp.root, function(pending)
@@ -52,24 +84,26 @@ dlmp.add_event_handler("player_auth", dlmp.root, function(pending)
         return
     end
     local name = pending:name()
-    local function load(callback)
-        ask(pending, name, RETURNING, { name, credential }, callback)
-    end
-    load(function(rows, err)
-        if not rows or #rows > 0 then
-            admit(pending, name, rows, err)
+    -- The task signs this connection in: an error in it turns the connection away, and it is dropped when the
+    -- connection leaves or times out first.
+    local started, err = dlmp.async(function()
+        local account, why = sign_in(credential, name)
+        if not account then
+            print(("accounts: sign-in of %s failed: %s"):format(name, why))
+            pending:reject(SIGN_IN_FAILED)
             return
         end
-        ask(pending, name, NEW, { credential, name, credential }, function(created, create_err)
-            if created and #created == 0 then
-                load(function(again, again_err)
-                    admit(pending, name, again, again_err)
-                end)
-            else
-                admit(pending, name, created, create_err)
-            end
-        end)
+        if not pending:accept() then
+            return -- turned away while the storage answered
+        end
+        account_of[pending:id()] = account.id
+        local kind = account.sign_ins == 1 and "new" or "returning"
+        print(("accounts: %s is account %d (%s)"):format(name, account.id, kind))
     end)
+    if not started then
+        print(("accounts: sign-in of %s not started: %s"):format(name, err))
+        pending:reject(SIGN_IN_FAILED)
+    end
 end)
 
 dlmp.add_event_handler("player_disconnect", dlmp.root, function(player)

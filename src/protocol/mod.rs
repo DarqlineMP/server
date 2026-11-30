@@ -24,7 +24,7 @@
 
 /// Wire protocol revision, bumped on any layout change and checked only at handshake: a strict match, unrelated to the
 /// component versions. Older revisions are not supported. The current layout is docs/protocol/README.md.
-pub const PROTOCOL_VERSION: u16 = 165;
+pub const PROTOCOL_VERSION: u16 = 178;
 
 mod combat;
 mod connection;
@@ -73,7 +73,20 @@ pub use connection::{
 };
 pub use editor::{
     EDIT_COMMIT, EDIT_DESELECT, EDIT_KIND_COLSHAPE, EDIT_KIND_GANG_ZONE, EDIT_KIND_OBJECT, EDIT_KIND_PICKUP,
-    EDIT_KIND_VEHICLE, EDIT_PICK_PARENT, EDIT_SELECT, edit_kind_ok, edit_snap_ok,
+    EDIT_KIND_VEHICLE, EDIT_PICK_PARENT, EDIT_SELECT, MAX_STUDIO_ATTRS, MAX_STUDIO_GROUPS, MAX_STUDIO_ITEMS,
+    MAX_STUDIO_OPTIONS, MAX_STUDIO_ROW_DEPTH, MAX_STUDIO_ROWS, MAX_STUDIO_SEARCH_MODELS, STUDIO_ACTION_KEY_LEN,
+    STUDIO_ACTIONS, STUDIO_ANSWER_KEY_LEN, STUDIO_ANSWER_TEXT_LEN, STUDIO_ATTACH_BEGIN, STUDIO_ATTACH_CANCEL,
+    STUDIO_ATTACH_TO, STUDIO_ATTR_KEY_LEN, STUDIO_ATTR_VALUE_LEN, STUDIO_CATALOG_GAME, STUDIO_CATALOG_MODEL,
+    STUDIO_CATALOG_NONE, STUDIO_CATALOG_PICKUP, STUDIO_CATALOG_VEHICLE, STUDIO_DELETE, STUDIO_DETACH, STUDIO_DUPLICATE,
+    STUDIO_FORM_ATTACH, STUDIO_FORM_ATTRS, STUDIO_FORM_DELETE, STUDIO_FORM_DETACH, STUDIO_FORM_DUPLICATE,
+    STUDIO_FORM_REPLACE, STUDIO_FORM_TITLE_LEN, STUDIO_HINT_LEN, STUDIO_ID_LEN, STUDIO_KEY_LEN, STUDIO_LABEL_LEN,
+    STUDIO_OPEN, STUDIO_PICKING, STUDIO_PLACE, STUDIO_REMOVE_ATTR, STUDIO_REPLACE, STUDIO_ROW_NAME_LEN, STUDIO_ROWS,
+    STUDIO_SEARCH, STUDIO_SEARCH_LEN, STUDIO_SELECT, STUDIO_SET_ATTR, STUDIO_SET_FIELD, STUDIO_SETTING,
+    STUDIO_SOURCE_BUILDING, STUDIO_SOURCE_EFFECT, STUDIO_SOURCE_GAME, STUDIO_SOURCE_LOGIC, STUDIO_SOURCE_MODEL,
+    STUDIO_SOURCE_PICKUP, STUDIO_SOURCE_VEHICLE, STUDIO_TEXT_LEN, STUDIO_TITLE_LEN, STUDIO_UNSAVED, StudioFieldValue,
+    StudioFormHead, StudioFormPart, StudioGroup, StudioItem, StudioModels, StudioRow, StudioRowsHead, StudioRowsPart,
+    StudioState, StudioText, StudioValue, edit_kind_ok, edit_snap_ok, studio_attr_key_ok, studio_catalog_source,
+    studio_id_ok, studio_items_ok, studio_key_ok, studio_text_ok,
 };
 #[cfg(test)]
 use player::PKT_REMOTE_PLAYER_SYNC;
@@ -92,13 +105,15 @@ pub use player::{
 pub(crate) use resources::put_view_field;
 pub use resources::{
     CLIENT_FILE_ENTRY_LEN, CLIENT_FILE_HASH_LEN, CLIENT_PATH_LEN, MAX_CLIENT_FILE_SIZE, MAX_CLIENT_FILES,
-    MAX_CLIENT_RESOURCE_SIZE, MAX_VIEW_DATA_PARTS, MAX_VIEW_FIELD_NAME_LEN, MAX_VIEW_FIELDS, MAX_VIEW_ORIGINS,
-    MAX_VIEW_TEXT_LEN, MAX_WEB_ORIGIN_LEN, RESOURCE_FILES_BODY_LEN, RESOURCE_FILES_PER_PACKET, RESOURCE_NAME_LEN,
-    VIEW_DATA_LEN, VIEW_FIELD_BOOLEAN, VIEW_FIELD_NUMBER, VIEW_FIELD_STRING, VIEW_FIELDS_LEN, VIEW_INPUT_FULL,
-    VIEW_INPUT_NONE, VIEW_INPUT_REGIONS, VIEW_NAME_LEN, VIEW_ORIGINS_LEN, VIEW_STATUS_DOWNLOAD, VIEW_STATUS_INTEGRITY,
-    VIEW_STATUS_PAGE, VIEW_STATUS_READY, VIEW_STATUS_UNAVAILABLE, ViewFieldValue, client_file_mime, client_path_ok,
-    client_path_str_ok, put_client_file_entry, read_view_fields, resource_name_ok, resource_name_str_ok, view_name_ok,
-    view_name_str_ok, view_origins, web_origin_str_ok,
+    MAX_CLIENT_RESOURCE_SIZE, MAX_RESOURCE_MODELS, MAX_RUNNING_CLIENT_FILES, MAX_RUNNING_CLIENT_RESOURCES,
+    MAX_RUNNING_CLIENT_SIZE, MAX_VIEW_DATA_PARTS, MAX_VIEW_FIELD_NAME_LEN, MAX_VIEW_FIELDS, MAX_VIEW_ORIGINS,
+    MAX_VIEW_TEXT_LEN, MAX_WEB_ORIGIN_LEN, RESOURCE_MODEL_ENTRY_LEN, RESOURCE_MODEL_NUMBERS, RESOURCE_MODELS_BODY_LEN,
+    RESOURCE_MODELS_PER_PACKET, RESOURCE_NAME_LEN, VIEW_DATA_LEN, VIEW_FIELD_BOOLEAN, VIEW_FIELD_NUMBER,
+    VIEW_FIELD_STRING, VIEW_FIELDS_LEN, VIEW_INPUT_FULL, VIEW_INPUT_NONE, VIEW_INPUT_REGIONS, VIEW_NAME_LEN,
+    VIEW_ORIGINS_LEN, VIEW_STATUS_DOWNLOAD, VIEW_STATUS_INTEGRITY, VIEW_STATUS_PAGE, VIEW_STATUS_READY,
+    VIEW_STATUS_UNAVAILABLE, ViewFieldValue, client_file_mime, client_path_ok, client_path_str_ok,
+    put_client_file_entry, put_resource_model_entry, read_client_manifest, read_view_fields, resource_model_number_ok,
+    resource_name_ok, resource_name_str_ok, view_name_ok, view_name_str_ok, view_origins, web_origin_str_ok,
 };
 pub use ui::{
     ACTION_DESCRIPTION_LEN, ACTION_NAME_LEN, ACTION_PROMPT_TEXT_LEN, CHAT_BUBBLE_MAX_MS, CHAT_BUBBLE_TEXT_LEN,
@@ -152,13 +167,17 @@ pub use vehicles::{
 };
 pub use world::{
     ACTOR_AIM_NONE, ACTOR_AIM_PLAYER, ACTOR_AIM_POINT, AMMO_CLIP_UNSET, ATTACH_NONE, ATTACH_OBJECT, ATTACH_PLAYER,
-    BLIP_PULSE, BLIP_SHORT_RANGE, CHECKPOINT_AIR, CHECKPOINT_AIR_FINISH, CHECKPOINT_NORMAL, CHECKPOINT_RACE,
-    CHECKPOINT_RACE_FINISH, COLSHAPE_BOX, COLSHAPE_CYLINDER, COLSHAPE_MAX_SIZE, COLSHAPE_SPHERE, DEFAULT_MINUTE_MS,
-    GARAGE_COUNT, LABEL_TEXT_LEN, MAX_ACTOR_HEADING, MAX_BLIP_SIZE, MAX_BLIP_SPRITE, MAX_CHECKPOINT_RADIUS,
-    MAX_LABEL_DRAW_DISTANCE, MAX_MINUTE_MS, MAX_OBJECT_BONE, MAX_OBJECT_MOVE_MS, MAX_OBJECT_OFFSET,
-    MAX_OBJECT_ROTATION, MAX_TIME_HOURS, MAX_TIME_MINUTES, MAX_WAYPOINT_COORD, MAX_WEATHER, MIN_BLIP_SIZE,
-    MIN_MINUTE_MS, actor_heading_ok, blip_ok, checkpoint_ok, colshape_shape_ok, gang_zone_ok, is_actor_weapon,
-    label_ok, object_offset_ok, object_rotation_ok, waypoint_ok,
+    BLIP_PULSE, BLIP_SHORT_RANGE, BUILDING_ANY_MODEL, CHECKPOINT_AIR, CHECKPOINT_AIR_FINISH, CHECKPOINT_NORMAL,
+    CHECKPOINT_RACE, CHECKPOINT_RACE_FINISH, COLSHAPE_BOX, COLSHAPE_CYLINDER, COLSHAPE_MAX_SIZE, COLSHAPE_SPHERE,
+    DEFAULT_MINUTE_MS, GARAGE_COUNT, LABEL_TEXT_LEN, MAX_ACTOR_HEADING, MAX_ANY_MODEL_REMOVAL_RADIUS, MAX_BLIP_SIZE,
+    MAX_BLIP_SPRITE, MAX_BUILDING_MODEL, MAX_BUILDING_REMOVAL_RADIUS, MAX_CHECKPOINT_RADIUS, MAX_EFFECT,
+    MAX_EFFECT_DURATION_MS, MAX_EFFECT_OFFSET, MAX_LABEL_DRAW_DISTANCE, MAX_MINUTE_MS, MAX_OBJECT_BONE,
+    MAX_OBJECT_MATERIAL_SLOT, MAX_OBJECT_MATERIALS, MAX_OBJECT_MODEL, MAX_OBJECT_MOVE_MS, MAX_OBJECT_OFFSET,
+    MAX_OBJECT_RADIUS, MAX_OBJECT_ROTATION, MAX_OBJECT_SCALE, MAX_SEA_LEVEL, MAX_TIME_HOURS, MAX_TIME_MINUTES,
+    MAX_WAYPOINT_COORD, MAX_WEATHER, MIN_BLIP_SIZE, MIN_MINUTE_MS, MIN_OBJECT_SCALE, MIN_SEA_LEVEL, ObjectMaterial,
+    actor_heading_ok, blip_ok, building_removal_ok, checkpoint_ok, colshape_shape_ok, effect_ok, gang_zone_ok,
+    is_actor_weapon, label_ok, object_materials_ok, object_offset_ok, object_rotation_ok, object_scale_ok,
+    sea_level_ok, waypoint_ok,
 };
 /// A `ReliableBundle`'s `packet_id`, `event_id` and `count`.
 pub const RELIABLE_BUNDLE_HEADER_LEN: usize = 1 + 4 + 1;
@@ -923,6 +942,19 @@ pub enum Inbound {
         pos: [f32; 3],
         rot: [f32; 3],
     },
+    // A player's action in its Studio (docs/protocol/editor.md §StudioAction), checked by its shape here and by the
+    // session in the roster.
+    StudioAction {
+        event_id: u32,
+        action: u8,
+        rev: u32,
+        target: StudioText<STUDIO_ID_LEN>,
+        key: StudioText<STUDIO_ACTION_KEY_LEN>,
+        value: StudioValue,
+        models: StudioModels,
+        pos: [f32; 3],
+        rot: [f32; 3],
+    },
     // Where the player of an edit session flies its camera: unreliable, latest wins by `seq`.
     EditCamera {
         seq: u32,
@@ -978,6 +1010,11 @@ pub enum Inbound {
         event_id: u32,
         active: u8,
         pos: [f32; 2],
+    },
+    // Its client applied the sea level of the `WaterLevel` with event id `level_event`, and none it was sent after.
+    WaterApplied {
+        event_id: u32,
+        level_event: u32,
     },
     // The answer to the `ServerKeepalive` carrying `nonce`. Unreliable.
     ClientPong {
@@ -1430,6 +1467,21 @@ pub enum Outbound {
         max: [f32; 2],
         rev: u32,
     },
+    // A removal of the game's buildings applied to this player, same `active` contract: `model` is a model id or
+    // `BUILDING_ANY_MODEL`, the sphere as `building_removal_ok` reads it.
+    BuildingRemoval {
+        event_id: u32,
+        removal_id: u32,
+        active: bool,
+        model: i32,
+        pos: [f32; 3],
+        radius: f32,
+    },
+    // The sea level of this player's world scope; None for the game's own.
+    WaterLevel {
+        event_id: u32,
+        sea: Option<f32>,
+    },
     // The form of a colshape shown to this player, same `active` contract: `a` and `b` as `colshape_shape_ok` reads them.
     // `rev` grows with each change and an `EntityEdit` commit carries it.
     ColshapeShape {
@@ -1441,16 +1493,26 @@ pub enum Outbound {
         b: [f32; 3],
         rev: u32,
     },
-    // Entries `first..first + count` of the `total` client files of run `generation` of resource `name`; a newer
-    // generation replaces the manifest.
+    // Run `generation` of resource `name` has `files` client files; its manifest, served over HTTP, is `size` bytes with
+    // this SHA-256. A newer generation replaces the manifest.
     ResourceFiles {
         event_id: u32,
         name: [u8; RESOURCE_NAME_LEN],
         generation: u32,
-        total: u8,
-        first: u8,
+        files: u16,
+        size: u32,
+        sha256: [u8; CLIENT_FILE_HASH_LEN],
+    },
+    // Models `first..first + count` of the `total` of run `generation` of resource `name`: number, base model and model
+    // file each, after the run's manifest; they go with the run's `ResourceRemove`.
+    ResourceModels {
+        event_id: u32,
+        name: [u8; RESOURCE_NAME_LEN],
+        generation: u32,
+        total: u16,
+        first: u16,
         count: u8,
-        entries: Box<[u8; RESOURCE_FILES_BODY_LEN]>,
+        entries: Box<[u8; RESOURCE_MODELS_BODY_LEN]>,
     },
     // Run `generation` of resource `name` stopped: its manifest and view are gone.
     ResourceRemove {
@@ -1508,6 +1570,10 @@ pub enum Outbound {
         rev: u32, // `EntityEdit.rev` echoes it
         bone: u8, // 0 = the root; with a player parent only
         broken: bool,
+        scale: f32, // times the model's size
+        // Changes when the gamemode places or moves the object anew, not when it is shown again as it goes.
+        pose_rev: u32,
+        materials: Vec<ObjectMaterial>, // by ascending slot; empty when hidden
     },
     // A static actor shown, changed or hidden. `model` and `variant` are a skin as in `SetSkin`; `heading` is in
     // degrees. An empty `lib` is no animation; `anim_rev` changes when the animation is set or cleared, and `elapsed_ms`
@@ -1538,6 +1604,18 @@ pub enum Outbound {
         seat: u8,
         on_ground: bool,
     },
+    // A preset visual effect shown or hidden. `effect` is a preset id; `pos` is the offset from the entity when attached;
+    // `remaining_ms` is how long it plays from now, 0 until hidden.
+    EffectState {
+        event_id: u32,
+        effect_id: u32,
+        active: bool,
+        effect: u8,
+        pos: [f32; 3],
+        attach_kind: u8,
+        attach_id: u32,
+        remaining_ms: u32,
+    },
     // An edit session opened, changed or closed. Sent on any change of these fields.
     EditState {
         event_id: u32,
@@ -1547,6 +1625,28 @@ pub enum Outbound {
         pick_parent: bool,
         selected_kind: u8,
         selected: u32, // entity id of `selected_kind`, 0 = none
+    },
+    // The recipient's Studio opened, changed or closed (docs/protocol/editor.md §The Studio).
+    StudioState {
+        event_id: u32,
+        state: Box<StudioState>,
+    },
+    // A part of a page of its scene list.
+    StudioRows {
+        event_id: u32,
+        rows: Box<StudioRowsPart>,
+    },
+    // A part of its inspector's form.
+    StudioForm {
+        event_id: u32,
+        form: Box<StudioFormPart>,
+    },
+    // The resource's answer to a Studio action.
+    StudioAnswer {
+        event_id: u32,
+        key: String,
+        ok: bool,
+        text: String,
     },
     // Items of the menu level `menu_id`, from `first_item`; the client holds them until `MenuShow` of that level.
     MenuItems {
@@ -2198,7 +2298,10 @@ impl Outbound {
             | Outbound::Blip { event_id, .. }
             | Outbound::GangZone { event_id, .. }
             | Outbound::ColshapeShape { event_id, .. }
+            | Outbound::BuildingRemoval { event_id, .. }
+            | Outbound::WaterLevel { event_id, .. }
             | Outbound::ResourceFiles { event_id, .. }
+            | Outbound::ResourceModels { event_id, .. }
             | Outbound::ResourceRemove { event_id, .. }
             | Outbound::ViewOpen { event_id, .. }
             | Outbound::ViewClose { event_id, .. }
@@ -2206,7 +2309,12 @@ impl Outbound {
             | Outbound::SetWaypoint { event_id, .. }
             | Outbound::ObjectState { event_id, .. }
             | Outbound::ActorState { event_id, .. }
+            | Outbound::EffectState { event_id, .. }
             | Outbound::EditState { event_id, .. }
+            | Outbound::StudioState { event_id, .. }
+            | Outbound::StudioRows { event_id, .. }
+            | Outbound::StudioForm { event_id, .. }
+            | Outbound::StudioAnswer { event_id, .. }
             | Outbound::MenuItems { event_id, .. }
             | Outbound::MenuShow { event_id, .. }
             | Outbound::MenuHide { event_id, .. }

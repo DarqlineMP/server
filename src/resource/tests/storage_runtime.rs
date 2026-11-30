@@ -28,6 +28,26 @@ pub(super) fn with_storage(dir: &Path) -> (Harness, UnboundedReceiver<Completion
     (h, answers)
 }
 
+/// A harness whose host keeps its storage in the PostgreSQL server of `DLMP_TEST_POSTGRES`, after the namespaces of
+/// `resources` are removed there.
+pub(super) fn with_postgres(resources: &[&str]) -> (Harness, UnboundedReceiver<Completion>) {
+    crate::storage::tests_postgres::forget(resources);
+    let (storage, answers) = crate::storage::tests_postgres::storage();
+    let mut h = Harness::new();
+    h.host.set_storage(storage);
+    (h, answers)
+}
+
+/// A harness whose host keeps its storage in the MySQL or MariaDB server of `DLMP_TEST_MYSQL`, after the namespaces of
+/// `resources` are removed there.
+pub(super) fn with_mysql(resources: &[&str]) -> (Harness, UnboundedReceiver<Completion>) {
+    crate::storage::tests_mysql::forget(resources);
+    let (storage, answers) = crate::storage::tests_mysql::storage();
+    let mut h = Harness::new();
+    h.host.set_storage(storage);
+    (h, answers)
+}
+
 /// Delivers answers until no request of a running resource waits, as the server loop does.
 pub(super) fn settle(h: &mut Harness, answers: &mut UnboundedReceiver<Completion>) -> Vec<Send> {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -47,7 +67,7 @@ pub(super) fn settle(h: &mut Harness, answers: &mut UnboundedReceiver<Completion
     sends
 }
 
-fn start_stored(h: &mut Harness, name: &str, script: &str) -> Result<(ResourceId, ProbeLog), ResourceError> {
+pub(super) fn start_stored(h: &mut Harness, name: &str, script: &str) -> Result<(ResourceId, ProbeLog), ResourceError> {
     let log = Rc::new(RefCell::new(Vec::new()));
     let probe_log = log.clone();
     let started = h

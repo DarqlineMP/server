@@ -1,14 +1,15 @@
 # World
 
 Server-owned world state shown to each client: pickups, time of day and weather, garage doors, 3D labels, checkpoints,
-radar blips, gang zones, colshape outlines, objects, static actors and map waypoints. All of it is server-authoritative; the client
-reports only pickup touches and its map waypoint. "World bounds" on this page means |x|, |y| ≤ 6000 and z from −200 to
+radar blips, gang zones, removals of the game's buildings, the sea level, colshape outlines, objects, static actors,
+visual effects and map waypoints. All of it is server-authoritative; the client
+reports only pickup touches, its map waypoint and the sea levels it applied. "World bounds" on this page means |x|, |y| ≤ 6000 and z from −200 to
 4000.
 
 Every Server → Client packet here travels on the [reliable event lane](README.md#reliable-event-lane): its `event_id`
 is the position in the per-recipient stream, acknowledged with the shared
 [ClientAck (0x0E)](connection.md#clientack-0x0e). The per-player primitives (Label3D, Checkpoint, Blip, GangZone,
-ColshapeShape, ObjectState, ActorState) share one `active` contract: `active = 1` shows the primitive or replaces its shown state,
+ColshapeShape, ObjectState, ActorState, EffectState) share one `active` contract: `active = 1` shows the primitive or replaces its shown state,
 `active = 0` hides it and only the id matters. Scope (virtual world and interior) is never on the wire.
 
 ## Packets
@@ -288,6 +289,77 @@ is discarded when the player leaves.
 
 Example: [`gang_zone.bin`](../fixtures/protocol/gang_zone.bin).
 
+### BuildingRemoval (0xAB)
+
+A removal of the game's own buildings ([ADR 0071](../adr/0071-building-removal-by-world-scope.md)). Server → Client,
+reliable event lane, per player, with the same `active` contract. Applied while the player is in the removal's scope,
+with no distance limit; at most the 1024 nearest by center. A [TeleportPlayer](player.md#teleportplayer-0x15) is
+preceded on the lane by every removal change of its destination, so a client that looks for the ground there already
+has them; the teleport fails with a full queue if they do not fit. A removal added after the teleport can still take
+away what a ground teleport stood the player on: a client that is still settling looks for the ground again.
+
+```
+[u8  packet_id = 0xAB]
+[u32 event_id]
+[u32 removal_id]
+[u8  active]
+[i32 model]            // 0..19999, or -1: every model
+[f32 x, y, z]          // center of the sphere
+[f32 radius]           // m: above 0, up to 1000; up to 250 with model -1
+```
+
+Total: 30 bytes. With `active = 1` the decoder rejects a model out of range, a non-finite value, a center outside world
+bounds and a radius out of range. The client also ignores a model its game build does not place and any removal past
+1024 active ones. A building matches when its model is `model` (any, for -1) and its origin lies
+within the sphere. The client hides the look and the collision of every matching building while at least one active
+removal covers it, including buildings the game creates again later, and brings back what no removal covers any more.
+A new connection receives its removals again, and the client brings back every building when a connection ends.
+
+Example: [`building_removal.bin`](../fixtures/protocol/building_removal.bin).
+
+### WaterLevel (0xAC)
+
+The sea level of the player's world scope ([ADR 0072](../adr/0072-sea-level-by-world-scope.md)). Server → Client,
+reliable event lane, per player. Sent when the level of the player's scope changes and when the player moves to a scope
+with another level. A new connection starts with the game's own sea and receives the level of its scope if one is set.
+
+```
+[u8  packet_id = 0xAC]
+[u32 event_id]
+[u8  set]              // 1: the sea is at `level`; 0: the game's own sea
+[f32 level]            // m, -100..900; ignored with set = 0
+```
+
+Total: 10 bytes. No two WaterLevels share an `event_id`. At most 32 WaterLevels a client has not confirmed
+with [WaterApplied](#waterapplied-0xad) are outstanding; a change past that waits, and the client then receives the
+level its scope has at that moment. With `set = 1` the decoder rejects a non-finite level and a level out of range. The client moves every
+vertex of the game's sea within the map, |x| and |y| under 3000, to `level`: what the player sees and where bodies swim
+and float. The sea beyond the map's edge, lakes, rivers and pools above the sea and water inside interiors keep the
+game's heights. With `set = 0`, and when a connection ends, the client gives the sea back its own heights. Once the
+game holds the level, the client sends [WaterApplied](#waterapplied-0xad); a client that receives several levels before
+its next frame applies only the last.
+
+Example: [`water_level.bin`](../fixtures/protocol/water_level.bin).
+
+### WaterApplied (0xAD)
+
+The client applied the sea level of a [WaterLevel](#waterlevel-0xac). Client → Server, reliable event lane. It travels
+on the same ordered stream as the client's reports, so every report the client sent under an earlier level reaches the
+server before it.
+
+```
+[u8  packet_id = 0xAD]
+[u32 event_id]         // position in the Client → Server reliable stream
+[u32 level_event]      // event_id of the WaterLevel whose level the client applied
+```
+
+Total: 9 bytes. The level replaces every level sent before it. The server judges a vehicle drowning the client reports
+against the last level the client applied this way and every level sent to it since, however late the report comes.
+Movement is judged against the level the client acknowledged more than a second ago and every one sent since. Dropped silently (but acknowledged) when `level_event` names no level sent to this connection and not
+applied yet. Never relayed to anyone.
+
+Example: [`water_applied.bin`](../fixtures/protocol/water_applied.bin).
+
 ### ColshapeShape (0x95)
 
 The outline of a colshape: only its form; who is inside is known only to the server. Server → Client, reliable event
@@ -317,11 +389,12 @@ Example: [`colshape_shape.bin`](../fixtures/protocol/colshape_shape.bin).
 
 Shows, changes and hides an object. Server → Client, reliable event lane, per player, with the same `active` contract.
 An object is shown while the player is in its scope, within its stream distance of the player's stream center, and
-among the 1000 nearest; a `viewer` limits it to one player. An attached object is shown together with its parent: the
+among the 12000 nearest; a `viewer` limits it to one player. An attached object is shown together with its parent: the
 parent is shown to this player (a player is always shown to themselves) and the player is in the parent's scope. A
 chain counts against the limit as a whole, with its parent objects, or not at all. Shows leave 32 slots of the send
 queue free; the nearest go first, the rest in following passes. Before a landing, shows also take those slots except
-one kept for [TeleportPlayer (0x15)](player.md#teleportplayer-0x15), and go before hides; if there is no room for the
+one kept for [TeleportPlayer (0x15)](player.md#teleportplayer-0x15), and go before hides, except that a client holding
+12000 objects gets the hide of one it leaves behind before each new show; if there is no room for the
 floor (up to 31 objects), the teleport is refused and changes nothing. A change of the parent's interior resends the
 shown object with the new `interior`.
 
@@ -342,12 +415,23 @@ shown object with the new `interior`.
 [u32 rev]              // object revision; echoed by EntityEdit
 [u8  bone]             // 0 = the body's root; 1..17 = a body bone of the player (only with attach_kind = 1)
 [u8  broken]           // 0 intact, 1 broken; never on a bone
+[f32 scale]            // with active = 1, times the model's size: 0.1..10
+[u32 pose_rev]         // changes when the gamemode places or moves the object anew
+[u8  material_count]   // 0..16; 0 with active = 0
+material_count × {
+  [u8  slot]           // 0..15, ascending, each once
+  [u8  flags]          // bit 0 color, bit 1 source; at least one
+  [u32 color]          // 0xRRGGBB with bit 0; 0 without
+  [u16 source_model]   // an object model 1..19999 with bit 1; 0 without
+  [u8  source_slot]    // 0..15 with bit 1; 0 without
+}
 ```
 
-Total: 79 bytes. With `active = 1` the decoder rejects `model`, `attach_kind`, `interior` and `move_ms` out of range,
+Total: 88 bytes plus 9 a material slot. With `active = 1` the decoder rejects `model`, `attach_kind`, `interior` and `move_ms` out of range,
 non-finite values, a position or target outside world bounds, an offset above 1000 on any axis, movement of an
-attached object, `bone` above 17, a nonzero `bone` not on a player, `broken` other than 0 / 1, and a broken object on a
-bone. The client checks the model against its own game build and does not create anything that is not an object model.
+attached object, `bone` above 17, a nonzero `bone` not on a player, `broken` other than 0 / 1, a broken object on a
+bone, and `scale` out of 0.1..10. It rejects a material list that breaks any rule above, in any state. The client
+checks the model against its own game build and does not create anything that is not an object model.
 With `bone = 0` the offset is from the body's root. An object's rotation is `Rz(rz) Rx(rx) Ry(ry)`; the world pose of
 an attached object is the parent's pose multiplied by its own (offset and rotation), and of a parent player only the
 heading counts.
@@ -379,11 +463,34 @@ of everyone, with the game's debris and without its explosion (the gamemode crea
 model or collision; 1 → 0 places the copy again intact, with its whole chain. A broken object stays an object: it moves,
 carries others and streams like an intact one, but has no collision.
 
+**Scale.** `scale` sizes the object about the model's origin, its look and its collision alike: players stand on it and
+shots stop at it at that size, and the server checks a shot at the object within the model's reach times `scale`. Only
+the gamemode sets it, for a model that can take another size (the server's model table marks the 219 that keep their
+own: the models with a damaged look or a time of day), never past the collision sphere of the largest model at its own
+size (927.5 m), and at most 256 pairs of model and scale other than 1 are in the world at once, so the client can hold a
+scaled copy of every one. A scaled copy shows none of the model's lights
+and particles. Offsets of attached objects stay in meters of the parent's frame and do not scale with it; on a bone,
+`scale` sizes the look alone, as the object has no collision there. A change of `scale` resends the object.
+
+**Materials.** The model is drawn in material slots, one material each, numbered as the game's mesh numbers them (a
+crate has one, a vending machine five). `materials` lists the slots this object wears differently, and every other
+object of the model keeps the model's look. `color` tints the slot's material the way the game tints its own colored
+materials: the texture is multiplied by it. `source_model` and `source_slot` put the material of that slot of another
+object model on the slot whole (texture, relief and shine) over the slot's own shape; with both, the color tints that
+material. A material of light (signs, screens) takes no color. A slot the model lacks, or a source slot the source model
+lacks, keeps the model's look; so does a source model the client's build does not place as an object. Only the gamemode
+sets them, and objects in the world wear the materials of at most 64 source models at once, so a client loads few of
+them. A change resends the object, with every slot it wears.
+
 **Movement and authority.** The server is the authority: copies never move or break by themselves, and the client never
 reports on an object. Movement is uniform and linear in position and angles; the server computes the end itself
 (`object_move_end`), and a repeated show carries the time left. The client runs the movement on its own clock from the
 packet's arrival and meets the end in the same pose, so there is no packet for the end. A player standing on a moving
-object is carried by their own client, and their frames carry that position.
+object is carried by their own client, and their frames carry that position. `pose_rev` changes with every place,
+rotation, movement, stop, attach and detach the gamemode sets, and stays when the object is shown again for any other
+reason (a look, a size, breaking, scope): the client carries its player along the gap between its own pose and the
+shown one only while `pose_rev` stays, never across a place set anew. Only the last of several shows of an object
+waiting for a frame may be applied, so the revision, not the movement's target, tells the two apart.
 
 **Ordering around spawns.** The objects nearest the landing point go before
 [TeleportPlayer (0x15)](player.md#teleportplayer-0x15) in the same queue.
@@ -400,7 +507,7 @@ Example: [`object_state.bin`](../fixtures/protocol/object_state.bin).
 Shows, changes and hides a static actor: a character that stands where the server places it, plays the animation the
 server sets and takes no damage. Server → Client, reliable event lane, per player, with the same `active` contract. An
 actor is shown while the player is spawned, in the actor's scope, within 150 units of the player's stream center, and
-among the 32 nearest. Shows leave 32 slots of the send queue free; the nearest go first, the rest in following passes.
+among the 100 nearest. Shows leave 32 slots of the send queue free; the nearest go first, the rest in following passes.
 Hides do not wait for queue room, so an actor never stays behind in a world or interior the player has left; ahead of a
 [TeleportPlayer (0x15)](player.md#teleportplayer-0x15), the actors the player would not hold at the destination are
 hidden first on the same stream. Any change of the actor resends it with a new `rev`; a resend that stops the
@@ -467,6 +574,44 @@ own skin table and creates nothing for a model that is not there.
   unoccupied-vehicle syncer.
 
 Example: [`actor_state.bin`](../fixtures/protocol/actor_state.bin).
+
+### EffectState (0xAE)
+
+Plays and stops a preset visual effect: smoke, a flare, dust or water at a point or on a player or vehicle. Server →
+Client, reliable event lane, per player, with the same `active` contract. An effect is shown while the player is
+spawned, in the effect's scope, within 200 units of the player's stream center, and among the 128 nearest; an effect
+already shown counts as nearer (0.8 of its distance) and stays until 210 units, so a player among effects at about the
+same distance does not stop and start them. An attached effect takes its entity's scope and distance and is shown only
+while the entity is streamed to the recipient, or is the recipient itself. Hides do not wait for queue room; shows leave
+32 slots of the send queue free, nearest first, the rest in following passes. An effect never changes: the server only
+shows and hides it.
+
+```
+[u8  packet_id = 0xAE]
+[u32 event_id]
+[u32 effect_id]        // monotonic, never reused
+[u8  active]
+[u8  effect]           // 1 smoke, 2 smoke_small, 3 flare, 4 dust, 5 fountain, 6 hydrant
+[f32 x, y, z]          // position; when attached, the offset from the entity's origin
+[u8  attach_kind]      // 0 none, 1 player, 2 vehicle
+[u32 attach_id]        // player_id or vehicle_id
+[u32 remaining_ms]     // how long it plays from now, 1..3600000; 0 = until hidden
+```
+
+Total: 32 bytes. With `active = 1` the decoder rejects an `effect` outside 1..6, a non-finite position, a position
+outside world bounds without an entity, an offset above 50 on any axis with one, an `attach_kind` above 2 and a
+`remaining_ms` above 3600000.
+
+- The effect is purely visual on the client: it causes no damage or fire, has no collision and stops no shot.
+- The offset turns with the entity. The client plays the effect at the entity's current pose every frame; while the
+  entity is not here, nothing plays, and the effect starts again once it is.
+- The client stops a timed effect when `remaining_ms` has run out by its own clock, and the server hides it when its
+  duration ends. A recipient shown the effect later gets what is left of it; an ended effect is never shown again.
+- The server removes an effect when its duration ends, when the player it is on leaves, when the vehicle it is on is
+  removed and when its resource stops. A new connection is shown the current effects again.
+- The client plays at most 32 at once and drops a show past that.
+
+Example: [`effect_state.bin`](../fixtures/protocol/effect_state.bin).
 
 ### PlayerWaypoint (0x9D)
 

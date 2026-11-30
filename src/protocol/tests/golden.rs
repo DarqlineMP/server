@@ -361,6 +361,20 @@ fn inbound_fixtures() -> Vec<(&'static str, Inbound)> {
             },
         ),
         (
+            "studio_action",
+            Inbound::StudioAction {
+                event_id: 7,
+                action: STUDIO_SET_FIELD,
+                rev: 4,
+                target: StudioText::new("o12").unwrap(),
+                key: StudioText::new("x").unwrap(),
+                value: StudioValue::Number(1.5),
+                models: StudioModels::default(),
+                pos: [0.0; 3],
+                rot: [0.0; 3],
+            },
+        ),
+        (
             "edit_camera",
             Inbound::EditCamera {
                 seq: 7,
@@ -463,6 +477,13 @@ fn inbound_fixtures() -> Vec<(&'static str, Inbound)> {
             },
         ),
         (
+            "water_applied",
+            Inbound::WaterApplied {
+                event_id: 42,
+                level_event: 7,
+            },
+        ),
+        (
             "view_status",
             Inbound::ViewStatus {
                 event_id: 42,
@@ -524,14 +545,25 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 event_id: 5,
                 name: view_resource_name(),
                 generation: 3,
-                total: 9,
-                first: 7,
+                files: 9,
+                size: 9 * CLIENT_FILE_ENTRY_LEN as u32,
+                sha256: [0xAB; CLIENT_FILE_HASH_LEN],
+            },
+        ),
+        (
+            "resource_models",
+            Outbound::ResourceModels {
+                event_id: 5,
+                name: view_resource_name(),
+                generation: 3,
+                total: 130,
+                first: 128,
                 count: 2,
                 entries: {
                     let mut body = Vec::new();
-                    put_client_file_entry(&mut body, "index.html", 13, &[0xAB; CLIENT_FILE_HASH_LEN]);
-                    put_client_file_entry(&mut body, "js/app.js", 4096, &[0x01; CLIENT_FILE_HASH_LEN]);
-                    let mut f = [0u8; RESOURCE_FILES_BODY_LEN];
+                    put_resource_model_entry(&mut body, 1194, 3095, 2);
+                    put_resource_model_entry(&mut body, 15065, 1271, 300);
+                    let mut f = [0u8; RESOURCE_MODELS_BODY_LEN];
                     f[..body.len()].copy_from_slice(&body);
                     Box::new(f)
                 },
@@ -1536,12 +1568,32 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 interior: 3,
                 attach_kind: ATTACH_OBJECT,
                 attach_id: 12,
-                move_ms: 1500,
+                // An attached object does not move: the client's decoder takes this packet too.
+                move_ms: 0,
                 to: [4.0, 5.0, 6.0],
                 rot_to: [40.0, 50.0, 60.0],
                 rev: 7,
                 bone: 0,
                 broken: true,
+                scale: 2.5,
+                pose_rev: 0x0102_0304,
+                materials: vec![
+                    ObjectMaterial {
+                        slot: 0,
+                        color: Some(0x112233),
+                        source: None,
+                    },
+                    ObjectMaterial {
+                        slot: 2,
+                        color: Some(0xFF0000),
+                        source: Some((1225, 1)),
+                    },
+                    ObjectMaterial {
+                        slot: 15,
+                        color: None,
+                        source: Some((19_999, 15)),
+                    },
+                ],
             },
         ),
         (
@@ -1573,6 +1625,19 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
             },
         ),
         (
+            "effect_state",
+            Outbound::EffectState {
+                event_id: 5,
+                effect_id: 9,
+                active: true,
+                effect: 3,
+                pos: [0.25, -0.5, 1.5],
+                attach_kind: ATTACH_VEHICLE,
+                attach_id: 12,
+                remaining_ms: 4500,
+            },
+        ),
+        (
             "edit_state",
             Outbound::EditState {
                 event_id: 5,
@@ -1582,6 +1647,154 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 pick_parent: true,
                 selected_kind: EDIT_KIND_VEHICLE,
                 selected: 9,
+            },
+        ),
+        (
+            "studio_state",
+            Outbound::StudioState {
+                event_id: 5,
+                state: Box::new(StudioState {
+                    flags: STUDIO_OPEN | STUDIO_UNSAVED,
+                    rev: 4,
+                    title: "tdm_docks".into(),
+                    undo: 3,
+                    redo: 1,
+                    interior: 0,
+                    selected: "o12".into(),
+                    hint: "Drag a handle to move it".into(),
+                    sources: STUDIO_SOURCE_GAME | STUDIO_SOURCE_LOGIC,
+                    groups: vec![
+                        StudioGroup {
+                            key: "object".into(),
+                            label: "Objects".into(),
+                            count: 12,
+                        },
+                        StudioGroup {
+                            key: "point".into(),
+                            label: "Points".into(),
+                            count: 2,
+                        },
+                    ],
+                }),
+            },
+        ),
+        (
+            "studio_rows",
+            Outbound::StudioRows {
+                event_id: 5,
+                rows: Box::new(StudioRowsPart {
+                    serial: 2,
+                    part: 0,
+                    parts: 1,
+                    head: StudioRowsHead {
+                        search: false,
+                        group: "object".into(),
+                        text: String::new(),
+                        page: 0,
+                        total: 2,
+                        around: "o12".into(),
+                    },
+                    rows: vec![
+                        StudioRow {
+                            id: "o11".into(),
+                            group: 0,
+                            catalog: STUDIO_CATALOG_GAME,
+                            model: 1337,
+                            name: String::new(),
+                            depth: 0,
+                            off: false,
+                        },
+                        StudioRow {
+                            id: "o12".into(),
+                            group: 0,
+                            catalog: STUDIO_CATALOG_GAME,
+                            model: 3437,
+                            name: "Lamp".into(),
+                            depth: 1,
+                            off: true,
+                        },
+                    ],
+                }),
+            },
+        ),
+        (
+            "studio_form",
+            Outbound::StudioForm {
+                event_id: 5,
+                form: Box::new(StudioFormPart {
+                    serial: 3,
+                    part: 0,
+                    parts: 1,
+                    head: StudioFormHead {
+                        rev: 4,
+                        id: "p1".into(),
+                        title: "spawn".into(),
+                        catalog: STUDIO_CATALOG_NONE,
+                        model: 0,
+                        parent: String::new(),
+                        flags: STUDIO_FORM_ATTRS | STUDIO_FORM_DELETE,
+                    },
+                    items: vec![
+                        StudioItem::Field {
+                            group: "Position".into(),
+                            key: "x".into(),
+                            label: "X".into(),
+                            value: StudioFieldValue::Number {
+                                value: 1.5,
+                                min: -6000.0,
+                                max: 6000.0,
+                                whole: false,
+                                axis: 1,
+                            },
+                        },
+                        StudioItem::Field {
+                            group: "Point".into(),
+                            key: "locked".into(),
+                            label: "Locked".into(),
+                            value: StudioFieldValue::Toggle(true),
+                        },
+                        StudioItem::Field {
+                            group: "Point".into(),
+                            key: "plate".into(),
+                            label: "Plate".into(),
+                            value: StudioFieldValue::Text {
+                                max_len: 8,
+                                value: "DLMP".into(),
+                            },
+                        },
+                        StudioItem::Field {
+                            group: "Point".into(),
+                            key: "color".into(),
+                            label: "Color".into(),
+                            value: StudioFieldValue::Color {
+                                allow_none: true,
+                                value: None,
+                            },
+                        },
+                        StudioItem::Field {
+                            group: "Point".into(),
+                            key: "kind".into(),
+                            label: "Kind".into(),
+                            value: StudioFieldValue::Choice {
+                                options: vec!["normal".into(), "race".into()],
+                                value: 1,
+                            },
+                        },
+                        StudioItem::Attribute {
+                            key: "team".into(),
+                            value: "2".into(),
+                        },
+                    ],
+                }),
+            },
+        ),
+        (
+            "studio_answer",
+            Outbound::StudioAnswer {
+                event_id: 5,
+                key: "x".into(),
+                ok: false,
+                text: "from -6000 to 6000".into(),
             },
         ),
         (
@@ -1597,6 +1810,24 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 min: [-10.0, -20.0],
                 max: [30.0, 40.0],
                 rev: 3,
+            },
+        ),
+        (
+            "building_removal",
+            Outbound::BuildingRemoval {
+                event_id: 5,
+                removal_id: 9,
+                active: true,
+                model: 17697,
+                pos: [2494.3, -1696.2, 17.1],
+                radius: 2.5,
+            },
+        ),
+        (
+            "water_level",
+            Outbound::WaterLevel {
+                event_id: 5,
+                sea: Some(12.5),
             },
         ),
         (
@@ -2044,16 +2275,171 @@ fn an_object_bone_decodes_only_in_range_and_on_a_player() {
         rev: 1,
         bone,
         broken: false,
+        scale: 1.0,
+        pose_rev: 1,
+        materials: Vec::new(),
     };
     let decodes = |p: Outbound| Outbound::decode(&p.encode()).is_some();
     assert!(decodes(state(ATTACH_PLAYER, MAX_OBJECT_BONE)));
     assert!(!decodes(state(ATTACH_PLAYER, MAX_OBJECT_BONE + 1)));
     assert!(!decodes(state(ATTACH_VEHICLE, 1)));
     assert!(!decodes(state(ATTACH_NONE, 1)));
-    // `broken` is a bool on the wire.
+    // `broken` is a bool on the wire, before the scale, the pose revision and the material count.
     let mut bytes = state(ATTACH_NONE, 0).encode();
-    *bytes.last_mut().unwrap() = 2;
+    let broken_at = bytes.len() - 10;
+    bytes[broken_at] = 2;
     assert!(Outbound::decode(&bytes).is_none());
+}
+
+#[test]
+fn an_effect_decodes_only_with_a_known_preset_a_place_and_a_duration_in_range() {
+    let state = |effect: u8, pos: [f32; 3], attach_kind: u8, remaining_ms: u32| Outbound::EffectState {
+        event_id: 1,
+        effect_id: 2,
+        active: true,
+        effect,
+        pos,
+        attach_kind,
+        attach_id: 3,
+        remaining_ms,
+    };
+    let decodes = |p: Outbound| Outbound::decode(&p.encode()).is_some();
+    let world = [2000.0, -1500.0, 13.0];
+    assert!(decodes(state(1, world, ATTACH_NONE, 0)));
+    assert!(decodes(state(MAX_EFFECT, world, ATTACH_NONE, MAX_EFFECT_DURATION_MS)));
+    assert!(!decodes(state(0, world, ATTACH_NONE, 0)));
+    assert!(!decodes(state(MAX_EFFECT + 1, world, ATTACH_NONE, 0)));
+    assert!(!decodes(state(1, world, ATTACH_NONE, MAX_EFFECT_DURATION_MS + 1)));
+    assert!(!decodes(state(1, [7000.0, 0.0, 0.0], ATTACH_NONE, 0)));
+    assert!(!decodes(state(1, [f32::NAN, 0.0, 0.0], ATTACH_NONE, 0)));
+    // On an entity the position is an offset in range.
+    assert!(decodes(state(1, [0.0, 0.0, MAX_EFFECT_OFFSET], ATTACH_PLAYER, 0)));
+    assert!(!decodes(state(1, world, ATTACH_VEHICLE, 0)));
+    assert!(!decodes(state(1, [0.0; 3], ATTACH_OBJECT, 0)));
+    // A hide carries only its id.
+    let hide = Outbound::EffectState {
+        event_id: 1,
+        effect_id: 2,
+        active: false,
+        effect: 0,
+        pos: [0.0; 3],
+        attach_kind: 0,
+        attach_id: 0,
+        remaining_ms: 0,
+    };
+    assert!(decodes(hide));
+}
+
+#[test]
+fn an_object_scale_decodes_only_in_range() {
+    let state = |scale: f32| Outbound::ObjectState {
+        event_id: 1,
+        object_id: 2,
+        active: true,
+        model: 3095,
+        pos: [0.0; 3],
+        rot: [0.0; 3],
+        interior: 0,
+        attach_kind: ATTACH_NONE,
+        attach_id: 0,
+        move_ms: 0,
+        to: [0.0; 3],
+        rot_to: [0.0; 3],
+        rev: 1,
+        bone: 0,
+        broken: false,
+        scale,
+        pose_rev: 1,
+        materials: Vec::new(),
+    };
+    let decodes = |p: Outbound| Outbound::decode(&p.encode()).is_some();
+    assert!(decodes(state(MIN_OBJECT_SCALE)));
+    assert!(decodes(state(MAX_OBJECT_SCALE)));
+    assert!(!decodes(state(MIN_OBJECT_SCALE * 0.99)));
+    assert!(!decodes(state(MAX_OBJECT_SCALE * 1.01)));
+    assert!(!decodes(state(0.0)));
+    assert!(!decodes(state(-1.0)));
+    assert!(!decodes(state(f32::NAN)));
+    assert!(!decodes(state(f32::INFINITY)));
+}
+
+#[test]
+fn object_materials_decode_only_valid_by_ascending_slot() {
+    let state = |active: bool, materials: Vec<ObjectMaterial>| Outbound::ObjectState {
+        event_id: 1,
+        object_id: 2,
+        active,
+        model: if active { 3095 } else { 0 },
+        pos: [0.0; 3],
+        rot: [0.0; 3],
+        interior: 0,
+        attach_kind: ATTACH_NONE,
+        attach_id: 0,
+        move_ms: 0,
+        to: [0.0; 3],
+        rot_to: [0.0; 3],
+        rev: 1,
+        bone: 0,
+        broken: false,
+        scale: 1.0,
+        pose_rev: 1,
+        materials,
+    };
+    let look = |slot: u8, color: Option<u32>, source: Option<(u16, u8)>| ObjectMaterial { slot, color, source };
+    let decodes = |p: Outbound| Outbound::decode(&p.encode()).is_some();
+    let full: Vec<ObjectMaterial> = (0..=MAX_OBJECT_MATERIAL_SLOT)
+        .map(|s| look(s, Some(0xFF_FFFF), None))
+        .collect();
+    assert_eq!(full.len(), MAX_OBJECT_MATERIALS);
+    assert!(decodes(state(true, full)));
+    assert!(decodes(state(
+        true,
+        vec![look(3, None, Some((MAX_OBJECT_MODEL, MAX_OBJECT_MATERIAL_SLOT)))]
+    )));
+    assert!(!decodes(state(
+        true,
+        vec![look(MAX_OBJECT_MATERIAL_SLOT + 1, Some(1), None)]
+    )));
+    assert!(!decodes(state(true, vec![look(0, None, None)])), "a look with nothing");
+    assert!(!decodes(state(true, vec![look(0, Some(0x100_0000), None)])));
+    assert!(!decodes(state(true, vec![look(0, None, Some((0, 0)))])));
+    assert!(!decodes(state(
+        true,
+        vec![look(0, None, Some((MAX_OBJECT_MODEL + 1, 0)))]
+    )));
+    assert!(!decodes(state(
+        true,
+        vec![look(0, None, Some((1225, MAX_OBJECT_MATERIAL_SLOT + 1)))]
+    )));
+    assert!(
+        !decodes(state(true, vec![look(2, Some(1), None), look(1, Some(1), None)])),
+        "out of order"
+    );
+    assert!(
+        !decodes(state(true, vec![look(1, Some(1), None), look(1, Some(2), None)])),
+        "a slot twice"
+    );
+    assert!(
+        !decodes(state(false, vec![look(1, Some(1), None)])),
+        "a hide carries no look"
+    );
+    // The count, then 9 bytes a slot: slot, flags, color, model, model slot. Absent parts are zero.
+    let bytes = state(true, vec![look(1, Some(0x123456), None)]).encode();
+    let at = bytes.len() - 9;
+    assert_eq!(bytes[at - 1], 1, "count");
+    let mut stray_model = bytes.clone();
+    stray_model[at + 6] = 1;
+    assert!(Outbound::decode(&stray_model).is_none(), "a model without its flag");
+    let mut stray_flag = bytes.clone();
+    stray_flag[at + 1] = 4;
+    assert!(Outbound::decode(&stray_flag).is_none(), "an unknown flag");
+    let mut stray_color = state(true, vec![look(1, None, Some((1225, 0)))]).encode();
+    stray_color[at + 2] = 1;
+    assert!(Outbound::decode(&stray_color).is_none(), "a color without its flag");
+    let mut too_many = state(true, Vec::new()).encode();
+    *too_many.last_mut().expect("count") = (MAX_OBJECT_MATERIALS + 1) as u8;
+    too_many.extend(std::iter::repeat_n(0, 9 * (MAX_OBJECT_MATERIALS + 1)));
+    assert!(Outbound::decode(&too_many).is_none());
 }
 
 #[test]
@@ -2231,6 +2617,7 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             DialogResponse,
             DialogFormResponse,
             EntityEdit,
+            StudioAction,
             EditCamera,
             MenuInput,
             OfferResponse,
@@ -2239,6 +2626,7 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             ViewAction,
             AuthAssertion,
             PlayerWaypoint,
+            WaterApplied,
             ClientPong
         ]
     );
@@ -2297,8 +2685,11 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             Checkpoint,
             Blip,
             GangZone,
+            BuildingRemoval,
+            WaterLevel,
             ColshapeShape,
             ResourceFiles,
+            ResourceModels,
             ResourceRemove,
             ViewOpen,
             ViewClose,
@@ -2306,7 +2697,12 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             SetWaypoint,
             ObjectState,
             ActorState,
+            EffectState,
             EditState,
+            StudioState,
+            StudioRows,
+            StudioForm,
+            StudioAnswer,
             MenuItems,
             MenuShow,
             MenuHide,

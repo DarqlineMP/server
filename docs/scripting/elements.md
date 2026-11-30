@@ -25,7 +25,7 @@ root                                 dlmp.root
 - An element a resource created hangs under that resource's `dlmp.resource_root`, so a handler attached there hears the
   events of the resource's own elements and nothing else.
 - Players belong to no resource and hang directly under the root.
-- Only the elements in the tree raise events. Labels, blips, markers, actors and teams have handles but raise none.
+- Only the elements in the tree raise events. Labels, blips, markers, actors, effects and teams have handles but raise none.
 
 These tree nodes reach Lua as `Element` handles: `dlmp.root`, `dlmp.resource`, `dlmp.resource_root`, and `dlmp.source`
 while an event is being dispatched. An `Element` only addresses events; reading and acting go through the family
@@ -40,10 +40,13 @@ handles below.
 | pickup | `dlmp.create_pickup` | `dlmp.destroy_pickup`; `dlmp.collect_pickup` of a collectible without `respawn_ms`; the owner's stop | `Pickup` |
 | object | `dlmp.create_object` | `dlmp.destroy_object` (with everything attached to it); the owner's stop; the removal of its parent; the departure of the only player who sees it | `Object` |
 | actor | `dlmp.create_actor` | `dlmp.destroy_actor`; the owner's stop | `Actor` |
+| effect | `dlmp.create_effect` | `dlmp.destroy_effect`; the end of its duration; the owner's stop; the removal of the player or vehicle it is on | `Effect` |
 | label | `dlmp.create_label` | `dlmp.destroy_label`; the owner's stop; the removal of the player or vehicle it is attached to; the departure of the only player who sees it | `Label` |
 | blip | `dlmp.create_blip` | as a label | `Blip` |
 | marker | `dlmp.create_marker` | `dlmp.destroy_marker`; otherwise as a label | `Marker` |
 | gang zone | `dlmp.create_gang_zone` | `dlmp.destroy_gang_zone`; the owner's stop | `GangZone` |
+| building removal | `dlmp.remove_buildings` | `dlmp.restore_buildings`; the owner's stop | `BuildingRemoval` |
+| sea level | `dlmp.set_sea_level` | `dlmp.reset_sea_level`; the owner's stop | `SeaLevel` |
 | checkpoint | `dlmp.create_checkpoint` | `dlmp.destroy_checkpoint`; the owner's stop; the departure of its player | `Checkpoint` |
 | colshape | `dlmp.create_colshape` | `dlmp.destroy_colshape`; the owner's stop | `Colshape` |
 | team | `dlmp.create_team` | `dlmp.destroy_team`; the owner's stop; its members go teamless | `Team` |
@@ -51,6 +54,27 @@ handles below.
 
 The ids of created elements count up and are not reused while the server runs. A player id is a slot: the next
 connection may get the id of a player who left ([Players](#players)).
+
+### Limits
+
+A create past the server's limit fails with `nil, err`. A player is shown the nearest elements of a family up to its
+limit for one player, within the stream distance; the rest come as they get nearer.
+
+| Family | On the server | Shown to one player | Stream distance |
+|---|---|---|---|
+| vehicle | 4096 | 1000, the ones it sits in first | 200 m |
+| pickup | 4096 | 620 | 100 m |
+| object | 65536 | 12000 | the object's `stream_distance`, 300 m by default, up to 1500 m |
+| actor | 1000 | 100 | 150 m |
+| effect | 4096; 1024 a resource, 4 on one player or vehicle | 128 | 200 m |
+| label, blip, marker, gang zone, colshape | 4096 each | 256 labels, 100 blips, 32 markers, 1024 gang zones, 256 colshapes | |
+| building removal | 1024 | 1024 | |
+| sea level | 256 | | |
+| checkpoint | 16 a player | 16 | |
+| team, voice channel | 4096 each | | |
+
+A map document holds up to 65536 objects, 1024 effects, 512 points and checkpoints and 256 of each other family, in a
+file of up to 32 MiB; `dlmp.load_map` fails without placing anything when the server has no room for all of it.
 
 A respawn (`dlmp.respawn_vehicle`) keeps the vehicle, its id and its handles. A vehicle that blew up or drowned stays a
 wreck until it is respawned or destroyed. A collectible pickup collected with `respawn_ms` is not removed: until it

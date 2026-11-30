@@ -103,17 +103,34 @@ pub fn shutdown(session: &mut Session, resources: &mut ResourceHost) -> Vec<Send
     out
 }
 
-/// Hands storage answers to their resources' callbacks.
+/// Hands storage answers to the callbacks and tasks waiting for them, one at a time, each followed by a delivery pass
+/// over the events waiting. A pass is bounded, so an event may still wait when the next answer runs (ADR 0068).
 pub fn after_storage(
     session: &mut Session,
     resources: &mut ResourceHost,
     completions: Vec<crate::storage::Completion>,
 ) -> Vec<Send> {
-    let mut out = {
-        let mut api = session.api();
-        resources.with_api(&mut api, |host| host.deliver_storage(completions)).1
-    };
-    deliver(session, resources, &mut out);
+    answers(session, resources, completions, |host, done| {
+        host.deliver_storage(vec![done])
+    })
+}
+
+/// Hands HTTP answers to the callbacks and tasks waiting for them, as `after_storage` does.
+pub fn after_http(session: &mut Session, resources: &mut ResourceHost, done: Vec<crate::fetch::Done>) -> Vec<Send> {
+    answers(session, resources, done, |host, done| host.deliver_http(vec![done]))
+}
+
+fn answers<A>(
+    session: &mut Session,
+    resources: &mut ResourceHost,
+    answers: Vec<A>,
+    hand: impl Fn(&mut ResourceHost, A),
+) -> Vec<Send> {
+    let mut out = Vec::new();
+    for answer in answers {
+        dispatch(session, resources, &mut out, |host| hand(host, answer));
+        deliver(session, resources, &mut out);
+    }
     out
 }
 
@@ -266,6 +283,7 @@ fn route(session: &mut Session, resources: &mut ResourceHost, event: GameEvent, 
         GameEvent::ViewAction(event) => dispatch(session, resources, out, |host| host.dispatch_view_action(&event)),
         GameEvent::Offer(event) => dispatch(session, resources, out, |host| host.dispatch_offer_event(&event)),
         GameEvent::Edit(event) => dispatch(session, resources, out, |host| host.dispatch_edit_event(&event)),
+        GameEvent::Studio(event) => dispatch(session, resources, out, |host| host.dispatch_studio_event(&event)),
         GameEvent::PickupTouch(touch) => {
             dispatch(session, resources, out, |host| host.dispatch_pickup_interact(&touch))
         }

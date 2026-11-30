@@ -32,10 +32,120 @@ variable.
   [Resources](../scripting/resources.md#startup-list-and-console).
 - `[auth]` names the resource that decides who may join. The bundled `accounts` resource keeps one profile per launcher
   installation.
+- `[storage]` chooses where resources keep their data: SQLite files in `data/` (the default), a PostgreSQL 16, 17
+  or 18 database, or a MySQL or MariaDB server; see [Storage on PostgreSQL](#storage-on-postgresql) and
+  [Storage on MySQL and MariaDB](#storage-on-mysql-and-mariadb).
 - `[metrics] log_interval_seconds` writes the [performance report](README.md#performance-report) to the log at that
   interval; 0 turns it off.
 
 [ADR 0050](../adr/0050-server-config-file.md) explains the design of the file.
+
+## Storage on PostgreSQL
+
+Give the server a database of its own and one role that owns it and may create roles:
+
+```sql
+CREATE ROLE darqlinemp LOGIN CREATEROLE PASSWORD 'a long random password';
+CREATE DATABASE darqlinemp OWNER darqlinemp;
+```
+
+Then select the backend in `server.toml` and pass the password through the environment:
+
+```toml
+[storage]
+backend = "postgres"
+
+[storage.postgres]
+host = "db.example.org"
+database = "darqlinemp"
+user = "darqlinemp"
+ca_file = "postgres-ca.pem"
+```
+
+```sh
+DARQLINEMP_STORAGE_POSTGRES_PASSWORD='a long random password' ./darqlinemp-server
+```
+
+- At start the server checks the version (16 or later), that the role has `CREATEROLE` and owns the database, and
+  takes `CREATE` and `TEMPORARY` on the database and `CREATE` on its schemas away from `PUBLIC`. A failed check stops
+  the server, and so does a schema of another owner that lets `PUBLIC` create objects; the error names the `REVOKE` to
+  run.
+- Each resource with storage gets a schema named after it and two roles, `<user>.<resource>.owner` for its migrations
+  and `<user>.<resource>` for its requests; `pg_hba.conf` must let them log in with a password, like the server role.
+  The server comments the roles it makes and refuses to start a resource whose role name is taken by another role.
+  The server gives them new random passwords at every start and keeps them only in memory. A resource can reach only
+  the rows of its own schema.
+- Roles belong to the whole PostgreSQL cluster: two servers on one cluster need different server roles.
+- `tls = "verify"` needs the CA certificate that signed the database's certificate in `ca_file`; `tls = "off"` is for a
+  database on the same host or a private network.
+- Stopping or removing a resource keeps its schema and roles; drop them by hand when the data is no longer needed.
+
+[ADR 0069](../adr/0069-postgresql-storage.md) explains the design.
+
+## Storage on MySQL and MariaDB
+
+The server supports MySQL 8.4 and 9.7 and MariaDB 10.11, 11.4, 11.8 and 12.3, and its tests run on each of them.
+Newer releases speak the same protocol and are expected to work, but are not tested. Other servers that speak the
+MySQL protocol, such as Percona Server, TiDB or Vitess, are not supported: they may accept the connection and still
+differ in SQL, types or transactions.
+
+Give the server a database of its own and one user that may create users and owns every database whose name starts
+with that database's name and an underscore. As an administrator:
+
+```sql
+CREATE USER 'darqlinemp'@'%' IDENTIFIED BY 'a long random password';
+GRANT CREATE USER ON *.* TO 'darqlinemp'@'%';
+CREATE DATABASE darqlinemp;
+GRANT ALL PRIVILEGES ON darqlinemp.* TO 'darqlinemp'@'%';
+GRANT ALL PRIVILEGES ON `darqlinemp\_%`.* TO 'darqlinemp'@'%' WITH GRANT OPTION;
+```
+
+Then select the backend in `server.toml` and pass the password through the environment:
+
+```toml
+[storage]
+backend = "mysql"
+
+[storage.mysql]
+host = "db.example.org"
+database = "darqlinemp"
+user = "darqlinemp"
+ca_file = "mysql-ca.pem"
+```
+
+```sh
+DARQLINEMP_STORAGE_MYSQL_PASSWORD='a long random password' ./darqlinemp-server
+```
+
+- `backend = "mysql"` covers both products. The server finds out at start which one it reached, and resources see it
+  as `dlmp.db.backend`, `"mysql"` or `"mariadb"`, and take the migrations of that name.
+- At start the server checks the version, that the user has `CREATE USER` and may grant on the databases
+  `darqlinemp\_%`, and makes three tables of its own in `darqlinemp`: the users and databases it made and the
+  migrations it applied. A
+  failed check stops the server, and the error names the missing `GRANT`. On MySQL, `partial_revokes` must be off, as
+  it turns the wildcard of that grant into a literal character.
+- Each resource with storage gets the database `darqlinemp_<resource>` and two users, `darqlinemp.<resource>.owner`
+  for its migrations and `darqlinemp.<resource>` for its requests, at host `%`. A user name is at most 32 bytes, so
+  the server database's name and the resource's name together have at most 25. The server refuses to start a resource
+  whose user or database name is taken by one it did not make, or whose user has a grant beyond its database, such as a
+  role or, on MariaDB, a grant to `PUBLIC`. It gives the users new random passwords at every start and keeps them only
+  in memory. A resource can reach only the rows of its own database.
+- A server that keeps a binary log, as MySQL does by default, lets the resources' migrations create triggers and
+  stored functions only with `log_bin_trust_function_creators` on; the server warns at start when it is off.
+- `CREATE USER` lets its holder change other accounts: on MySQL every account without the `SYSTEM_USER` privilege,
+  on MariaDB every account. Keep the server user's password as safe as an administrator's, or give the server an
+  instance of its own.
+- Two servers on one instance need server databases whose names do not start one another's, such as `dlmp_a` and
+  `dlmp_b`.
+- `tls = "verify"` needs the CA certificate that signed the database's certificate in `ca_file`; `tls = "off"` is for a
+  database on the same host or a private network.
+- A resource whose database is gone while its migrations are recorded does not start: restore the database from a
+  backup, or delete the resource's rows from `darqlinemp.dlmp_migrations` to start it empty.
+- Stopping or removing a resource keeps its database and users; drop them by hand when the data is no longer needed,
+  and delete the resource's rows from `darqlinemp.dlmp_users`, `darqlinemp.dlmp_databases` and
+  `darqlinemp.dlmp_migrations`.
+
+[ADR 0070](../adr/0070-mysql-mariadb-storage.md) explains the design.
 
 ## Default file
 

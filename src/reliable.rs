@@ -30,6 +30,14 @@ impl LanePayload for Outbound {
     }
 }
 
+/// The most bundles `count` events of `wire_len` bytes each take when enqueued one after another, whatever bundle is
+/// open before them: the room `droppable_room` must show for them.
+pub(crate) fn bundles_for(count: usize, wire_len: usize) -> usize {
+    let per_bundle = ((RELIABLE_BUNDLE_MAX_LEN - RELIABLE_BUNDLE_HEADER_LEN) / (RELIABLE_BUNDLE_ITEM_LEN + wire_len))
+        .clamp(1, RELIABLE_BUNDLE_MAX_COUNT);
+    count.div_ceil(per_bundle)
+}
+
 /// The retransmission timeout before the first round-trip sample, and its floor after (ADR 0058): a link that acks
 /// within it resends as with a fixed RTO. The tick that drives resends is only the wakeup granularity; the age of an
 /// event's last send gates its resend.
@@ -398,6 +406,21 @@ mod tests {
         assert_eq!(e.enqueue(now, |id| id), Some(2));
         assert_eq!(e.tx_unacked.len(), 2);
         assert_eq!(e.sent(), 2);
+    }
+
+    #[test]
+    fn events_in_a_row_take_no_more_bundles_than_counted() {
+        let now = Instant::now();
+        for count in [0, 1, PER_BUNDLE, PER_BUNDLE + 1, 600] {
+            let mut e = ep();
+            e.enqueue(now, |id| id);
+            let before = e.tx_unacked.len();
+            for _ in 0..count {
+                e.enqueue(now, |id| id);
+            }
+            assert!(e.tx_unacked.len() - before <= bundles_for(count, 100), "{count}");
+        }
+        assert_eq!(bundles_for(PER_BUNDLE + 1, 100), 2);
     }
 
     #[test]

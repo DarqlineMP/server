@@ -123,6 +123,62 @@ pub(super) fn install(
         lua.create_function(move |lua, z: AnyUserData| destroy_owned(lua, &ctx, &reg, handles::gang_zone_arg(&z)?))?,
     )?;
 
+    // dlmp.remove_buildings({...}) -> removal | nil, err; dlmp.restore_buildings(removal) brings back what no other
+    // removal covers. Owned like the rest: stop restores.
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "remove_buildings",
+        lua.create_function(move |lua, t: Table| {
+            let params = args::parse_building_removal(&t)?;
+            let result = dispatch::access_deferred(&ctx, |api, sends| {
+                api.add_building_removal(params)
+                    .map(|(rid, v)| {
+                        sends.extend(v);
+                        rid
+                    })
+                    .map_err(|e| e.to_string())
+            })?;
+            created(lua, &reg, id, result, |rid| LuaBuildingRemoval { id: rid })
+        })?,
+    )?;
+
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "restore_buildings",
+        lua.create_function(move |lua, r: AnyUserData| {
+            destroy_owned(lua, &ctx, &reg, handles::building_removal_arg(&r)?)
+        })?,
+    )?;
+
+    // dlmp.set_sea_level({level, virtual_world?, interior?}) -> sea_level | nil, err; dlmp.reset_sea_level(sea_level)
+    // gives the scope the level set before it, or the game's own. Owned like the rest: stop resets.
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "set_sea_level",
+        lua.create_function(move |lua, t: Table| {
+            let params = args::parse_sea_level(&t)?;
+            let result = dispatch::access_deferred(&ctx, |api, sends| {
+                api.set_sea_level(params)
+                    .map(|(sid, v)| {
+                        sends.extend(v);
+                        sid
+                    })
+                    .map_err(|e| e.to_string())
+            })?;
+            created(lua, &reg, id, result, |sid| LuaSeaLevel { id: sid })
+        })?,
+    )?;
+
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "reset_sea_level",
+        lua.create_function(move |lua, s: AnyUserData| destroy_owned(lua, &ctx, &reg, handles::sea_level_arg(&s)?))?,
+    )?;
+
     let ctx = dispatch.clone();
     let reg = registries.clone();
     dlmp.set(

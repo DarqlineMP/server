@@ -21,10 +21,11 @@ planned items have no dates. [What DarqlineMP adds](#what-darqlinemp-adds) lists
 | Client-side scripts | Not yet | Game modes run on the server, and interfaces use the built-in dialogs, menus and HUD widgets or a [view](../guides/views.md) ([ADR 0049](../adr/0049-resource-client-files-and-views.md)). Client-side scripting is considered when game modes need what these tools cannot do. |
 | Pawn scripts, script compatibility | Not planned | Game modes are ported, not loaded unchanged: see [Moving a game mode](README.md). |
 | Native plugins and modules | Not planned | Resources run in a [sandbox](../scripting/errors-and-sandbox.md); storage, commands and dialogs are built in. |
-| Database | Available | Each resource has its own SQLite database; a call is queued and answers in a callback: [Storing data](../guides/storage.md). |
-| MySQL, MariaDB and PostgreSQL | Planned | As server-wide backends for resource storage. |
-| Database calls with `await` | Planned | Coroutine forms of the storage calls, next to the callbacks. |
-| HTTP requests from resources | Planned | A resource has no network access today. |
+| Database | Available | Each resource has its own database in the server's SQLite, PostgreSQL, MySQL or MariaDB storage; a call is queued and answers in a callback or, inside a task, as the result of an `_await` call: [Storing data](../guides/storage.md). |
+| PostgreSQL | Available | Versions 16 to 18, chosen in [`server.toml`](../server/configuration.md#storage-on-postgresql); each resource gets a schema and roles of its own. |
+| MySQL and MariaDB | Available | MySQL 8.4 and 9.7, MariaDB 10.11 to 12.3, chosen in [`server.toml`](../server/configuration.md#storage-on-mysql-and-mariadb); each resource gets a database and users of its own. Other servers of the MySQL protocol are not supported. |
+| Database calls with `await` | Available | [`dlmp.async`](../../resources/.types/dlmp.lua#dlmp.async) starts a task the server resumes with each answer of [`dlmp.db.query_await`](../../resources/.types/dlmp.lua#DlmpDb.query_await) and the other `_await` calls ([ADR 0068](../adr/0068-lua-tasks.md)). |
+| HTTP requests from resources | Available | HTTPS to public addresses through [`dlmp.http.request`](../../resources/.types/dlmp.lua#DlmpHttp.request), answered in a callback or a task ([ADR 0076](../adr/0076-outbound-https-from-resources.md)). |
 | Remote console | Available | [Remote console](../server/remote-console.md). |
 | Accounts and login | Available | The bundled `accounts` resource keeps one profile per launcher installation: [Configuration](../server/configuration.md). |
 | Admin rights (ACL) | Not yet | A game mode keeps its own rights, for example by account id in its database. |
@@ -68,12 +69,12 @@ planned items have no dates. [What DarqlineMP adds](#what-darqlinemp-adds) lists
 | System | Status | Notes |
 |---|---|---|
 | Objects | Available | Create, move, attach to players, bones, vehicles and objects, show to one player, break by the game mode, report the object a shot hits; streamed by the server: [`dlmp.create_object`](../../resources/.types/dlmp.lua#dlmp.create_object). |
-| Object scale | Planned | |
-| Object textures and colors | Planned | SA:MP material text is not yet planned. |
-| Removing the game's buildings | Planned | |
-| Custom models | Planned | |
-| Water level | Planned | |
-| Visual effects | Planned | Preset effects of the game. |
+| Object scale | Available | One size on all three axes, 0.1 to 10 times the model's, its collision included: players stand on a scaled object and shots stop at it. Models with a damaged look or a time of day keep their size; up to 256 models at other sizes in the world at once: [`Object:set_scale`](../../resources/.types/dlmp.lua#Object:set_scale). |
+| Object materials | Available | Per object and material slot: a color that tints the slot's material, the material of a slot of another object model, or both; other objects of the model keep its look. Text on a material is not planned; up to 64 source models in the world at once: [`Object:set_material`](../../resources/.types/dlmp.lua#Object:set_material). |
+| Removing the game's buildings | Available | By model (or every model) within a sphere, in a virtual world and interior: the look and the collision go for the players there, removals add up and come back when destroyed or when their resource stops; also in map documents. From about 0.5 km away the game draws the area from prebuilt meshes that still show the building: [`dlmp.remove_buildings`](../../resources/.types/dlmp.lua#dlmp.remove_buildings), [ADR 0071](../adr/0071-building-removal-by-world-scope.md). |
+| Custom models | Partial | A resource ships object models as glTF binary files with an optional COL3 collision; the server checks and compiles them, a server runs up to 3739 of them and each player loads the ones shown to them; objects of them draw and collide like the game's own; map documents name them `resource/model` and the Studio's library offers them with previews ([ADR 0074](../adr/0074-resource-models.md), [ADR 0075](../adr/0075-resource-models-at-scale.md), [`dlmp.get_model`](../../resources/.types/dlmp.lua#dlmp.get_model)). Materials follow glTF's metallic-roughness model with normal maps, emission and transparency. Vehicle and ped models are planned. |
+| Water level | Available | The sea within the map, per virtual world and interior, look and gameplay alike: players swim, drown and float boats at the new height, and a lower sea leaves its bed dry. The latest level set for a world applies; resetting it or stopping its resource brings back the one before. Lakes, rivers, pools, the sea beyond the map's edge, new water areas and waves are not covered: [`dlmp.set_sea_level`](../../resources/.types/dlmp.lua#dlmp.set_sea_level), [ADR 0072](../adr/0072-sea-level-by-world-scope.md). |
+| Visual effects | Partial | Preset effects of the game: smoke, a small puff of smoke, a signal flare, blowing sand and two water jets, at a point or on a player or vehicle, for a set time or until destroyed; streamed by the server. Purely visual: no damage, fire or collision. Sparks, explosions, fire and custom effects are not covered: [`dlmp.create_effect`](../../resources/.types/dlmp.lua#dlmp.create_effect). |
 | Pickups, 3D text labels, map icons | Available | [`dlmp.create_pickup`](../../resources/.types/dlmp.lua#dlmp.create_pickup), [`dlmp.create_label`](../../resources/.types/dlmp.lua#dlmp.create_label), [`dlmp.create_blip`](../../resources/.types/dlmp.lua#dlmp.create_blip). |
 | Checkpoints | Partial | Normal, race and air checkpoints: [`dlmp.create_checkpoint`](../../resources/.types/dlmp.lua#dlmp.create_checkpoint). MTA markers other than checkpoints (cylinder, arrow, ring, corona) have no counterpart. |
 | Gang zones, collision shapes | Available | [`dlmp.create_gang_zone`](../../resources/.types/dlmp.lua#dlmp.create_gang_zone), [`dlmp.create_colshape`](../../resources/.types/dlmp.lua#dlmp.create_colshape). |
@@ -81,7 +82,7 @@ planned items have no dates. [What DarqlineMP adds](#what-darqlinemp-adds) lists
 | Actors | Partial | Characters that stand, play animations, aim a weapon and sit in vehicles: [`Actor`](../../resources/.types/dlmp.lua#Actor). An actor has no health, takes no damage, never fires and raises no hit events. |
 | NPCs that move | Planned | Characters that walk through the world under the server's control. |
 | NPC combat, driving and recordings | Not yet | |
-| Map editor and map files | Available | The bundled `map_editor` resource edits maps in the game; a game mode loads them with [`dlmp.load_map`](../../resources/.types/dlmp.lua#dlmp.load_map) ([ADR 0043](../adr/0043-edit-session-and-map-documents.md)). |
+| Map editor and map files | Available | The bundled `map_editor` resource edits maps in the game's built-in Studio: a library of the game's models and of the running resources' models with previews, placing under the cursor, the scene list and an inspector of typed fields, object sizes and material looks, building removals and preset effects. A game mode loads the maps with [`dlmp.load_map`](../../resources/.types/dlmp.lua#dlmp.load_map) ([ADR 0043](../adr/0043-edit-session-and-map-documents.md), [ADR 0073](../adr/0073-native-studio-driven-by-the-editing-resource.md)); another editing resource drives the same Studio with `dlmp.studio_state`, `studio_rows` and `studio_form`. |
 
 ## Interface and sound
 
@@ -90,7 +91,7 @@ planned items have no dates. [What DarqlineMP adds](#what-darqlinemp-adds) lists
 | Chat and commands | Available | [Chat and commands](../guides/chat-and-commands.md). |
 | Dialogs, menus, tables | Available | [Dialogs and the HUD](../guides/dialogs-and-hud.md). |
 | Text draws, DX drawing | Not planned | There is no drawing API. HUD widgets replace common text draws: status lines, announcements, countdowns, progress, notifications, gauges, speedometer, kill feed ([Dialogs and the HUD](../guides/dialogs-and-hud.md)); a [view](../guides/views.md) draws a custom interface in HTML. |
-| 3D model previews | Partial | A [view](../guides/views.md) draws the resource's own 3D models with WebGL; until `.glb` files are accepted, their geometry ships as JSON or JavaScript. Previews of the game's own skins, vehicles and objects, as SA:MP preview text draws show them, are not available yet and would come as a built-in widget. |
+| 3D model previews | Partial | A [view](../guides/views.md) draws the resource's own 3D models with WebGL from `.glb` client files. Previews of the game's own skins, vehicles and objects, as SA:MP preview text draws show them, are not available yet and would come as a built-in widget. |
 | Custom interfaces (HTML) | Available | [Views](../guides/views.md): an HTML page of the resource, isolated from the game and the network. |
 | The game's HUD | Available | Hide or redraw its components, themes: [`dlmp.set_game_hud_visible`](../../resources/.types/dlmp.lua#dlmp.set_game_hud_visible), [Theme editor](../theme-editor.md). |
 | Sounds and audio streams | Partial | The game's sounds by id ([sound catalog](../catalog/sounds.md)) and one audio stream per player by URL: [`player:play_audio_stream`](../../resources/.types/dlmp.lua#Player:play_audio_stream). A sound cannot follow an element. |
@@ -132,7 +133,12 @@ Built into DarqlineMP; a SA:MP or MTA server usually gets these from plugins and
 
 **Resources**
 
-- Each resource has its own SQLite database with migrations: [Storing data](../guides/storage.md).
+- Each resource has its own database with migrations, in SQLite, PostgreSQL, MySQL or MariaDB:
+  [Storing data](../guides/storage.md).
+- Tasks wait for database answers and HTTPS requests with `await` instead of nesting callbacks:
+  [`dlmp.async`](../../resources/.types/dlmp.lua#dlmp.async).
+- Object models from glTF binary files, with metallic-roughness materials, checked and compiled by the server:
+  [ADR 0074](../adr/0074-resource-models.md).
 - Everything a resource creates is removed when it stops, so a reload starts clean:
   [Lifecycle](../scripting/resources.md#lifecycle).
 - A handle never acts on a new player who got a reused id: [Handles after removal](../scripting/elements.md#handles-after-removal).

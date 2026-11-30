@@ -6,8 +6,8 @@ use crate::client_files::ClientResource;
 use crate::event::{ViewActionEvent, ViewClosed};
 use crate::ids::ViewId;
 use crate::protocol::{
-    MAX_VIEW_DATA_PARTS, RESOURCE_FILES_PER_PACKET, VIEW_DATA_LEN, VIEW_FIELD_NUMBER, VIEW_FIELDS_LEN,
-    VIEW_INPUT_REGIONS, VIEW_NAME_LEN, VIEW_ORIGINS_LEN, VIEW_STATUS_INTEGRITY, VIEW_STATUS_READY,
+    CLIENT_FILE_ENTRY_LEN, MAX_VIEW_DATA_PARTS, VIEW_DATA_LEN, VIEW_FIELD_NUMBER, VIEW_FIELDS_LEN, VIEW_INPUT_REGIONS,
+    VIEW_NAME_LEN, VIEW_ORIGINS_LEN, VIEW_STATUS_INTEGRITY, VIEW_STATUS_READY,
 };
 use crate::reliable::MAX_PENDING_RELIABLE;
 use crate::sdk::{ApiError, ViewAction, ViewCloseReason, ViewField, ViewFieldKind, ViewInput, ViewParams, ViewValue};
@@ -140,7 +140,7 @@ fn good_move() -> Vec<(&'static str, ViewValue)> {
 
 // A ready view of resource "ui" for player 0 at revision 0.
 fn ready_view(s: &mut Session, c: &mut Client) -> ViewId {
-    s.api().add_client_resource(ui("ui", 1, 1));
+    s.api().add_client_resource(ui("ui", 1, 1)).unwrap();
     let (view, _) = s.api().open_view(PlayerId(0), params()).expect("open");
     c.status(s, view.0, VIEW_STATUS_READY);
     assert_eq!(drain!(s, ViewReady).len(), 1);
@@ -151,22 +151,28 @@ fn ready_view(s: &mut Session, c: &mut Client) -> ViewId {
 fn a_manifest_reaches_everyone_now_and_every_newcomer() {
     let mut s = session();
     connect(&mut s, addr(1));
-    let sends = s.api().add_client_resource(ui("ui", 7, RESOURCE_FILES_PER_PACKET + 2));
-    let chunks: Vec<_> = sends
+    let res = ui("ui", 7, 9);
+    let sends = s.api().add_client_resource(res.clone()).unwrap();
+    let announced: Vec<_> = sends
         .iter()
         .filter_map(|x| match x.packet {
             Outbound::ResourceFiles {
                 generation,
-                total,
-                first,
-                count,
+                files,
+                size,
+                sha256,
                 ..
-            } => Some((generation, total, first, count)),
+            } => Some((generation, files, size, sha256)),
             _ => None,
         })
         .collect();
-    let per = RESOURCE_FILES_PER_PACKET as u8;
-    assert_eq!(chunks, vec![(7, per + 2, 0, per), (7, per + 2, per, 2)]);
+    assert_eq!(
+        announced,
+        vec![(7, 9, (9 * CLIENT_FILE_ENTRY_LEN) as u32, res.manifest_sha256)]
+    );
+    let entries = crate::protocol::read_client_manifest(&res.manifest).expect("a manifest");
+    assert_eq!(entries.len(), 9);
+    assert_eq!(entries[0].0, res.files[0].path);
     let newcomer = s.client_hello(
         &crate::session::Hello {
             version: crate::protocol::PROTOCOL_VERSION,
@@ -182,7 +188,7 @@ fn a_manifest_reaches_everyone_now_and_every_newcomer() {
             .iter()
             .filter(|x| matches!(x.packet, Outbound::ResourceFiles { .. }))
             .count(),
-        2
+        1
     );
 }
 
@@ -215,7 +221,7 @@ fn a_view_opens_only_on_a_running_resource_entry_and_replaces_the_open_one() {
         s.api().open_view(PlayerId(0), params()).unwrap_err(),
         ApiError::NoClientFiles
     );
-    s.api().add_client_resource(ui("ui", 1, 1));
+    s.api().add_client_resource(ui("ui", 1, 1)).unwrap();
     let mut missing = params();
     missing.entry = "other.html".into();
     assert_eq!(
@@ -349,7 +355,7 @@ fn an_action_needs_the_open_loaded_view_of_its_connection_at_its_revision() {
     let mut s = session();
     let mut a = client(&mut s, 1);
     let mut b = client(&mut s, 2);
-    s.api().add_client_resource(ui("ui", 1, 1));
+    s.api().add_client_resource(ui("ui", 1, 1)).unwrap();
     let (view, _) = s.api().open_view(PlayerId(0), params()).unwrap();
     a.act(&mut s, view.0, 0, "save", &[]);
     assert!(drain!(s, ViewAction).is_empty(), "before the page loaded");
@@ -380,7 +386,7 @@ fn an_action_needs_the_open_loaded_view_of_its_connection_at_its_revision() {
 fn a_failure_status_closes_the_view_for_its_resource() {
     let mut s = session();
     let mut c = client(&mut s, 1);
-    s.api().add_client_resource(ui("ui", 1, 1));
+    s.api().add_client_resource(ui("ui", 1, 1)).unwrap();
     let (view, _) = s.api().open_view(PlayerId(0), params()).unwrap();
     c.status(&mut s, view.0, 9);
     assert!(

@@ -2385,6 +2385,75 @@ fn the_last_driver_is_kept_until_that_player_leaves() {
 }
 
 #[test]
+fn a_drowning_is_judged_by_the_sea_levels_its_client_may_show() {
+    use crate::protocol::VEHICLE_DEATH_DROWNED;
+    let mut s = session();
+    // Santa Maria Beach: its shallows lie under the game's sea.
+    s.api()
+        .set_spawn(crate::spawn::SpawnPoint {
+            pos: [330.0, -1990.0, 8.0],
+            heading: 0.0,
+            interior: 0,
+        })
+        .expect("finite point");
+    join(&mut s, addr(1));
+    let vid = infernus_at_spawn(&mut s);
+    enter(&mut s, addr(1), 1, vid, 0);
+    let mut st = driving_state(s.api().spawn_point().pos);
+    st.pos[2] = 1.0;
+    // The sea level and the event id of the `WaterLevel` that took it to the client.
+    let drain = |s: &mut Session| {
+        let (id, sends) = s
+            .api()
+            .set_sea_level(crate::sdk::SeaLevelParams {
+                level: -20.0,
+                scope: WorldScope::default(),
+            })
+            .expect("valid");
+        let event = sends
+            .iter()
+            .find_map(|x| match x.packet {
+                Outbound::WaterLevel { event_id, .. } => Some(event_id),
+                _ => None,
+            })
+            .expect("sent");
+        (id, event)
+    };
+    let applied = |s: &mut Session, event_id: u32, level_event: u32| {
+        let sends = s.handle(Inbound::WaterApplied { event_id, level_event }, addr(1));
+        assert!(
+            sends
+                .iter()
+                .any(|x| matches!(x.packet, Outbound::ServerAck { ack } if ack == event_id)),
+            "acked, applied or not"
+        );
+    };
+    let (drained, event) = drain(&mut s);
+    s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(1));
+    // Its client applied the drain after every report it sent before.
+    applied(&mut s, 2, event);
+    vehicle_frame(&mut s, addr(1), vid, st);
+    assert!(
+        vehicle_deaths(&die(&mut s, addr(1), 3, vid, 0, VEHICLE_DEATH_DROWNED)).is_empty(),
+        "drowned on a drained seabed its client has"
+    );
+    // Its client has not applied the levels since: a report may come from under the game's sea.
+    s.api().reset_sea_level(drained).expect("known");
+    drain(&mut s);
+    s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(1));
+    // Naming a level never sent, or one applied before, moves nothing on.
+    applied(&mut s, 4, u32::MAX);
+    applied(&mut s, 5, event);
+    s.advance(Duration::from_secs(10));
+    vehicle_frame(&mut s, addr(1), vid, st);
+    assert_eq!(
+        vehicle_deaths(&die(&mut s, addr(1), 6, vid, 0, VEHICLE_DEATH_DROWNED)).len(),
+        1,
+        "drowned just before the sea drained"
+    );
+}
+
+#[test]
 fn a_drowned_vehicle_is_a_wreck_that_keeps_its_health_and_shows_as_drowned() {
     use crate::protocol::{VEHICLE_DEATH_DROWNED, VEHICLE_DEATH_EXPLODED};
     let mut s = session();
@@ -2400,12 +2469,26 @@ fn a_drowned_vehicle_is_a_wreck_that_keeps_its_health_and_shows_as_drowned() {
         vehicle_deaths(&die(&mut s, addr(1), 2, vid, 0, VEHICLE_DEATH_DROWNED)).is_empty(),
         "drowned on a street"
     );
+    // A raised sea floods only the ground under the game's sea, which the street is not.
+    let (flood, _) = s
+        .api()
+        .set_sea_level(crate::sdk::SeaLevelParams {
+            level: 15.0,
+            scope: WorldScope::default(),
+        })
+        .expect("valid");
+    vehicle_frame(&mut s, addr(1), vid, st);
+    assert!(
+        vehicle_deaths(&die(&mut s, addr(1), 3, vid, 0, VEHICLE_DEATH_DROWNED)).is_empty(),
+        "drowned on a street by a flood"
+    );
+    s.api().reset_sea_level(flood).expect("known");
     st.pos = [spawn[0], spawn[1], 1.0];
     vehicle_frame(&mut s, addr(1), vid, st);
 
     // An unknown cause is dropped; drowning reaches everyone with its cause.
-    assert!(vehicle_deaths(&die(&mut s, addr(1), 2, vid, 0, 7)).is_empty());
-    let sends = die(&mut s, addr(1), 3, vid, 0, VEHICLE_DEATH_DROWNED);
+    assert!(vehicle_deaths(&die(&mut s, addr(1), 4, vid, 0, 7)).is_empty());
+    let sends = die(&mut s, addr(1), 5, vid, 0, VEHICLE_DEATH_DROWNED);
     let causes: Vec<u8> = sends
         .iter()
         .filter_map(|x| match x.packet {

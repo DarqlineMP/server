@@ -16,6 +16,8 @@ const PKT_VIEW_STATUS: u8 = 0x9B;
 
 const PKT_VIEW_ACTION: u8 = 0x9C;
 
+const PKT_RESOURCE_MODELS: u8 = 0xB4;
+
 /// Bytes of a resource name with a client part, NUL-padded.
 pub const RESOURCE_NAME_LEN: usize = 32;
 
@@ -25,18 +27,116 @@ pub const CLIENT_PATH_LEN: usize = 96;
 /// A client file's SHA-256.
 pub const CLIENT_FILE_HASH_LEN: usize = 32;
 
-pub const MAX_CLIENT_FILES: usize = 64;
+pub const MAX_CLIENT_FILES: usize = 2048;
 
 pub const MAX_CLIENT_FILE_SIZE: u32 = 4 * 1024 * 1024;
 
-pub const MAX_CLIENT_RESOURCE_SIZE: u64 = 16 * 1024 * 1024;
+pub const MAX_CLIENT_RESOURCE_SIZE: u64 = 256 * 1024 * 1024;
+
+/// Running resources with client files: a client holds the manifests of this many at once.
+pub const MAX_RUNNING_CLIENT_RESOURCES: usize = 64;
+
+/// Client files of every running resource together.
+pub const MAX_RUNNING_CLIENT_FILES: usize = 16384;
+
+pub const MAX_RUNNING_CLIENT_SIZE: u64 = 1024 * 1024 * 1024;
 
 /// One manifest entry: path, size, hash.
 pub const CLIENT_FILE_ENTRY_LEN: usize = CLIENT_PATH_LEN + 4 + CLIENT_FILE_HASH_LEN;
 
-pub const RESOURCE_FILES_PER_PACKET: usize = 7;
+/// The model numbers resource models take, as inclusive ranges: numbers no model of the game holds, apart from the ids
+/// clients use themselves.
+pub const RESOURCE_MODEL_NUMBERS: &[(u16, u16)] = &[
+    (1194, 1206),
+    (1326, 1326),
+    (1573, 1573),
+    (1699, 1699),
+    (2883, 2884),
+    (3136, 3166),
+    (3176, 3177),
+    (3179, 3186),
+    (3188, 3192),
+    (3194, 3213),
+    (3215, 3220),
+    (3222, 3240),
+    (3245, 3245),
+    (3247, 3248),
+    (3251, 3251),
+    (3254, 3254),
+    (3266, 3266),
+    (3348, 3349),
+    (3416, 3416),
+    (3429, 3429),
+    (3610, 3611),
+    (3784, 3784),
+    (3870, 3871),
+    (3883, 3883),
+    (3889, 3889),
+    (3974, 3974),
+    (4542, 4549),
+    (4763, 4805),
+    (5085, 5085),
+    (5090, 5104),
+    (5376, 5389),
+    (5683, 5702),
+    (6011, 6034),
+    (6254, 6254),
+    (6258, 6279),
+    (6348, 6348),
+    (6526, 6862),
+    (7393, 7414),
+    (7974, 7977),
+    (9194, 9204),
+    (9268, 9268),
+    (9479, 9481),
+    (10311, 10314),
+    (10745, 10749),
+    (11418, 11419),
+    (11682, 12799),
+    (13564, 13589),
+    (13668, 13671),
+    (13891, 14382),
+    (14529, 14529),
+    (14555, 14555),
+    (14557, 14557),
+    (14644, 14649),
+    (14658, 14659),
+    (14696, 14698),
+    (14729, 14734),
+    (14766, 14769),
+    (14857, 14857),
+    (14884, 14884),
+    (14899, 14899),
+    (14904, 15024),
+    (15065, 15999),
+    (16791, 16999),
+    (17475, 17499),
+    (17975, 17975),
+    (17977, 17977),
+    (17979, 17999),
+    (18037, 18037),
+    (18103, 18103),
+    (18106, 18108),
+    (18110, 18111),
+    (18113, 18199),
+];
 
-pub const RESOURCE_FILES_BODY_LEN: usize = RESOURCE_FILES_PER_PACKET * CLIENT_FILE_ENTRY_LEN;
+/// Whether resource models may take `model`.
+pub fn resource_model_number_ok(model: u16) -> bool {
+    RESOURCE_MODEL_NUMBERS
+        .iter()
+        .any(|&(first, last)| (first..=last).contains(&model))
+}
+
+/// Models of one resource run, announced in `ResourceModels` parts.
+pub const MAX_RESOURCE_MODELS: usize = 1024;
+
+/// One `ResourceModels` entry: model number, base model, index of its model file in the run's manifest.
+pub const RESOURCE_MODEL_ENTRY_LEN: usize = 6;
+
+pub const RESOURCE_MODELS_PER_PACKET: usize = 128;
+
+pub const RESOURCE_MODELS_BODY_LEN: usize = RESOURCE_MODELS_PER_PACKET * RESOURCE_MODEL_ENTRY_LEN;
 
 pub const VIEW_INPUT_NONE: u8 = 0;
 
@@ -187,6 +287,8 @@ pub fn client_file_mime(path: &str) -> Option<&'static str> {
         "svg" => "image/svg+xml",
         "woff2" => "font/woff2",
         "ttf" => "font/ttf",
+        "glb" => "model/gltf-binary",
+        "model" => "application/octet-stream",
         _ => return None,
     })
 }
@@ -291,19 +393,47 @@ pub fn put_client_file_entry(out: &mut Vec<u8>, path: &str, size: u32, sha256: &
     *out = w.finish();
 }
 
-fn resource_files_ok(total: u8, first: u8, count: u8, entries: &[u8; RESOURCE_FILES_BODY_LEN]) -> bool {
+/// Writes one `ResourceModels` entry.
+pub fn put_resource_model_entry(out: &mut Vec<u8>, model: u16, base: u16, file: u16) {
+    out.extend_from_slice(&model.to_le_bytes());
+    out.extend_from_slice(&base.to_le_bytes());
+    out.extend_from_slice(&file.to_le_bytes());
+}
+
+// Entries `first..first + count` of `total` models: each with a resource model number and a file within the manifest's
+// limit, and nothing after the last.
+fn resource_models_ok(total: u16, first: u16, count: u8, entries: &[u8; RESOURCE_MODELS_BODY_LEN]) -> bool {
     let (total, first, count) = (usize::from(total), usize::from(first), usize::from(count));
-    if !(1..=MAX_CLIENT_FILES).contains(&total)
-        || !(1..=RESOURCE_FILES_PER_PACKET).contains(&count)
+    if !(1..=MAX_RESOURCE_MODELS).contains(&total)
+        || !(1..=RESOURCE_MODELS_PER_PACKET).contains(&count)
         || first + count > total
     {
         return false;
     }
-    let used = count * CLIENT_FILE_ENTRY_LEN;
-    entries[..used].as_chunks::<CLIENT_FILE_ENTRY_LEN>().0.iter().all(|e| {
-        let size = u32::from_le_bytes(e[CLIENT_PATH_LEN..CLIENT_PATH_LEN + 4].try_into().unwrap_or_default());
-        client_path_ok(&e[..CLIENT_PATH_LEN]) && size <= MAX_CLIENT_FILE_SIZE
-    }) && entries[used..].iter().all(|&b| b == 0)
+    let (used, tail) = entries.split_at(count * RESOURCE_MODEL_ENTRY_LEN);
+    tail.iter().all(|&b| b == 0)
+        && used.chunks(RESOURCE_MODEL_ENTRY_LEN).all(|e| {
+            resource_model_number_ok(u16::from_le_bytes([e[0], e[1]]))
+                && usize::from(u16::from_le_bytes([e[4], e[5]])) < MAX_CLIENT_FILES
+        })
+}
+
+/// The entries of a manifest as served over HTTP: (path, size, SHA-256) in order. None when its length is not a whole
+/// number of 1..=`MAX_CLIENT_FILES` entries, or an entry breaks the path or size rule.
+pub fn read_client_manifest(bytes: &[u8]) -> Option<Vec<(&str, u32, [u8; CLIENT_FILE_HASH_LEN])>> {
+    let (entries, rest) = bytes.as_chunks::<CLIENT_FILE_ENTRY_LEN>();
+    if !rest.is_empty() || !(1..=MAX_CLIENT_FILES).contains(&entries.len()) {
+        return None;
+    }
+    entries
+        .iter()
+        .map(|e| {
+            let path = padded_text(&e[..CLIENT_PATH_LEN]).filter(|p| client_path_str_ok(p))?;
+            let size = u32::from_le_bytes(e[CLIENT_PATH_LEN..CLIENT_PATH_LEN + 4].try_into().ok()?);
+            let sha256 = e[CLIENT_PATH_LEN + 4..].try_into().ok()?;
+            (size <= MAX_CLIENT_FILE_SIZE).then_some((path, size, sha256))
+        })
+        .collect()
 }
 
 impl Inbound {
@@ -375,16 +505,35 @@ impl Outbound {
                 event_id,
                 name,
                 generation,
-                total,
-                first,
-                count,
-                ref entries,
+                files,
+                size,
+                sha256,
             } => {
                 let mut b = Writer::new(PKT_RESOURCE_FILES);
                 b.put(event_id);
                 b.bytes(&name);
                 b.put(generation);
-                b.bytes(&[total, first, count]);
+                b.put(files);
+                b.put(size);
+                b.bytes(&sha256);
+                b.finish()
+            }
+            Outbound::ResourceModels {
+                event_id,
+                name,
+                generation,
+                total,
+                first,
+                count,
+                ref entries,
+            } => {
+                let mut b = Writer::new(PKT_RESOURCE_MODELS);
+                b.put(event_id);
+                b.bytes(&name);
+                b.put(generation);
+                b.put(total);
+                b.put(first);
+                b.u8(count);
                 b.bytes(&entries[..]);
                 b.finish()
             }
@@ -454,12 +603,36 @@ impl Outbound {
                 let event_id = r.u32()?;
                 let name = r.array()?;
                 let generation = r.u32()?;
-                let (total, first, count) = (r.u8()?, r.u8()?, r.u8()?);
-                let entries: [u8; RESOURCE_FILES_BODY_LEN] = r.array()?;
-                if !resource_name_ok(&name) || !resource_files_ok(total, first, count, &entries) {
+                let files = r.u16()?;
+                let size = r.u32()?;
+                let sha256 = r.array()?;
+                if !resource_name_ok(&name)
+                    || !(1..=MAX_CLIENT_FILES).contains(&usize::from(files))
+                    || u64::from(size) != u64::from(files) * CLIENT_FILE_ENTRY_LEN as u64
+                {
                     return None;
                 }
                 let packet = Outbound::ResourceFiles {
+                    event_id,
+                    name,
+                    generation,
+                    files,
+                    size,
+                    sha256,
+                };
+                r.finish(packet)
+            }
+            PKT_RESOURCE_MODELS => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let name = r.array()?;
+                let generation = r.u32()?;
+                let (total, first, count) = (r.u16()?, r.u16()?, r.u8()?);
+                let entries: [u8; RESOURCE_MODELS_BODY_LEN] = r.array()?;
+                if !resource_name_ok(&name) || !resource_models_ok(total, first, count, &entries) {
+                    return None;
+                }
+                let packet = Outbound::ResourceModels {
                     event_id,
                     name,
                     generation,

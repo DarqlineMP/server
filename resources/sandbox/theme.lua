@@ -1,6 +1,6 @@
 local report = require("util").report
 
--- /theme [sunset|drift|plain|mono|large|rail|chip|board|nochat|reset] restyles the built-in UI for everyone. nochat hides the chat too, so nobody could type
+-- /theme [sunset|drift|combat|plain|mono|large|rail|chip|board|nochat|reset] restyles the built-in UI for everyone. nochat hides the chat too, so nobody could type
 -- the reset: it undoes itself. A theme call only overlays the fields it names, so each color preset names all of its own.
 local THEMES = {
     sunset = {
@@ -26,6 +26,18 @@ local THEMES = {
         color_health = 0xB6FF3C,
         opacity = 0.7,
         glow = 1,
+    },
+    combat = {
+        color_text = 0xFFFFFF,
+        color_name = 0xFF8C82,
+        color_time = 0xA09494,
+        color_line = 0xFF3B30,
+        color_accent = 0xFF3B30,
+        color_panel = 0x0C0505,
+        color_icon = 0xFFFFFF,
+        color_health = 0xFF3B30,
+        opacity = 0.78,
+        glow = 0.35,
     },
     plain = {
         color_text = 0xFFFFFF,
@@ -106,7 +118,7 @@ dlmp.add_command_handler("theme", function(player, name)
         end
         report(player, dlmp.set_ui_theme(THEMES[name]))
     else
-        player:send_message("usage: /theme <sunset|drift|plain|mono|large|rail|chip|board|nochat|reset>")
+        player:send_message("usage: /theme <sunset|drift|combat|plain|mono|large|rail|chip|board|nochat|reset>")
     end
     return true
 end)

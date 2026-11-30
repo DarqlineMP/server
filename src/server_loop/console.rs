@@ -1,6 +1,7 @@
 //! Console lines in the loop: the local console's from stdin and the remote one's from the control channel run the same
 //! way (`run_console_line`); a remote line also leaves an audit line.
 
+use std::path::PathBuf;
 use std::time::Instant;
 
 use dlmp_control::wire::{OperatorOutcome, OperatorReply as WireReply};
@@ -10,6 +11,7 @@ use crate::control::{OperatorCall, Output as ControlOutput};
 use crate::event_dispatch;
 use crate::operator::{self, OperatorStatus};
 use crate::perf::StepKind;
+use crate::resource::{Prepared, ResourceError, ResourceHost};
 
 use super::ServerLoop;
 
@@ -22,6 +24,8 @@ pub(super) struct ConsoleAnswer {
     /// The line asks the server to stop, for this reason.
     pub(super) shutdown: Option<String>,
     pub(super) kind: StepKind,
+    /// The line starts or reloads a resource whose folder is read off the loop; it is answered when that ends.
+    pub(super) load: Option<Load>,
 }
 
 impl ConsoleAnswer {
@@ -32,8 +36,43 @@ impl ConsoleAnswer {
             logged: false,
             shutdown: None,
             kind: StepKind::Console,
+            load: None,
         }
     }
+}
+
+/// `resource start` or `reload` of `name`, from `dir`.
+pub(super) struct Load {
+    reload: bool,
+    name: String,
+    dir: PathBuf,
+}
+
+impl Load {
+    fn verb(&self) -> &'static str {
+        if self.reload { "reload" } else { "start" }
+    }
+}
+
+/// Who waits for a load's answer.
+pub(super) enum Asker {
+    /// The local console: the answer goes to the log.
+    Local,
+    /// A remote operator: the answer is the call's reply, and the audit line is written with it.
+    Remote(OperatorCall),
+}
+
+/// A load whose folder was read, for the loop to start.
+pub(super) struct Loaded {
+    load: Load,
+    asker: Asker,
+    result: Result<Prepared, ResourceError>,
+}
+
+/// What a `resource` line did: answered now, or a load to begin.
+enum ResourceLine {
+    Done(OperatorStatus, String),
+    Load(Load),
 }
 
 /// One line of the remote console's audit trail: who asked for what, and how it ended. Never the text of a password.
@@ -79,6 +118,15 @@ pub(super) fn log_answer(answer: &ConsoleAnswer) {
     }
 }
 
+fn outcome_of(status: OperatorStatus) -> OperatorOutcome {
+    match status {
+        OperatorStatus::Success => OperatorOutcome::Success,
+        OperatorStatus::Unknown => OperatorOutcome::Unknown,
+        OperatorStatus::Usage => OperatorOutcome::Usage,
+        OperatorStatus::Failed => OperatorOutcome::Failed,
+    }
+}
+
 /// A console line as the audit trail keeps it: whole, except that the text of `password set` is left out.
 pub(super) fn audit_command(line: &str) -> String {
     let mut words = line.split_whitespace();
@@ -106,15 +154,22 @@ impl ServerLoop {
         let answer = match crate::console::plane(line) {
             crate::console::Plane::Perf => ConsoleAnswer::new(OperatorStatus::Success, self.perf_report().join("\n")),
             crate::console::Plane::Resource => {
-                let (status, text) = self.resource_command(line);
                 let lifecycle = matches!(line.split_whitespace().nth(1), Some("start" | "stop" | "reload"));
-                ConsoleAnswer {
-                    kind: if lifecycle {
-                        StepKind::Resource
-                    } else {
-                        StepKind::Console
+                let kind = if lifecycle {
+                    StepKind::Resource
+                } else {
+                    StepKind::Console
+                };
+                match self.resource_command(line) {
+                    ResourceLine::Done(status, text) => ConsoleAnswer {
+                        kind,
+                        ..ConsoleAnswer::new(status, text)
                     },
-                    ..ConsoleAnswer::new(status, text)
+                    ResourceLine::Load(load) => ConsoleAnswer {
+                        kind,
+                        load: Some(load),
+                        ..ConsoleAnswer::new(OperatorStatus::Success, "")
+                    },
                 }
             }
             crate::console::Plane::Server => {
@@ -178,17 +233,25 @@ impl ServerLoop {
                     ip,
                     line,
                 } = call;
-                let answer = self
+                let mut answer = self
                     .run_console_line(&line)
                     .unwrap_or_else(|| ConsoleAnswer::new(OperatorStatus::Usage, "an empty line"));
-                let outcome = match answer.status {
-                    OperatorStatus::Success => OperatorOutcome::Success,
-                    OperatorStatus::Unknown => OperatorOutcome::Unknown,
-                    OperatorStatus::Usage => OperatorOutcome::Usage,
-                    OperatorStatus::Failed => OperatorOutcome::Failed,
-                };
-                self.session
-                    .complete_operator_request(session, request_id, &WireReply::new(outcome, &answer.text));
+                if let Some(load) = answer.load.take() {
+                    let call = OperatorCall {
+                        session,
+                        request_id,
+                        operator,
+                        ip,
+                        line,
+                    };
+                    self.begin_load(load, Asker::Remote(call));
+                    return Remote::default();
+                }
+                self.session.complete_operator_request(
+                    session,
+                    request_id,
+                    &WireReply::new(outcome_of(answer.status), &answer.text),
+                );
                 Remote {
                     shutdown: answer
                         .shutdown
@@ -214,20 +277,104 @@ impl ServerLoop {
         }
     }
 
-    // `resource list|start|stop|reload <name>`; mutations run under a dispatch context, Sends go out after. The root
-    // holds the installed resources (subdirectories with a `resource.toml`).
-    fn resource_command(&mut self, line: &str) -> (OperatorStatus, String) {
+    /// Reads the load's folder on a blocking thread; the loop starts the resource when `Loaded` comes back.
+    pub(super) fn begin_load(&mut self, load: Load, asker: Asker) {
+        self.loading.push(load.name.clone());
+        let backend = self.resources.storage_backend();
+        let done = self.loaded_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            // A panic still answers, or the name would stay in `loading` for good.
+            let result = std::panic::catch_unwind(|| ResourceHost::prepare(&load.dir, backend))
+                .unwrap_or_else(|_| Err(ResourceError::Io("reading the resource's files panicked".into())));
+            // After the loop ended nobody waits for it.
+            let _ = done.send(Loaded { load, asker, result });
+        });
+    }
+
+    /// Starts what a load read and answers whoever asked, in one step.
+    pub(super) fn loaded(&mut self, loaded: Loaded) {
+        let Loaded { load, asker, result } = loaded;
+        self.loading.retain(|name| *name != load.name);
+        self.step(StepKind::Resource, |s| {
+            let (status, text) = s.finish_load(&load, result);
+            let sends = event_dispatch::lifecycle(&mut s.session, &mut s.resources);
+            s.deliver(&sends);
+            match asker {
+                Asker::Local => log_answer(&ConsoleAnswer::new(status, text)),
+                Asker::Remote(call) => {
+                    s.session.complete_operator_request(
+                        call.session,
+                        call.request_id,
+                        &WireReply::new(outcome_of(status), &text),
+                    );
+                    Audit {
+                        command: audit_command(&call.line),
+                        operator: call.operator,
+                        ip: call.ip,
+                        outcome: Some(status),
+                    }
+                    .log();
+                }
+            }
+        });
+    }
+
+    // The state may have moved while the folder was read: a reload finds the resource by name again.
+    fn finish_load(&mut self, load: &Load, result: Result<Prepared, ResourceError>) -> (OperatorStatus, String) {
+        let (verb, name) = (load.verb(), &load.name);
+        let prepared = match result {
+            Ok(prepared) => prepared,
+            Err(e) => return (OperatorStatus::Failed, format!("resource {verb}: {e}")),
+        };
+        let (result, sends) = if load.reload {
+            let Some(id) = self.resources.resource_id(name) else {
+                return (
+                    OperatorStatus::Failed,
+                    format!("resource reload: '{name}' stopped while its folder was read"),
+                );
+            };
+            let mut api = self.session.api();
+            self.resources
+                .with_api(&mut api, |host| host.reload_prepared(id, prepared))
+        } else {
+            let mut api = self.session.api();
+            self.resources.with_api(&mut api, |host| host.start_prepared(prepared))
+        };
+        self.deliver(&sends);
+        match result {
+            Ok(id) if load.reload => (
+                OperatorStatus::Success,
+                format!("resource reloaded name={name} id={}", id.0),
+            ),
+            Ok(id) => (
+                OperatorStatus::Success,
+                format!("resource started name={name} id={}", id.0),
+            ),
+            Err(e) => (OperatorStatus::Failed, format!("resource {verb}: {e}")),
+        }
+    }
+
+    // `resource list|start|stop|reload <name>`; mutations run under a dispatch context, Sends go out after. A start or
+    // reload reads the folder off the loop first (`begin_load`). The root holds the installed resources (subdirectories
+    // with a `resource.toml`).
+    fn resource_command(&mut self, line: &str) -> ResourceLine {
         const USAGE: &str = "usage: resource list | start <name> | stop <name> | reload <name>";
         let root = self.resources_dir.clone();
         let mut parts = line.split_whitespace();
         parts.next(); // "resource"
         let (verb, name) = (parts.next(), parts.next());
-        let usage = |verb: &str| (OperatorStatus::Usage, format!("usage: resource {verb} <name>"));
+        let failed = |text: String| ResourceLine::Done(OperatorStatus::Failed, text);
+        let usage = |verb: &str| ResourceLine::Done(OperatorStatus::Usage, format!("usage: resource {verb} <name>"));
+        if let (Some("start" | "reload"), Some(name)) = (verb, name)
+            && self.loading.iter().any(|n| n == name)
+        {
+            return failed(format!("resource '{name}' is being read already"));
+        }
         match (verb, name) {
             (Some("list"), _) => {
                 let listed = self.resources.list_installed(&root);
                 if listed.is_empty() {
-                    return (
+                    return ResourceLine::Done(
                         OperatorStatus::Success,
                         format!("no installed resources found under {}", root.display()),
                     );
@@ -236,39 +383,25 @@ impl ServerLoop {
                     .iter()
                     .map(|r| format!("resource name={} running={}", r.name, r.running))
                     .collect();
-                (OperatorStatus::Success, lines.join("\n"))
+                ResourceLine::Done(OperatorStatus::Success, lines.join("\n"))
             }
             (Some(verb @ ("start" | "stop" | "reload")), None) => usage(verb),
             (Some("start"), Some(name)) => {
                 if self.resources.resource_id(name).is_some() {
-                    return (OperatorStatus::Failed, format!("resource '{name}' is already running"));
+                    return failed(format!("resource '{name}' is already running"));
                 }
-                let Some(dir) = installed_dir(&root, name) else {
-                    return (
-                        OperatorStatus::Failed,
-                        format!("resource start: '{name}' is not a folder name"),
-                    );
-                };
-                let (result, sends) = {
-                    let mut api = self.session.api();
-                    self.resources
-                        .with_api(&mut api, |host| host.start_resource_from_dir(&dir))
-                };
-                self.deliver(&sends);
-                match result {
-                    Ok(id) => (
-                        OperatorStatus::Success,
-                        format!("resource started name={name} id={}", id.0),
-                    ),
-                    Err(e) => (OperatorStatus::Failed, format!("resource start: {e}")),
+                match installed_dir(&root, name) {
+                    Some(dir) => ResourceLine::Load(Load {
+                        reload: false,
+                        name: name.to_string(),
+                        dir,
+                    }),
+                    None => failed(format!("resource start: '{name}' is not a folder name")),
                 }
             }
             (Some("stop"), Some(name)) => {
                 let Some(id) = self.resources.resource_id(name) else {
-                    return (
-                        OperatorStatus::Failed,
-                        format!("resource stop: '{name}' is not running"),
-                    );
+                    return failed(format!("resource stop: '{name}' is not running"));
                 };
                 let (result, sends) = {
                     let mut api = self.session.api();
@@ -276,31 +409,24 @@ impl ServerLoop {
                 };
                 self.deliver(&sends);
                 match result {
-                    Ok(()) => (OperatorStatus::Success, format!("resource stopped name={name}")),
-                    Err(e) => (OperatorStatus::Failed, format!("resource stop: {e}")),
+                    Ok(()) => ResourceLine::Done(OperatorStatus::Success, format!("resource stopped name={name}")),
+                    Err(e) => failed(format!("resource stop: {e}")),
                 }
             }
             (Some("reload"), Some(name)) => {
                 let Some(id) = self.resources.resource_id(name) else {
-                    return (
-                        OperatorStatus::Failed,
-                        format!("resource reload: '{name}' is not running"),
-                    );
+                    return failed(format!("resource reload: '{name}' is not running"));
                 };
-                let (result, sends) = {
-                    let mut api = self.session.api();
-                    self.resources.with_api(&mut api, |host| host.reload_resource(id))
-                };
-                self.deliver(&sends);
-                match result {
-                    Ok(id) => (
-                        OperatorStatus::Success,
-                        format!("resource reloaded name={name} id={}", id.0),
-                    ),
-                    Err(e) => (OperatorStatus::Failed, format!("resource reload: {e}")),
+                match self.resources.resource_dir(id) {
+                    Some(dir) => ResourceLine::Load(Load {
+                        reload: true,
+                        name: name.to_string(),
+                        dir,
+                    }),
+                    None => failed(format!("resource reload: {}", ResourceError::NotReloadable)),
                 }
             }
-            _ => (OperatorStatus::Usage, USAGE.to_string()),
+            _ => ResourceLine::Done(OperatorStatus::Usage, USAGE.to_string()),
         }
     }
 }

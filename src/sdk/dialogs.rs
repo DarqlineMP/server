@@ -602,15 +602,38 @@ impl ServerApi<'_> {
         self.roster.dialog_is_open(id.0, dialog.0)
     }
 
-    /// Announces a resource run's client files to every client; newcomers get them on connect. A run of the same name
-    /// is replaced.
-    pub fn add_client_resource(&mut self, res: Arc<ClientResource>) -> Vec<Send> {
-        self.roster.add_client_resource(res)
+    /// Announces a resource run's client files and models to every client; newcomers get them on connect. A run of the
+    /// same name is replaced. Refused when the models of the running resources leave too few model numbers, or their
+    /// client files too little of the server's limits.
+    pub fn add_client_resource(&mut self, res: Arc<ClientResource>) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .resource_models_fit(&res)
+            .map_err(ApiError::InvalidPrimitive)?;
+        // A run of the same name goes as a stopped one would: its objects, then its files and models.
+        let mut out = self.remove_client_resource(&res.name);
+        out.extend(self.roster.add_client_resource(res).expect("checked to fit"));
+        Ok(out)
     }
 
-    /// Takes a resource's client files back; its open views close with them.
+    /// Takes a resource's client files and models back: the objects of its models go first, whichever resource made
+    /// them, then its open views close with the files.
     pub fn remove_client_resource(&mut self, name: &str) -> Vec<Send> {
-        self.roster.remove_client_resource(name)
+        let mut out = Vec::new();
+        for id in self.roster.objects_of_resource_models(name) {
+            out.extend(self.roster.remove_object(id).unwrap_or_default());
+        }
+        out.extend(self.roster.remove_client_resource(name));
+        out
+    }
+
+    /// The model number that model `model` of the running resource `resource` holds (ADR 0074).
+    pub fn resource_model(&self, resource: &str, model: &str) -> Option<u16> {
+        self.roster.resource_model(resource, model)
+    }
+
+    /// The (resource, model) names of the running resource model that holds `number`.
+    pub fn resource_model_name(&self, number: u16) -> Option<(String, String)> {
+        self.roster.resource_model_name(number)
     }
 
     /// Opens a resource view on a player's client, replacing the open one, whose resource then gets `ViewClosed`

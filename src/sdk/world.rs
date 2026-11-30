@@ -4,12 +4,13 @@ use std::time::Duration;
 
 use crate::actors::{ActorAim, ActorAnim, ActorSeatError, ActorSpec};
 use crate::ids::{ActorId, ObjectId, PickupId, PlayerId, VehicleId};
-use crate::object_models::{is_object_model, is_pickup_model};
+use crate::object_models::{is_object_model, is_pickup_model, model_scalable, scale_fits};
 use crate::objects::{ObjectEditError, ObjectParent, ObjectSpec, PedBone};
 use crate::pickups::PickupSpec;
 use crate::protocol::{
-    ANIM_NAME_LEN, GARAGE_COUNT, MAX_AREA, MAX_OBJECT_MOVE_MS, MAX_TIME_HOURS, MAX_TIME_MINUTES, MAX_WEATHER,
-    actor_heading_ok, is_actor_weapon, object_offset_ok, object_rotation_ok,
+    ANIM_NAME_LEN, GARAGE_COUNT, MAX_AREA, MAX_OBJECT_MATERIAL_SLOT, MAX_OBJECT_MOVE_MS, MAX_TIME_HOURS,
+    MAX_TIME_MINUTES, MAX_WEATHER, ObjectMaterial, actor_heading_ok, is_actor_weapon, object_offset_ok,
+    object_rotation_ok, object_scale_ok,
 };
 use crate::protocol::{pickup_pos_in_world, pos_in_world};
 use crate::send::Send;
@@ -47,7 +48,8 @@ impl ObjectParentId {
 }
 
 /// An object to create. `pos` is the offset and `rot` relative when `parent` is set; `viewer` shows it to that player
-/// alone; `stream_distance` is how far from a player's view it is shown, up to `MAX_OBJECT_STREAM_DISTANCE`.
+/// alone; `stream_distance` is how far from a player's view it is shown, up to `MAX_OBJECT_STREAM_DISTANCE`; `scale` is
+/// times the model's size, as `set_object_scale` takes it.
 #[derive(Debug, Clone, Copy)]
 pub struct ObjectParams {
     pub model: u16,
@@ -57,6 +59,15 @@ pub struct ObjectParams {
     pub parent: Option<ObjectParentId>,
     pub viewer: Option<PlayerId>,
     pub scope: WorldScope,
+    pub scale: f32,
+}
+
+/// How a material slot of an object looks instead of its model's: `color` (0xRRGGBB) over the slot's material, the
+/// material of slot `source.1` of object model `source.0`, or both, the color then over that material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaterialLook {
+    pub color: Option<u32>,
+    pub source: Option<(u16, u8)>,
 }
 
 /// A static actor to create, or as it is now: a character that stands at `pos` facing `heading` (degrees) and takes
@@ -136,6 +147,9 @@ impl ServerApi<'_> {
         if !PICKUP_SCALES.contains(&spec.scale) {
             return Err(ApiError::InvalidPrimitive("a pickup's scale must be within 0.1..10"));
         }
+        if self.roster.pickup_room() == 0 {
+            return Err(ApiError::TooManyPickups);
+        }
         let (id, sends) = self.roster.add_pickup_scoped(spec, scope);
         Ok((PickupId(id), sends))
     }
@@ -182,6 +196,16 @@ impl ServerApi<'_> {
                 ApiError::InvalidPrimitive("a broken object goes on no bone, and one on a bone does not break")
             }
             ObjectEditError::Unbreakable => ApiError::InvalidPrimitive("the game never breaks this object's model"),
+            ObjectEditError::FixedSize => ApiError::InvalidPrimitive("this object's model keeps its own size"),
+            ObjectEditError::TooManySizes => ApiError::InvalidPrimitive(
+                "too many models at other sizes in the world: reuse a size or scale fewer models",
+            ),
+            ObjectEditError::TooLarge => {
+                ApiError::InvalidPrimitive("at that scale the object would be larger than any model of the game")
+            }
+            ObjectEditError::TooManyMaterialSources => ApiError::InvalidPrimitive(
+                "objects wear the materials of too many models: reuse a model's materials or reset some",
+            ),
         }
     }
 
@@ -197,13 +221,23 @@ impl ServerApi<'_> {
 
     /// Creates an object. Refused for a model no client can place, a pose out of range or an unknown parent or viewer.
     pub fn add_object(&mut self, params: ObjectParams) -> Result<(ObjectId, Vec<Send>), ApiError> {
-        if !is_object_model(params.model) {
+        // A resource model (ADR 0074) keeps its own size: clients do not scale one.
+        let resource_model = self.roster.is_resource_model(params.model);
+        if !resource_model && !is_object_model(params.model) {
             return Err(ApiError::InvalidPrimitive("not an object model"));
         }
         if !object_rotation_ok(params.rot) {
             return Err(ApiError::InvalidPrimitive(
                 "an object's rotation must be finite and in range",
             ));
+        }
+        if !resource_model {
+            Self::check_object_scale(params.model, params.scale)?;
+        } else if params.scale != 1.0 {
+            return Err(Self::object_error(ObjectId(0), ObjectEditError::FixedSize));
+        }
+        if !self.roster.object_size_room(params.model, params.scale, None) {
+            return Err(Self::object_error(ObjectId(0), ObjectEditError::TooManySizes));
         }
         if !params.stream_distance.is_finite()
             || params.stream_distance <= 0.0
@@ -236,6 +270,7 @@ impl ServerApi<'_> {
             parent: params.parent.map(ObjectParentId::core),
             viewer: params.viewer.map(|v| v.0),
             scope: params.scope,
+            scale: params.scale,
         };
         if !self.roster.has_object_room() {
             return Err(ApiError::TooManyPrimitives);
@@ -486,6 +521,92 @@ impl ServerApi<'_> {
     pub fn set_object_broken(&mut self, id: ObjectId, on: bool) -> Result<(bool, Vec<Send>), ApiError> {
         self.roster
             .set_object_broken(id.0, on)
+            .map_err(|e| Self::object_error(id, e))
+    }
+
+    fn check_object_scale(model: u16, scale: f32) -> Result<(), ApiError> {
+        if !object_scale_ok(scale) {
+            return Err(ApiError::InvalidPrimitive(
+                "an object's scale must be from MIN_OBJECT_SCALE to MAX_OBJECT_SCALE",
+            ));
+        }
+        if scale != 1.0 && !model_scalable(model) {
+            return Err(Self::object_error(ObjectId(0), ObjectEditError::FixedSize));
+        }
+        if !scale_fits(model, scale) {
+            return Err(Self::object_error(ObjectId(0), ObjectEditError::TooLarge));
+        }
+        Ok(())
+    }
+
+    pub fn object_scale(&self, id: ObjectId) -> Option<f32> {
+        self.roster.object_scale(id.0)
+    }
+
+    /// Shows the object at `scale` times its model's size on every copy, its collision and the reach of a shot at it
+    /// included; what hangs on it keeps its offsets. Refused out of `MIN_OBJECT_SCALE..=MAX_OBJECT_SCALE`, for a model that
+    /// keeps its size, past the collision sphere of the largest model at its own size and past `MAX_OBJECT_SIZES` models at
+    /// other sizes in the world. True if it changed.
+    pub fn set_object_scale(&mut self, id: ObjectId, scale: f32) -> Result<(bool, Vec<Send>), ApiError> {
+        let model = self.roster.object_spec(id.0).ok_or(ApiError::ObjectNotFound(id))?.model;
+        Self::check_object_scale(model, scale)?;
+        self.roster
+            .set_object_scale(id.0, scale)
+            .map_err(|e| Self::object_error(id, e))
+    }
+
+    /// The look of material slot `slot` of the object: None when it wears its model's. None for no such object.
+    pub fn object_material(&self, id: ObjectId, slot: u8) -> Option<Option<MaterialLook>> {
+        self.roster.object_material(id.0, slot).map(|m| {
+            m.map(|m| MaterialLook {
+                color: m.color,
+                source: m.source,
+            })
+        })
+    }
+
+    /// Gives material slot `slot` of the object `look` on every copy, or its model's own look with None; a client draws
+    /// a slot its model lacks, or a source slot its model lacks, as the model's own. Refused for a slot above
+    /// `MAX_OBJECT_MATERIAL_SLOT`, a look with neither a color nor a source, a color above 0xFFFFFF, a source that is not
+    /// an object model or names a slot above `MAX_OBJECT_MATERIAL_SLOT`, and past `MAX_MATERIAL_SOURCES` models whose
+    /// materials objects wear. True if it changed.
+    pub fn set_object_material(
+        &mut self,
+        id: ObjectId,
+        slot: u8,
+        look: Option<MaterialLook>,
+    ) -> Result<(bool, Vec<Send>), ApiError> {
+        let material = look.map(|l| ObjectMaterial {
+            slot,
+            color: l.color,
+            source: l.source,
+        });
+        if slot > MAX_OBJECT_MATERIAL_SLOT {
+            return Err(ApiError::InvalidPrimitive("a material slot must be within 0..15"));
+        }
+        if let Some(m) = material {
+            if m.color.is_none() && m.source.is_none() {
+                return Err(ApiError::InvalidPrimitive(
+                    "a material look needs a color, a source model or both",
+                ));
+            }
+            if m.color.is_some_and(|c| c > 0xFF_FFFF) {
+                return Err(ApiError::InvalidPrimitive("a material color must be 0xRRGGBB"));
+            }
+            if let Some((model, source_slot)) = m.source {
+                if !is_object_model(model) {
+                    return Err(ApiError::InvalidPrimitive("a material source must be an object model"));
+                }
+                if source_slot > MAX_OBJECT_MATERIAL_SLOT {
+                    return Err(ApiError::InvalidPrimitive(
+                        "a material source slot must be within 0..15",
+                    ));
+                }
+            }
+            debug_assert!(m.is_valid(), "checked above");
+        }
+        self.roster
+            .set_object_material(id.0, slot, material)
             .map_err(|e| Self::object_error(id, e))
     }
 

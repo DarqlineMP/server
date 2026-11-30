@@ -1,6 +1,7 @@
-//! World bindings: objects, actors, pickups and garages.
+//! World bindings: objects, actors, effects, pickups and garages.
 
 use super::*;
+use crate::protocol::ObjectMaterial;
 use crate::test_support::Harness;
 
 #[test]
@@ -81,12 +82,59 @@ fn an_object_belongs_to_its_resource_and_its_handle_reads_nil_once_gone() {
             parent: None,
             viewer: None,
             scope: crate::sdk::WorldScope::default(),
+            scale: 1.0,
         };
         h.session.api().add_object(params).expect("valid").0
     };
     h.host.registries.borrow_mut().owned.own(id, survivor);
     h.run_in_dispatch(|h| h.stop_resource(id)).0.expect("stopped");
     assert!(!h.session.api().object_exists(survivor));
+}
+
+#[test]
+fn an_effect_belongs_to_its_resource_and_its_handle_reads_nil_once_gone() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    let pos = h.session.api().spawn_point().pos;
+    let script = r#"
+            function make(x, y, z)
+                e = assert(dlmp.create_effect({ effect = "smoke", x = x, y = y, z = z }))
+                assert(tostring(e) == "effect:" .. e:id())
+                assert(e:name() == "smoke")
+                assert(math.abs(e:position() - x) < 0.01)
+                assert(e:remaining_ms() == nil)
+                local timed = assert(dlmp.create_effect({ effect = "flare", x = x, y = y, z = z, duration_ms = 5000 }))
+                assert(timed:remaining_ms() == 5000)
+                local no, why = dlmp.create_effect({ effect = "sparks", x = x, y = y, z = z })
+                assert(no == nil and why:find("unknown effect") ~= nil)
+                no, why = dlmp.create_effect({ effect = "dust", x = x, y = y, z = z, duration_ms = 0 })
+                assert(no == nil and why ~= nil)
+                return e:id()
+            end
+            function destroy()
+                assert(dlmp.destroy_effect(e))
+                local gone, reason = e:name()
+                assert(gone == nil and reason ~= nil)
+                local again, err = dlmp.destroy_effect(e)
+                assert(again == nil and err ~= nil)
+                return 0
+            end
+        "#;
+    let (id, _log) = start_with_probe(&mut h, "effects", script);
+    let code = format!("return make({}, {}, {})", pos[0], pos[1], pos[2]);
+    let eval = |h: &mut Harness, code: &str| {
+        h.run_in_dispatch(|h| h.vm_of(id).expect("vm").load(code).eval::<u32>().expect("eval"))
+            .0
+    };
+    let first = crate::sdk::EffectId(eval(&mut h, &code));
+    assert!(h.session.api().effect(first).is_some());
+    eval(&mut h, "return destroy()");
+    assert!(h.session.api().effect(first).is_none());
+
+    // A stop takes the rest back.
+    let survivor = crate::sdk::EffectId(eval(&mut h, &code));
+    h.run_in_dispatch(|h| h.stop_resource(id)).0.expect("stopped");
+    assert!(h.session.api().effect(survivor).is_none());
 }
 
 #[test]
@@ -262,6 +310,147 @@ fn a_breakable_object_breaks_for_its_viewers_and_others_refuse() {
 }
 
 #[test]
+fn an_object_takes_another_size_for_its_viewers_and_out_of_range_refuses() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let script = r#"
+            function make()
+                local x, y, z = dlmp.get_player(0):position()
+                crate = assert(dlmp.create_object({ model = 3095, x = x + 3, y = y, z = z, scale = 2 }))
+                return crate:scale() == 2
+            end
+            function resize()
+                assert(crate:set_scale(0.5))
+                assert(crate:scale() == 0.5)
+                assert(crate:set_scale(0.5), "a repeat is no error")
+                for _, bad in ipairs({ 0, 0.05, 11, -1, 0 / 0 }) do
+                    local no, why = crate:set_scale(bad)
+                    assert(no == nil and why:find("scale"), why)
+                end
+                local tree = assert(dlmp.create_object({ model = 738, x = 0, y = 0, z = 3 }))
+                local fixed, reason = tree:set_scale(2)
+                assert(fixed == nil and reason:find("own size"), reason)
+                local made, refused = dlmp.create_object({ model = 738, x = 0, y = 0, z = 3, scale = 2 })
+                assert(made == nil and refused:find("own size"), refused)
+                return crate:scale() == 0.5
+            end
+        "#;
+    let (id, _log) = start_with_probe(&mut h, "scales", script);
+    let mut call = |f: &str| {
+        h.run_in_dispatch(|h| {
+            h.vm_of(id)
+                .expect("vm")
+                .load(format!("return {f}()"))
+                .eval::<bool>()
+                .expect("eval")
+        })
+    };
+    let scaled = |sends: &[crate::session::Send], want: f32| {
+        sends
+            .iter()
+            .filter(|send| matches!(send.packet, Outbound::ObjectState { active: true, scale, model: 3095, .. } if scale == want))
+            .count()
+    };
+    let (made, sends) = call("make");
+    assert!(made);
+    assert_eq!(scaled(&sends, 2.0), 1, "shown at its size from the start");
+    let (resized, sends) = call("resize");
+    assert!(resized);
+    assert_eq!(scaled(&sends, 0.5), 1, "once, to the viewer, despite the repeat");
+}
+
+#[test]
+fn an_object_wears_a_material_look_for_its_viewers_and_a_bad_one_refuses() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let script = r#"
+            function make()
+                local x, y, z = dlmp.get_player(0):position()
+                crate = assert(dlmp.create_object({ model = 1271, x = x + 3, y = y, z = z }))
+                return crate:material(0) == nil
+            end
+            function dress()
+                assert(crate:set_material(2, { color = 0xFF0000, model = 1346 }))
+                assert(crate:set_material(0, { color = 0x00FF00 }))
+                assert(crate:set_material(0, { color = 0x00FF00 }), "a repeat is no error")
+                local look = crate:material(2)
+                assert(look.color == 0xFF0000 and look.model == 1346 and look.model_slot == 0)
+                return crate:material(1) == nil
+            end
+            function refuse()
+                for _, bad in ipairs({
+                    { 16, { color = 1 } },
+                    { 0, {} },
+                    { 0, { color = 0x1000000 } },
+                    { 0, { model = 400 } },
+                    { 0, { model = 1346, model_slot = 16 } },
+                }) do
+                    local no, why = crate:set_material(bad[1], bad[2])
+                    assert(no == nil and why:find("material"), why)
+                end
+                assert(not pcall(crate.set_material, crate, 0, { model_slot = 1 }), "model_slot needs model")
+                return true
+            end
+            function strip()
+                assert(crate:set_material(2, nil))
+                return crate:material(2) == nil and crate:material(0).color == 0x00FF00
+            end
+        "#;
+    let (id, _log) = start_with_probe(&mut h, "materials", script);
+    let mut call = |f: &str| {
+        h.run_in_dispatch(|h| {
+            h.vm_of(id)
+                .expect("vm")
+                .load(format!("return {f}()"))
+                .eval::<bool>()
+                .expect("eval")
+        })
+    };
+    let looks = |sends: &[crate::session::Send]| -> Vec<Vec<ObjectMaterial>> {
+        sends
+            .iter()
+            .filter_map(|send| match &send.packet {
+                Outbound::ObjectState {
+                    active: true,
+                    model: 1271,
+                    materials,
+                    ..
+                } => Some(materials.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let (made, sends) = call("make");
+    assert!(made);
+    assert_eq!(looks(&sends), vec![Vec::new()], "shown with its model's look");
+    let (dressed, sends) = call("dress");
+    assert!(dressed);
+    let green = ObjectMaterial {
+        slot: 0,
+        color: Some(0x00FF00),
+        source: None,
+    };
+    let red_kiosk = ObjectMaterial {
+        slot: 2,
+        color: Some(0xFF0000),
+        source: Some((1346, 0)),
+    };
+    assert_eq!(
+        looks(&sends),
+        vec![vec![red_kiosk], vec![green, red_kiosk]],
+        "each change once, by ascending slot; the repeat sends nothing"
+    );
+    let (refused, sends) = call("refuse");
+    assert!(refused);
+    assert!(looks(&sends).is_empty(), "a refusal changes nothing");
+    let (stripped, sends) = call("strip");
+    assert!(stripped);
+    assert_eq!(looks(&sends), vec![vec![green]]);
+}
+
+#[test]
 fn stop_removes_resource_owned_pickups_through_the_facade() {
     let mut h = Harness::new();
     let script = r#"
@@ -351,4 +540,44 @@ fn pickup_bindings_create_collect_destroy() {
     let (result, _sends) =
         h.run_in_dispatch(|h| h.start_resource("t", vec![("server.lua".into(), script.into())], |_| {}));
     result.expect("resource with facade-driven resource_start must start");
+}
+
+#[test]
+fn a_sea_level_holds_its_scope_until_reset_or_the_stop_of_its_resource() {
+    let mut h = Harness::new();
+    let scope = crate::world_scope::WorldScope::default();
+    let flood = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                local level, err = dlmp.set_sea_level({ level = 1000 })
+                assert(level == nil and type(err) == "string", "out of range")
+                assert(dlmp.set_sea_level({ level = 15 }))
+                local gone = assert(dlmp.set_sea_level({ level = 40, virtual_world = 3 }))
+                assert(tostring(gone):match("^sea_level:%d+$"))
+                assert(dlmp.reset_sea_level(gone) == true)
+            end)
+        "#;
+    let drain = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                assert(dlmp.set_sea_level({ level = -20 }))
+            end)
+        "#;
+    let (flood_id, _) =
+        h.run_in_dispatch(|h| h.start_resource("flood", vec![("server.lua".into(), flood.into())], |_| {}));
+    let flood_id = flood_id.expect("start");
+    assert_eq!(h.session.api().sea_level(scope), Some(15.0));
+    let world3 = crate::world_scope::WorldScope {
+        virtual_world: 3,
+        interior: 0,
+    };
+    assert_eq!(h.session.api().sea_level(world3), None, "reset");
+    let (drain_id, _) =
+        h.run_in_dispatch(|h| h.start_resource("drain", vec![("server.lua".into(), drain.into())], |_| {}));
+    let drain_id = drain_id.expect("start");
+    assert_eq!(h.session.api().sea_level(scope), Some(-20.0), "the latest set wins");
+    let (stopped, _) = h.run_in_dispatch(|h| h.stop_resource(drain_id));
+    stopped.expect("stop");
+    assert_eq!(h.session.api().sea_level(scope), Some(15.0), "the one set before it");
+    let (stopped, _) = h.run_in_dispatch(|h| h.stop_resource(flood_id));
+    stopped.expect("stop");
+    assert_eq!(h.session.api().sea_level(scope), None, "the game's own sea");
 }

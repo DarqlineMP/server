@@ -2,6 +2,10 @@
 //! `DARQLINEMP_*` environment variable, else the file, else the built-in default. Any invalid value prevents the
 //! server from starting; nothing silently falls back to its default.
 
+mod storage;
+
+pub use storage::StorageBackend;
+
 use crate::control::Operator;
 use crate::web_auth::{MAX_PROVIDERS, Provider};
 use std::path::{Component, Path};
@@ -89,6 +93,8 @@ pub struct ServerConfig {
     pub voice_distance: u16,
     /// Seconds between the performance report lines in the log; 0 writes none.
     pub metrics_log_interval_seconds: u32,
+    /// Where resource storage lives; a relative `ca_file` is relative to the server's folder.
+    pub storage: StorageBackend,
 }
 
 impl ServerConfig {
@@ -123,6 +129,7 @@ impl Default for ServerConfig {
             voice_enabled: true,
             voice_distance: DEFAULT_VOICE_DISTANCE,
             metrics_log_interval_seconds: 0,
+            storage: StorageBackend::Sqlite,
         }
     }
 }
@@ -146,6 +153,7 @@ pub struct Loaded {
 struct File {
     name: Option<String>,
     max_players: Option<usize>,
+    #[serde(default, deserialize_with = "secret")]
     password: Option<String>,
     #[serde(default)]
     network: NetworkTable,
@@ -159,6 +167,8 @@ struct File {
     metrics: MetricsTable,
     #[serde(default)]
     operators: Vec<OperatorTable>,
+    #[serde(default)]
+    storage: storage::StorageTable,
 }
 
 #[derive(Deserialize, Default)]
@@ -256,8 +266,9 @@ fn resolve(
     overrides: Overrides,
 ) -> Result<ServerConfig, String> {
     let mut config = ServerConfig::default();
-    apply_file(&mut config, text).map_err(|e| format!("{file}: {e}"))?;
+    let storage = apply_file(&mut config, text).map_err(|e| format!("{file}: {e}"))?;
     apply_env(&mut config, env)?;
+    config.storage = storage::resolve(storage, env)?;
     if let Some(port) = overrides.game_port {
         config.game_port = check_port(port).map_err(|e| format!("command line: {e}"))?;
     }
@@ -278,8 +289,33 @@ fn resolve(
     Ok(config)
 }
 
-fn apply_file(config: &mut ServerConfig, text: &str) -> Result<(), String> {
-    let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
+/// A parse error by its line and column, without the source line the error's own text quotes: it may hold a password.
+fn parse_error(text: &str, e: &toml::de::Error) -> String {
+    let Some(span) = e.span() else {
+        return e.message().to_string();
+    };
+    let before = &text[..span.start];
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    format!(
+        "line {}, column {}: {}",
+        before.matches('\n').count() + 1,
+        before[line_start..].chars().count() + 1,
+        e.message()
+    )
+}
+
+/// A password from the file. A value of another type fails without the value in the error, which reaches the log:
+/// serde's own type error quotes it.
+pub(crate) fn secret<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match toml::Value::deserialize(d)? {
+        toml::Value::String(password) => Ok(Some(password)),
+        _ => Err(serde::de::Error::custom("a password must be a string")),
+    }
+}
+
+// The `[storage]` table is resolved with its variables, key by key.
+fn apply_file(config: &mut ServerConfig, text: &str) -> Result<storage::StorageTable, String> {
+    let file: File = toml::from_str(text).map_err(|e| parse_error(text, &e))?;
     if let Some(name) = file.name {
         config.name = check_name(name).map_err(|e| format!("name: {e}"))?;
     }
@@ -330,7 +366,7 @@ fn apply_file(config: &mut ServerConfig, text: &str) -> Result<(), String> {
         config.metrics_log_interval_seconds =
             check_metrics_interval(seconds).map_err(|e| format!("metrics.log_interval_seconds: {e}"))?;
     }
-    Ok(())
+    Ok(file.storage)
 }
 
 fn check_providers(tables: Vec<ProviderTable>) -> Result<Vec<Provider>, String> {
@@ -617,6 +653,148 @@ mod tests {
     }
 
     #[test]
+    fn storage_is_sqlite_unless_a_database_server_is_named_with_all_it_needs() {
+        use crate::storage::{DatabaseConfig, StorageTls};
+        let storage = |text: &str, vars: &[(&str, &str)]| with(text, vars, Overrides::default()).map(|c| c.storage);
+        assert_eq!(storage("", &[]), Ok(StorageBackend::Sqlite));
+        assert_eq!(
+            storage(
+                "[storage]
+backend = \"sqlite\"
+",
+                &[]
+            ),
+            Ok(StorageBackend::Sqlite)
+        );
+        let full = "[storage]
+backend = \"postgres\"
+[storage.postgres]
+host = \"db\"
+database = \"dlmp\"
+                    user = \"darqlinemp\"
+password = \"from-file\"
+ca_file = \"pg-ca.pem\"
+";
+        let expected = DatabaseConfig {
+            host: "db".into(),
+            port: 5432,
+            database: "dlmp".into(),
+            user: "darqlinemp".into(),
+            password: "from-file".into(),
+            tls: StorageTls::Verify("pg-ca.pem".into()),
+        };
+        assert_eq!(storage(full, &[]), Ok(StorageBackend::Postgres(expected.clone())));
+        let from_env = storage(
+            full,
+            &[
+                ("DARQLINEMP_STORAGE_POSTGRES_PASSWORD", "from-env"),
+                ("DARQLINEMP_STORAGE_POSTGRES_PORT", "6432"),
+            ],
+        );
+        let expected_env = DatabaseConfig {
+            password: "from-env".into(),
+            port: 6432,
+            ..expected.clone()
+        };
+        assert_eq!(from_env, Ok(StorageBackend::Postgres(expected_env.clone())));
+        assert!(
+            !format!("{expected_env:?}").contains("from-env"),
+            "the password stays out of Debug"
+        );
+        let all_env = [
+            ("DARQLINEMP_STORAGE_BACKEND", "postgres"),
+            ("DARQLINEMP_STORAGE_POSTGRES_HOST", "127.0.0.1"),
+            ("DARQLINEMP_STORAGE_POSTGRES_DATABASE", "dlmp"),
+            ("DARQLINEMP_STORAGE_POSTGRES_USER", "darqlinemp"),
+            ("DARQLINEMP_STORAGE_POSTGRES_PASSWORD", "pw"),
+            ("DARQLINEMP_STORAGE_POSTGRES_TLS", "off"),
+        ];
+        assert!(matches!(
+            storage("", &all_env),
+            Ok(StorageBackend::Postgres(DatabaseConfig {
+                tls: StorageTls::Off,
+                ..
+            }))
+        ));
+        // The same keys for MySQL and MariaDB, in their own table and variables.
+        let mysql = "[storage]
+backend = \"mysql\"
+[storage.postgres]
+host = \"elsewhere\"
+[storage.mysql]
+host = \"db\"
+database = \"dlmp\"
+user = \"darqlinemp\"
+password = \"from-file\"
+tls = \"off\"
+";
+        assert_eq!(
+            storage(mysql, &[("DARQLINEMP_STORAGE_MYSQL_PASSWORD", "from-env")]),
+            Ok(StorageBackend::Mysql(DatabaseConfig {
+                port: 3306,
+                password: "from-env".into(),
+                tls: StorageTls::Off,
+                ..expected.clone()
+            }))
+        );
+        for (text, vars, wanted) in [
+            (
+                "[storage]
+backend = \"redis\"
+",
+                &[][..],
+                "storage.backend",
+            ),
+            (
+                "[storage]
+backend = \"mysql\"
+",
+                &[][..],
+                "storage.mysql.host",
+            ),
+            (
+                "[storage]
+backend = \"postgres\"
+",
+                &[][..],
+                "storage.postgres.host",
+            ),
+            ("", &all_env[..5], "ca_file"),
+            (
+                "[storage.postgres]
+ca_file = \"x.pem\"
+",
+                &all_env[..],
+                "turns TLS off",
+            ),
+            (
+                "[storage.postgres]
+tls = \"maybe\"
+",
+                &all_env[..5],
+                "storage.postgres.tls",
+            ),
+            (
+                "[storage.postgres]
+port = 0
+",
+                &all_env[..],
+                "port",
+            ),
+            (
+                "[storage.postgres]
+sslmode = \"x\"
+",
+                &all_env[..],
+                "sslmode",
+            ),
+        ] {
+            let e = storage(text, vars).expect_err(text);
+            assert!(e.contains(wanted), "{text}: {e}");
+        }
+    }
+
+    #[test]
     fn empty_file_is_the_defaults() {
         assert_eq!(from_file(""), Ok(ServerConfig::default()));
     }
@@ -655,6 +833,7 @@ mod tests {
                 voice_enabled: true,
                 voice_distance: 25,
                 metrics_log_interval_seconds: 0,
+                storage: StorageBackend::Sqlite,
             }
         );
     }
@@ -921,6 +1100,26 @@ unknown = 1
         assert!(from_file("name = 5\n").is_err());
         assert!(from_file("[resources]\nstartup = \"demo\"\n").is_err());
         assert!(from_file("not toml").is_err());
+    }
+
+    #[test]
+    fn a_parse_error_names_its_place_but_never_a_password() {
+        let e = from_file("name = \"ok\"\nmax_players = \"10\"\n").expect_err("a string for a number");
+        assert!(e.starts_with("server.toml: line 2, column 15: invalid type"), "{e}");
+        for text in [
+            "[storage.postgres]\npassword = \"s3cret\n",
+            "[storage.postgres]\npassword = 12345678\n",
+            "[storage.postgres]\n\"passw\\u006frd\" = 12345678\n",
+            "\"passw\\u006frd\" = 12345678\n",
+            "password = [\"s3cret\"]\n",
+            "password = \"s3cret\" oops\n",
+            "password = \"s3\\qcret\"\n",
+            "password = s3cret\n",
+        ] {
+            let e = from_file(text).expect_err(text);
+            assert!(e.contains("line "), "{text}: {e}");
+            assert!(!e.contains("s3") && !e.contains("12345678"), "{text}: {e}");
+        }
     }
 
     #[test]

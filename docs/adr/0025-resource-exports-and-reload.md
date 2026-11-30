@@ -1,6 +1,7 @@
 # Resources call each other through marshalled exports and start in dependency order
 
-Status: Accepted (2026-07-07)
+Status: Accepted (2026-07-07; clarified 2026-11-30: `start` and `reload` read the resource's files off the server
+loop, and a reload whose files fail keeps the running resource)
 
 ## Context
 
@@ -46,6 +47,11 @@ through a neutral layer.
   through the facade and its `resource_stop` handlers may act. A stop dispatches `resource_stop`, removes owned elements,
   revokes commands, handlers and timers, and drops the VM. `reload` is a full stop followed by a fresh start from disk,
   with a new resource id.
+- **Files are read off the server loop.** `start` and `reload` read, check and compile the resource's files on a
+  worker thread, which takes seconds for a resource with many models; the loop goes on serving players meanwhile, and
+  the command is answered when the resource has started. A reload stops the running resource only once its files have
+  been read, so files that fail leave it running. A second `start` or `reload` of the same resource while its files are
+  being read fails.
 - **Stopping a resource that others depend on is allowed, with a warning.** A dependency constrains the start order; it
   is not a runtime lock. Calls into the stopped resource fail until it is started again, then work again through the same
   proxies. On server shutdown every resource is stopped after the resources that depend on it, so its `resource_stop`

@@ -11,6 +11,11 @@ const PICKUP_STREAM_DISTANCE: f32 = 100.0;
 // per-vehicle or per-server value.
 const VEHICLE_STREAM_DISTANCE: f32 = 200.0;
 
+// Shown to one player at once, nearest first: what the game's vehicle and pickup pools hold
+// (docs/protocol/README.md §Server state limits).
+const MAX_SHOWN_VEHICLES: usize = 1000;
+const MAX_SHOWN_PICKUPS: usize = 620;
+
 // A player is shown within the first distance of the viewer's stream center and hidden the margin past it, so a puppet on
 // the edge is not rebuilt by every reconcile. Above the longest hitscan ray (400 m, `weapons::hitscan_spec`): a victim the
 // shooter is not shown to gets no shot. A range the gamemode set may lengthen the distance (`player_stream_distance`). The
@@ -291,9 +296,63 @@ pub(super) fn within(a: [f32; 3], b: [f32; 3], distance: f32) -> bool {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>() <= distance * distance
 }
 
-/// Whether a vehicle is streamed to a player at `center`. It stays streamed to its own occupants anywhere.
-pub(super) fn vehicle_visible(v: &Vehicle, me: u32, scope: WorldScope, center: [f32; 3]) -> bool {
-    v.occupants.contains(&Some(me)) || v.scope == scope && within(center, v.pos, VEHICLE_STREAM_DISTANCE)
+/// The vehicles streamed to a player: `order` indexes the pass's vehicles in the order their shows go, `ids` is the same
+/// set for lookups.
+pub(super) struct ShownVehicles {
+    pub(super) order: Vec<usize>,
+    pub(super) ids: HashSet<u32>,
+}
+
+impl ShownVehicles {
+    pub(super) fn contains(&self, id: &u32) -> bool {
+        self.ids.contains(id)
+    }
+}
+
+/// The vehicles streamed to a player at `center`: the ones it sits in anywhere, then the nearest in its scope within the
+/// stream distance, up to `MAX_SHOWN_VEHICLES`.
+pub(super) fn shown_vehicles(vehicles: &[Vehicle], me: u32, scope: WorldScope, center: [f32; 3]) -> ShownVehicles {
+    let mut near: Vec<(f32, usize)> = vehicles
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| {
+            if v.occupants.contains(&Some(me)) {
+                return Some((-1.0, i));
+            }
+            let d2 = (0..3).map(|i| (center[i] - v.pos[i]).powi(2)).sum::<f32>();
+            (v.scope == scope && d2 <= VEHICLE_STREAM_DISTANCE * VEHICLE_STREAM_DISTANCE).then_some((d2, i))
+        })
+        .collect();
+    nearest(&mut near, MAX_SHOWN_VEHICLES);
+    let order: Vec<usize> = near.into_iter().map(|(_, i)| i).collect();
+    let ids = order.iter().map(|&i| vehicles[i].id).collect();
+    ShownVehicles { order, ids }
+}
+
+/// Whether one more vehicle fits the client's pool: what it still holds counts until its hide has gone out.
+fn vehicle_room(client: &Client) -> bool {
+    client.player.streamed_vehicles.len() + client.player.owed_occupied_hides.len() < MAX_SHOWN_VEHICLES
+}
+
+/// The pickups streamed to a player at `center`, nearest first as (squared distance, id): active ones in its scope
+/// (virtual world and interior, so one at the same coordinates in another world is never streamed) within the stream
+/// distance, up to `MAX_SHOWN_PICKUPS`.
+pub(super) fn shown_pickups(pickups: &[Pickup], scope: WorldScope, center: [f32; 3]) -> Vec<(f32, u32)> {
+    let r2 = PICKUP_STREAM_DISTANCE * PICKUP_STREAM_DISTANCE;
+    let mut near: Vec<(f32, u32)> = pickups
+        .iter()
+        .filter(|p| p.active && p.scope == scope)
+        .map(|p| ((0..3).map(|i| (center[i] - p.pos[i]).powi(2)).sum::<f32>(), p.id))
+        .filter(|(d2, _)| *d2 <= r2)
+        .collect();
+    nearest(&mut near, MAX_SHOWN_PICKUPS);
+    near
+}
+
+// Keeps the `cap` nearest of (squared distance, id), the older first at one distance, in that order.
+fn nearest<T: Ord>(near: &mut Vec<(f32, T)>, cap: usize) {
+    near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    near.truncate(cap);
 }
 
 /// The hide of an occupied vehicle and of the players who left the stream with it.
@@ -318,7 +377,7 @@ pub(super) fn spectated_by(client: &Client) -> Option<u32> {
     }
 }
 
-// Whether someone but `me` sits in it: its stream then moves together with theirs (`reconcile_occupied_vehicles`).
+// Whether someone but `me` sits in it: its stream then moves together with theirs (`reconcile_vehicles`).
 pub(super) fn seats_another(v: &Vehicle, me: u32) -> bool {
     v.occupants.iter().flatten().any(|&id| id != me)
 }
@@ -447,21 +506,23 @@ pub(super) fn flush_occupied_hides(addr: SocketAddr, client: &mut Client, pass: 
     }
 }
 
-/// Starts or stops showing each vehicle with someone else in it together with its occupants, so a seated player is never
-/// shown without its vehicle or its vehicle without it. Runs before the other streams of the pass, which cannot take its
-/// room. A stop closes the relays at once and its packets go as one batch once they fit; a start fits the queue whole or
-/// waits for the next reconcile, after any batch still owed. A spectated occupant stays shown on its own.
-pub(super) fn reconcile_occupied_vehicles(
+/// Stops showing each vehicle with someone else in it together with its occupants, then shows the vehicles the client
+/// should hold while its pool has room: those with someone else in it first, with their occupants, then the rest, each
+/// nearest first. So a seated
+/// player is never shown without its vehicle or its vehicle without it. Runs before the other streams of the pass, which
+/// cannot take its room. A stop closes the relays at once and its packets go as one batch once they fit; an occupied
+/// start fits the queue whole or waits for the next reconcile, after any batch still owed. A spectated occupant stays
+/// shown on its own. A vehicle whose new life did not fit (`owed_respawns`) is shown again.
+pub(super) fn reconcile_vehicles(
     addr: SocketAddr,
     client: &mut Client,
-    center: [f32; 3],
+    shown: &ShownVehicles,
     pass: &StreamPass,
     changes: &mut Vec<(u32, u32, bool)>,
     out: &mut Vec<Send>,
 ) {
-    let (me, scope) = (client.player.id, client.player.scope);
+    let me = client.player.id;
     let spectated = spectated_by(client);
-    let occupied = || pass.vehicles.iter().filter(|v| seats_another(v, me));
     let moving = |client: &Client, v: &Vehicle, show: bool| -> Vec<StreamSubject> {
         v.occupants
             .iter()
@@ -471,8 +532,8 @@ pub(super) fn reconcile_occupied_vehicles(
             .collect()
     };
     // Every stop first, so no start takes the room of its packets.
-    for v in occupied() {
-        if vehicle_visible(v, me, scope, center) || !client.player.streamed_vehicles.contains(&v.id) {
+    for v in pass.vehicles.iter().filter(|v| seats_another(v, me)) {
+        if shown.contains(&v.id) || !client.player.streamed_vehicles.contains(&v.id) {
             continue;
         }
         let leaving = moving(client, v, false);
@@ -482,36 +543,50 @@ pub(super) fn reconcile_occupied_vehicles(
             changes.push((s.id, me, false));
         }
         client.player.streamed_vehicles.remove(&v.id);
+        client.player.owed_respawns.remove(&v.id);
         client.player.owed_occupied_hides.push(OwedOccupiedHide {
             vehicle: v.id,
             players: leaving.iter().map(|s| s.id).collect(),
         });
     }
     flush_occupied_hides(addr, client, pass, out);
-    if !client.player.owed_occupied_hides.is_empty() {
-        return;
-    }
-    for v in occupied() {
-        if !vehicle_visible(v, me, scope, center) || client.player.streamed_vehicles.contains(&v.id) {
-            continue;
-        }
-        let coming = moving(client, v, true);
-        let needed: usize = 1 + coming
-            .iter()
-            .map(|s| player_show_size(s) + usize::from(client.player.owed_stream_outs.contains(s.id)))
-            .sum::<usize>();
-        if client.reliable.droppable_room() < needed {
-            warn!(from = %addr, "reliable tx queue full - occupied vehicle stream-in delayed for this recipient");
-            continue;
-        }
-        // Players before the vehicle: its show carries their seats.
-        for s in &coming {
-            if client.player.owed_stream_outs.contains(s.id) {
-                enqueue_player_hide(addr, client, s, pass.now, out);
+    // The occupied first, then the rest, each nearest first: a seated pair's show is never left without room.
+    let occupied_hides_owed = !client.player.owed_occupied_hides.is_empty();
+    for occupied in [true, false] {
+        for v in shown.order.iter().map(|&i| &pass.vehicles[i]) {
+            if seats_another(v, me) != occupied || (occupied && occupied_hides_owed) {
+                continue;
             }
-            enqueue_player_show(addr, client, s, changes, pass.now, out);
+            let held = client.player.streamed_vehicles.contains(&v.id);
+            let hide_owed = client.player.owed_occupied_hides.iter().any(|b| b.vehicle == v.id);
+            if (held && !client.player.owed_respawns.contains(&v.id)) || hide_owed {
+                continue;
+            }
+            if !held && !vehicle_room(client) {
+                return;
+            }
+            if !occupied {
+                enqueue_vehicle_show(addr, client, v, pass, out);
+                continue;
+            }
+            let coming = moving(client, v, true);
+            let needed: usize = 1 + coming
+                .iter()
+                .map(|s| player_show_size(s) + usize::from(client.player.owed_stream_outs.contains(s.id)))
+                .sum::<usize>();
+            if client.reliable.droppable_room() < needed {
+                warn!(from = %addr, "reliable tx queue full - occupied vehicle stream-in delayed for this recipient");
+                continue;
+            }
+            // Players before the vehicle: its show carries their seats.
+            for s in &coming {
+                if client.player.owed_stream_outs.contains(s.id) {
+                    enqueue_player_hide(addr, client, s, pass.now, out);
+                }
+                enqueue_player_show(addr, client, s, changes, pass.now, out);
+            }
+            enqueue_vehicle_show(addr, client, v, pass, out);
         }
-        enqueue_vehicle_show(addr, client, v, pass, out);
     }
 }
 
@@ -692,6 +767,7 @@ pub(super) fn enqueue_vehicle_hide(addr: SocketAddr, client: &mut Client, id: u3
     {
         Some(pkt) => {
             client.player.streamed_vehicles.remove(&id);
+            client.player.owed_respawns.remove(&id);
             out.push(Send::one(addr, pkt));
         }
         None => warn!(from = %addr, "reliable tx queue full - vehicle stream-out dropped for this recipient"),
@@ -714,6 +790,7 @@ pub(super) fn enqueue_vehicle_show(
     {
         Some(pkt) => {
             client.player.streamed_vehicles.insert(v.id);
+            client.player.owed_respawns.remove(&v.id);
             out.push(Send::one(addr, pkt));
         }
         None => {
@@ -738,41 +815,27 @@ pub(super) fn enqueue_vehicle_show(
     }
 }
 
-/// Reconciles a client's streamed vehicles with the pickup rule (same scope, within VEHICLE_STREAM_DISTANCE), same
-/// best-effort contract as `reconcile_client`. One with someone else in it moves with its occupants instead
-/// (`reconcile_occupied_vehicles`).
-pub(super) fn reconcile_client_vehicles(
+/// Reconciles a client's streamed vehicles with `shown` (`shown_vehicles`), same best-effort contract as
+/// `reconcile_client`. One with someone else in it moves with its occupants instead (`reconcile_vehicles`).
+/// Hides the unoccupied vehicles a client holds and should not; the occupied pass hides its own with their seats. Runs
+/// before any show of the pass, so a vehicle that takes another's place finds room in the client's pool.
+pub(super) fn hide_stale_vehicles(
     addr: SocketAddr,
     client: &mut Client,
-    center: [f32; 3],
+    shown: &ShownVehicles,
     pass: &StreamPass,
     out: &mut Vec<Send>,
 ) {
-    let scope = client.player.scope;
     let me = client.player.id;
-    let visible = |v: &Vehicle| vehicle_visible(v, me, scope, center);
-
     let stale: Vec<u32> = client
         .player
         .streamed_vehicles
         .iter()
         .copied()
-        .filter(|&id| {
-            !pass
-                .vehicles
-                .iter()
-                .any(|v| v.id == id && (visible(v) || seats_another(v, me)))
-        })
+        .filter(|&id| !shown.contains(&id) && !pass.vehicles.iter().any(|v| v.id == id && seats_another(v, me)))
         .collect();
     for id in stale {
         enqueue_vehicle_hide(addr, client, id, pass.now, out);
-    }
-
-    for v in pass.vehicles {
-        let hide_owed = client.player.owed_occupied_hides.iter().any(|b| b.vehicle == v.id);
-        if visible(v) && !seats_another(v, me) && !hide_owed && !client.player.streamed_vehicles.contains(&v.id) {
-            enqueue_vehicle_show(addr, client, v, pass, out);
-        }
     }
 }
 
@@ -787,15 +850,8 @@ pub(super) fn reconcile_client(
     now: Instant,
     out: &mut Vec<Send>,
 ) {
-    let r2 = PICKUP_STREAM_DISTANCE * PICKUP_STREAM_DISTANCE;
-    let pos = center;
-    let scope = client.player.scope;
-    // Visible = same scope (virtual world + interior) AND within stream distance. The scope filter sits
-    // on top of the distance filter, so a pickup in another world/interior is never streamed even at the
-    // same coordinates.
-    let visible = |p: &Pickup| -> bool {
-        p.active && p.scope == scope && (0..3).map(|i| (pos[i] - p.pos[i]).powi(2)).sum::<f32>() <= r2
-    };
+    let near = shown_pickups(pickups, client.player.scope, center);
+    let wanted: HashSet<u32> = near.iter().map(|(_, id)| *id).collect();
 
     // Hides: streamed ids no longer visible (out of range, deactivated, or the pickup is gone). Collect first to
     // release the immutable borrow of `streamed` before mutating it below.
@@ -804,7 +860,7 @@ pub(super) fn reconcile_client(
         .streamed
         .iter()
         .copied()
-        .filter(|&id| !pickups.iter().any(|p| p.id == id && visible(p)))
+        .filter(|id| !wanted.contains(id))
         .collect();
     for id in stale {
         match client.reliable.enqueue(now, |event_id| pickup_hide_event(event_id, id)) {
@@ -816,11 +872,12 @@ pub(super) fn reconcile_client(
         }
     }
 
-    // Shows: active in-range pickups not yet streamed to this client. Collect first for the same borrow reason.
-    let fresh: Vec<Pickup> = pickups
+    // Shows: wanted pickups not yet streamed to this client, nearest first. Collect first for the same borrow reason.
+    let by_id: HashMap<u32, &Pickup> = pickups.iter().map(|p| (p.id, p)).collect();
+    let fresh: Vec<Pickup> = near
         .iter()
-        .filter(|&p| visible(p) && !client.player.streamed.contains(&p.id))
-        .copied()
+        .filter(|(_, id)| !client.player.streamed.contains(id))
+        .filter_map(|(_, id)| by_id.get(id).map(|p| **p))
         .collect();
     for p in fresh {
         match client.reliable.enqueue(now, |event_id| pickup_event(event_id, p, true)) {
@@ -977,9 +1034,10 @@ impl Roster {
         self.world_elements.refresh_blips(&entities, now);
         self.world_elements.refresh_markers(&entities, now);
         let object_parents = self.object_parents();
-        let placed_objects = placements_by_id(self.objects.place_all(&object_parents, now));
+        let placed_objects = self.objects.places(&object_parents, now);
         let objects = &self.objects;
         let actors = &self.actors;
+        let effects = &self.effects;
         let pickups = &self.pickups;
         let vehicles = &self.vehicles;
         let primitives = &self.world_elements;
@@ -1004,10 +1062,11 @@ impl Roster {
             }
             let center = c.player.stream_center(&entities.players);
             reconcile_client(addr, c, center, pickups, now, &mut out);
-            reconcile_occupied_vehicles(addr, c, center, &pass, changes, &mut out);
+            let shown = shown_vehicles(vehicles, c.player.id, c.player.scope, center);
+            hide_stale_vehicles(addr, c, &shown, &pass, &mut out);
+            reconcile_vehicles(addr, c, &shown, &pass, changes, &mut out);
             let visible = visible_players(c, &subjects, center, vehicles);
             reconcile_client_players(addr, c, &subjects, visible, changes, now, &mut out);
-            reconcile_client_vehicles(addr, c, center, &pass, &mut out);
             // After them: an attached label follows its entity's stream of this pass.
             let viewer = Viewer {
                 id: c.player.id,
@@ -1057,6 +1116,15 @@ impl Roster {
                     c.player.scope,
                     &entities.vehicles,
                     &mut c.shown_actors,
+                    &mut c.reliable,
+                    addr,
+                    now,
+                    &mut out,
+                );
+                effects.reconcile(
+                    &viewer,
+                    &entities,
+                    &mut c.shown_effects,
                     &mut c.reliable,
                     addr,
                     now,

@@ -605,6 +605,7 @@ fn barrel(pos: [f32; 3]) -> crate::sdk::ObjectParams {
         parent: None,
         viewer: None,
         scope: crate::sdk::WorldScope::default(),
+        scale: 1.0,
     }
 }
 
@@ -739,6 +740,96 @@ fn an_object_claim_follows_its_parent_and_never_holds_on_a_bone() {
         object_claim(&mut s, 3, [1.0, 2.0, 3.6], on_bone.0),
         None,
         "a bone holds it without collision"
+    );
+}
+
+#[test]
+fn an_object_on_a_vehicle_reaches_by_a_former_size_only_where_the_vehicle_was() {
+    let mut s = session();
+    let (_, _) = combat_pair(&mut s);
+    let (a, b) = ([10.0, 2.0, 3.0], [70.0, 2.0, 3.0]);
+    let (vehicle, _) = s
+        .api()
+        .add_vehicle(crate::sdk::VehicleSpec {
+            model: 411,
+            pos: a,
+            heading: 0.0,
+            colors: [0, 0],
+            clockwise: false,
+        })
+        .expect("created");
+    // A pad of reach 6.4 m, 64 m at ten times its size.
+    let (pad, _) = s
+        .api()
+        .add_object(crate::sdk::ObjectParams {
+            model: 3095,
+            parent: Some(crate::sdk::ObjectParentId::Vehicle(vehicle)),
+            ..barrel([0.0; 3])
+        })
+        .expect("valid");
+    s.api().set_object_scale(pad, 10.0).expect("scalable");
+    s.tick();
+    s.advance(Duration::from_millis(100));
+    s.api().set_object_scale(pad, 1.0).expect("scalable");
+    // Driven from `a` to `b` between two of its frames, and shrunk halfway, at [40, 2, 3].
+    s.advance(Duration::from_millis(100));
+    let level = [0.0, 0.0, 0.0, 1.0];
+    s.set_vehicle_path_for_test(
+        vehicle.0,
+        &[(Duration::from_millis(200), a, level), (Duration::ZERO, b, level)],
+    );
+    s.tick();
+    assert_eq!(
+        object_claim(&mut s, 1, [10.0, 102.0, 3.0], pad.0),
+        Some(ShotTarget::Object(pad)),
+        "within the large size around where it stood large"
+    );
+    assert_eq!(
+        object_claim(&mut s, 2, [150.0, 2.0, 3.0], pad.0),
+        None,
+        "the large size never went past where it shrank"
+    );
+}
+
+#[test]
+fn an_object_on_a_vehicle_reaches_by_a_former_size_nowhere_after_a_teleport() {
+    let mut s = session();
+    let (_, _) = combat_pair(&mut s);
+    let (vehicle, _) = s
+        .api()
+        .add_vehicle(crate::sdk::VehicleSpec {
+            model: 411,
+            pos: [10.0, 2.0, 3.0],
+            heading: 0.0,
+            colors: [0, 0],
+            clockwise: false,
+        })
+        .expect("created");
+    // A pad of reach 6.4 m, 64 m at ten times its size.
+    let (pad, _) = s
+        .api()
+        .add_object(crate::sdk::ObjectParams {
+            model: 3095,
+            parent: Some(crate::sdk::ObjectParentId::Vehicle(vehicle)),
+            ..barrel([0.0; 3])
+        })
+        .expect("valid");
+    s.api().set_object_scale(pad, 10.0).expect("scalable");
+    s.tick();
+    s.advance(Duration::from_millis(100));
+    s.api().set_object_scale(pad, 1.0).expect("scalable");
+    s.advance(Duration::from_millis(100));
+    s.api().set_vehicle_position(vehicle, [70.0, 2.0, 3.0]).expect("moved");
+    s.tick();
+    assert_eq!(
+        object_claim(&mut s, 1, [120.0, 2.0, 3.0], pad.0),
+        None,
+        "the large size shrank before the vehicle got there"
+    );
+    assert_eq!(
+        object_claim(&mut s, 2, [110.0, 2.0, 3.0], pad.0),
+        Some(ShotTarget::Object(pad)),
+        "within the small size there"
     );
 }
 

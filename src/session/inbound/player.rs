@@ -101,7 +101,7 @@ impl Session {
             }
             let pause_edge = client.player.hold_paused(&mut frame, now);
             client.player.settle_physics(frame.physics_rev, now);
-            let moved = client.player.check_movement(&mut frame, seat, carrier, now);
+            let moved = client.check_movement(&mut frame, seat, carrier, now);
             let raised = client.player.observe_vitals(&frame, client.death_wait(), now);
             let suspicion = [moved, raised.map(|by| (SuspicionClass::GodMode, by, RAISE_MARGIN))];
             let outcome = client.player.observe_sync(&frame, pause_edge, now);
@@ -281,6 +281,17 @@ impl Session {
                 DEFAULT_DEATH_POSE
             };
             sends.extend(self.announce_death(from, delivery.player_id, delivery.player_token, pose));
+        }
+        Ok(sends)
+    }
+
+    pub(super) fn water_applied(&mut self, from: SocketAddr, event_id: u32, level_event: u32) -> Handled {
+        let Some(delivery) = self.roster.accept_command(from, event_id) else {
+            return Err(Dropped::NoSession);
+        };
+        let sends = vec![Send::one(from, Outbound::ServerAck { ack: delivery.ack })];
+        if delivery.deliver && !self.roster.accept_water_applied(from, level_event) {
+            debug!(%from, level_event, "WaterApplied names no sea level sent to it");
         }
         Ok(sends)
     }

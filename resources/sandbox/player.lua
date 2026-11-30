@@ -43,6 +43,17 @@ dlmp.add_command_handler("tp", function(player, x, y, z, heading, interior)
     return true
 end)
 
+-- /tpg <x> <y> stands the caller on the ground there: its client finds the height.
+dlmp.add_command_handler("tpg", function(player, x, y)
+    local px, py = tonumber(x), tonumber(y)
+    if px and py then
+        report(player, player:teleport({ x = px, y = py, ground = true }))
+    else
+        player:send_message("usage: /tpg <x> <y>")
+    end
+    return true
+end)
+
 dlmp.add_command_handler("vw", function(player, world)
     local w = tonumber(world)
     if w and w >= 0 then

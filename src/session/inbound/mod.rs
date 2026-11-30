@@ -9,6 +9,7 @@ use tracing::{debug, warn};
 
 use super::{Send, Session};
 use crate::protocol::Inbound;
+use crate::roster::StudioActionIn;
 
 // An admission function takes its packet's fields as arguments, however many the packet has.
 #[allow(clippy::too_many_arguments)]
@@ -121,6 +122,9 @@ impl Session {
             Inbound::PlayerWaypoint { event_id, active, pos } => {
                 ("PlayerWaypoint", self.player_waypoint(from, event_id, active, pos))
             }
+            Inbound::WaterApplied { event_id, level_event } => {
+                ("WaterApplied", self.water_applied(from, event_id, level_event))
+            }
             Inbound::EntityEdit {
                 event_id,
                 action,
@@ -132,6 +136,33 @@ impl Session {
             } => (
                 "EntityEdit",
                 self.entity_edit(from, event_id, action, kind, id, rev, pos, rot),
+            ),
+            Inbound::StudioAction {
+                event_id,
+                action,
+                rev,
+                target,
+                key,
+                value,
+                models,
+                pos,
+                rot,
+            } => (
+                "StudioAction",
+                self.studio_action(
+                    from,
+                    event_id,
+                    StudioActionIn {
+                        action,
+                        rev,
+                        target,
+                        key,
+                        value,
+                        models,
+                        pos,
+                        rot,
+                    },
+                ),
             ),
             Inbound::EditCamera { seq, pos, front } => ("EditCamera", self.edit_camera(from, seq, pos, front)),
             Inbound::MenuInput {

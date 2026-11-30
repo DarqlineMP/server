@@ -488,6 +488,8 @@ impl PathSample for Pose {
 #[derive(Debug)]
 pub(crate) struct History<S> {
     samples: VecDeque<(Instant, S)>,
+    // Since when the path is known: a warp starts it again, and where the body was before is not kept.
+    restarted: Option<Instant>,
 }
 
 /// Where a player has been.
@@ -499,6 +501,7 @@ impl<S> Default for History<S> {
     fn default() -> Self {
         Self {
             samples: VecDeque::new(),
+            restarted: None,
         }
     }
 }
@@ -549,9 +552,10 @@ impl<S: PathSample> History<S> {
         walked / dt
     }
 
-    /// A warp or a new life: the path does not lead here.
-    pub(crate) fn clear(&mut self) {
+    /// A warp or a new life at `now`: the path does not lead here, and where it went before is no longer known.
+    pub(crate) fn restart(&mut self, now: Instant) {
         self.samples.clear();
+        self.restarted = Some(now);
     }
 
     /// Where the path stood at `when`: straight between samples, and past the newest straight on as it was going, as a
@@ -581,6 +585,43 @@ impl<S: PathSample> History<S> {
         let span = to_at.saturating_duration_since(from_at).as_secs_f32();
         let part = when.saturating_duration_since(from_at).as_secs_f32() / span;
         Some(from.toward(&to, part))
+    }
+
+    /// The least distance between the segment `start`-`end` and the path walked within `from..=to` alone, cut where the
+    /// body stood at both ends (held at the oldest and newest samples), or `standing` with no samples. None when all of
+    /// `from..=to` came before the path restarted: where the body was then is not known.
+    pub(crate) fn distance_to_ray_within(
+        &self,
+        start: [f32; 3],
+        end: [f32; 3],
+        from: Instant,
+        to: Instant,
+        standing: [f32; 3],
+    ) -> Option<f32> {
+        let from = match self.restarted {
+            Some(restarted) if to < restarted => return None,
+            Some(restarted) => from.max(restarted),
+            None => from,
+        };
+        if self.samples.is_empty() {
+            return Some(dist2_segments(standing, standing, start, end).sqrt());
+        }
+        let stood = |when: Instant| match self.samples.back() {
+            Some(&(newest_at, newest)) if when >= newest_at => Some(newest),
+            _ => self.at(when),
+        };
+        let mut path = vec![stood(from)?.pos()];
+        path.extend(
+            self.samples
+                .iter()
+                .filter(|&&(t, _)| t > from && t < to)
+                .map(|&(_, p)| p.pos()),
+        );
+        path.push(stood(to.max(from))?.pos());
+        path.windows(2)
+            .map(|w| dist2_segments(w[0], w[1], start, end))
+            .fold(None, |best: Option<f32>, d| Some(best.map_or(d, |b| b.min(d))))
+            .map(f32::sqrt)
     }
 
     /// The least distance between the segment `start`-`end` and the path walked within `from..=to`, joined up with the
@@ -1128,6 +1169,28 @@ mod tests {
         let d = h.distance_to_ray(a, b, at(base, 1500), at(base, 1600)).unwrap();
         assert!((9.0..=10.5).contains(&d), "{d}");
         assert_eq!(PositionHistory::default().distance_to_ray(a, b, base, base), None);
+    }
+
+    #[test]
+    fn a_restarted_path_knows_nothing_from_before_its_restart() {
+        let base = Instant::now();
+        let mut h = PositionHistory::default();
+        h.push([0.0; 3], base);
+        h.push([10.0, 0.0, 0.0], at(base, 100));
+        h.restart(at(base, 200));
+        let there = [100.0, 0.0, 0.0];
+        assert_eq!(
+            h.distance_to_ray_within(there, there, base, at(base, 150), there),
+            None,
+            "over before the warp, wherever the body stands now"
+        );
+        h.push(there, at(base, 250));
+        let near = |p: [f32; 3]| h.distance_to_ray_within(p, p, at(base, 50), at(base, 300), there);
+        assert!(near(there).is_some_and(|d| d < 0.01), "across the warp: where it went");
+        assert!(
+            near([5.0, 0.0, 0.0]).is_some_and(|d| d > 90.0),
+            "nor where it was before"
+        );
     }
 
     #[test]

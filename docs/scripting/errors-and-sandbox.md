@@ -57,7 +57,8 @@ no rollback.
 | `player_auth` handler | logged; the connection is turned away, unless the handler had already accepted or rejected it |
 | any other event handler | logged; the other handlers still run |
 | player command handler | logged; the command is not consumed and the next handler runs |
-| console command, timer, storage, view, dialog, menu and offer callbacks | logged; a repeating timer keeps running |
+| console command, timer, storage, HTTP, view, dialog, menu and offer callbacks | logged; a repeating timer keeps running |
+| a task ([`dlmp.async`](../../resources/.types/dlmp.lua#dlmp.async)) | logged with a traceback; the task ends, and the code that started it goes on. A task that signs a waiting connection in turns it away, unless it was already accepted or rejected |
 | an exported function | raised again in the caller, at the import call |
 
 ### Refusable events fail closed
@@ -87,7 +88,7 @@ the server's internals, the network or the wire protocol: they act only through 
 |---|---|
 | the base library without `load`, `loadfile` and `dofile`; `print` writes to the server log, tagged `[lua:<resource>]` | `os`, `io`, `debug`, `package` |
 | `setmetatable` with any metatable but one with a `__gc` field, which raises an error | finalizers (`__gc`): Lua runs them where the time limit cannot stop them |
-| `string`, `table`, `math` | `coroutine`, `utf8` |
+| `string`, `table`, `math` | `coroutine` (tasks are [`dlmp.async`](../../resources/.types/dlmp.lua#dlmp.async)), `utf8` |
 | `require` for the resource's own modules ([Modules](resources.md#modules-require)) | native modules |
 
 ### Files and network
@@ -98,7 +99,10 @@ A resource has no general file, process or network access. It reaches only:
 - its own map documents in `maps/<name>.toml`, read and written through `dlmp.read_map`, `dlmp.save_map`,
   `dlmp.list_maps` and `dlmp.load_map` ([ADR 0043](../adr/0043-edit-session-and-map-documents.md));
 - its own storage namespace through `dlmp.db` ([ADR 0054](../adr/0054-resource-storage.md));
-- its client files, which the server reads at start and serves to players.
+- its client files, which the server reads at start and serves to players;
+- HTTPS services on public addresses through [`dlmp.http`](../../resources/.types/dlmp.lua#DlmpHttp.request)
+  ([ADR 0076](../adr/0076-outbound-https-from-resources.md)). Loopback, private and link-local addresses stay out of
+  reach, also through a name that resolves to one.
 
 Every file the server reads for a resource (`resource.toml`, scripts, modules, migrations, client files and maps) is
 followed through links and must end at a regular file inside the resource folder. A link to another place in the folder
@@ -108,8 +112,9 @@ of the file. The resource folder itself may be a link.
 ### Time limit
 
 Every entry into a resource's Lua code has a budget of 1 second of wall-clock time: a script at load, an event
-handler, a command, a timer, a callback and an exported function called by another resource (which gets a budget of its
-own). A module runs on the budget of the code that requires it: a script and the modules it loads share one second.
+handler, a command, a timer, a callback, the resume of a task and an exported function called by another resource
+(which gets a budget of its own). A module runs on the budget of the code that requires it: a script and the modules it
+loads share one second. A task runs on the budget of the code that starts it until its first wait.
 
 - The VM checks the budget every 10 000 instructions. Past it, the check raises
   `resource callback exceeded the time limit`, and keeps raising at every later check.
@@ -122,7 +127,8 @@ own). A module runs on the budget of the code that requires it: a script and the
   for as long as it takes.
 - The error is handled like any other error of that callback ([Errors in callbacks](#errors-in-callbacks)); the VM
   goes on running.
-- A resource that has slow work to do splits it over timers; storage requests run off the main loop by design.
+- A resource that has slow work to do splits it over timers; storage and HTTP requests run off the main loop by
+  design, and a task that waits for one holds no time while it waits.
 
 ### Memory
 
@@ -135,8 +141,12 @@ still use more.
 
 - All Lua code runs on the server's main loop, one callback at a time; nothing runs in parallel, and no callback is
   interrupted by another. A callback runs to its end before the server goes on.
-- Without coroutines a callback cannot wait. Work that takes time answers later through a callback: storage requests in
-  a later server step, a player's dialog answer when it comes, a timer when it is due.
+- A callback cannot wait. Work that takes time answers later through a callback: storage requests in a later server
+  step, a player's dialog answer when it comes, a timer when it is due.
+- A task started with [`dlmp.async`](../../resources/.types/dlmp.lua#dlmp.async) waits in an `_await` call such as
+  [`dlmp.db.query_await`](../../resources/.types/dlmp.lua#DlmpDb.query_await): the server resumes it with the answer in
+  a later step, as a callback of its own. Between two segments other callbacks run and the world changes, so a task
+  checks again what it relies on ([ADR 0068](../adr/0068-lua-tasks.md)).
 - A server step has one time ([ADR 0046](../adr/0046-server-step-time.md)); timers count from the time of the step
   that set them.
 - Recursion between resources is bounded: an export call nested more than 16 deep raises an error.

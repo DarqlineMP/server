@@ -7,3 +7,7 @@ exports = ["account_id"]
 
 [storage.migrations]
 sqlite = ["migrations/sqlite/001_accounts.sql"]
+postgres = ["migrations/postgres/001_accounts.sql"]
+# One schema for both products.
+mysql = ["migrations/mysql/001_accounts.sql"]
+mariadb = ["migrations/mysql/001_accounts.sql"]

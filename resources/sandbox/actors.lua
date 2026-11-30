@@ -1,6 +1,6 @@
 -- Actors: /actor [model] | anim <lib> <name> [time_ms] [freeze 0/1] | stopanim | turn <degrees> |
 -- skin <model> [variant] | here | weapon <type> | aim [x y z | off] (no point: at you) | seat [vehicle id] [seat] |
--- unseat | giveseat (its seat to you) | takeseat (your seat to it) | clear. Each command but the first acts on the last actor made. What it made goes with the resource too.
+-- unseat | giveseat (its seat to you) | takeseat (your seat to it) | crowd <count> [model] | clear. Each command but the first acts on the last actor made. What it made goes with the resource too.
 local own = require("own_vehicles")
 
 local made_actors = {}
@@ -100,6 +100,32 @@ dlmp.add_command_handler("actor", function(player, what, ...)
         end
         made_actors = {}
         player:send_message("actor: cleared")
+        return true
+    end
+    -- A load test: `count` actors of `model` in a square around the caller, 2.5 m apart, none on the caller.
+    if what == "crowd" then
+        local count, model = ...
+        count = math.floor(tonumber(count) or 0)
+        local x, y, z = player:position()
+        local side = math.ceil(math.sqrt(count))
+        local made, err = 0, nil
+        for i = 0, count - 1 do
+            local actor
+            actor, err = dlmp.create_actor({
+                model = tonumber(model) or 28,
+                x = x + 1.25 + (i % side - (side - 1) / 2) * 2.5,
+                y = y + 1.25 + (i // side - (side - 1) / 2) * 2.5,
+                z = z,
+                virtual_world = player:virtual_world(),
+                interior = player:interior(),
+            })
+            if not actor then
+                break
+            end
+            made_actors[#made_actors + 1] = actor
+            made = made + 1
+        end
+        player:send_message(string.format("actor: %d made%s", made, err and (": " .. tostring(err)) or ""))
         return true
     end
     local action = actions[what]

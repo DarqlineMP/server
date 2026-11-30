@@ -1,16 +1,21 @@
 //! Object model ids `create_object` accepts: every model of the supported game build that the client can place in
-//! the world, each with its reach: how far from the model's origin its collision box goes, in meters (rounded up), and
-//! whether the game breaks it.
+//! the world, each with its reach: how far from the model's origin its collision box goes, in meters (rounded up), the
+//! radius of its collision sphere (rounded up), whether the game breaks it and whether it can take another size.
 
 use std::sync::LazyLock;
 
-// One model a line, ascending: `<id> <reach>`, then ` b` for a model the game breaks.
+use crate::protocol::MAX_OBJECT_RADIUS;
+
+// One model a line, ascending: `<id> <reach> <radius>`, then ` b` for a model the game breaks and ` f` for one that
+// keeps its size.
 const OBJECT_MODELS_DATA: &str = include_str!("object_models.txt");
 
 struct ObjectModel {
     id: u16,
     reach: f32,
+    radius: f32,
     breakable: bool,
+    fixed_size: bool,
 }
 
 static OBJECT_MODELS: LazyLock<Vec<ObjectModel>> = LazyLock::new(|| {
@@ -18,15 +23,26 @@ static OBJECT_MODELS: LazyLock<Vec<ObjectModel>> = LazyLock::new(|| {
         .lines()
         .map(|line| {
             let mut fields = line.split(' ');
-            let mut next = || fields.next().expect("object_models.txt: `<id> <reach> [b]`");
+            let mut next = || {
+                fields
+                    .next()
+                    .expect("object_models.txt: `<id> <reach> <radius> [b] [f]`")
+            };
             let id = next().parse().expect("object_models.txt: model id");
             let reach = next().parse().expect("object_models.txt: reach");
-            let breakable = match fields.next() {
-                None => false,
-                Some("b") => true,
-                Some(_) => panic!("object_models.txt: only `b` follows the reach"),
-            };
-            ObjectModel { id, reach, breakable }
+            let radius = next().parse().expect("object_models.txt: radius");
+            let flags: Vec<&str> = fields.collect();
+            assert!(
+                matches!(flags.as_slice(), [] | ["b"] | ["f"] | ["b", "f"]),
+                "object_models.txt: `b`, then `f`, may follow the radius"
+            );
+            ObjectModel {
+                id,
+                reach,
+                radius,
+                breakable: flags.contains(&"b"),
+                fixed_size: flags.contains(&"f"),
+            }
         })
         .collect()
 });
@@ -58,6 +74,16 @@ pub(crate) fn is_pickup_model(model: u32) -> bool {
 /// True if the game breaks a placed object of `model`: only such an object can be broken.
 pub(crate) fn model_breakable(model: u16) -> bool {
     object_model(model).is_some_and(|m| m.breakable)
+}
+
+/// True if a placed object of `model` can be shown at another size: the client draws and collides it scaled.
+pub(crate) fn model_scalable(model: u16) -> bool {
+    object_model(model).is_some_and(|m| !m.fixed_size)
+}
+
+/// True if `model` at `scale` times its size is no larger than the largest model at its own size.
+pub(crate) fn scale_fits(model: u16, scale: f32) -> bool {
+    object_model(model).is_some_and(|m| m.radius * scale <= MAX_OBJECT_RADIUS)
 }
 
 #[cfg(test)]
@@ -103,6 +129,30 @@ mod tests {
         assert!(!model_breakable(971));
         assert!(!model_breakable(3095));
         assert!(!model_breakable(784));
+    }
+
+    #[test]
+    fn models_with_a_damaged_look_or_a_time_of_day_keep_their_size() {
+        assert_eq!(OBJECT_MODELS.iter().filter(|m| m.fixed_size).count(), 219);
+        assert!(model_scalable(3095));
+        assert!(model_scalable(1225));
+        // A tree and a barrier, models with a damaged look of their own.
+        assert!(!model_scalable(738));
+        assert!(!model_scalable(990));
+        assert!(!model_scalable(784));
+    }
+
+    #[test]
+    fn a_model_takes_a_size_up_to_the_largest_model() {
+        // Every client places the largest model at its own size, and its world sectors with it.
+        let largest = OBJECT_MODELS.iter().map(|m| m.radius).fold(0.0, f32::max);
+        assert_eq!(largest, MAX_OBJECT_RADIUS);
+        // A slab's sphere is 6.4 m.
+        assert!(scale_fits(3095, 10.0));
+        // A piece of the coast: 287.5 m at its own size.
+        assert!(scale_fits(7047, 3.0));
+        assert!(!scale_fits(7047, 3.3));
+        assert!(!scale_fits(784, 1.0));
     }
 
     #[test]

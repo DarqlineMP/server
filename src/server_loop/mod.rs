@@ -1,5 +1,5 @@
-//! The server loop: one step per input (a game connection's hello, datagram or close, a timer, a tick, a storage or
-//! secrets answer, a control channel input, a console line). Every step opens with its time ([ADR 0046](../../docs/adr/0046-server-step-time.md)),
+//! The server loop: one step per input (a game connection's hello, datagram or close, a timer, a tick, a storage,
+//! secrets or HTTP answer, a control channel input, a console line). Every step opens with its time ([ADR 0046](../../docs/adr/0046-server-step-time.md)),
 //! hands what it sent to the wire, counts itself for `perf` and then hands the voice relay its routes and the control
 //! channel what it decided. The binary binds the sockets and starts the loop.
 
@@ -14,7 +14,7 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufRead, Lines};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::{info, warn};
 
 use crate::config::ServerConfig;
@@ -54,6 +54,7 @@ pub struct Parts {
 pub struct Inputs<C> {
     pub storage: UnboundedReceiver<crate::storage::Completion>,
     pub secrets: UnboundedReceiver<crate::secrets::Done>,
+    pub http: UnboundedReceiver<crate::fetch::Done>,
     /// The operator console, one command per line; the loop stops reading it at its end.
     pub console: Lines<C>,
     /// Resolves when the process is asked to stop.
@@ -73,6 +74,10 @@ pub struct ServerLoop {
     start: Instant,
     /// Set by a step that asks the server to stop, with the reason.
     shutdown: Option<String>,
+    /// Resources whose folders are being read for a `resource start` or `reload`, by name.
+    loading: Vec<String>,
+    loaded_tx: UnboundedSender<console::Loaded>,
+    loaded_rx: UnboundedReceiver<console::Loaded>,
 }
 
 /// The OS calendar in unix seconds: the anchor of the step calendar (ADR 0046), read nowhere else. Bans date on it, so a
@@ -86,7 +91,11 @@ pub fn wall_unix_now() -> u64 {
 
 impl ServerLoop {
     pub fn new(parts: Parts) -> ServerLoop {
+        let (loaded_tx, loaded_rx) = tokio::sync::mpsc::unbounded_channel();
         ServerLoop {
+            loading: Vec::new(),
+            loaded_tx,
+            loaded_rx,
             game: parts.game,
             perf: PerfCounters::new(Instant::now()),
             session: parts.session,
@@ -142,13 +151,15 @@ impl ServerLoop {
         while self.shutdown.is_none() {
             let timer_deadline = self.resources.next_timer_deadline().map(tokio::time::Instant::from_std);
             // The hubs' receivers, borrowed apart from the rest of the loop, which the branch bodies take.
-            let (game, control) = (&mut self.game, &mut self.control);
+            let (game, control, loaded) = (&mut self.game, &mut self.control, &mut self.loaded_rx);
             tokio::select! {
+                Some(done) = loaded.recv() => self.loaded(done),
                 _ = tokio::time::sleep_until(
                     timer_deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600)),
                 ), if timer_deadline.is_some() => self.timers(),
                 Some(done) = inputs.storage.recv() => self.storage(done, &mut inputs.storage),
                 Some(done) = inputs.secrets.recv() => self.secrets(done, &mut inputs.secrets),
+                Some(done) = inputs.http.recv() => self.http(done, &mut inputs.http),
                 input = game.recv() => match input {
                     Some(input) => self.game_input(input),
                     // The socket's reader is gone: the server can serve nobody, so it stops instead of idling.
@@ -211,13 +222,26 @@ impl ServerLoop {
         });
     }
 
-    // The first answer and every other one already waiting, as one step.
+    // The first answer and the others already waiting, up to the step's share, as one step.
     fn storage(&mut self, first: crate::storage::Completion, more: &mut UnboundedReceiver<crate::storage::Completion>) {
         self.step(StepKind::Storage, |s| {
             let completions = std::iter::once(first)
                 .chain(std::iter::from_fn(|| more.try_recv().ok()))
+                .take(crate::storage::MAX_ANSWERS_PER_STEP)
                 .collect();
             let sends = event_dispatch::after_storage(&mut s.session, &mut s.resources, completions);
+            s.deliver(&sends);
+        });
+    }
+
+    // As `storage`, with the same share of answers per step.
+    fn http(&mut self, first: crate::fetch::Done, more: &mut UnboundedReceiver<crate::fetch::Done>) {
+        self.step(StepKind::Http, |s| {
+            let done = std::iter::once(first)
+                .chain(std::iter::from_fn(|| more.try_recv().ok()))
+                .take(crate::storage::MAX_ANSWERS_PER_STEP)
+                .collect();
+            let sends = event_dispatch::after_http(&mut s.session, &mut s.resources, done);
             s.deliver(&sends);
         });
     }
@@ -348,7 +372,12 @@ impl ServerLoop {
     /// A line of the local console: its answer goes to the log.
     fn console_line(&mut self, line: &str) {
         self.step_as(|s| match s.run_console_line(line) {
-            Some(answer) => {
+            Some(mut answer) => {
+                // Answered when the folder is read (`loaded`).
+                if let Some(load) = answer.load.take() {
+                    s.begin_load(load, console::Asker::Local);
+                    return (Some(answer.kind), ());
+                }
                 console::log_answer(&answer);
                 if let Some(reason) = &answer.shutdown {
                     s.shutdown = Some(reason.clone());

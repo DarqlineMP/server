@@ -64,6 +64,61 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo +${{ matrix.toolchain }} test --locked
 
+  # Resource storage on every supported PostgreSQL version (ADR 0069).
+  postgres:
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["16", "17", "18"]
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:${{ matrix.version }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      DLMP_TEST_POSTGRES: postgres://darqlinemp:darqlinemp@127.0.0.1:5432/darqlinemp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # The server role and database the operator would make (docs/server/configuration.md).
+      - run: >-
+          psql "postgres://postgres:postgres@127.0.0.1:5432/postgres" -v ON_ERROR_STOP=1
+          -c "CREATE ROLE darqlinemp LOGIN CREATEROLE PASSWORD 'darqlinemp'"
+          -c "CREATE DATABASE darqlinemp OWNER darqlinemp"
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: postgres
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo +stable test --locked --lib postgres -- --ignored
+
+  # Resource storage on every supported MySQL and MariaDB release (ADR 0070).
+  mysql:
+    strategy:
+      fail-fast: false
+      matrix:
+        server: ["mysql 8.4", "mysql 9.7", "mariadb 10.11", "mariadb 11.4", "mariadb 11.8", "mariadb 12.3"]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # The server user and database the operator would make (docs/server/configuration.md).
+      - env:
+          SERVER: ${{ matrix.server }}
+        run: echo "DLMP_TEST_MYSQL=$(sh scripts/mysql-for-tests.sh start $SERVER)" >> "$GITHUB_ENV"
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mysql
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo +stable test --locked --lib mysql -- --ignored
+
   deny:
     runs-on: ubuntu-24.04
     steps:

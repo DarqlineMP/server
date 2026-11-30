@@ -16,7 +16,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::{
     Completion, Job, MAX_NAMESPACE_BYTES, MAX_PARAMS, MAX_RESULT_BYTES, MAX_ROWS, MAX_VALUE_LEN, MIGRATION_TIME_LIMIT,
-    Migration, Reply, Request, Rows, STATEMENT_TIME_LIMIT, Statement, Value,
+    Migration, Reply, Request, Rows, STATEMENT_TIME_LIMIT, Statement, Value, unapplied,
 };
 
 const MIGRATIONS_TABLE: &str = "_dlmp_migrations";
@@ -115,22 +115,7 @@ impl Db {
 
     fn migrate(&self, migrations: &[Migration]) -> Result<(), String> {
         let applied = self.applied().map_err(|e| format!("reading applied migrations: {e}"))?;
-        if applied.len() > migrations.len() {
-            return Err(format!(
-                "the namespace has {} migrations applied, the resource declares {}",
-                applied.len(),
-                migrations.len()
-            ));
-        }
-        for (i, (name, sha256)) in applied.iter().enumerate() {
-            if *name != migrations[i].name || *sha256 != migrations[i].sha256 {
-                return Err(format!(
-                    "migration {} ('{name}') was renamed or changed after it was applied; add a new migration instead",
-                    i + 1
-                ));
-            }
-        }
-        for (i, migration) in migrations.iter().enumerate().skip(applied.len()) {
+        for (i, migration) in migrations.iter().enumerate().skip(unapplied(&applied, migrations)?) {
             self.apply(i + 1, migration)
                 .map_err(|e| format!("migration {} ('{}'): {e}", i + 1, migration.name))?;
         }

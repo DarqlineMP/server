@@ -8,6 +8,7 @@ use super::{Dropped, Handled};
 use crate::dialogs::FormValue;
 use crate::dialogs::MenuOutcome;
 use crate::event::GameEvent;
+use crate::event::StudioEvent;
 use crate::event::{
     DialogResponse, EditEntity, EditEvent, EditEventKind, MenuEvent, MenuEventKind, PlayerChat, PlayerCommand,
 };
@@ -16,7 +17,7 @@ use crate::protocol::{
     CHAT_LEN, DIALOG_FORM_VALUES_LEN, DIALOG_INPUT, DIALOG_INPUT_LEN, DIALOG_LIST, DIALOG_NO_ITEM, DIALOG_TABLE,
     MENU_INPUT_HOVER, Outbound, VIEW_FIELDS_LEN, VIEW_NAME_LEN,
 };
-use crate::roster::{EditInput, Flood};
+use crate::roster::{EditInput, Flood, StudioActionIn};
 use crate::session::{Send, Session};
 use crate::text::{name_str, sanitize_chat};
 
@@ -290,6 +291,26 @@ impl Session {
                 },
             })),
             None => debug!(%from, action, kind, id, rev, "EntityEdit dropped"),
+        }
+        Ok(sends)
+    }
+
+    pub(super) fn studio_action(&mut self, from: SocketAddr, event_id: u32, action: StudioActionIn) -> Handled {
+        let Some(delivery) = self.roster.accept_command(from, event_id) else {
+            return Err(Dropped::NoSession);
+        };
+        let mut sends = vec![Send::one(from, Outbound::ServerAck { ack: delivery.ack })];
+        if !delivery.deliver || !self.roster.allow(from, Flood::Studio) {
+            return Ok(sends);
+        }
+        let (input, packets) = self.roster.accept_studio_action(from, action);
+        sends.extend(packets);
+        match input {
+            Some((player, action)) => self.roster.push_event(GameEvent::Studio(Box::new(StudioEvent {
+                player: PlayerId(player),
+                action,
+            }))),
+            None => debug!(%from, action = action.action, "StudioAction dropped"),
         }
         Ok(sends)
     }

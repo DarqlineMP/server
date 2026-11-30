@@ -6,17 +6,19 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::colshapes::ColshapeForm;
-use crate::object_models::{is_object_model, is_pickup_model};
+use crate::effects::EffectKind;
+use crate::object_models::{is_object_model, is_pickup_model, model_scalable, scale_fits};
 use crate::objects::MAX_ATTACH_DEPTH;
+use crate::objects::MAX_MATERIAL_SOURCES;
 use crate::pickups::PickupBehavior;
+use crate::protocol::{BUILDING_ANY_MODEL, building_removal_ok, gang_zone_area_ok, pickup_pos_in_world, pos_in_world};
 use crate::protocol::{
     CHECKPOINT_AIR, CHECKPOINT_AIR_FINISH, CHECKPOINT_NORMAL, CHECKPOINT_RACE, CHECKPOINT_RACE_FINISH,
     COLSHAPE_MAX_SIZE, LABEL_TEXT_LEN, MARKER_TEXT_LEN, MAX_BLIP_SIZE, MAX_BLIP_SPRITE, MAX_CHECKPOINT_RADIUS,
-    MAX_LABEL_DRAW_DISTANCE, MIN_BLIP_SIZE, UI_COLOR_MAX, UI_ICONS, VEHICLE_MAX_COLOR, VEHICLE_PLATE_LEN,
-    object_offset_ok, object_rotation_ok, plate_is_valid,
+    MAX_LABEL_DRAW_DISTANCE, MAX_OBJECT_MATERIAL_SLOT, MIN_BLIP_SIZE, ObjectMaterial, UI_COLOR_MAX, UI_ICONS,
+    VEHICLE_MAX_COLOR, VEHICLE_PLATE_LEN, object_offset_ok, object_rotation_ok, object_scale_ok, plate_is_valid,
 };
 use crate::protocol::{VEHICLE_FULL_HEALTH, VEHICLE_MAX_HEALTH, vehicle_health_ok};
-use crate::protocol::{gang_zone_area_ok, pickup_pos_in_world, pos_in_world};
 use crate::sdk::{
     BLIP_DRAW_DISTANCES, DEFAULT_GANG_ZONE_ALPHA, DEFAULT_LABEL_DRAW_DISTANCE, DEFAULT_OBJECT_STREAM_DISTANCE,
     MAX_OBJECT_STREAM_DISTANCE, PICKUP_SCALES,
@@ -25,7 +27,7 @@ use crate::text::sanitize_chat;
 use crate::{vehicle_models, vehicle_tuning};
 
 pub const MAP_VERSION: i64 = 1;
-pub const MAX_MAP_OBJECTS: usize = 2000;
+pub const MAX_MAP_OBJECTS: usize = crate::objects::MAX_OBJECTS;
 pub const MAX_MAP_POINTS: usize = 512;
 pub const MAX_MAP_VEHICLES: usize = 256;
 pub const MAX_MAP_PICKUPS: usize = 256;
@@ -33,8 +35,11 @@ pub const MAX_MAP_LABELS: usize = 256;
 pub const MAX_MAP_BLIPS: usize = 256;
 pub const MAX_MAP_MARKERS: usize = 256;
 pub const MAX_MAP_GANG_ZONES: usize = 256;
+pub const MAX_MAP_BUILDING_REMOVALS: usize = 256;
 pub const MAX_MAP_COLSHAPES: usize = 256;
 pub const MAX_MAP_CHECKPOINTS: usize = 512;
+/// A resource's limit of effects (`MAX_EFFECTS_PER_OWNER`).
+pub const MAX_MAP_EFFECTS: usize = 1024;
 /// A checkpoint's kinds by their wire value.
 pub const CHECKPOINT_KINDS: [(&str, u8); 5] = [
     ("normal", CHECKPOINT_NORMAL),
@@ -48,7 +53,7 @@ const DEFAULT_CHECKPOINT_COLOR: u32 = 0xFF_0000;
 const WHITE: u32 = 0xFF_FFFF;
 const MAX_RESPAWN_DELAY: i64 = 86_400;
 // Far above what the entity limits produce: it only keeps a stray file out of memory.
-const MAX_MAP_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_MAP_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_NAME_LEN: usize = 64;
 const MAX_ID_LEN: usize = 64;
 const MAX_KIND_LEN: usize = 32;
@@ -56,15 +61,42 @@ const MAX_INTERIOR: i64 = 255;
 const MAPS_DIR: &str = "maps";
 const AUTOSAVE_DIR: &str = ".autosave";
 
+/// The model of a map object: one of the game's, or a model of a resource by name (ADR 0074), which `load_map` finds
+/// among the running resources.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MapModel {
+    Game(u16),
+    Resource { resource: String, model: String },
+}
+
+impl From<u16> for MapModel {
+    fn from(model: u16) -> Self {
+        MapModel::Game(model)
+    }
+}
+
+/// `resource/model`: two names of `[a-z0-9_-]`, 1..31 bytes each.
+fn resource_model_ref(text: &str) -> Option<MapModel> {
+    let (resource, model) = text.split_once('/')?;
+    (crate::protocol::resource_name_str_ok(resource) && crate::protocol::resource_name_str_ok(model)).then(|| {
+        MapModel::Resource {
+            resource: resource.to_string(),
+            model: model.to_string(),
+        }
+    })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapObject {
     pub id: String,
-    pub model: u16,
+    pub model: MapModel,
     pub pos: [f32; 3], // the offset when attached
     pub rot: [f32; 3],
     pub interior: i32,         // a parent's when attached
     pub parent: Option<usize>, // index in `MapDocument::objects`, always an earlier one
     pub stream_distance: f32,
+    pub scale: f32,                     // times the model's size, as `Object:set_scale`
+    pub materials: Vec<ObjectMaterial>, // by slot, each slot once, as `Object:set_material`
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -162,6 +194,28 @@ pub struct MapGangZone {
     pub attrs: toml::Table,
 }
 
+/// A removal of the game's buildings: those of `model` (every model when None) whose origin lies within `radius` of
+/// `pos` (ADR 0071).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapBuildingRemoval {
+    pub id: String,
+    pub model: Option<u16>,
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub interior: i32,
+    pub attrs: toml::Table,
+}
+
+/// A preset effect that plays at its place until the map is unloaded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapEffect {
+    pub id: String,
+    pub kind: EffectKind,
+    pub pos: [f32; 3],
+    pub interior: i32,
+    pub attrs: toml::Table,
+}
+
 /// A colshape: a volume the server watches, seen by nobody.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapColshape {
@@ -196,8 +250,10 @@ pub struct MapDocument {
     pub blips: Vec<MapBlip>,
     pub markers: Vec<MapMarker>,
     pub gang_zones: Vec<MapGangZone>,
+    pub building_removals: Vec<MapBuildingRemoval>,
     pub colshapes: Vec<MapColshape>,
     pub checkpoints: Vec<MapCheckpoint>,
+    pub effects: Vec<MapEffect>,
 }
 
 fn number(value: Option<&toml::Value>, what: &str) -> Result<f32, String> {
@@ -284,12 +340,17 @@ fn entries<'a>(document: &'a toml::Table, key: &str, cap: usize) -> Result<Vec<&
 fn parse_object(entry: &toml::Table) -> Result<(MapObject, Option<String>), String> {
     let id = text_id(entry, "object")?;
     let what = format!("object '{id}'");
-    let model = entry
-        .get("model")
-        .and_then(toml::Value::as_integer)
-        .and_then(|m| u16::try_from(m).ok())
-        .filter(|m| is_object_model(*m))
-        .ok_or_else(|| format!("{what}: not an object model"))?;
+    let model = match entry.get("model") {
+        Some(toml::Value::String(text)) => {
+            resource_model_ref(text).ok_or_else(|| format!("{what}: a resource model is named 'resource/model'"))?
+        }
+        other => other
+            .and_then(toml::Value::as_integer)
+            .and_then(|m| u16::try_from(m).ok())
+            .filter(|m| is_object_model(*m))
+            .map(MapModel::Game)
+            .ok_or_else(|| format!("{what}: not an object model"))?,
+    };
     let pos = vec3(entry.get("pos"), &format!("{what}: pos"))?;
     let rot = vec3(entry.get("rot"), &format!("{what}: rot"))?;
     if !object_rotation_ok(rot) {
@@ -317,6 +378,30 @@ fn parse_object(entry: &toml::Table) -> Result<(MapObject, Option<String>), Stri
     if stream_distance <= 0.0 || stream_distance > MAX_OBJECT_STREAM_DISTANCE {
         return Err(format!("{what}: stream_distance is out of range"));
     }
+    let scale = match entry.get("scale") {
+        None => 1.0,
+        some => number(some, &format!("{what}: scale"))?,
+    };
+    if !object_scale_ok(scale) {
+        return Err(format!("{what}: scale must be from 0.1 to 10"));
+    }
+    match &model {
+        MapModel::Game(model) => {
+            if scale != 1.0 && !model_scalable(*model) {
+                return Err(format!("{what}: model {model} keeps its own size"));
+            }
+            if !scale_fits(*model, scale) {
+                return Err(format!(
+                    "{what}: at scale {scale} it would be larger than the largest model"
+                ));
+            }
+        }
+        MapModel::Resource { .. } if scale != 1.0 => {
+            return Err(format!("{what}: a resource model keeps its own size"));
+        }
+        MapModel::Resource { .. } => {}
+    }
+    let materials = parse_materials(entry, &what)?;
     let object = MapObject {
         id,
         model,
@@ -325,8 +410,74 @@ fn parse_object(entry: &toml::Table) -> Result<(MapObject, Option<String>), Stri
         interior: interior(entry, &what)?,
         parent: None,
         stream_distance,
+        scale,
+        materials,
     };
     Ok((object, parent))
+}
+
+/// `materials = [{ slot, color?, model?, model_slot? }]`: the looks of an object's slots, as `Object:set_material` takes
+/// them.
+fn parse_materials(entry: &toml::Table, what: &str) -> Result<Vec<ObjectMaterial>, String> {
+    let Some(list) = entry.get("materials") else {
+        return Ok(Vec::new());
+    };
+    let list = list
+        .as_array()
+        .ok_or_else(|| format!("{what}: materials must be a list of tables"))?;
+    let mut out: Vec<ObjectMaterial> = Vec::with_capacity(list.len());
+    for item in list {
+        let t = item
+            .as_table()
+            .ok_or_else(|| format!("{what}: materials must be a list of tables"))?;
+        let small = |key: &str, max: u8| -> Result<Option<u8>, String> {
+            match t.get(key) {
+                None => Ok(None),
+                Some(v) => v
+                    .as_integer()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .filter(|n| *n <= max)
+                    .map(Some)
+                    .ok_or_else(|| format!("{what}: a material's {key} must be within 0..{max}")),
+            }
+        };
+        let slot =
+            small("slot", MAX_OBJECT_MATERIAL_SLOT)?.ok_or_else(|| format!("{what}: a material needs its slot"))?;
+        let color = match t.get("color") {
+            None => None,
+            Some(v) => Some(
+                v.as_integer()
+                    .and_then(|c| u32::try_from(c).ok())
+                    .filter(|c| *c <= 0xFF_FFFF)
+                    .ok_or_else(|| format!("{what}: a material's color must be 0xRRGGBB"))?,
+            ),
+        };
+        let model = match t.get("model") {
+            None => None,
+            Some(v) => Some(
+                v.as_integer()
+                    .and_then(|m| u16::try_from(m).ok())
+                    .filter(|m| is_object_model(*m))
+                    .ok_or_else(|| format!("{what}: a material's model must be an object model"))?,
+            ),
+        };
+        let model_slot = small("model_slot", MAX_OBJECT_MATERIAL_SLOT)?;
+        if model_slot.is_some() && model.is_none() {
+            return Err(format!("{what}: a material's model_slot needs its model"));
+        }
+        if color.is_none() && model.is_none() {
+            return Err(format!("{what}: a material needs a color, a model or both"));
+        }
+        if out.iter().any(|m| m.slot == slot) {
+            return Err(format!("{what}: material slot {slot} twice"));
+        }
+        out.push(ObjectMaterial {
+            slot,
+            color,
+            source: model.map(|m| (m, model_slot.unwrap_or(0))),
+        });
+    }
+    Ok(out)
 }
 
 fn parse_point(entry: &toml::Table) -> Result<MapPoint, String> {
@@ -658,6 +809,57 @@ fn parse_gang_zone(entry: &toml::Table) -> Result<MapGangZone, String> {
     })
 }
 
+// `model` (none: every model), `pos` and `radius`, checked as `remove_buildings` checks them.
+fn parse_effect(entry: &toml::Table) -> Result<MapEffect, String> {
+    let id = text_id(entry, "effect")?;
+    let what = format!("effect '{id}'");
+    let kind = entry
+        .get("preset")
+        .and_then(toml::Value::as_str)
+        .and_then(EffectKind::from_name)
+        .ok_or_else(|| format!("{what}: no such preset"))?;
+    let pos = vec3(entry.get("pos"), &format!("{what}: pos"))?;
+    if !pos_in_world(pos) {
+        return Err(format!("{what}: pos is outside the world"));
+    }
+    Ok(MapEffect {
+        kind,
+        pos,
+        interior: interior(entry, &what)?,
+        attrs: attrs(entry, &what)?,
+        id,
+    })
+}
+
+fn parse_building_removal(entry: &toml::Table) -> Result<MapBuildingRemoval, String> {
+    let id = text_id(entry, "building removal")?;
+    let what = format!("building removal '{id}'");
+    let model = match entry.get("model") {
+        None => None,
+        Some(v) => Some(
+            v.as_integer()
+                .and_then(|m| u16::try_from(m).ok())
+                .filter(|m| is_object_model(*m))
+                .ok_or_else(|| format!("{what}: not a model of the game's map"))?,
+        ),
+    };
+    let pos = vec3(entry.get("pos"), &format!("{what}: pos"))?;
+    let radius = number(entry.get("radius"), &format!("{what}: radius"))?;
+    if !building_removal_ok(model.map_or(BUILDING_ANY_MODEL, i32::from), pos, radius) {
+        return Err(format!(
+            "{what}: pos must be in the world and radius above 0, up to 1000 (250 without a model)"
+        ));
+    }
+    Ok(MapBuildingRemoval {
+        model,
+        pos,
+        radius,
+        interior: interior(entry, &what)?,
+        attrs: attrs(entry, &what)?,
+        id,
+    })
+}
+
 // `kind` and the fields of its form: `center` and `radius`, `base`, `radius` and `height`, or `min` and `max`.
 fn parse_colshape(entry: &toml::Table) -> Result<MapColshape, String> {
     let id = text_id(entry, "colshape")?;
@@ -772,6 +974,21 @@ fn order_by_parent(parsed: Vec<(MapObject, Option<String>)>) -> Result<Vec<MapOb
         .collect())
 }
 
+/// The models a document's objects wear the materials of fit what the world holds.
+fn check_material_sources(objects: &[MapObject]) -> Result<(), String> {
+    let mut sources: HashSet<u16> = HashSet::new();
+    for object in objects {
+        sources.extend(object.materials.iter().filter_map(|m| m.source.map(|(model, _)| model)));
+    }
+    if sources.len() > MAX_MATERIAL_SOURCES {
+        return Err(format!(
+            "objects wear the materials of {} models, the limit is {MAX_MATERIAL_SOURCES}",
+            sources.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Checks the whole document, so that loading it cannot fail half way.
 pub fn parse_document(document: &toml::Table) -> Result<MapDocument, String> {
     match document.get("version").and_then(toml::Value::as_integer) {
@@ -811,6 +1028,10 @@ pub fn parse_document(document: &toml::Table) -> Result<MapDocument, String> {
         .into_iter()
         .map(parse_gang_zone)
         .collect::<Result<Vec<_>, _>>()?;
+    let building_removals = entries(document, "building_removal", MAX_MAP_BUILDING_REMOVALS)?
+        .into_iter()
+        .map(parse_building_removal)
+        .collect::<Result<Vec<_>, _>>()?;
     let colshapes = entries(document, "colshape", MAX_MAP_COLSHAPES)?
         .into_iter()
         .map(parse_colshape)
@@ -818,6 +1039,10 @@ pub fn parse_document(document: &toml::Table) -> Result<MapDocument, String> {
     let checkpoints = entries(document, "checkpoint", MAX_MAP_CHECKPOINTS)?
         .into_iter()
         .map(parse_checkpoint)
+        .collect::<Result<Vec<_>, _>>()?;
+    let effects = entries(document, "effect", MAX_MAP_EFFECTS)?
+        .into_iter()
+        .map(parse_effect)
         .collect::<Result<Vec<_>, _>>()?;
     for checkpoint in &checkpoints {
         if let Some(next) = &checkpoint.next
@@ -840,15 +1065,19 @@ pub fn parse_document(document: &toml::Table) -> Result<MapDocument, String> {
         .chain(blips.iter().map(|b| &b.id))
         .chain(markers.iter().map(|m| &m.id))
         .chain(gang_zones.iter().map(|z| &z.id))
+        .chain(building_removals.iter().map(|r| &r.id))
         .chain(colshapes.iter().map(|c| &c.id))
-        .chain(checkpoints.iter().map(|c| &c.id));
+        .chain(checkpoints.iter().map(|c| &c.id))
+        .chain(effects.iter().map(|e| &e.id));
     for id in all_ids {
         if !ids.insert(id.as_str()) {
             return Err(format!("the id '{id}' is used twice"));
         }
     }
+    let objects = order_by_parent(objects)?;
+    check_material_sources(&objects)?;
     Ok(MapDocument {
-        objects: order_by_parent(objects)?,
+        objects,
         points,
         vehicles,
         pickups,
@@ -856,8 +1085,10 @@ pub fn parse_document(document: &toml::Table) -> Result<MapDocument, String> {
         blips,
         markers,
         gang_zones,
+        building_removals,
         colshapes,
         checkpoints,
+        effects,
     })
 }
 
@@ -980,6 +1211,153 @@ mod tests {
 
     fn document(body: &str) -> toml::Table {
         table(&format!("version = 1\n{body}"))
+    }
+
+    #[test]
+    fn an_object_names_a_resource_model_by_resource_and_model() {
+        let with_model = |model: &str, extra: &str| {
+            document(&object("o", extra).replace("model = 3095", &format!("model = {model}")))
+        };
+        let doc = parse_document(&with_model("\"props/ramp\"", "")).expect("valid");
+        assert_eq!(
+            doc.objects[0].model,
+            MapModel::Resource {
+                resource: "props".into(),
+                model: "ramp".into()
+            }
+        );
+        for bad in [
+            "\"ramp\"",
+            "\"Props/ramp\"",
+            "\"props/\"",
+            "\"props/ramp/x\"",
+            "\"a/b c\"",
+        ] {
+            assert!(parse_document(&with_model(bad, "")).is_err(), "{bad}");
+        }
+        let err = parse_document(&with_model("\"props/ramp\"", "scale = 2.0")).unwrap_err();
+        assert!(err.contains("keeps its own size"), "{err}");
+    }
+
+    #[test]
+    fn an_effect_plays_a_preset_at_its_place() {
+        let fx = |extra: &str| {
+            format!(
+                "[[effect]]
+id = \"e1\"
+{extra}
+"
+            )
+        };
+        let doc = parse_document(&document(&fx("preset = \"flare\"
+pos = [1.0, 2.0, 3.0]
+interior = 2")))
+        .expect("valid");
+        assert_eq!(
+            (doc.effects[0].kind, doc.effects[0].pos, doc.effects[0].interior),
+            (EffectKind::Flare, [1.0, 2.0, 3.0], 2)
+        );
+        for (name, extra) in [
+            (
+                "no such preset",
+                "preset = \"fire\"
+pos = [1.0, 2.0, 3.0]",
+            ),
+            ("no preset", "pos = [1.0, 2.0, 3.0]"),
+            (
+                "outside the world",
+                "preset = \"smoke\"
+pos = [9000.0, 2.0, 3.0]",
+            ),
+        ] {
+            assert!(parse_document(&document(&fx(extra))).is_err(), "{name}");
+        }
+        let twice = format!(
+            "{}{}",
+            cone(""),
+            "[[effect]]
+id = \"o1\"
+preset = \"dust\"
+pos = [1.0, 2.0, 3.0]
+"
+        );
+        assert!(parse_document(&document(&twice)).is_err(), "one id namespace");
+    }
+
+    fn cone(extra: &str) -> String {
+        format!(
+            "[[object]]
+id = \"o1\"
+model = 1238
+pos = [1.0, 2.0, 3.0]
+rot = [0.0, 0.0, 0.0]
+{extra}
+"
+        )
+    }
+
+    #[test]
+    fn an_object_keeps_its_size_and_the_looks_of_its_slots() {
+        let doc = parse_document(&document(&cone(
+            "scale = 2.5
+materials = [{ slot = 0, color = 0xFF8000 }, { slot = 2, model = 1239, model_slot = 1 }]",
+        )))
+        .expect("valid");
+        let object = &doc.objects[0];
+        assert_eq!(object.scale, 2.5);
+        assert_eq!(
+            object.materials,
+            vec![
+                ObjectMaterial {
+                    slot: 0,
+                    color: Some(0xFF8000),
+                    source: None
+                },
+                ObjectMaterial {
+                    slot: 2,
+                    color: None,
+                    source: Some((1239, 1))
+                },
+            ]
+        );
+        let plain = parse_document(&document(&cone(""))).expect("valid");
+        assert_eq!((plain.objects[0].scale, plain.objects[0].materials.len()), (1.0, 0));
+        for (name, extra) in [
+            ("too small", "scale = 0.05"),
+            ("too large", "scale = 11.0"),
+            ("not a number", "scale = \"big\""),
+            ("slot past 15", "materials = [{ slot = 16, color = 1 }]"),
+            ("no slot", "materials = [{ color = 1 }]"),
+            ("color past RGB", "materials = [{ slot = 0, color = 0x1000000 }]"),
+            ("a vehicle's material", "materials = [{ slot = 0, model = 411 }]"),
+            (
+                "model_slot alone",
+                "materials = [{ slot = 0, color = 1, model_slot = 1 }]",
+            ),
+            ("neither part", "materials = [{ slot = 0 }]"),
+            (
+                "one slot twice",
+                "materials = [{ slot = 1, color = 1 }, { slot = 1, color = 2 }]",
+            ),
+            ("not a list", "materials = 5"),
+        ] {
+            assert!(parse_document(&document(&cone(extra))).is_err(), "{name}");
+        }
+        let mut many = String::new();
+        let sources = (1u16..).filter(|m| is_object_model(*m)).take(MAX_MATERIAL_SOURCES + 1);
+        for (i, model) in sources.enumerate() {
+            many += &format!(
+                "[[object]]
+id = \"o{i}\"
+model = 1238
+pos = [1.0, 2.0, 3.0]
+rot = [0.0, 0.0, 0.0]
+                 materials = [{{ slot = 0, model = {model} }}]
+"
+            );
+        }
+        let err = parse_document(&document(&many)).expect_err("past the world's sources");
+        assert!(err.contains("materials of"), "{err}");
     }
 
     fn vehicle(id: &str, extra: &str) -> String {
@@ -1336,6 +1714,51 @@ attrs = { team = 2 }",
         assert_eq!(full.attrs.get("team").and_then(toml::Value::as_integer), Some(2));
     }
 
+    fn removal(id: &str, extra: &str) -> String {
+        format!(
+            "[[building_removal]]
+id = \"{id}\"
+pos = [2494.3, -1696.2, 17.1]
+{extra}
+"
+        )
+    }
+
+    #[test]
+    fn building_removals_read_with_and_without_a_model() {
+        let body = [
+            removal("house", "model = 17697\nradius = 2"),
+            removal("site", "radius = 250\ninterior = 3\nattrs = { note = \"lot\" }"),
+        ]
+        .concat();
+        let doc = parse_document(&document(&body)).expect("valid");
+        let [house, site] = &doc.building_removals[..] else {
+            panic!("two removals")
+        };
+        assert_eq!(
+            (house.model, house.pos, house.radius, house.interior),
+            (Some(17697), [2494.3, -1696.2, 17.1], 2.0, 0)
+        );
+        assert_eq!((site.model, site.radius, site.interior), (None, 250.0, 3));
+        assert_eq!(site.attrs.get("note").and_then(toml::Value::as_str), Some("lot"));
+    }
+
+    #[test]
+    fn a_building_removal_the_server_would_refuse_refuses_the_map() {
+        for extra in [
+            "model = 411\nradius = 2",
+            "model = -1\nradius = 2",
+            "model = 17697",
+            "model = 17697\nradius = 0",
+            "model = 17697\nradius = 1001",
+            "radius = 251",
+        ] {
+            assert!(parse_document(&document(&removal("r", extra))).is_err(), "{extra}");
+        }
+        let far = removal("r", "radius = 2").replace("2494.3", "7000.0");
+        assert!(parse_document(&document(&far)).is_err(), "outside the world");
+    }
+
     #[test]
     fn a_gang_zone_that_would_not_come_out_whole_refuses_the_map() {
         let corners = "min = [-10.0, 20.0]
@@ -1672,6 +2095,45 @@ attrs = { lap = 1 }",
         for (what, doc) in cases {
             assert!(parse_document(&doc).is_err(), "{what}");
         }
+    }
+
+    // The size and parse time of a map at its object limit: `cargo test --release --lib map_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn map_cost() {
+        // Every other object stands on the one before it, scaled.
+        let body: String = (0..MAX_MAP_OBJECTS)
+            .map(|i| {
+                if i % 2 == 1 {
+                    let extra = format!(
+                        "scale = 1.5
+stream_distance = 300.0
+parent = \"o{}\"",
+                        i - 1
+                    );
+                    object(&format!("o{i}"), &extra)
+                } else {
+                    object(&format!("o{i}"), "interior = 0")
+                        .replace("[1.0, 2.0, 3.0]", "[1234.5678, -1876.25, 13.4219]")
+                        .replace("[0.0, 0.0, 45.0]", "[0.0, 12.5, 245.75]")
+                }
+            })
+            .collect();
+        let text = format!(
+            "version = 1
+{body}"
+        );
+        let started = std::time::Instant::now();
+        let doc = table(&text);
+        let parsed = std::time::Instant::now();
+        let map = parse_document(&doc).expect("valid");
+        println!(
+            "{} objects, {} bytes: toml {:?}, map {:?}",
+            map.objects.len(),
+            text.len(),
+            parsed - started,
+            parsed.elapsed()
+        );
     }
 
     #[test]

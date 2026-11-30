@@ -21,6 +21,7 @@ mod body;
 mod camera;
 mod dialogs;
 mod editing;
+mod effects;
 mod elements;
 mod error;
 mod hud;
@@ -47,9 +48,10 @@ pub use dialogs::{
     OfferParams, TableCell, TableColumn, TableParams,
 };
 pub use editing::{EditParams, LoadedMap};
+pub use effects::EffectParams;
 pub use elements::{
-    BLIP_DRAW_DISTANCES, BlipParams, CheckpointParams, DEFAULT_GANG_ZONE_ALPHA, DEFAULT_LABEL_DRAW_DISTANCE,
-    GangZoneParams, LabelParams, MarkerParams,
+    BLIP_DRAW_DISTANCES, BlipParams, BuildingRemovalParams, CheckpointParams, DEFAULT_GANG_ZONE_ALPHA,
+    DEFAULT_LABEL_DRAW_DISTANCE, GangZoneParams, LabelParams, MarkerParams, SeaLevelParams,
 };
 pub use error::ApiError;
 pub use hud::{
@@ -68,7 +70,7 @@ pub use weapons::{
 };
 pub use world::{
     ActorAimTarget, ActorAnimation, ActorParams, DEFAULT_OBJECT_STREAM_DISTANCE, MAX_OBJECT_STREAM_DISTANCE,
-    ObjectParams, ObjectParentId, PICKUP_SCALES,
+    MaterialLook, ObjectParams, ObjectParentId, PICKUP_SCALES,
 };
 
 // Types of the facade's surface defined by the modules that own the state, so `roster` and `event` never import
@@ -79,6 +81,10 @@ pub use crate::anticheat::SuspicionClass;
 pub use crate::client_files::{ClientFile, ClientResource};
 pub use crate::colshapes::ColshapeForm;
 pub use crate::dialogs::{FormAnswer, FormValue, OfferAnswer};
+pub use crate::effects::{
+    EFFECT_STREAM_DISTANCE, EffectKind, EffectLimit, EffectOwner, MAX_EFFECTS, MAX_EFFECTS_PER_ENTITY,
+    MAX_EFFECTS_PER_OWNER, MAX_SHOWN_EFFECTS,
+};
 pub use crate::event::{
     AuthIdentityEvent, AuthRequestEvent, CheckpointEvent, ColshapeEntity, ColshapeEvent, DialogResponse,
     DisconnectReason, EditEntity, EditEvent, EditEventKind, GameEvent, MenuEvent, MenuEventKind, OfferEvent,
@@ -86,15 +92,15 @@ pub use crate::event::{
     PlayerDamage, PlayerDeath, PlayerInteriorChange, PlayerKeyChange, PlayerPause, PlayerProjectileCreate,
     PlayerRemoteExit, PlayerStateChange, PlayerStreamChange, PlayerSuspicion, PlayerVehicleChange, PlayerVoice,
     PlayerWaypoint, PlayerWeaponFire, PlayerWeaponReload, PlayerWeaponSwitch, RemoteEnterRequest, RemoteExitReason,
-    SatchelDetonateRequest, ServerEvent, ShotTarget, SpectateLoss, StealthKillRequest, TrailerHitchRequest,
-    TrailerUnhitch, VehicleControlRequest, VehicleDamageChange, VehicleDeath, VehicleDeathCause, VehicleEnterRequest,
-    VehicleJackRequest, VehicleSyncerChange, ViewActionEvent, ViewClosed, ViewReady, VoiceChannelChange,
-    WinchLiftRequest, WinchRelease,
+    SatchelDetonateRequest, ServerEvent, ShotTarget, SpectateLoss, StealthKillRequest, StudioAction, StudioEvent,
+    StudioValueArg, TrailerHitchRequest, TrailerUnhitch, VehicleControlRequest, VehicleDamageChange, VehicleDeath,
+    VehicleDeathCause, VehicleEnterRequest, VehicleJackRequest, VehicleSyncerChange, ViewActionEvent, ViewClosed,
+    ViewReady, VoiceChannelChange, WinchLiftRequest, WinchRelease,
 };
 pub use crate::hud::{HudOwner, HudTarget};
 pub use crate::ids::{
-    ActorId, BlipId, CheckpointId, ColshapeId, DialogId, GangZoneId, LabelId, MarkerId, MenuId, ObjectId, OfferId,
-    PickupId, PlayerId, TeamId, VehicleId, ViewId, VoiceChannelId,
+    ActorId, BlipId, BuildingRemovalId, CheckpointId, ColshapeId, DialogId, EffectId, GangZoneId, LabelId, MarkerId,
+    MenuId, ObjectId, OfferId, PickupId, PlayerId, SeaLevelId, TeamId, VehicleId, ViewId, VoiceChannelId,
 };
 pub use crate::input_actions::PlatformAction;
 pub use crate::objects::PedBone;

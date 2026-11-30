@@ -227,6 +227,42 @@ impl Roster {
         Some((id, self.reconcile_streaming()))
     }
 
+    pub(crate) fn add_building_removal(&mut self, spec: BuildingRemovalSpec) -> Option<(u32, Vec<Send>)> {
+        let id = self.world_elements.add_building_removal(spec)?;
+        Some((id, self.reconcile_streaming()))
+    }
+
+    pub(crate) fn remove_building_removal(&mut self, id: u32) -> Option<Vec<Send>> {
+        self.world_elements
+            .remove_building_removal(id)
+            .then(|| self.reconcile_streaming())
+    }
+
+    pub(crate) fn add_sea_level(&mut self, level: f32, scope: WorldScope) -> Option<(u32, Vec<Send>)> {
+        let id = self.world_elements.add_sea_level(level, scope)?;
+        Some((id, self.reconcile_streaming()))
+    }
+
+    pub(crate) fn remove_sea_level(&mut self, id: u32) -> Option<Vec<Send>> {
+        self.world_elements
+            .remove_sea_level(id)
+            .then(|| self.reconcile_streaming())
+    }
+
+    /// Takes its client's word that it applied the sea level of the `WaterLevel` with event id `level_event`; false if
+    /// no level waiting for that word was sent under that id.
+    pub(crate) fn accept_water_applied(&mut self, addr: SocketAddr, level_event: u32) -> bool {
+        let now = self.now;
+        self.clients
+            .get_mut(&addr)
+            .is_some_and(|c| c.shown_elements.note_sea_applied(level_event, now))
+    }
+
+    /// The sea level of `scope`, None for the game's own (ADR 0072).
+    pub(crate) fn sea_level(&self, scope: WorldScope) -> Option<f32> {
+        self.world_elements.sea_level(scope)
+    }
+
     pub(crate) fn add_checkpoint(&mut self, spec: CheckpointSpec) -> Option<(u32, Vec<Send>)> {
         let player = spec.player;
         let id = self.world_elements.add_checkpoint(spec)?;
@@ -294,6 +330,30 @@ impl Roster {
 
     pub(crate) fn actor_spec(&self, id: u32) -> Option<ActorSpec> {
         self.actors.spec(id)
+    }
+
+    /// Creates an effect and plays it for whoever shares its scope and is in range. An attached one needs its entity.
+    pub(crate) fn add_effect(&mut self, spec: EffectSpec) -> Result<(u32, Vec<Send>), EffectLimit> {
+        let id = self.effects.add(spec)?;
+        Ok((id, self.reconcile_streaming()))
+    }
+
+    pub(crate) fn remove_effect(&mut self, id: u32) -> Option<Vec<Send>> {
+        self.effects.remove(id).then(|| self.reconcile_streaming())
+    }
+
+    /// Effect `id` as it is now; None once removed or ended.
+    pub(crate) fn effect_spec(&self, id: u32) -> Option<EffectSpec> {
+        self.effects.spec(id, self.now)
+    }
+
+    /// Removes every effect of `owner`.
+    pub(crate) fn remove_effects_of(&mut self, owner: EffectOwner) -> Vec<Send> {
+        if self.effects.remove_owner(owner) {
+            self.reconcile_streaming()
+        } else {
+            Vec::new()
+        }
     }
 
     pub(super) fn vehicle_places(&self) -> VehiclePlaces {
@@ -403,8 +463,20 @@ impl Roster {
         self.objects.room()
     }
 
+    pub(crate) fn vehicle_room(&self) -> usize {
+        MAX_ELEMENTS.saturating_sub(self.vehicles.len())
+    }
+
+    pub(crate) fn pickup_room(&self) -> usize {
+        MAX_ELEMENTS.saturating_sub(self.pickups.len())
+    }
+
     pub(crate) fn element_room(&self) -> crate::world_elements::ElementRoom {
         self.world_elements.room()
+    }
+
+    pub(crate) fn effect_room(&self, owner: EffectOwner) -> usize {
+        self.effects.room(owner)
     }
 
     pub(crate) fn colshape_room(&self) -> usize {
@@ -434,6 +506,57 @@ impl Roster {
 
     pub(crate) fn object_broken(&self, id: u32) -> Option<bool> {
         self.objects.is_broken(id)
+    }
+
+    pub(crate) fn object_scale(&self, id: u32) -> Option<f32> {
+        self.objects.scale(id)
+    }
+
+    pub(crate) fn object_material(&self, id: u32, slot: u8) -> Option<Option<ObjectMaterial>> {
+        self.objects.material(id, slot)
+    }
+
+    /// Whether it changed, and what tells the viewers.
+    pub(crate) fn set_object_material(
+        &mut self,
+        id: u32,
+        slot: u8,
+        look: Option<ObjectMaterial>,
+    ) -> Result<(bool, Vec<Send>), ObjectEditError> {
+        let changed = self.objects.set_material(id, slot, look)?;
+        Ok((
+            changed,
+            if changed {
+                self.reconcile_streaming()
+            } else {
+                Vec::new()
+            },
+        ))
+    }
+
+    pub(crate) fn object_looks_room(
+        &self,
+        sizes: impl IntoIterator<Item = (u16, f32)>,
+        sources: impl IntoIterator<Item = u16>,
+    ) -> bool {
+        self.objects.looks_room(sizes, sources)
+    }
+
+    pub(crate) fn object_size_room(&self, model: u16, scale: f32, except: Option<u32>) -> bool {
+        self.objects.size_room(model, scale, except)
+    }
+
+    /// Whether it changed, and what tells the viewers.
+    pub(crate) fn set_object_scale(&mut self, id: u32, scale: f32) -> Result<(bool, Vec<Send>), ObjectEditError> {
+        let changed = self.objects.set_scale(id, scale, self.now)?;
+        Ok((
+            changed,
+            if changed {
+                self.reconcile_streaming()
+            } else {
+                Vec::new()
+            },
+        ))
     }
 
     /// Whether it changed, and what tells the viewers.
@@ -516,11 +639,12 @@ impl Roster {
         }
     }
 
-    /// Streams to a player what it will stand on at `pos`, ahead of the teleport or spawn that puts it there.
-    pub(crate) fn stream_objects_to(&mut self, id: u32, pos: [f32; 3], interior: i32) -> Vec<Send> {
+    /// Streams to a player what it will stand on at `pos`, ahead of the teleport or spawn that puts it there: `keep_free`
+    /// places of its queue stay for what follows on the stream, that teleport or spawn among them.
+    pub(crate) fn stream_objects_to(&mut self, id: u32, pos: [f32; 3], interior: i32, keep_free: usize) -> Vec<Send> {
         let now = self.now;
         let parents = self.object_parents();
-        let placed = placements_by_id(self.objects.place_all(&parents, now));
+        let placed = self.objects.places(&parents, now);
         let mut out = Vec::new();
         let objects = &self.objects;
         if let Some((&addr, c)) = self.clients.entry_by_id_mut(id) {
@@ -542,7 +666,7 @@ impl Roster {
                 addr,
                 now,
                 &mut out,
-                ObjectPass::Landing,
+                ObjectPass::Landing { keep_free },
             );
         }
         out
@@ -552,7 +676,7 @@ impl Roster {
     pub(super) fn objects_wanted_at(&self, id: u32, pos: [f32; 3], interior: i32) -> (usize, HashSet<u32>) {
         let now = self.now;
         let parents = self.object_parents();
-        let placed = placements_by_id(self.objects.place_all(&parents, now));
+        let placed = self.objects.places(&parents, now);
         let Some(c) = self.clients.by_id(id) else {
             return (0, HashSet::new());
         };

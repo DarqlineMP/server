@@ -450,6 +450,11 @@ fn every_destroy_drops_the_owner_record_also_for_an_entity_already_gone() {
                         dlmp.destroy_gang_zone,
                         assert(dlmp.create_gang_zone({ min_x = 1, min_y = 2, max_x = 3, max_y = 4 })),
                     },
+                    {
+                        dlmp.restore_buildings,
+                        assert(dlmp.remove_buildings({ model = 17697, x = 2494.3, y = -1696.2, z = 17.1, radius = 2 })),
+                    },
+                    { dlmp.reset_sea_level, assert(dlmp.set_sea_level({ level = 10 })) },
                     { dlmp.destroy_checkpoint, assert(dlmp.create_checkpoint({ player = p, x = 1, y = 2, z = 3 })) },
                     {
                         dlmp.destroy_colshape,
@@ -487,13 +492,13 @@ fn every_destroy_drops_the_owner_record_also_for_an_entity_already_gone() {
     };
 
     assert!(eval(&mut h, "return make()"));
-    assert_eq!(h.host.registries.borrow().owned.of(id).len(), 12);
+    assert_eq!(h.host.registries.borrow().owned.of(id).len(), 14);
     assert!(eval(&mut h, "return destroy_all(false)"));
     assert!(h.host.registries.borrow().owned.of(id).is_empty());
 
     assert!(eval(&mut h, "return make()"));
     let entities = h.host.registries.borrow().owned.of(id);
-    assert_eq!(entities.len(), 12);
+    assert_eq!(entities.len(), 14);
     {
         let mut api = h.session.api();
         for entity in entities {

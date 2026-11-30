@@ -1,13 +1,13 @@
-//! Arguments of pickups, objects and actors.
+//! Arguments of pickups, objects, actors and effects.
 
 use std::time::Duration;
 
 use mlua::{AnyUserData, Table};
 
-use crate::resource::handles::object_parent_arg;
+use crate::resource::handles::{object_parent_arg, player_arg, vehicle_arg};
 use crate::sdk::{
-    ActorParams, DEFAULT_OBJECT_STREAM_DISTANCE, ObjectParams, ObjectParentId, PedBone, PickupBehavior, PickupSpec,
-    WorldScope,
+    ActorParams, Attach, DEFAULT_OBJECT_STREAM_DISTANCE, EffectKind, EffectParams, MaterialLook, ObjectParams,
+    ObjectParentId, PedBone, PickupBehavior, PickupSpec, WorldScope,
 };
 
 use super::{opt, opt_player, parse_scope, req};
@@ -52,6 +52,20 @@ pub(crate) fn parse_pickup(t: &Table) -> mlua::Result<(PickupSpec, Option<WorldS
     Ok((spec, scope))
 }
 
+/// `{color?, model?, model_slot = 0}`: a color 0xRRGGBB, the material of slot `model_slot` of object model `model`, or
+/// both. `model_slot` without `model` is a Lua error.
+pub(crate) fn parse_material_look(t: &Table) -> mlua::Result<MaterialLook> {
+    let model = t.get::<Option<u16>>("model")?;
+    let model_slot = t.get::<Option<u8>>("model_slot")?;
+    if model.is_none() && model_slot.is_some() {
+        return Err(mlua::Error::RuntimeError("model_slot needs model".into()));
+    }
+    Ok(MaterialLook {
+        color: t.get::<Option<u32>>("color")?,
+        source: model.map(|m| (m, model_slot.unwrap_or(0))),
+    })
+}
+
 /// `{model, variant = 1, x, y, z, heading = 0, on_ground = false, virtual_world?, interior?}`; `heading` is in degrees.
 pub(crate) fn parse_actor(t: &Table) -> mlua::Result<ActorParams> {
     Ok(ActorParams {
@@ -64,7 +78,37 @@ pub(crate) fn parse_actor(t: &Table) -> mlua::Result<ActorParams> {
     })
 }
 
-/// `{model, x, y, z, rx = 0, ry = 0, rz = 0, stream_distance = 300, attach_to?, bone?, player?, virtual_world?, interior?}`;
+/// `{effect, x, y, z, attach_to?, duration_ms?, virtual_world?, interior?}`; `x, y, z` is the offset (default 0) from
+/// `attach_to`, a player or vehicle. An unknown effect name is the inner `Err`, a refusal.
+pub(crate) fn parse_effect(t: &Table) -> mlua::Result<Result<EffectParams, String>> {
+    let name = req::<String>(t, "effect")?;
+    let Some(kind) = EffectKind::from_name(&name) else {
+        let names: Vec<&str> = EffectKind::ALL.iter().map(|k| k.name()).collect();
+        return Ok(Err(format!("unknown effect '{name}' ({})", names.join("/"))));
+    };
+    let attach = match t.get::<Option<AnyUserData>>("attach_to")? {
+        None => Attach::None,
+        Some(ud) => match (player_arg(&ud), vehicle_arg(&ud)) {
+            (Ok(p), _) => Attach::Player(p.0),
+            (_, Ok(v)) => Attach::Vehicle(v.0),
+            _ => {
+                return Err(mlua::Error::RuntimeError(
+                    "attach_to: expected a player or vehicle handle".into(),
+                ));
+            }
+        },
+    };
+    Ok(Ok(EffectParams {
+        kind,
+        pos: super::parse_pos(t, attach)?,
+        attach,
+        duration_ms: t.get::<Option<u32>>("duration_ms")?,
+        scope: parse_scope(t)?,
+    }))
+}
+
+/// `{model, x, y, z, rx = 0, ry = 0, rz = 0, scale = 1, stream_distance = 300, attach_to?, bone?, player?, virtual_world?,
+/// interior?}`;
 /// `x, y, z` and the rotation are relative (position default 0) to `attach_to`, a player, vehicle or object, or to the
 /// `bone` of an `attach_to` player; `player` is the only viewer. A bone that cannot be is the inner `Err`, a refusal.
 pub(crate) fn parse_object(t: &Table) -> mlua::Result<Result<ObjectParams, String>> {
@@ -101,5 +145,6 @@ pub(crate) fn parse_object(t: &Table) -> mlua::Result<Result<ObjectParams, Strin
         parent,
         viewer: opt_player(t, "player")?,
         scope: parse_scope(t)?,
+        scale: opt::<f32>(t, "scale", 1.0)?,
     }))
 }

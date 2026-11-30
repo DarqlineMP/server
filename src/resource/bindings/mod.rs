@@ -6,6 +6,7 @@ mod body;
 mod dialogs;
 mod editing;
 mod elements;
+mod http;
 mod hud;
 mod input;
 mod players;
@@ -23,22 +24,23 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use mlua::{AnyUserData, Function, HookTriggers, Lua, MultiValue, ObjectLike, Table, Value, Variadic, VmState};
+use mlua::{AnyUserData, Function, Lua, MultiValue, ObjectLike, Table, Value, Variadic};
 use tracing::info;
 
 use crate::protocol::WEAPON_PROPERTY_FIRST_FLAG;
 use crate::sdk::{
-    ApiError, HudOwner, PlatformAction, PlayerId, PlayerListScope, PlayerVehicleParams, ServerApi, VehicleParam,
+    ApiError, EffectOwner, HudOwner, PlatformAction, PlayerId, PlayerListScope, PlayerVehicleParams, ServerApi,
+    VehicleParam,
 };
 use crate::session::Send;
 
 use super::ResourceId;
 use super::actions::{self, fail, ok_true};
-use super::dispatch::{self, SharedDispatch, WATCHDOG_STRIDE, Watchdog};
+use super::dispatch::{self, SharedDispatch, Watchdog};
 use super::elements::{ElementId, LuaElement};
 use super::handles::{
-    LuaActor, LuaBlip, LuaCheckpoint, LuaColshape, LuaGangZone, LuaLabel, LuaMarker, LuaObject, LuaPickup, LuaPlayer,
-    LuaTeam, LuaVehicle, LuaVoiceChannel, PLAYER_TWINS,
+    LuaActor, LuaBlip, LuaBuildingRemoval, LuaCheckpoint, LuaColshape, LuaEffect, LuaGangZone, LuaLabel, LuaMarker,
+    LuaObject, LuaPickup, LuaPlayer, LuaSeaLevel, LuaTeam, LuaVehicle, LuaVoiceChannel, PLAYER_TWINS,
 };
 use super::marshal;
 use super::ownership::{Owned, OwnedKind};
@@ -49,7 +51,7 @@ use super::registry::{
     CommandHandler, ConsoleCommand, EventHandler, LuaTimer, MIN_TIMER_DELAY_MS, Priority, SharedRegistries,
     TimerControl, TimerEntry,
 };
-use super::{args, handles};
+use super::{args, handles, tasks};
 
 /// The built-in events a handler can refuse (ADR 0038): an explicit `false`, an error or a timeout refuses them.
 pub(crate) const REFUSABLE_EVENTS: [&str; 10] = [
@@ -66,7 +68,7 @@ pub(crate) const REFUSABLE_EVENTS: [&str; 10] = [
 ];
 
 /// Accepted built-in event names. Custom resource events are a separate feature.
-pub(crate) const BUILTIN_EVENTS: [&str; 55] = [
+pub(crate) const BUILTIN_EVENTS: [&str; 56] = [
     "resource_start",
     "resource_stop",
     "player_auth",
@@ -96,6 +98,7 @@ pub(crate) const BUILTIN_EVENTS: [&str; 55] = [
     "object_move_end",
     "entity_select",
     "entity_edit",
+    "studio_action",
     "edit_end",
     "player_weapon_fire",
     "player_projectile_create",
@@ -168,6 +171,7 @@ pub(crate) struct InstallCtx<'a> {
     pub storage: Option<Rc<crate::storage::Namespace>>,
 }
 
+pub(crate) use http::reply_args as http_reply_args;
 pub(crate) use storage::reply_args as storage_reply_args;
 pub(crate) use views::{ViewOwner, open_view};
 
@@ -225,6 +229,7 @@ pub(crate) fn install(lua: &Lua, ctx: InstallCtx<'_>) -> mlua::Result<()> {
     // Sandbox: base + table + string + math only (no os/io/package/debug), and code loading stripped from base. `require`
     // is reinstalled as a narrow resource-scoped loader, not Lua's `package`.
     globals.set("load", Value::Nil)?;
+    let raw_xpcall: Function = globals.get("xpcall")?;
     globals.set("loadfile", Value::Nil)?;
     globals.set("dofile", Value::Nil)?;
 
@@ -268,17 +273,11 @@ pub(crate) fn install(lua: &Lua, ctx: InstallCtx<'_>) -> mlua::Result<()> {
     )
     .set_name("=sandbox")
     .call::<()>((expired, dispatch::TIME_LIMIT_ERROR))?;
-    let wd = watchdog.clone();
-    lua.set_hook(
-        HookTriggers::new().every_nth_instruction(WATCHDOG_STRIDE),
-        move |_, _| {
-            if wd.expired() {
-                Err(mlua::Error::RuntimeError(dispatch::TIME_LIMIT_ERROR.into()))
-            } else {
-                Ok(VmState::Continue)
-            }
-        },
-    );
+    dispatch::hook_running(lua, &watchdog);
+
+    // Loaded only for the server's tasks (ADR 0068): a resource cannot suspend or resume a coroutine itself.
+    let coroutine: Table = globals.get("coroutine")?;
+    globals.set("coroutine", Value::Nil)?;
 
     // Script output goes to the server log, tagged with the resource name.
     let res_name = name.to_string();
@@ -308,11 +307,21 @@ pub(crate) fn install(lua: &Lua, ctx: InstallCtx<'_>) -> mlua::Result<()> {
     install_sdk(lua, &dlmp, id, &registries, &dispatch)?;
     views::install(lua, &dlmp, id, name, &registries, &dispatch)?;
     install_import(lua, &dlmp, name, dependencies, &registries, &dispatch, &watchdog)?;
+    install_models(lua, &dlmp, name, &dispatch)?;
     editing::install(lua, &dlmp, id, dir.clone(), &registries, &dispatch)?;
     install_require(lua, dir, &dispatch, &watchdog)?;
+    let task_owner = tasks::Owner {
+        resource: id,
+        name: name.to_string(),
+        watchdog: watchdog.clone(),
+        registries: registries.clone(),
+        dispatch: dispatch.clone(),
+    };
+    let awaiting = tasks::install(lua, &dlmp, &coroutine, raw_xpcall, task_owner.clone())?;
     if let Some(namespace) = storage {
-        storage::install(lua, &dlmp, id, name, namespace, &registries)?;
+        storage::install(lua, &dlmp, namespace, &task_owner, &awaiting)?;
     }
+    http::install(lua, &dlmp, &task_owner, &awaiting)?;
     secrets::install(lua, &dlmp, id, name, &registries, &dispatch)?;
 
     super::install_context(lua, id, &dlmp)?;
@@ -427,6 +436,33 @@ fn module_rel_path(name: &str) -> Result<PathBuf, String> {
     }
     path.set_extension("lua");
     Ok(path)
+}
+
+/// `dlmp.get_model(name [, resource])`: the number a model of this resource, or of the running resource `resource`,
+/// holds for objects (ADR 0074); nil when there is no such model. The number holds for the run, so it is never stored.
+/// `dlmp.get_model_name(number)`: the model and resource names of the running resource model that holds `number`.
+fn install_models(lua: &Lua, dlmp: &Table, resource_name: &str, dispatch: &SharedDispatch) -> mlua::Result<()> {
+    let this = resource_name.to_string();
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "get_model",
+        lua.create_function(move |_, (model, resource): (String, Option<String>)| {
+            let resource = resource.unwrap_or_else(|| this.clone());
+            dispatch::read(&ctx, |api| api.resource_model(&resource, &model))
+        })?,
+    )?;
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "get_model_name",
+        lua.create_function(move |_, number: i64| {
+            let Ok(number) = u16::try_from(number) else {
+                return Ok((None, None));
+            };
+            let named = dispatch::read(&ctx, |api| api.resource_model_name(number))?;
+            Ok(named.map_or((None, None), |(resource, model)| (Some(model), Some(resource))))
+        })?,
+    )?;
+    Ok(())
 }
 
 /// `dlmp.import("<resource>")`, the only public entry to another resource's exports (ADR 0027), gated on a declared

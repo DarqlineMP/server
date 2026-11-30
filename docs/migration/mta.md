@@ -43,7 +43,8 @@ events.
 | `setTimer(fn, ms, times, ...)` | [`dlmp.set_timer(ms, times, fn, ...)`](../../resources/.types/dlmp.lua#dlmp.set_timer): `times` 0 runs until cancelled |
 | `killTimer` | `timer:cancel()` |
 | `exports.name:fn(...)`, `call` | `dlmp.import("name").fn(...)`, with `name` in `[server] dependencies` |
-| `dbConnect`, `dbQuery`, `dbExec` | `dlmp.db.query`, `dlmp.db.exec`, `dlmp.db.transaction`: [Storing data](../guides/storage.md) |
+| `dbConnect`, `dbQuery`, `dbExec`, `dbPoll` | `dlmp.db.query`, `dlmp.db.exec`, `dlmp.db.transaction`, and `query_await` and the other `_await` calls inside `dlmp.async`: [Storing data](../guides/storage.md) |
+| `fetchRemote` | [`dlmp.http.request`](../../resources/.types/dlmp.lua#DlmpHttp.request), or `request_await` inside `dlmp.async`: HTTPS to public addresses only, redirects are not followed |
 | `setGameType` | `dlmp.set_mode_text` |
 | `setServerPassword` | `dlmp.set_server_password` |
 
@@ -107,10 +108,13 @@ events.
 | `createPickup` | `dlmp.create_pickup(spec)` |
 | `createBlip`, `createBlipAttachedTo` | `dlmp.create_blip(spec)` |
 | `createRadarArea` | `dlmp.create_gang_zone(spec)` |
+| `removeWorldModel`, `restoreWorldModel` | `dlmp.remove_buildings(spec)`, `dlmp.restore_buildings(removal)`: a removal is an element in a virtual world and interior; `restoreAllWorldModels` is a stop of the owning resource |
+| `setWaterLevel(level, false, ...)` (the sea only), `resetWaterLevel` | `dlmp.set_sea_level(spec)`, `dlmp.reset_sea_level(sea_level)`: a level is an element in a virtual world and interior. Lakes, pools, the sea beyond the map's edge, `createWater` and `setWaveHeight` have no counterpart |
 | `createColSphere`, `createColCuboid`, `createColPolygon` and the rest | `dlmp.create_colshape(spec)` |
 | `createMarker` of type `checkpoint` | `dlmp.create_checkpoint(spec)` |
 | `createObject`, `moveObject`, `attachElements` | `dlmp.create_object(spec)`, `object:move(...)`, `object:attach(...)` |
 | `createPed` for a standing character, `setPedAnimation`, `giveWeapon`, `setPedAimTarget`, `warpPedIntoVehicle` | `dlmp.create_actor(spec)`, `actor:apply_animation(args)`, `actor:set_weapon(weapon)`, `actor:aim_at(player)` or `actor:aim_at(x, y, z)`, `actor:put_in_vehicle(vehicle, seat)`; an actor does not move, never fires, takes no damage and holds its seat against players |
+| `createEffect`, `destroyElement` of an effect | `dlmp.create_effect(spec)`, `dlmp.destroy_effect(effect)`: one of a few named presets rather than any game effect name, optionally on a player or vehicle and for a duration |
 | `createTeam` | `dlmp.create_team(spec)` |
 | GUI windows and DX drawing | `dlmp.show_dialog`, `dlmp.show_menu`, HUD widgets or a view |
 | `playSoundFrontEnd`, `playSFX` | `player:play_sound(sound, x, y, z)` from the server; only the ids of the [sound catalog](../catalog/sounds.md) |

@@ -1194,3 +1194,92 @@ fn a_connect_spawn_at_an_interior_point_enters_that_interior() {
         "and stops seeing the street"
     );
 }
+
+#[test]
+fn a_nearer_occupied_vehicle_at_the_cap_waits_for_the_farthest_to_go() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0, the viewer, at the spawn
+    let spawn = s.api().spawn_point().pos;
+    let car = |dx: f32| crate::sdk::VehicleSpec {
+        model: 411,
+        pos: [spawn[0] + dx, spawn[1], spawn[2]],
+        heading: 0.0,
+        colors: [1, 1],
+        clockwise: false,
+    };
+    // As many as a client holds, the farthest last.
+    let ids: Vec<VehicleId> = (0..1000)
+        .map(|i| s.api().add_vehicle(car(20.0 + i as f32 * 0.1)).expect("room").0)
+        .collect();
+    let held = |s: &mut Session, ids: &[VehicleId]| {
+        ids.iter()
+            .filter(|&&id| s.api().is_vehicle_streamed(PlayerId(0), id))
+            .count()
+    };
+    for _ in 0..20 {
+        s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(1));
+        s.advance(Duration::from_secs(1));
+        s.tick();
+    }
+    assert_eq!(held(&mut s, &ids), 1000);
+
+    // Another player sits in a car out of range, which then comes nearer than all of them.
+    join(&mut s, addr(2)); // id 1
+    let near = s.api().add_vehicle(car(-800.0)).expect("room").0;
+    s.api().put_player_in_vehicle(PlayerId(1), near, 0).expect("seated");
+    s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(1));
+    let mut sends = s.api().set_vehicle_position(near, car(5.0).pos).expect("there");
+    s.advance(Duration::from_secs(1));
+    sends.extend(s.tick());
+    let edges: Vec<(u32, bool)> = sends
+        .iter()
+        .filter(|send| send.to == vec![addr(1)])
+        .filter_map(|send| match send.packet {
+            Outbound::VehicleSync { vehicle_id, active, .. } => Some((vehicle_id, active)),
+            _ => None,
+        })
+        .collect();
+    let farthest = ids[999].0;
+    let hide = edges.iter().position(|&e| e == (farthest, false));
+    let show = edges.iter().position(|&e| e == (near.0, true));
+    assert!(
+        hide.is_some() && show.is_some() && hide < show,
+        "the farthest goes before the nearer one comes: {edges:?}"
+    );
+    let mut all = ids.clone();
+    all.push(near);
+    assert_eq!(held(&mut s, &all), 1000, "never past the cap");
+}
+
+#[test]
+fn a_respawn_that_does_not_fit_hides_the_old_life_later() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0, at the spawn
+    let spawn_point = offset_from_spawn(&mut s, 800.0);
+    let near = offset_from_spawn(&mut s, 5.0);
+    let vid = infernus_at(&mut s, spawn_point);
+    s.api().set_vehicle_position(VehicleId(vid), near).expect("there");
+    assert!(s.api().is_vehicle_streamed(PlayerId(0), VehicleId(vid)));
+
+    // Its new life is at its spawn point, out of range, and the queue has no room for it.
+    s.saturate_reliable_tx(0);
+    s.api().respawn_vehicle(VehicleId(vid)).expect("respawned");
+    assert!(
+        s.api().is_vehicle_streamed(PlayerId(0), VehicleId(vid)),
+        "the client still holds the old life"
+    );
+
+    s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(1));
+    s.advance(Duration::from_secs(1));
+    let sends = s.tick();
+    assert!(sends.iter().any(|send| send.to == vec![addr(1)]
+        && matches!(
+            send.packet,
+            Outbound::VehicleSync {
+                vehicle_id,
+                active: false,
+                ..
+            } if vehicle_id == vid
+        )));
+    assert!(!s.api().is_vehicle_streamed(PlayerId(0), VehicleId(vid)));
+}

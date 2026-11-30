@@ -1,6 +1,8 @@
 # Resource storage is asynchronous SQL in a namespace per resource, with migrations per backend
 
-Status: Accepted (2026-11-08)
+Status: Accepted (2026-11-08); await variants for a task and the per-step answer limit since
+[ADR 0068](0068-lua-tasks.md); PostgreSQL as the second backend since [ADR 0069](0069-postgresql-storage.md), MySQL and
+MariaDB as the third since [ADR 0070](0070-mysql-mariadb-storage.md)
 
 ## Context
 
@@ -16,7 +18,8 @@ the server step, and their SQL dialects differ (placeholders, `RETURNING`, upser
   namespace and return `true` at once, or `nil, err` when the queue is full; a malformed argument raises. The answer
   reaches a callback in a later step, under the same watchdog and dispatch context as a timer. The requests of one
   namespace run strictly in order on its own worker thread. SQLite gets the same treatment, so a disk sync never stalls
-  the step.
+  the step. Inside a task, `query_await`, `exec_await` and `transaction_await` queue the same requests and suspend the
+  task until the answer ([ADR 0068](0068-lua-tasks.md)).
 - **The backend's native SQL.** The server does not translate dialects. Migrations are declared per backend in the
   resource manifest (`[storage.migrations] sqlite = [...]`); a resource with no list for the server's backend does not
   start. Parameters are positional only; values are nil, boolean, integer, number and UTF-8 string.
@@ -26,10 +29,13 @@ the server step, and their SQL dialects differ (placeholders, `RETURNING`, upser
 - **One namespace per resource,** named after the resource. With SQLite it is the file `data/<resource>.sqlite3` next
   to `resources/`. An authorizer lets a resource statement only read and change rows (schema changes happen only in
   migrations) and forbids `ATTACH`, `PRAGMA`, transaction control and tables prefixed `_dlmp_`; attached databases are
-  limited to zero, defensive mode is on and extensions are off. With PostgreSQL or MySQL it will be a schema or database
-  and a role per resource.
+  limited to zero, defensive mode is on and extensions are off. With PostgreSQL it is a schema and two roles per
+  resource ([ADR 0069](0069-postgresql-storage.md)), with MySQL and MariaDB a database and two users
+  ([ADR 0070](0070-mysql-mariadb-storage.md)).
 - **The server applies migrations.** They run when the resource starts, before its scripts, each in its own
-  transaction; the server records each applied migration (number, name, SHA-256) in `_dlmp_migrations`. An applied
+  transaction; the server records each applied migration (number, name, SHA-256) in `_dlmp_migrations`. MySQL and
+  MariaDB commit a schema change at once, so there a migration is not atomic and its record says how far it got
+  ([ADR 0070](0070-mysql-mariadb-storage.md)). An applied
   migration that was edited or removed stops the resource from starting. The start waits for the namespace to open and
   the migrations to finish.
 - **Lifecycle.** Stopping a resource drops its pending callbacks, but the writes it already queued still run; starting
@@ -39,9 +45,10 @@ the server step, and their SQL dialects differ (placeholders, `RETURNING`, upser
   run; a transaction is never left half-applied.
 - **Limits.** Per resource 256 queued requests; a statement up to 64 KiB of SQL and 256 parameters; a transaction up to
   256 statements; a value up to 1 MiB; a result up to 10 000 rows and 16 MiB; 5 s per statement or transaction (60 s per
-  migration); an SQLite namespace up to 1 GiB.
-- **No backend abstraction yet.** With one backend the code is concrete, but the request, reply and namespace types do
-  not depend on it. Choosing the backend in `server.toml` arrives with the second one.
+  migration); an SQLite namespace up to 1 GiB. The server delivers at most 64 answers per step, one at a time.
+- **One backend per server.** The request, reply and namespace types do not depend on the backend; `server.toml`
+  chooses SQLite, PostgreSQL ([ADR 0069](0069-postgresql-storage.md)) or MySQL and MariaDB
+  ([ADR 0070](0070-mysql-mariadb-storage.md)) for every resource.
 
 ## Consequences
 
@@ -60,6 +67,6 @@ the server step, and their SQL dialects differ (placeholders, `RETURNING`, upser
 - **Portable SQL with translation.** A dialect lexer and endless mismatches: an ORM in all but name.
 - **An interactive transaction on a coroutine.** A connection and locks held across steps, the world changing between
   yields, and a separate rollback path for a stop in the middle. Not taken until a real need appears.
-- **Coroutines and await instead of callbacks.** A new SDK concept and resumption under the watchdog; dialogs and timers
-  already use callbacks.
+- **Coroutines and await instead of callbacks.** Callbacks came first, as dialogs and timers already use them; server
+  managed tasks were added next to them in [ADR 0068](0068-lua-tasks.md).
 - **`PRAGMA user_version` instead of a migrations table.** SQLite-only, and it cannot check a migration's content.

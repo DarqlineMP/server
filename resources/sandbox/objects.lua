@@ -1,7 +1,9 @@
 local own = require("own_vehicles")
 local report = require("util").report
 
--- Objects: /obj plate | lift | slide | spin | flag | target | cover | chain | pad | put <model> | break <id> | fix | clear.
+-- Objects: /obj plate | lift | slide | spin | flag | target | cover | chain | pad | put <model> | break <id> | fix |
+-- scale <id> <scale> | look <id> <slot> <RRGGBB|-|off> [<model> [<model_slot>]] | shift <id> <dx> <dy> <dz> |
+-- grid <model> <count> | clear.
 -- What it made goes with the resource too.
 local made_objects = {}
 
@@ -97,7 +99,7 @@ local object_scenes = {
     end,
 }
 
-dlmp.add_command_handler("obj", function(player, name, arg)
+dlmp.add_command_handler("obj", function(player, name, arg, value, ...)
     if name == "clear" then
         for _, object in ipairs(made_objects) do
             dlmp.destroy_object(object)
@@ -114,6 +116,74 @@ dlmp.add_command_handler("obj", function(player, name, arg)
         end
         return true
     end
+    if name == "scale" then
+        for _, object in ipairs(made_objects) do
+            if object:id() == tonumber(arg) then
+                report(player, object:set_scale(tonumber(value) or 0))
+                return true
+            end
+        end
+        player:send_message("no sandbox object " .. tostring(arg))
+        return true
+    end
+    -- A material look: a hex color ("-" for none), a source model and its slot; "off" gives the model's look back.
+    if name == "look" then
+        local slot = tonumber(value)
+        local color, source, source_slot = ...
+        for _, object in ipairs(made_objects) do
+            if object:id() == tonumber(arg) then
+                local look = nil
+                if color ~= "off" then
+                    look = { color = color ~= "-" and tonumber(color or "", 16) or nil, model = tonumber(source) }
+                    if look.model then
+                        look.model_slot = tonumber(source_slot)
+                    end
+                end
+                report(player, object:set_material(math.min(math.max(slot or 255, 0), 255), look))
+                return true
+            end
+        end
+        player:send_message("no sandbox object " .. tostring(arg))
+        return true
+    end
+    -- At once by an offset: a move to another place, not a movement.
+    if name == "shift" then
+        local dy, dz = ...
+        for _, object in ipairs(made_objects) do
+            if object:id() == tonumber(arg) then
+                local x, y, z = object:position()
+                report(
+                    player,
+                    object:set_position(x + (tonumber(value) or 0), y + (tonumber(dy) or 0), z + (tonumber(dz) or 0))
+                )
+                return true
+            end
+        end
+        player:send_message("no sandbox object " .. tostring(arg))
+        return true
+    end
+    -- A load test: `value` objects of model `arg` in a square around the player, 2.5 m apart.
+    if name == "grid" then
+        local x, y, z = player:position()
+        local count = math.floor(tonumber(value) or 0)
+        local side = math.ceil(math.sqrt(count))
+        local made, err = 0, nil
+        for i = 0, count - 1 do
+            local object
+            object, err = make_object({
+                model = tonumber(arg) or 0,
+                x = x + (i % side - (side - 1) / 2) * 2.5,
+                y = y + (i // side - (side - 1) / 2) * 2.5,
+                z = z - 1,
+            })
+            if not object then
+                break
+            end
+            made = made + 1
+        end
+        player:send_message(string.format("%d objects%s", made, err and (": " .. err) or ""))
+        return true
+    end
     if name == "break" then
         for _, object in ipairs(made_objects) do
             if object:id() == tonumber(arg) then
@@ -127,7 +197,9 @@ dlmp.add_command_handler("obj", function(player, name, arg)
     local scene = object_scenes[name]
     if not scene then
         player:send_message(
-            "usage: /obj plate|lift|slide|spin|flag|target|hat|bat|pack|cover|chain|pad|put <model>|break <id>|fix|clear"
+            "usage: /obj plate|lift|slide|spin|flag|target|hat|bat|pack|cover|chain|pad|put <model>|break <id>|"
+                .. "scale <id> <scale>|look <id> <slot> <RRGGBB|-|off> [<model> [<slot>]]|shift <id> <dx> <dy> <dz>|"
+                .. "grid <model> <count>|fix|clear"
         )
         return true
     end

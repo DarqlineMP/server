@@ -177,12 +177,26 @@ fn manifest_is_strict_and_fail_closed() {
             "name = \"{name}\"\ntype = \"library\"\n\n[server]\nscripts = [\"a.lua\"]\n\n{storage}"
         ))
     };
-    assert!(stored("bank", "[storage.migrations]\nsqlite = [\"m/001.sql\"]\n").is_ok());
+    for storage in [
+        "[storage.migrations]\nsqlite = [\"m/001.sql\"]\n",
+        "[storage.migrations]\npostgres = [\"m/001.sql\"]\n",
+        "[storage.migrations]\nsqlite = [\"s/001.sql\"]\npostgres = [\"p/001.sql\"]\n",
+        // One list of shared SQL for both products.
+        "[storage.migrations]\nmysql = [\"m/001.sql\"]\nmariadb = [\"m/001.sql\"]\n",
+    ] {
+        assert!(stored("bank", storage).is_ok(), "{storage}");
+    }
     for (name, storage) in [
         ("bank", "[storage.migrations]\nsqlite = []\n"),
         ("bank", "[storage.migrations]\nsqlite = [\"../001.sql\"]\n"),
         ("bank", "[storage.migrations]\nsqlite = [\"a.sql\", \"a.sql\"]\n"),
-        ("bank", "[storage.migrations]\npostgres = [\"a.sql\"]\n"),
+        (
+            "bank",
+            "[storage.migrations]\nsqlite = [\"a.sql\"]\npostgres = [\"/abs.sql\"]\n",
+        ),
+        ("bank", "[storage.migrations]\nmssql = [\"a.sql\"]\n"),
+        ("bank", "[storage.migrations]\nmariadb = []\n"),
+        ("bank", "[storage.migrations]\n"),
         ("bank", "[storage]\n"),
         ("Bank", "[storage.migrations]\nsqlite = [\"a.sql\"]\n"),
     ] {
@@ -1015,8 +1029,15 @@ mod require_runtime;
 /// Resource views: the Lua surface, its callbacks and the client files' lifecycle.
 mod views_runtime;
 
+/// Resource models (ADR 0074): declared, compiled at start and used for objects.
+mod models_runtime;
+
+/// `dlmp.http`: HTTPS requests seen from Lua (ADR 0076).
+mod http_runtime;
+
 /// `dlmp.db`: the storage namespace seen from Lua (ADR 0054).
 mod storage_runtime;
+mod tasks_runtime;
 
 /// Web auth: the login view of a waiting connection, tickets and signed identities (ADR 0055).
 mod web_auth_runtime;
@@ -1043,10 +1064,13 @@ fn lua_stub_documents_exactly_the_bound_api() {
             H.Vehicle = assert(dlmp.create_vehicle({ model = 411, x = 0, y = 0, z = 3 }))
             H.Object = assert(dlmp.create_object({ model = 3095, x = 0, y = 0, z = 3 }))
             H.Actor = assert(dlmp.create_actor({ model = 28, x = 0, y = 0, z = 3 }))
+            H.Effect = assert(dlmp.create_effect({ effect = "smoke", x = 0, y = 0, z = 3 }))
             H.Pickup = assert(dlmp.create_pickup({ model = 1240, x = 0, y = 0, z = 3 }))
             H.Label = assert(dlmp.create_label({ text = "label", x = 0, y = 0, z = 3 }))
             H.Blip = assert(dlmp.create_blip({ x = 0, y = 0, z = 3 }))
             H.GangZone = assert(dlmp.create_gang_zone({ min_x = 0, min_y = 0, max_x = 10, max_y = 10 }))
+            H.BuildingRemoval = assert(dlmp.remove_buildings({ model = 17697, x = 2494.3, y = -1696.2, z = 17.1, radius = 2 }))
+            H.SeaLevel = assert(dlmp.set_sea_level({ level = 10 }))
             H.Checkpoint = assert(dlmp.create_checkpoint({ player = player, x = 0, y = 0, z = 3 }))
             H.Colshape = assert(dlmp.create_colshape({ kind = "sphere", x = 0, y = 0, z = 3, radius = 5 }))
             H.Team = assert(dlmp.create_team({ name = "team" }))
@@ -1139,10 +1163,32 @@ fn lua_stub_documents_exactly_the_bound_api() {
         "dlmp functions: the stub against the bindings"
     );
     let db: mlua::Table = dlmp.get("db").expect("storage");
+    let db_functions: std::collections::BTreeSet<String> = db
+        .pairs::<String, mlua::Value>()
+        .map(|kv| kv.expect("pair"))
+        .filter(|(_, v)| v.is_function())
+        .map(|(k, _)| k)
+        .collect();
     assert_eq!(
         documented("DlmpDb."),
-        keys(db),
+        db_functions,
         "dlmp.db functions: the stub against the bindings"
+    );
+    let http: mlua::Table = dlmp.get("http").expect("http");
+    let http_functions: std::collections::BTreeSet<String> = http
+        .pairs::<String, mlua::Value>()
+        .map(|kv| kv.expect("pair"))
+        .filter(|(_, v)| v.is_function())
+        .map(|(k, _)| k)
+        .collect();
+    assert_eq!(
+        documented("DlmpHttp."),
+        http_functions,
+        "dlmp.http functions: the stub against the bindings"
+    );
+    assert!(
+        stub.contains("---@field backend \"sqlite\"|\"postgres\"|\"mysql\"|\"mariadb\""),
+        "dlmp.db.backend is documented"
     );
 
     let handles: mlua::Table = vm.globals().get("H").expect("H");

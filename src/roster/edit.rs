@@ -145,6 +145,7 @@ impl Roster {
             .enqueue_critical(now, |event_id| edit.packet(event_id))
             .ok_or(EditError::QueueFull)?;
         c.player.edit = Some(edit);
+        c.player.studio = None;
         out.push(Send::one(addr, state));
         out.extend(self.reconcile_streaming());
         Ok(out)
@@ -155,6 +156,7 @@ impl Roster {
         let now = self.now;
         let (&addr, c) = self.clients.entry_by_id_mut(id)?;
         c.player.edit.take()?;
+        c.player.studio = None;
         let mut out = Vec::new();
         out.extend(
             c.reliable

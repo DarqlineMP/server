@@ -56,3 +56,12 @@ numbering is shared with decisions about parts of DarqlineMP that are not in thi
 | [0064](0064-refusable-request-resolution-on-the-facade.md) | A refusable request is resolved on the facade |
 | [0066](0066-encrypted-game-connection.md) | The game connection is an encrypted UDP protocol without a fingerprint |
 | [0067](0067-voice-on-the-game-connection.md) | Voice travels inside the encrypted game connection |
+| [0068](0068-lua-tasks.md) | A resource waits for storage in a task the server resumes |
+| [0069](0069-postgresql-storage.md) | Resource storage on PostgreSQL: a schema and two roles per resource, made by the server |
+| [0070](0070-mysql-mariadb-storage.md) | Resource storage on MySQL and MariaDB: a database and two users per resource, made by the server |
+| [0071](0071-building-removal-by-world-scope.md) | Resources remove the game's buildings by model and sphere, per world scope |
+| [0072](0072-sea-level-by-world-scope.md) | Resources set the sea level per world scope |
+| [0073](0073-native-studio-driven-by-the-editing-resource.md) | The Studio is a client tool that the editing resource drives with typed data |
+| [0074](0074-resource-models.md) | Resources ship object models as glTF meshes with optional COL3 collision, numbered by the server |
+| [0075](0075-resource-models-at-scale.md) | Thousands of resource models: free model numbers, manifests over HTTP, models loaded on demand |
+| [0076](0076-outbound-https-from-resources.md) | Resources make HTTPS requests to public addresses, answered off the server loop |

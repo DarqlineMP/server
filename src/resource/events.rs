@@ -163,9 +163,16 @@ impl ResourceHost {
             return; // stopped since: `end_auth` already turned the connection away
         };
         let name = self.entry_of(rid).map(|e| e.name.clone()).unwrap_or_default();
+        // The tasks the handler starts sign this connection in (ADR 0068).
+        let outer = self
+            .registries
+            .borrow_mut()
+            .task_binding
+            .replace((rid, (event.id, event.token)));
         let result = self.dispatch_event_in(Some(rid), "player_auth", ElementId::Root, false, |_, lua| {
             LuaPending::new(event.id, event.token, &self.dispatch, rid, &name, &self.registries).into_lua_multi(lua)
         });
+        self.registries.borrow_mut().task_binding = outer;
         if result.is_ok_and(|r| !r.failed) {
             return;
         }
@@ -227,6 +234,7 @@ impl ResourceHost {
             .borrow_mut()
             .web_auth
             .retain(|w| (w.player, w.token) != (event.id, event.token));
+        tasks::drop_signing_in(&self.registries, (event.id, event.token));
         let Some(rid) = self.auth_resource_id() else {
             return;
         };
@@ -1135,6 +1143,59 @@ impl ResourceHost {
                 self.dispatch_event_with("edit_end", root, false, |lua| (player(),).into_lua_multi(lua))
             }
         };
+    }
+
+    /// What the player of an edit session did in its Studio -> `studio_action(player, name, args)` of the resource that
+    /// opened the session. See docs/protocol/editor.md §StudioAction.
+    pub fn dispatch_studio_event(&self, event: &StudioEvent) {
+        let owner = self
+            .registries
+            .borrow()
+            .edit_sessions
+            .iter()
+            .find(|(_, p)| *p == event.player)
+            .map(|(r, _)| *r);
+        let Some(owner) = owner else {
+            return;
+        };
+        let a = &event.action;
+        // The player's own edits, field values among them: no other resource hears them, not even on the root.
+        let source = ElementId::ResourceRoot(owner);
+        let _ = self.dispatch_event_in(Some(owner), "studio_action", source, false, |_, lua| {
+            let args = lua.create_table()?;
+            if !a.target.is_empty() {
+                args.set(if a.action == "rows" { "around" } else { "id" }, a.target.as_str())?;
+            }
+            if !a.key.is_empty() {
+                args.set(if a.action == "rows" { "group" } else { "key" }, a.key.as_str())?;
+            }
+            let value = match &a.value {
+                StudioValueArg::None | StudioValueArg::Color(None) => Value::Nil,
+                StudioValueArg::Number(n) => Value::Number(*n),
+                StudioValueArg::Integer(i) => Value::Integer(*i),
+                StudioValueArg::Toggle(on) => Value::Boolean(*on),
+                StudioValueArg::Text(text) => Value::String(lua.create_string(text)?),
+                StudioValueArg::Color(Some(rgb)) => Value::Integer(i64::from(*rgb)),
+            };
+            match a.action {
+                "rows" => args.set("page", value)?,
+                "search" => {
+                    args.set("text", value)?;
+                    args.set("models", lua.create_sequence_from(a.models.iter().copied())?)?;
+                }
+                "setting" | "set_field" | "set_attr" => args.set("value", value)?,
+                "place" => {
+                    for (name, v) in ["x", "y", "z", "rx", "ry", "rz"]
+                        .iter()
+                        .zip(a.pos.iter().chain(a.rot.iter()))
+                    {
+                        args.set(*name, *v)?;
+                    }
+                }
+                _ => {}
+            }
+            (self.player_handle(event.player), a.action, args).into_lua_multi(lua)
+        });
     }
 
     /// A move, a pick or a close in a menu -> the callback of the resource that showed it. A close ends the entry.
