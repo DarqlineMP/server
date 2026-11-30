@@ -85,11 +85,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      # The server role and database the operator would make (docs/server/configuration.md).
+      # The server role and database the operator would make (docs/server/configuration.md). A test sends a 17 MB
+      # warning to the client; the database setting keeps it out of the container log the runner prints at the end.
       - run: >-
           psql "postgres://postgres:postgres@127.0.0.1:5432/postgres" -v ON_ERROR_STOP=1
           -c "CREATE ROLE darqlinemp LOGIN CREATEROLE PASSWORD 'darqlinemp'"
           -c "CREATE DATABASE darqlinemp OWNER darqlinemp"
+          -c "ALTER DATABASE darqlinemp SET log_min_messages = 'error'"
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
