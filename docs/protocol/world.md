@@ -466,10 +466,10 @@ carries others and streams like an intact one, but has no collision.
 **Scale.** `scale` sizes the object about the model's origin, its look and its collision alike: players stand on it and
 shots stop at it at that size, and the server checks a shot at the object within the model's reach times `scale`. Only
 the gamemode sets it, for a model that can take another size (the server's model table marks the 219 that keep their
-own: the models with a damaged look or a time of day), never past the collision sphere of the largest model at its own
-size (927.5 m), and at most 256 pairs of model and scale other than 1 are in the world at once, so the client can hold a
-scaled copy of every one. A scaled copy shows none of the model's lights
-and particles. Offsets of attached objects stay in meters of the parent's frame and do not scale with it; on a bone,
+own: the models with a damaged look or a time of day; a resource model keeps its own too), never past the collision
+sphere of the largest model at its own size (927.5 m), and at most 256 pairs of model and scale other than 1 are in the
+world at once, so the client can hold a scaled copy of every one. A scaled copy shows none of the model's lights and
+particles. Offsets of attached objects stay in meters of the parent's frame and do not scale with it; on a bone,
 `scale` sizes the look alone, as the object has no collision there. A change of `scale` resends the object.
 
 **Materials.** The model is drawn in material slots, one material each, numbered as the game's mesh numbers them (a

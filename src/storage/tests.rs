@@ -316,6 +316,29 @@ fn a_changed_or_missing_applied_migration_stops_the_open() {
 }
 
 #[test]
+fn line_endings_do_not_change_an_applied_migration() {
+    const INDEX: &str = "CREATE INDEX items_count\nON items (count);\n";
+    let crlf = INDEX.replace('\n', "\r\n");
+    let mut f = Fixture::new();
+    drop(f.open("lf_first", &[SCHEMA, INDEX]));
+    drop(f.open("lf_first", &[SCHEMA, &crlf]));
+    drop(f.open("crlf_first", &[SCHEMA, &crlf]));
+    drop(f.open("crlf_first", &[SCHEMA, INDEX]));
+    // Records made before the normalization hold the hash of the file as read, mixed line endings included.
+    let mixed = "CREATE INDEX a ON items (count);\r\nCREATE INDEX b ON items (name);\n";
+    let earlier = [crlf.as_str(), mixed].map(|sql| (String::from("001.sql"), super::hex_sha256(sql)));
+    for (record, sql) in earlier.iter().zip([INDEX, mixed]) {
+        assert_eq!(
+            super::unapplied(
+                std::slice::from_ref(record),
+                &[Migration::new("001.sql".into(), sql.into())]
+            ),
+            Ok(1)
+        );
+    }
+}
+
+#[test]
 fn a_failed_migration_leaves_nothing_behind() {
     let mut f = Fixture::new();
     let broken = "CREATE TABLE half (id INTEGER); INSERT INTO nowhere VALUES (1);";

@@ -2,7 +2,8 @@
 
 Status: Accepted (2026-11-08); await variants for a task and the per-step answer limit since
 [ADR 0068](0068-lua-tasks.md); PostgreSQL as the second backend since [ADR 0069](0069-postgresql-storage.md), MySQL and
-MariaDB as the third since [ADR 0070](0070-mysql-mariadb-storage.md)
+MariaDB as the third since [ADR 0070](0070-mysql-mariadb-storage.md); clarified 2026-12-01: a migration's hash ignores
+line endings
 
 ## Context
 
@@ -33,9 +34,10 @@ the server step, and their SQL dialects differ (placeholders, `RETURNING`, upser
   resource ([ADR 0069](0069-postgresql-storage.md)), with MySQL and MariaDB a database and two users
   ([ADR 0070](0070-mysql-mariadb-storage.md)).
 - **The server applies migrations.** They run when the resource starts, before its scripts, each in its own
-  transaction; the server records each applied migration (number, name, SHA-256) in `_dlmp_migrations`. MySQL and
-  MariaDB commit a schema change at once, so there a migration is not atomic and its record says how far it got
-  ([ADR 0070](0070-mysql-mariadb-storage.md)). An applied
+  transaction; the server records each applied migration (number, name, SHA-256 of its SQL with LF line endings) in
+  `_dlmp_migrations`, so a checkout or an editor that changes the line endings does not change the migration; a record
+  made earlier from the file as read still matches. MySQL and MariaDB commit a schema change at once, so there a
+  migration is not atomic and its record says how far it got ([ADR 0070](0070-mysql-mariadb-storage.md)). An applied
   migration that was edited or removed stops the resource from starting. The start waits for the namespace to open and
   the migrations to finish.
 - **Lifecycle.** Stopping a resource drops its pending callbacks, but the writes it already queued still run; starting

@@ -1,6 +1,7 @@
 # Map editing proposes and the owning resource applies; maps are documents the core validates
 
-Status: Accepted (2026-11-02)
+Status: Accepted (2026-11-02); clarified 2026-12-01: the game's buildings are picked with a ray, server entities still
+by their boxes
 
 ## Context
 
@@ -38,7 +39,9 @@ be loadable by another resource on a server where the editor is not installed. W
 - A map reaches a game mode by copying its file into the game mode's resource; there is no other path.
 - A game mode must handle a refused `load_map`: a busy server may not have room for the map.
 - Picking is by the bounding boxes of shown entities, so it is imprecise in the empty parts of a box (an arch's opening);
-  cycling the selection and box selection compensate.
+  cycling the selection and box selection compensate. The game's own buildings are no entities and have no box the
+  server knows: the Studio picks them with a ray against the game's collision, to remove them
+  ([ADR 0071](0071-building-removal-by-world-scope.md)).
 
 ## Alternatives considered
 

@@ -1040,10 +1040,10 @@ function Object:scale() end
 ---Shows the object at `scale` times its model's size on every client, from 0.1 to 10, around the model's origin. Its
 ---collision takes the same size: players stand on it and shots stop at it there, and `hit_object` counts hits within
 ---the new size. The game's lights and particles of the model are not shown while it is scaled. Objects attached to it
----keep their offsets, which do not scale. Fails for a model that keeps its own size (one with a damaged look of its own
----or shown only at a time of day), when the object would be larger than the largest model of the game at its own size,
----and when 256 models at other sizes are in the world already: each model and size counts once, however many objects
----share them. Setting the current scale succeeds and sends nothing.
+---keep their offsets, which do not scale. Fails for a model that keeps its own size (one with a damaged look of its
+---own, one shown only at a time of day, or a resource model), when the object would be larger than the largest model of
+---the game at its own size, and when 256 models at other sizes are in the world already: each model and size counts
+---once, however many objects share them. Setting the current scale succeeds and sends nothing.
 ---@param scale number
 ---@return boolean|nil ok, string|nil err
 function Object:set_scale(scale) end

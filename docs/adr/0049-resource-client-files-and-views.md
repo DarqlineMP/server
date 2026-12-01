@@ -31,24 +31,26 @@ download over it would hold up chat messages and deaths until it finishes.
   exactly what it announced, even if the files on disk change. Every start of a resource gets a new `generation` from a
   counter shared by the whole server process.
 - **HTTP over TCP, by default on the same port number as the game's UDP.** A host may choose another TCP port
-  (`client_files_port`, [ADR 0050](0050-server-config-file.md)); [ServerHello](../protocol/connection.md#serverhello-0x02)
-  announces it, and the client downloads from the game session's IP on that port. The server has a minimal built-in
-  HTTP/1.1 server: only `GET /<resource>/<path>` of declared files of running resources from the in-memory snapshot, no
-  listings, one request per connection, with limits on the request head, timeouts and connections in total and per
-  address. The files are as public as anything every player receives: they hold no secrets.
+  (`client_files_port`, [ADR 0050](0050-server-config-file.md));
+  [ServerHello](../protocol/connection.md#serverhello-0x02) announces it, and the client downloads from the game
+  session's IP on that port. The server has a minimal built-in HTTP/1.1 server: only `GET /<resource>/<path>` of
+  declared files of running resources from the in-memory snapshot, no listings, one request per connection, with limits
+  on the request head, timeouts and connections in total and per address. The files are as public as anything every
+  player receives: they hold no secrets.
 - **The manifest is pinned by the authenticated game session.** Name, generation, the file count and the size and
   SHA-256 of the manifest go on the reliable lane ([ResourceFiles](../protocol/resources.md#resourcefiles-0x96)): on
   connect for every running resource with client files, to everyone on start or reload, and a removal on stop
   ([ResourceRemove](../protocol/resources.md#resourceremove-0x97)). The manifest itself, the path, size and SHA-256 of
-  each file, is fetched over HTTP and used only when it matches ([ADR 0075](0075-resource-models-at-scale.md)). The
-  HTTP source is therefore untrusted, and the client checks size and hash before using a file. An external CDN base URL is left for when a real consumer needs it;
-  the wire does not carry one.
+  each file, is fetched over HTTP and used only when it matches ([ADR 0075](0075-resource-models-at-scale.md)). The HTTP
+  source is therefore untrusted, and the client checks size and hash before using a file. An external CDN base URL is
+  left for when a real consumer needs it; the wire does not carry one.
 - **The client caches by content, per server.** Files are stored by SHA-256 and written under their hash only after the
   hash matches, so a changed resource downloads only the files that changed. Each server identity key has a cache of its
   own: a cache hit sends no request, so a shared cache would let one server mark a player with a set of files and
-  another read the mark, and the player's visits, from its own logs. The cache is bounded (2 GiB) across all servers; a manifest that cannot fit fails with `download`. Downloads start in the background as soon as
-  the manifest arrives, resume interrupted transfers with `Range`, and back off on failures and on the server's `503`;
-  the exact client behavior is under [Downloads](../protocol/resources.md#resource-client-files).
+  another read the mark, and the player's visits, from its own logs. The cache is bounded (2 GiB) across all servers; a
+  manifest that cannot fit fails with `download`. Downloads start in the background as soon as the manifest arrives,
+  resume interrupted transfers with `Range`, and back off on failures and on the server's `503`; the exact client
+  behavior is under [Downloads](../protocol/resources.md#resource-client-files).
 
 ### Views
 
@@ -60,13 +62,13 @@ download over it would hold up chat messages and deaths until it finishes.
   permissions (camera, microphone and so on), JavaScript dialogs, printing, writes to the clipboard and client
   certificates are refused, and the page has no WebRTC. Every response carries a Content Security Policy of the page's
   own origin without inline scripts. The browser has no route to the network either, so a connection that no request
-  passes through (a DNS prefetch, a preconnect, the browser's own background requests) reaches nothing. The page cannot open a file dialog or change its
-  origin. Web storage lives only as long as the view and never reaches a resource of the same name on another server or
-  in another session. The page has no access to the game, the network transport or the client's storage; its only
-  channel is the `darqlinemp` bridge object below, whose calls are limited in size and rate.
-  [ADR 0055](0055-web-auth-assertion.md) adds the one exception: a sign-in view may talk to the server's configured
-  auth sites. The bridge's `secure` call sends requests over the secure control channel; only the auth resource's own
-  view is answered ([ADR 0062](0062-secure-control-channel.md)).
+  passes through (a DNS prefetch, a preconnect, the browser's own background requests) reaches nothing. The page cannot
+  open a file dialog or change its origin. Web storage lives only as long as the view and never reaches a resource of
+  the same name on another server or in another session. The page has no access to the game, the network transport or
+  the client's storage; its only channel is the `darqlinemp` bridge object below, whose calls are limited in size and
+  rate. [ADR 0055](0055-web-auth-assertion.md) adds the one exception: a sign-in view may talk to the server's
+  configured auth sites. The bridge's `secure` call sends requests over the secure control channel; only the auth
+  resource's own view is answered ([ADR 0062](0062-secure-control-channel.md)).
 - **Server to page: JSON snapshots by topic.** The resource sends a Lua table under a topic name (`view:send`); the
   server serializes it to JSON of up to 16 KiB and sends it in parts
   ([ViewData](../protocol/resources.md#viewdata-0x9a)). The client assembles the parts of one topic and revision and
@@ -74,8 +76,8 @@ download over it would hold up chat messages and deaths until it finishes.
   arrived before the page loaded. A lost part does not break the view: the next snapshot replaces it.
 - **Client theme to page.** The client itself gives the page the look of its core interface (font, size, opacity, glow,
   colors) after load and on every change (`darqlinemp.onTheme`), without a revision and without any traffic: the client
-  already has the theme ([UiTheme](../protocol/ui.md#uitheme-0x61)), and a page styled like the core interface should not
-  wait for the resource to notice a change.
+  already has the theme ([UiTheme](../protocol/ui.md#uitheme-0x61)), and a page styled like the core interface should
+  not wait for the resource to notice a change.
 - **Client voice state to page.** The same way, the client gives the page the local player's voice transmit state:
   `idle`, `transmitting` or `muted` (`darqlinemp.onVoice`). A page may show it in its own design; the client's own
   indicator stays on the screen either way ([ADR 0051](0051-server-relayed-voice-chat.md)). The page gets nothing else

@@ -14,7 +14,8 @@ The manifest lists the migrations that create and update the schema, for each ba
 
 Each migration runs once, in order, before the resource's scripts. On SQLite and PostgreSQL it runs in a transaction
 of its own: it must not start or end one with `BEGIN`, `COMMIT` or `ROLLBACK`. Never edit a migration that has already
-run on a server; add a new one instead. The SQL is the backend's own; the server does not translate it:
+run on a server; add a new one instead. Line endings do not count as an edit: LF and CRLF give the same migration.
+The SQL is the backend's own; the server does not translate it:
 
 ::: code-group
 

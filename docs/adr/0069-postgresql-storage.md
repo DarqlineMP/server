@@ -1,6 +1,7 @@
 # Resource storage on PostgreSQL: a schema and two roles per resource, made by the server
 
-Status: Accepted (2026-11-28)
+Status: Accepted (2026-11-28); clarified 2026-12-01: `dlmp.db.backend` also names MySQL and MariaDB
+([ADR 0070](0070-mysql-mariadb-storage.md))
 
 ## Context
 
@@ -47,14 +48,14 @@ privileges. Its connection is a network link that can break while a write commit
   `$1` to `$n`, as PostgreSQL writes them; the server does not translate SQL. As on SQLite, only a query returns
   rows: a statement with result columns, such as `INSERT ... RETURNING`, fails `exec` and a transaction.
 - **Types.** A parameter takes the type PostgreSQL infers for its place: an integer binds to `smallint`, `integer` and
-  `bigint` within their range, a number to `real` within its range and `double precision`, a boolean to `boolean`, a string to the text
-  types and `bytea`; any other combination, such as a string for `timestamptz`, `uuid`, `jsonb` or `numeric`, is sent
-  as text for PostgreSQL to parse. A result column of type `boolean`, an integer type, `real`, `double precision`, a
-  text type or `bytea` becomes the Lua value of that kind; any other type fails the request with the column's name, so
-  the SQL casts it (`created_at::text`, `price::float8`). The server reads no message from PostgreSQL longer than
-  the result limit with its framing: a longer row fails the request and the connection before it is buffered. A
-  longer message during the commit, such as a notice from a deferred trigger, fails the request as one that may have
-  been applied.
+  `bigint` within their range, a number to `real` within its range and `double precision`, a boolean to `boolean`, a
+  string to the text types and `bytea`; any other combination, such as a string for `timestamptz`, `uuid`, `jsonb` or
+  `numeric`, is sent as text for PostgreSQL to parse. A result column of type `boolean`, an integer type, `real`,
+  `double precision`, a text type or `bytea` becomes the Lua value of that kind; any other type fails the request with
+  the column's name, so the SQL casts it (`created_at::text`, `price::float8`). The server reads no message from
+  PostgreSQL longer than the result limit with its framing: a longer row fails the request and the connection before it
+  is buffered. A longer message during the commit, such as a notice from a deferred trigger, fails the request as one
+  that may have been applied.
 - **Time limits and the connection.** A request has 5 seconds and a migration 60: the role's `statement_timeout`
   stops a statement at that limit and keeps the connection. A connection attempt has 5 seconds, from the TCP connect
   through TLS and authentication. One second after a request's or a migration's limit the server sends a cancel
@@ -74,8 +75,9 @@ privileges. Its connection is a network link that can break while a write commit
 - **TLS.** `tls = "verify"`, the default, requires TLS 1.2 or later and checks the server's certificate and host name
   against the CA certificates in `ca_file`. `tls = "off"` connects without TLS, for a database on the same host or a
   private network.
-- **The dialect is the resource's choice.** `dlmp.db.backend` is `"sqlite"` or `"postgres"`; a resource that supports
-  both picks its SQL by it. The 1 GiB namespace limit is SQLite's: a PostgreSQL namespace is limited by the database.
+- **The dialect is the resource's choice.** `dlmp.db.backend` is `"sqlite"` or `"postgres"` (and `"mysql"` or
+  `"mariadb"` since [ADR 0070](0070-mysql-mariadb-storage.md)); a resource that supports several picks its SQL by it.
+  The 1 GiB namespace limit is SQLite's: a PostgreSQL namespace is limited by the database.
 
 ## Consequences
 

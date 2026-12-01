@@ -97,16 +97,36 @@ pub struct Completion {
 pub struct Migration {
     pub name: String,
     pub sql: String,
+    /// The SHA-256 of the SQL with LF line endings, which a new record keeps.
     pub sha256: String,
+    /// Records made before line endings were normalized hold the SHA-256 of the file as it was: these are that hash for
+    /// the same SQL with CRLF line endings, and for the bytes as read.
+    earlier: [String; 2],
+}
+
+fn hex_sha256(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 impl Migration {
+    /// A checkout or an editor that turns LF into CRLF, or back, leaves the migration the same one.
     pub fn new(name: String, sql: String) -> Migration {
-        let sha256 = Sha256::digest(sql.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        Migration { name, sql, sha256 }
+        let lf = sql.replace("\r\n", "\n");
+        let sha256 = hex_sha256(&lf);
+        let earlier = [hex_sha256(&lf.replace('\n', "\r\n")), hex_sha256(&sql)];
+        Migration {
+            name,
+            sql,
+            sha256,
+            earlier,
+        }
+    }
+
+    fn recorded_as(&self, sha256: &str) -> bool {
+        sha256 == self.sha256 || self.earlier.iter().any(|h| h == sha256)
     }
 }
 
@@ -121,7 +141,7 @@ fn unapplied(applied: &[(String, String)], migrations: &[Migration]) -> Result<u
         ));
     }
     for (i, (name, sha256)) in applied.iter().enumerate() {
-        if *name != migrations[i].name || *sha256 != migrations[i].sha256 {
+        if *name != migrations[i].name || !migrations[i].recorded_as(sha256) {
             return Err(format!(
                 "migration {} ('{name}') was renamed or changed after it was applied; add a new migration instead",
                 i + 1

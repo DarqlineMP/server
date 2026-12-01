@@ -91,18 +91,18 @@ rolled back.
   connection before its answer. The client reads no packet longer than the result limit with its framing: a longer row
   fails the request and the connection before it is buffered.
 - **Time limits and the connection.** A request has 5 seconds and a migration 60, and a connection attempt 5, from the
-  TCP connect through TLS and authentication. Neither product limits every statement's time the same way, so the
-  server keeps the time itself: at the limit the request sends no further statement and no commit, and the server sends
-  `KILL QUERY` for the session from a second connection of the same user, to the address the session's connection went
-  to. A request that answers then fails and is rolled back, even when its statement ended on its own after the limit,
-  and the connection serves the next request; only a commit sent before the limit may still go through. A connection
-  that breaks after the limit ends the request too, without the run on a new connection below. One that has not answered a second later has its session ended
-  with `KILL CONNECTION`, and its connection is dropped. The rest is as on PostgreSQL: the 5-second hold after a failed
-  connection attempt, a request past its deadline or one whose connection broke for good; a rollback before every
-  failed request's answer; one more run of a request whose connection broke before its commit, which also covers a
-  session the database ended while idle; and an error that says a request may have been applied when the connection
-  broke during its commit. As with sequences on PostgreSQL, an `AUTO_INCREMENT` value a rolled-back request took is not
-  given back. No error contains a password.
+  TCP connect through TLS and authentication. Neither product limits every statement's time the same way, so the server
+  keeps the time itself: at the limit the request sends no further statement and no commit, and the server sends `KILL
+  QUERY` for the session from a second connection of the same user, to the address the session's connection went to. A
+  request that answers then fails and is rolled back, even when its statement ended on its own after the limit, and the
+  connection serves the next request; only a commit sent before the limit may still go through. A connection that breaks
+  after the limit ends the request too, without the run on a new connection below. One that has not answered a second
+  later has its session ended with `KILL CONNECTION`, and its connection is dropped. The rest is as on PostgreSQL: the
+  5-second hold after a failed connection attempt, a request past its deadline or one whose connection broke for good; a
+  rollback before every failed request's answer; one more run of a request whose connection broke before its commit,
+  which also covers a session the database ended while idle; and an error that says a request may have been applied when
+  the connection broke during its commit. As with sequences on PostgreSQL, an `AUTO_INCREMENT` value a rolled-back
+  request took is not given back. No error contains a password.
 - **TLS.** `tls = "verify"`, the default, requires TLS 1.2 or later and checks the server's certificate and host name
   against the CA certificates in `ca_file` only. `tls = "off"` connects without TLS, for a database on the same host
   or a private network.
