@@ -57,7 +57,17 @@ const guide: DefaultTheme.SidebarItem[] = [
       '/catalog/animations',
     ].map(page),
   },
-  { text: 'Migration', items: ['/migration/', '/migration/features', '/migration/samp', '/migration/mta', '/migration/example', '/migration/map-import'].map(page) },
+  {
+    text: 'Migration',
+    items: [
+      '/migration/',
+      '/migration/features',
+      '/migration/samp',
+      '/migration/mta',
+      '/migration/example',
+      '/migration/map-import',
+    ].map(page),
+  },
 ]
 
 const reference: DefaultTheme.SidebarItem[] = [
