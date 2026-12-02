@@ -600,7 +600,7 @@ fn a_spectate_ends_once_when_its_target_leaves_the_world_or_the_server() {
         drain!(s, SpectateLoss),
         vec![SpectateLoss {
             player: PlayerId(0),
-            target: Some(PlayerId(1)),
+            target: Some(PlayerId(1).into()),
         }]
     );
     assert!(camera_packets(&s.tick(), addr(1)).is_empty(), "once");
@@ -653,7 +653,7 @@ fn a_target_dying_and_respawning_keeps_its_spectator() {
     assert!(camera_packets(&s.tick(), addr(1)).is_empty());
     assert_eq!(
         s.api().player(PlayerId(0)).unwrap().camera,
-        CameraView::Spectate(PlayerId(1))
+        CameraView::Spectate(PlayerId(1).into())
     );
 }
 
@@ -732,6 +732,151 @@ fn the_world_streams_around_the_camera_and_back_around_the_body() {
     s.api().reset_camera(PlayerId(0)).expect("reset");
     assert!(s.api().is_vehicle_streamed(PlayerId(0), VehicleId(near_body)));
     assert!(!s.api().is_vehicle_streamed(PlayerId(0), VehicleId(far)));
+}
+
+fn sedan_at(s: &mut Session, x: f32) -> u32 {
+    let spec = crate::vehicles::VehicleSpec {
+        model: 411,
+        pos: [x, 0.0, 0.0],
+        heading: 0.0,
+        colors: [1, 1],
+        clockwise: true,
+    };
+    let (VehicleId(id), _) = s
+        .api()
+        .add_vehicle_scoped(spec, WorldScope::default())
+        .expect("valid vehicle");
+    id
+}
+
+#[test]
+fn a_far_vehicle_is_spectated_with_its_world_and_its_driver() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    join(&mut s, addr(2)); // id 1
+    let near_body = sedan_at(&mut s, 0.0);
+    let target = sedan_at(&mut s, 3000.0);
+    let near_target = sedan_at(&mut s, 3100.0);
+    sync_pos(&mut s, 2, addr(1), [0.0, 0.0, 0.0]);
+    sync_pos(&mut s, 2, addr(2), [0.0, 10.0, 0.0]);
+    s.tick();
+    assert!(!s.api().is_vehicle_streamed(PlayerId(0), VehicleId(target)));
+
+    let sends = s
+        .api()
+        .spectate(PlayerId(0), VehicleId(target), None, None)
+        .expect("an empty vehicle out of the stream");
+    assert!(matches!(
+        camera_packets(&sends, addr(1))[..],
+        [Outbound::SetCamera {
+            mode: CAMERA_SPECTATE_VEHICLE,
+            target: Some((id, 0)),
+            ..
+        }] if id == target
+    ));
+    assert_eq!(frozen_packets(&sends, addr(1)), vec![true]);
+    assert_eq!(
+        s.api().player(PlayerId(0)).unwrap().camera,
+        CameraView::Spectate(VehicleId(target).into())
+    );
+    assert_eq!(
+        s.api().player_life_state(PlayerId(0)),
+        Some(PlayerLifeState::Spectating)
+    );
+    assert!(s.api().is_vehicle_streamed(PlayerId(0), VehicleId(target)));
+    assert!(s.api().is_vehicle_streamed(PlayerId(0), VehicleId(near_target)));
+    assert!(!s.api().is_vehicle_streamed(PlayerId(0), VehicleId(near_body)));
+    assert!(!s.api().is_player_streamed(PlayerId(0), PlayerId(1)));
+
+    s.api()
+        .put_player_in_vehicle(PlayerId(1), VehicleId(target), 0)
+        .expect("seat");
+    s.tick();
+    assert!(
+        s.api().is_player_streamed(PlayerId(0), PlayerId(1)),
+        "its driver comes with it"
+    );
+
+    s.api().reset_camera(PlayerId(0)).expect("reset");
+    assert!(!s.api().is_vehicle_streamed(PlayerId(0), VehicleId(target)));
+    assert!(s.api().is_vehicle_streamed(PlayerId(0), VehicleId(near_body)));
+}
+
+#[test]
+fn a_vehicle_spectate_needs_the_vehicle_in_the_spectators_world() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    let spec = crate::vehicles::VehicleSpec {
+        model: 411,
+        pos: [0.0; 3],
+        heading: 0.0,
+        colors: [1, 1],
+        clockwise: true,
+    };
+    let (elsewhere, _) = s
+        .api()
+        .add_vehicle_scoped(
+            spec,
+            WorldScope {
+                virtual_world: 5,
+                interior: 0,
+            },
+        )
+        .expect("valid vehicle");
+    assert!(
+        s.api().spectate(PlayerId(0), elsewhere, None, None).is_err(),
+        "other world"
+    );
+    assert!(
+        s.api().spectate(PlayerId(0), VehicleId(99), None, None).is_err(),
+        "no such vehicle"
+    );
+    assert_eq!(s.api().player(PlayerId(0)).unwrap().camera, CameraView::Own);
+}
+
+#[test]
+fn a_vehicle_spectate_lasts_through_a_respawn_and_ends_with_its_removal_or_another_world() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    let target = sedan_at(&mut s, 500.0);
+    s.api()
+        .spectate(PlayerId(0), VehicleId(target), None, None)
+        .expect("spectate");
+    let respawn = s.api().respawn_vehicle(VehicleId(target)).expect("respawn");
+    assert!(camera_packets(&respawn, addr(1)).is_empty());
+    assert!(camera_packets(&s.tick(), addr(1)).is_empty());
+
+    let moved = s.api().set_virtual_world(PlayerId(0), 5).expect("world");
+    assert!(matches!(
+        camera_packets(&moved, addr(1))[..],
+        [Outbound::SetCamera { mode: CAMERA_OWN, .. }]
+    ));
+    assert_eq!(frozen_packets(&moved, addr(1)), vec![false]);
+    assert_eq!(
+        drain!(s, SpectateLoss),
+        vec![SpectateLoss {
+            player: PlayerId(0),
+            target: Some(VehicleId(target).into()),
+        }]
+    );
+
+    s.api().set_virtual_world(PlayerId(0), 0).expect("world");
+    s.api()
+        .spectate(PlayerId(0), VehicleId(target), None, None)
+        .expect("spectate");
+    let removed = s.api().remove_vehicle(VehicleId(target)).expect("remove");
+    assert!(matches!(
+        camera_packets(&removed, addr(1))[..],
+        [Outbound::SetCamera { mode: CAMERA_OWN, .. }]
+    ));
+    assert_eq!(
+        drain!(s, SpectateLoss),
+        vec![SpectateLoss {
+            player: PlayerId(0),
+            target: None,
+        }]
+    );
+    assert!(camera_packets(&s.tick(), addr(1)).is_empty(), "once");
 }
 
 // One vehicle at the origin, one at the end of the camera's way there.
@@ -1159,7 +1304,7 @@ fn a_frozen_driver_hands_the_vehicle_to_a_syncer_and_its_frames_do_not_count() {
 fn a_late_or_repeated_camera_report_does_not_move_the_stream_center() {
     let mut s = session();
     join(&mut s, addr(1));
-    s.api().begin_edit(PlayerId(0), 1.0, 15.0).expect("session");
+    s.api().begin_edit(PlayerId(0), 1.0, 15.0, None).expect("session");
     let report = |s: &mut Session, seq: u32, x: f32| {
         s.handle(
             Inbound::EditCamera {
@@ -1177,18 +1322,18 @@ fn a_late_or_repeated_camera_report_does_not_move_the_stream_center() {
     assert_eq!(report(&mut s, 6, 4.0), Some(4.0));
 
     s.api().end_edit(PlayerId(0));
-    s.api().begin_edit(PlayerId(0), 1.0, 15.0).expect("session");
+    s.api().begin_edit(PlayerId(0), 1.0, 15.0, None).expect("session");
     assert_eq!(report(&mut s, 1, 5.0), Some(5.0), "a new session starts over");
     assert_eq!(report(&mut s, u32::MAX, 6.0), Some(5.0), "older across the wrap");
 
     s.api().end_edit(PlayerId(0));
-    s.api().begin_edit(PlayerId(0), 1.0, 15.0).expect("session");
+    s.api().begin_edit(PlayerId(0), 1.0, 15.0, None).expect("session");
     assert_eq!(report(&mut s, u32::MAX, 7.0), Some(7.0));
     assert_eq!(report(&mut s, 0, 8.0), Some(8.0), "newer across the wrap");
 
     s.closed(addr(1));
     join(&mut s, addr(1));
-    s.api().begin_edit(PlayerId(0), 1.0, 15.0).expect("session");
+    s.api().begin_edit(PlayerId(0), 1.0, 15.0, None).expect("session");
     s.handle(
         Inbound::EditCamera {
             seq: 0,

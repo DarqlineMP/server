@@ -60,6 +60,16 @@ pub(super) enum Asker {
     Local,
     /// A remote operator: the answer is the call's reply, and the audit line is written with it.
     Remote(OperatorCall),
+    /// A tool in the process: the answer goes back to it.
+    Tool(tokio::sync::oneshot::Sender<super::ConsoleReply>),
+}
+
+/// A console answer as a tool in the process gets it.
+pub(super) fn reply_of(status: OperatorStatus, text: String) -> super::ConsoleReply {
+    super::ConsoleReply {
+        ok: status == OperatorStatus::Success,
+        text,
+    }
 }
 
 /// A load whose folder was read, for the loop to start.
@@ -301,6 +311,9 @@ impl ServerLoop {
             s.deliver(&sends);
             match asker {
                 Asker::Local => log_answer(&ConsoleAnswer::new(status, text)),
+                Asker::Tool(reply) => {
+                    let _ = reply.send(reply_of(status, text));
+                }
                 Asker::Remote(call) => {
                     s.session.complete_operator_request(
                         call.session,

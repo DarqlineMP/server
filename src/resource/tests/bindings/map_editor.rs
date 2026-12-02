@@ -4,11 +4,11 @@ use super::*;
 use crate::event::StudioValueArg;
 use crate::protocol::{
     COLSHAPE_BOX, COLSHAPE_SPHERE, EDIT_COMMIT, EDIT_KIND_COLSHAPE, EDIT_KIND_GANG_ZONE, EDIT_KIND_OBJECT,
-    EDIT_KIND_VEHICLE, EDIT_SELECT, STUDIO_ATTACH_TO, STUDIO_CATALOG_GAME, STUDIO_CATALOG_NONE, STUDIO_CATALOG_VEHICLE,
-    STUDIO_FORM_ATTRS, STUDIO_FORM_DETACH, STUDIO_OPEN, STUDIO_PICKING, STUDIO_ROWS, STUDIO_SET_ATTR, STUDIO_SET_FIELD,
-    STUDIO_SETTING, STUDIO_SOURCE_BUILDING, STUDIO_SOURCE_EFFECT, STUDIO_SOURCE_GAME, STUDIO_SOURCE_LOGIC,
-    STUDIO_SOURCE_PICKUP, STUDIO_SOURCE_VEHICLE, STUDIO_UNSAVED, StudioFieldValue, StudioFormHead, StudioItem,
-    StudioModels, StudioRow, StudioRowsHead, StudioState, StudioText, StudioValue,
+    EDIT_KIND_VEHICLE, EDIT_SELECT, STUDIO_CATALOG_GAME, STUDIO_CATALOG_NONE, STUDIO_CATALOG_VEHICLE,
+    STUDIO_FORM_ATTRS, STUDIO_FORM_DETACH, STUDIO_OPEN, STUDIO_PICK, STUDIO_PICKING, STUDIO_ROWS, STUDIO_SET_ATTR,
+    STUDIO_SET_FIELD, STUDIO_SETTING, STUDIO_SOURCE_BUILDING, STUDIO_SOURCE_EFFECT, STUDIO_SOURCE_GAME,
+    STUDIO_SOURCE_LOGIC, STUDIO_SOURCE_PICKUP, STUDIO_SOURCE_VEHICLE, STUDIO_UNSAVED, StudioFieldValue, StudioFormHead,
+    StudioItem, StudioModels, StudioRow, StudioRowsHead, StudioState, StudioText, StudioValue,
 };
 use crate::test_support::Harness;
 
@@ -23,7 +23,7 @@ fn map_editor_world(tag: &str) -> (Harness, std::path::PathBuf, u64) {
         .join("map_editor");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("maps").join(".autosave")).expect("fixture");
-    for file in ["resource.toml", "server.lua"] {
+    for file in ["resource.toml", "server.lua", "scenario.lua"] {
         std::fs::copy(source.join(file), dir.join(file)).expect("fixture");
     }
     let mut h = Harness::new();
@@ -406,12 +406,17 @@ fn studio_do(
 }
 
 fn studio_event(h: &mut Harness, action: crate::event::StudioAction) -> Vec<crate::session::Send> {
-    host_dispatch(h, |h| {
+    let sends = host_dispatch(h, |h| {
         h.dispatch_studio_event(&crate::event::StudioEvent {
             player: PlayerId(0),
             action,
         })
-    })
+    });
+    // The client acknowledges what came: a long run of actions does not fill the reliable queue.
+    if let Some(ack) = sends.iter().filter_map(|s| s.packet.event_id()).max() {
+        h.session.handle(Inbound::ClientAck { ack }, host_addr(1));
+    }
+    sends
 }
 
 fn act(h: &mut Harness, action: &'static str) -> Vec<crate::session::Send> {
@@ -510,6 +515,13 @@ fn field<'a>(items: &'a [StudioItem], key: &str) -> Option<&'a StudioFieldValue>
     })
 }
 
+fn kind(name: &str) -> u8 {
+    crate::protocol::STUDIO_KINDS
+        .iter()
+        .position(|k| *k == name)
+        .expect("a kind") as u8
+}
+
 fn group_count(state: &StudioState, key: &str) -> u32 {
     state.groups.iter().find(|g| g.key == key).map_or(0, |g| g.count)
 }
@@ -542,7 +554,11 @@ fn the_editor_opens_its_session_with_the_studio_at_once() {
             | STUDIO_SOURCE_BUILDING
             | crate::protocol::STUDIO_SOURCE_MODEL
     );
-    assert_eq!(state.groups.len(), 12, "a group a kind");
+    assert_eq!(
+        state.groups.len(),
+        16,
+        "a group a kind, the scenario's three and the last play's log after the entities"
+    );
     assert!(state.hint.contains("library"), "{}", state.hint);
     let (head, items) = form_of(&sends).expect("an empty inspector");
     assert!(head.id.is_empty() && items.is_empty());
@@ -616,7 +632,7 @@ fn the_studio_proposes_and_the_session_decides() {
     assert_eq!(head.flags & STUDIO_FORM_ATTRS, 0, "an object has no attributes");
     assert!(matches!(
         field(&items, "x"),
-        Some(StudioFieldValue::Number { axis: 1, min, .. }) if *min == -6000.0
+        Some(StudioFieldValue::Number { axis: 1, min, .. }) if *min == -6650.0
     ));
     let sends = edit(2, EDIT_COMMIT, rev, [x + 2.0, y, z]);
     let state = state_of(&sends).expect("the move shows");
@@ -846,6 +862,60 @@ radius = 2
 }
 
 #[test]
+fn the_editor_keeps_what_waits_for_spawn_and_the_ids_of_the_scenario() {
+    let (mut h, dir, _) = map_editor_world("studio_scenario_keep");
+    std::fs::write(
+        dir.join("maps").join("heist.toml"),
+        "version = 2
+[[object]]
+id = \"o1\"
+model = 1550
+pos = [2494.3, -1696.2, 17.1]
+rot = [0, 0, 0]
+spawn = false
+[[vehicle]]
+id = \"v1\"
+model = 562
+pos = [2490.0, -1690.0, 17.1]
+spawn = false
+[[pickup]]
+id = \"k1\"
+model = 1240
+pos = [2496.0, -1690.0, 17.1]
+spawn = false
+[[scenario.rule]]
+id = \"o2\"
+when = { event = \"zone_enter\", entity = \"gone\" }
+",
+    )
+    .expect("fixture");
+    open_editor(&mut h, "heist");
+    let sends = place(&mut h, "game:1238");
+    assert_eq!(state_of(&sends).expect("added").selected, "o3", "past the rule's id");
+    // The map format refuses an attachment of an object that waits, so the Studio offers none.
+    let (head, _) = form_of(&on(&mut h, "select", "o1")).expect("the form of the waiting object");
+    assert_eq!(head.flags & crate::protocol::STUDIO_FORM_ATTACH, 0);
+    on(&mut h, "select", "o3");
+    state_of(&on(&mut h, "attach_begin", "o3")).expect("the pick shows");
+    let sends = on(&mut h, "pick", "o1");
+    assert!(
+        notes(&sends).iter().any(|m| m.contains("waits for Map:spawn")),
+        "{:?}",
+        notes(&sends)
+    );
+    act(&mut h, "save");
+    let saved: toml::Table = std::fs::read_to_string(dir.join("maps").join("heist.toml"))
+        .expect("saved")
+        .parse()
+        .expect("toml");
+    assert_eq!(saved.get("version"), Some(&toml::Value::Integer(2)));
+    let doc = crate::maps::parse_document(&saved).expect("the map is valid");
+    let waiting = doc.objects.iter().find(|o| o.id == "o1").expect("kept");
+    assert!(!waiting.spawn && !doc.vehicles[0].spawn && !doc.pickups[0].spawn);
+    assert_eq!(doc.scenario.expect("kept").rules[0].id, "o2");
+}
+
+#[test]
 fn a_saved_map_lists_every_kind_by_id() {
     let (mut h, dir, _) = map_editor_world("studio_save_order");
     let ids: Vec<String> = [7, 3, 11, 1, 9, 5, 12, 2, 8, 4, 10, 6]
@@ -941,6 +1011,16 @@ fn the_studio_places_from_its_library_and_selects_from_its_list() {
         let state = state_of(&place(&mut h, key)).unwrap_or_else(|| panic!("{key} added"));
         assert_eq!(group_count(&state, group), 1, "{key}");
     }
+    // Colshapes of every form share a group, and each row and form names its own form.
+    let sends = place(&mut h, "logic:colshape.box");
+    let state = state_of(&sends).expect("a box");
+    let group = state.groups.iter().find(|g| g.key == "colshape").expect("the group");
+    assert_eq!((group.kind, group.count), (0, 2));
+    assert_eq!(form_of(&sends).expect("its form").0.kind, kind("colshape_box"));
+    let (_, rows) =
+        rows_of(&studio_do(&mut h, "rows", "", "colshape", StudioValueArg::Integer(0))).expect("the colshapes' rows");
+    let kinds: Vec<u8> = rows.iter().map(|r| r.kind).collect();
+    assert_eq!(kinds, [kind("colshape_sphere"), kind("colshape_box")]);
     let (head, _) = form_of(&on(&mut h, "select", &vehicle)).expect("the vehicle's form");
     assert_eq!((head.catalog, head.model), (STUDIO_CATALOG_VEHICLE, 411));
     let sends = on(&mut h, "select", "o1");
@@ -1283,11 +1363,11 @@ fn the_studio_edits_attributes_and_acts_on_the_selection_only() {
     on(&mut h, "select", "o1");
     let state = state_of(&on(&mut h, "attach_begin", "o1")).expect("the pick");
     assert_ne!(state.flags & STUDIO_PICKING, 0);
-    let sends = act(&mut h, "attach_cancel");
+    let sends = act(&mut h, "pick_cancel");
     assert!(
         sends
             .iter()
-            .any(|s| matches!(s.packet, Outbound::EditState { pick_parent: false, .. })),
+            .any(|s| matches!(s.packet, Outbound::EditState { pick: false, .. })),
         "the tool leaves the pick"
     );
     assert_eq!(state_of(&sends).expect("no pick").flags & STUDIO_PICKING, 0);
@@ -1316,7 +1396,7 @@ fn the_studio_list_picks_a_parent_with_the_checks_of_the_world() {
         "itself and what hangs on it cannot carry it"
     );
 
-    let sends = on(&mut h, "attach_to", "o2");
+    let sends = on(&mut h, "pick", "o2");
     assert!(
         notes(&sends).iter().any(|m| m.contains("cannot hang on itself")),
         "{:?}",
@@ -1325,17 +1405,17 @@ fn the_studio_list_picks_a_parent_with_the_checks_of_the_world() {
     assert!(
         sends
             .iter()
-            .any(|s| matches!(s.packet, Outbound::EditState { pick_parent: false, .. })),
+            .any(|s| matches!(s.packet, Outbound::EditState { pick: false, .. })),
         "the tool leaves the pick"
     );
     assert_eq!(
         state_of(&sends).expect("the end of the pick shows").flags & STUDIO_PICKING,
         0
     );
-    assert!(state_of(&on(&mut h, "attach_to", "o3")).is_none(), "no pick, no attach");
+    assert!(state_of(&on(&mut h, "pick", "o3")).is_none(), "no pick, no attach");
 
     attach(&mut h);
-    let sends = on(&mut h, "attach_to", "o3");
+    let sends = on(&mut h, "pick", "o3");
     let state = state_of(&sends).expect("attached");
     assert_eq!(state.rev, 2, "an attach changes the document");
     let (head, _) = form_of(&sends).expect("the form shows its parent");
@@ -1397,7 +1477,7 @@ fn the_core_checks_a_studio_action_against_what_its_resource_sent() {
     assert!(answer_of(&sends).is_none(), "not the form's entity");
     let sends = send(&mut h, STUDIO_ROWS, 0, "", "player", StudioValue::Number(0.0));
     assert!(rows_of(&sends).is_none(), "no such group in the state");
-    let sends = send(&mut h, STUDIO_ATTACH_TO, 0, "o3", "", StudioValue::None);
+    let sends = send(&mut h, STUDIO_PICK, 0, "o3", "", StudioValue::None);
     assert!(state_of(&sends).is_none(), "no parent asked for");
     let sends = send(
         &mut h,
@@ -1830,4 +1910,1268 @@ fn the_studio_places_an_effect_that_plays_in_the_session_and_a_mode_loads_it() {
         h.session.api().effect(loaded.effects[0]).is_some(),
         "a mode's map plays it"
     );
+}
+
+// The value of a reference field: the id it names and the kind of what is there.
+fn reference(items: &[StudioItem], key: &str) -> Option<(String, u8)> {
+    match field(items, key) {
+        Some(StudioFieldValue::Reference { kind, value, .. }) => Some((value.clone(), *kind)),
+        _ => None,
+    }
+}
+
+fn block_keys(items: &[StudioItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            StudioItem::Block { key, title, .. } => Some(format!("{key} {title}")),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_studio_builds_a_rule_with_the_mouse_and_the_map_keeps_it_whole() {
+    let (mut h, dir, _) = map_editor_world("studio_rule");
+    std::fs::write(
+        dir.join("maps").join("yard.toml"),
+        "version = 2
+[[object]]
+id = \"o1\"
+model = 980
+pos = [2494.0, -1690.0, 17.1]
+rot = [0.0, 0.0, 0.0]
+[[vehicle]]
+id = \"v1\"
+model = 562
+pos = [2490.0, -1690.0, 17.1]
+spawn = false
+[[colshape]]
+id = \"c1\"
+kind = \"sphere\"
+center = [2496.0, -1696.0, 17.1]
+radius = 3
+",
+    )
+    .expect("fixture");
+    open_editor(&mut h, "yard");
+
+    // A variable and a rule from the library, the rule selected on the Logic tab.
+    let sends = place(&mut h, "logic:variable");
+    assert_eq!(state_of(&sends).expect("added").selected, "var.var1");
+    set_field(&mut h, "var.var1", "name", StudioValueArg::Text("gate_open".into()));
+    let sends = place(&mut h, "logic:rule");
+    let state = state_of(&sends).expect("added");
+    let rule = state.selected.clone();
+    assert!(rule.starts_with('r'), "{rule}");
+    assert_eq!(
+        state.groups.iter().find(|g| g.key == "rule").map(|g| (g.kind, g.count)),
+        Some((kind("rule"), 1))
+    );
+
+    // When: the player enters the colshape, picked in the scene list.
+    set_field(
+        &mut h,
+        &rule,
+        "w_event",
+        StudioValueArg::Text("Player enters a colshape".into()),
+    );
+    let sends = studio_do(&mut h, "pick_begin", &rule, "w_entity", StudioValueArg::None);
+    assert!(state_of(&sends).expect("picking").flags & crate::protocol::STUDIO_PICKING != 0);
+    let sends = on(&mut h, "pick", "c1");
+    assert_eq!(answer_of(&sends).map(|a| (a.0, a.1)), Some(("w_entity".into(), true)));
+    let (_, items) = form_of(&sends).expect("the rule");
+    assert_eq!(
+        reference(&items, "w_entity"),
+        Some(("c1".into(), kind("colshape_sphere")))
+    );
+
+    // If the gate is shut; do: move the gate, spawn the car, then the order swapped.
+    set_field(&mut h, &rule, "add_if", StudioValueArg::Text("A variable".into()));
+    set_field(&mut h, &rule, "add_do", StudioValueArg::Text("Move an object".into()));
+    studio_do(&mut h, "pick_begin", &rule, "d1_entity", StudioValueArg::None);
+    on(&mut h, "pick", "o1");
+    set_field(&mut h, &rule, "d1_z", StudioValueArg::Number(-6.0));
+    set_field(&mut h, &rule, "add_do", StudioValueArg::Text("Spawn an entity".into()));
+    studio_do(&mut h, "pick_begin", &rule, "d2_entity", StudioValueArg::None);
+    let sends = on(&mut h, "pick", "c1");
+    assert_eq!(
+        answer_of(&sends).map(|a| (a.0, a.1)),
+        Some(("d2_entity".into(), false)),
+        "a colshape is no entity to spawn"
+    );
+    studio_do(&mut h, "pick_begin", &rule, "d2_entity", StudioValueArg::None);
+    on(&mut h, "pick", "v1");
+    let sends = studio_do(&mut h, "block", &rule, "d2", StudioValueArg::Text("up".into()));
+    let (head, items) = form_of(&sends).expect("the rule");
+    assert_eq!(head.kind, kind("rule"));
+    assert_eq!(
+        block_keys(&items),
+        [
+            "rule Rule 1 of 1",
+            "w Player enters a colshape",
+            "i1 A variable",
+            "d1 Spawn an entity",
+            "d2 Move an object"
+        ]
+    );
+    let links: Vec<(u8, u8)> = items
+        .iter()
+        .filter_map(|item| match item {
+            StudioItem::Link { kind, flags, .. } => Some((*kind, *flags)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        links,
+        [
+            (kind("colshape_sphere"), crate::protocol::STUDIO_LINK_FROM),
+            (kind("vehicle"), crate::protocol::STUDIO_LINK_ON_DEMAND),
+            (kind("object"), 0)
+        ],
+        "lines from the colshape to the car that waits and to the gate"
+    );
+
+    // The colshape goes: the rule is broken and the player is told; Undo brings both back.
+    let (_, shape) = form_of(&on(&mut h, "select", "c1")).expect("the colshape");
+    assert!(
+        matches!(
+            field(&shape, "used1"),
+            Some(StudioFieldValue::Reference { value, flags, .. })
+                if value == &rule && *flags == crate::protocol::STUDIO_REF_GO
+        ),
+        "the rule that names it is a click away"
+    );
+    let sends = on(&mut h, "delete", "c1");
+    assert!(
+        notes(&sends).iter().any(|n| n.contains(&rule) && n.contains("c1")),
+        "{:?}",
+        notes(&sends)
+    );
+    let page = |h: &mut Harness| {
+        let sends = studio_do(h, "rows", "", "rule", StudioValueArg::Integer(0));
+        rows_of(&sends).expect("the rules").1
+    };
+    assert!(page(&mut h)[0].broken);
+    act(&mut h, "undo");
+    assert!(!page(&mut h)[0].broken);
+
+    // Saved and read back as built.
+    act(&mut h, "save");
+    let saved: toml::Table = std::fs::read_to_string(dir.join("maps").join("yard.toml"))
+        .expect("saved")
+        .parse()
+        .expect("toml");
+    let doc = crate::maps::parse_document(&saved).expect("valid");
+    let scenario = doc.scenario.clone().expect("a scenario");
+    assert_eq!(scenario.vars[0].name, "gate_open");
+    let r = &scenario.rules[0];
+    assert_eq!(r.when, crate::maps::Trigger::ZoneEnter(Some("c1".into())));
+    assert_eq!(r.conditions.len(), 1);
+    assert_eq!(r.actions[0], crate::maps::Action::Spawn(Some("v1".into())));
+    assert_eq!(
+        r.actions[1],
+        crate::maps::Action::Move {
+            entity: Some("o1".into()),
+            motion: crate::maps::Motion::By([0.0, 0.0, -6.0]),
+            rot: None,
+            ms: 1000
+        }
+    );
+    assert!(crate::maps::broken_rules(&scenario, &doc).is_empty());
+
+    // Opened again, the rule's form is the one it was.
+    crate::event_dispatch::console_command(&mut h.session, &mut h.host, "editor_end 0").expect("held");
+    open_editor(&mut h, "yard");
+    let (_, again) = form_of(&on(&mut h, "select", &rule)).expect("the rule again");
+    assert_eq!(block_keys(&again), block_keys(&items));
+}
+
+#[test]
+fn the_core_checks_a_block_and_a_pick_against_the_rule_s_last_form() {
+    use crate::protocol::{STUDIO_BLOCK, STUDIO_PICK_BEGIN};
+    let (mut h, _, _) = map_editor_world("studio_rule_core");
+    open_editor(&mut h, "fresh");
+    let rule = state_of(&place(&mut h, "logic:rule")).expect("added").selected;
+    set_field(&mut h, &rule, "add_do", StudioValueArg::Text("Spawn an entity".into()));
+    let form = form_of(&set_field(&mut h, &rule, "add_do", StudioValueArg::Text("Fail".into())))
+        .expect("the rule")
+        .0;
+    let mut event_id = 0;
+    let mut send = |h: &mut Harness, action: u8, rev: u32, key: &str, value: StudioValue| {
+        event_id += 1;
+        let mut sends = h.session.handle(
+            Inbound::StudioAction {
+                event_id,
+                action,
+                rev,
+                target: StudioText::new(&rule).expect("text"),
+                key: StudioText::new(key).expect("text"),
+                value,
+                models: StudioModels::default(),
+                pos: [0.0; 3],
+                rot: [0.0; 3],
+            },
+            host_addr(1),
+        );
+        sends.extend(crate::event_dispatch::after_packet(&mut h.session, &mut h.host));
+        sends
+    };
+    // The last action offers no move down, and a field is no block.
+    for (key, op) in [("d2", 2.0), ("d1_entity", 0.0), ("d9", 0.0)] {
+        let sends = send(&mut h, STUDIO_BLOCK, form.rev, key, StudioValue::Number(op));
+        assert!(answer_of(&sends).is_none(), "{key} {op}: dropped by the core");
+    }
+    let sends = send(&mut h, STUDIO_BLOCK, form.rev, "d1", StudioValue::Number(2.0));
+    assert_eq!(answer_of(&sends).map(|a| (a.0, a.1)), Some(("d1".into(), true)));
+    let sends = send(&mut h, STUDIO_BLOCK, form.rev, "d1", StudioValue::Number(0.0));
+    assert_eq!(
+        answer_of(&sends),
+        Some(("d1".into(), false, crate::roster::STUDIO_STALE.into())),
+        "a block action on the older form is the core's to refuse"
+    );
+    // A pick begins for a reference of the last form only.
+    let sends = send(&mut h, STUDIO_PICK_BEGIN, 0, "name", StudioValue::None);
+    assert!(state_of(&sends).is_none(), "a text field is no reference");
+    let sends = send(&mut h, STUDIO_PICK_BEGIN, 0, "d2_entity", StudioValue::None);
+    assert!(state_of(&sends).expect("the pick shows").flags & STUDIO_PICKING != 0);
+}
+
+#[test]
+fn a_rule_s_pick_ends_with_any_other_change_and_what_it_holds_stays_in_the_format() {
+    let (mut h, dir, _) = map_editor_world("studio_rule_edges");
+    open_editor(&mut h, "edges");
+    // A copy of a variable with the longest name keeps within a name's length.
+    place(&mut h, "logic:variable");
+    let long = "a".repeat(32);
+    set_field(&mut h, "var.var1", "name", StudioValueArg::Text(long.clone()));
+    let copy = state_of(&on(&mut h, "duplicate", &format!("var.{long}")))
+        .expect("copied")
+        .selected;
+    assert!(copy.len() <= "var.".len() + 32, "{copy}");
+
+    let rule = state_of(&place(&mut h, "logic:rule")).expect("added").selected;
+    set_field(&mut h, &rule, "add_do", StudioValueArg::Text("Spawn an entity".into()));
+    set_field(&mut h, &rule, "add_do", StudioValueArg::Text("Move an object".into()));
+    // The field a pick waits for is named by its place: a move of the blocks ends the pick.
+    let sends = studio_do(&mut h, "pick_begin", &rule, "d1_entity", StudioValueArg::None);
+    assert!(state_of(&sends).expect("picking").flags & STUDIO_PICKING != 0);
+    let sends = studio_do(&mut h, "block", &rule, "d2", StudioValueArg::Text("up".into()));
+    assert_eq!(state_of(&sends).expect("moved").flags & STUDIO_PICKING, 0);
+    // An offset moves at most across the world; one past the world's top becomes a place within it.
+    let sends = set_field(&mut h, &rule, "d1_z", StudioValueArg::Number(4200.0));
+    let (_, items) = form_of(&sends).expect("the rule's form");
+    assert!(matches!(
+        field(&items, "d1_z"),
+        Some(StudioFieldValue::Number { min, max, .. }) if *min == -4200.0 && *max == 4200.0
+    ));
+    set_field(&mut h, &rule, "d1_motion", StudioValueArg::Text("To".into()));
+    act(&mut h, "save");
+    let saved: toml::Table = std::fs::read_to_string(dir.join("maps").join("edges.toml"))
+        .expect("saved")
+        .parse()
+        .expect("toml");
+    let doc = crate::maps::parse_document(&saved).expect("a valid map");
+    let scenario = doc.scenario.expect("a scenario");
+    assert!(matches!(
+        scenario.rules[0].actions[0],
+        crate::maps::Action::Move {
+            motion: crate::maps::Motion::To([_, _, z]),
+            ..
+        } if z == 4000.0
+    ));
+}
+
+#[test]
+fn a_rule_s_form_marks_blocks_that_cannot_run_and_a_vehicle_clears_back_to_any() {
+    let (mut h, dir, _) = map_editor_world("studio_rule_review");
+    std::fs::write(
+        dir.join("maps").join("review.toml"),
+        "version = 2
+[[object]]
+id = \"o1\"
+model = 980
+pos = [2494.0, -1690.0, 17.1]
+rot = [0.0, 0.0, 0.0]
+[[vehicle]]
+id = \"v1\"
+model = 562
+pos = [2490.0, -1690.0, 17.1]
+[[point]]
+id = \"p1\"
+kind = \"spawn\"
+pos = [2490.0, -1695.0, 17.1]
+",
+    )
+    .expect("fixture");
+    open_editor(&mut h, "review");
+    let rule = state_of(&place(&mut h, "logic:rule")).expect("added").selected;
+    let notes_of = |items: &[StudioItem]| -> Vec<(String, bool)> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                StudioItem::Note { text, warning, .. } => Some((text.clone(), *warning)),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // A vehicle trigger names one, then any again.
+    set_field(
+        &mut h,
+        &rule,
+        "w_event",
+        StudioValueArg::Text("Player gets in a vehicle".into()),
+    );
+    studio_do(&mut h, "pick_begin", &rule, "w_entity", StudioValueArg::None);
+    let (_, items) = form_of(&on(&mut h, "pick", "v1")).expect("the rule");
+    assert!(matches!(
+        field(&items, "w_entity"),
+        Some(StudioFieldValue::Reference { value, empty, .. }) if value == "v1" && empty == "Any vehicle"
+    ));
+    let sends = set_field(&mut h, &rule, "w_entity", StudioValueArg::None);
+    assert_eq!(answer_of(&sends).map(|a| (a.0, a.1)), Some(("w_entity".into(), true)));
+    let (_, items) = form_of(&sends).expect("the rule");
+    assert_eq!(reference(&items, "w_entity"), Some((String::new(), 0)));
+
+    // One movement that moves and turns, and a second one of the same object that replaces it.
+    set_field(&mut h, &rule, "add_do", StudioValueArg::Text("Move an object".into()));
+    studio_do(&mut h, "pick_begin", &rule, "d1_entity", StudioValueArg::None);
+    on(&mut h, "pick", "o1");
+    set_field(&mut h, &rule, "d1_turn", StudioValueArg::Text("To".into()));
+    let (_, items) = form_of(&set_field(&mut h, &rule, "d1_rz", StudioValueArg::Number(90.0))).expect("the rule");
+    assert!(
+        notes_of(&items).iter().all(|(text, _)| !text.contains("replaces")),
+        "one movement"
+    );
+    set_field(&mut h, &rule, "add_do", StudioValueArg::Text("Turn an object".into()));
+    studio_do(&mut h, "pick_begin", &rule, "d2_entity", StudioValueArg::None);
+    let (_, items) = form_of(&on(&mut h, "pick", "o1")).expect("the rule");
+    assert!(notes_of(&items).contains(&(
+        "This replaces the movement of action 1: a Move that turns too does both at once.".into(),
+        true
+    )));
+
+    // At the start nobody takes part: a teleport there cannot run, and its block says so.
+    set_field(
+        &mut h,
+        &rule,
+        "w_event",
+        StudioValueArg::Text("The scenario starts".into()),
+    );
+    set_field(
+        &mut h,
+        &rule,
+        "add_do",
+        StudioValueArg::Text("Teleport to a point".into()),
+    );
+    studio_do(&mut h, "pick_begin", &rule, "d3_entity", StudioValueArg::None);
+    let (_, items) = form_of(&on(&mut h, "pick", "p1")).expect("the rule");
+    let notes = notes_of(&items);
+    assert!(notes.contains(&(
+        "Off while teleport needs a player, and its trigger fires for nobody.".into(),
+        true
+    )));
+    assert!(notes.contains(&("This needs a player, and the trigger fires for nobody.".into(), true)));
+    // A signal may bring a player: the rule runs, and the form says when it would not.
+    set_field(&mut h, &rule, "w_event", StudioValueArg::Text("A signal comes".into()));
+    let (_, items) = form_of(&set_field(&mut h, &rule, "w_name", StudioValueArg::Text("go".into()))).expect("the rule");
+    let notes = notes_of(&items);
+    assert!(
+        notes.iter().all(|(text, _)| !text.starts_with("Off while")),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|(text, _)| text.starts_with("A signal sent without a player"))
+    );
+
+    act(&mut h, "save");
+    let saved: toml::Table = std::fs::read_to_string(dir.join("maps").join("review.toml"))
+        .expect("saved")
+        .parse()
+        .expect("toml");
+    let doc = crate::maps::parse_document(&saved).expect("a valid map");
+    let scenario = doc.scenario.expect("a scenario");
+    assert!(matches!(
+        scenario.rules[0].actions[0],
+        crate::maps::Action::Move {
+            rot: Some([0.0, 0.0, 90.0]),
+            ..
+        }
+    ));
+}
+
+// The author names an entity: the scene list, a rule's reference and the file say Yard; an attached object leads to what
+// it hangs on.
+#[test]
+fn an_entity_takes_a_name_that_rules_and_the_list_show() {
+    let (mut h, dir, _) = map_editor_world("studio_names");
+    std::fs::write(
+        dir.join("maps").join("named.toml"),
+        "version = 2
+[[object]]
+id = \"o1\"
+model = 980
+pos = [2494.0, -1690.0, 17.1]
+rot = [0.0, 0.0, 0.0]
+name = true
+[[object]]
+id = \"o2\"
+model = 1550
+parent = \"o1\"
+name = \"Bag\tside\"
+pos = [0.0, 0.0, 1.0]
+rot = [0.0, 0.0, 0.0]
+[[colshape]]
+id = \"c1\"
+kind = \"sphere\"
+center = [2496.0, -1696.0, 17.1]
+radius = 3
+[[scenario.rule]]
+id = \"r1\"
+when = { event = \"zone_enter\", entity = \"c1\" }
+",
+    )
+    .expect("fixture");
+    open_editor(&mut h, "named");
+    // A name the core does not read may be anything in an older map: one that is no text is none.
+    assert!(form_of(&on(&mut h, "select", "o1")).is_some());
+    let (_, rows) = rows_of(&studio_do(&mut h, "rows", "", "object", StudioValueArg::Integer(0))).expect("a page");
+    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["", "Bagside"]);
+    on(&mut h, "select", "c1");
+    let sends = set_field(&mut h, "c1", "name", StudioValueArg::Text("Yard".into()));
+    assert_eq!(answer_of(&sends).map(|a| (a.0, a.1)), Some(("name".into(), true)));
+    let (_, rows) = rows_of(&studio_do(&mut h, "rows", "", "colshape", StudioValueArg::Integer(0))).expect("a page");
+    assert_eq!(rows[0].name, "Yard");
+    let (_, items) = form_of(&on(&mut h, "select", "r1")).expect("the rule");
+    assert!(matches!(
+        field(&items, "w_entity"),
+        Some(StudioFieldValue::Reference { shown, .. }) if shown == "c1  Yard"
+    ));
+    act(&mut h, "save");
+    let saved = std::fs::read_to_string(dir.join("maps").join("named.toml")).expect("saved");
+    assert!(saved.contains("name = \"Yard\""), "{saved}");
+    act(&mut h, "undo");
+    let (_, rows) = rows_of(&studio_do(&mut h, "rows", "", "colshape", StudioValueArg::Integer(0))).expect("a page");
+    assert_eq!(rows[0].name, "sphere", "undo takes the name back");
+
+    let (_, items) = form_of(&on(&mut h, "select", "o2")).expect("the attached object");
+    assert!(matches!(
+        field(&items, "parent"),
+        Some(StudioFieldValue::Reference { value, kind: 1, flags, .. })
+            if value == "o1" && *flags == crate::protocol::STUDIO_REF_GO
+    ));
+}
+
+// The rules of an event run in the document's order, which the arrows of a rule's form change, with Undo.
+#[test]
+fn a_rule_moves_up_and_down_among_the_rules() {
+    let (mut h, _dir, _) = map_editor_world("studio_rule_order");
+    open_editor(&mut h, "fresh");
+    let first = state_of(&place(&mut h, "logic:rule")).expect("added").selected;
+    let sends = place(&mut h, "logic:rule");
+    let second = state_of(&sends).expect("added").selected;
+    let order = |h: &mut Harness| -> Vec<String> {
+        let (_, rows) = rows_of(&studio_do(h, "rows", "", "rule", StudioValueArg::Integer(0))).expect("a page");
+        rows.into_iter().map(|r| r.id).collect()
+    };
+    let block = |items: &[StudioItem]| {
+        items.iter().find_map(|item| match item {
+            StudioItem::Block { key, title, flags, .. } if key == "rule" => Some((title.clone(), *flags)),
+            _ => None,
+        })
+    };
+    let (_, items) = form_of(&sends).expect("the rule");
+    assert_eq!(
+        block(&items),
+        Some(("Rule 2 of 2".into(), crate::protocol::STUDIO_BLOCK_UP))
+    );
+    let sends = studio_do(&mut h, "block", &second, "rule", StudioValueArg::Text("up".into()));
+    assert_eq!(answer_of(&sends).map(|a| (a.0, a.1)), Some(("rule".into(), true)));
+    assert_eq!(order(&mut h), [second.clone(), first.clone()]);
+    let sends = studio_do(&mut h, "block", &second, "rule", StudioValueArg::Text("up".into()));
+    assert!(answer_of(&sends).is_some_and(|a| !a.1), "the first stays first");
+    act(&mut h, "undo");
+    assert_eq!(order(&mut h), [first, second]);
+}
+
+// A rule takes OR conditions and Else actions from its form, each list with its own blocks, moves and Undo, and the
+// map saves them.
+#[test]
+fn a_rule_builds_or_conditions_and_an_else_branch() {
+    let (mut h, dir, _) = map_editor_world("studio_branches");
+    open_editor(&mut h, "fresh");
+    place(&mut h, "logic:variable");
+    let placed = place(&mut h, "logic:rule");
+    let rule = state_of(&placed).expect("added").selected;
+    let add = |h: &mut Harness, key: &str, what: &str| {
+        let sends = set_field(h, &rule, key, StudioValueArg::Text(what.into()));
+        assert_eq!(
+            answer_of(&sends).map(|a| (a.0, a.1)),
+            Some((key.into(), true)),
+            "{key} {what}"
+        );
+        form_of(&sends).expect("the rule").1
+    };
+    let (_, items) = form_of(&placed).expect("the rule");
+    assert!(field(&items, "add_any").is_some(), "an OR condition is offered");
+    assert!(
+        field(&items, "add_else").is_none(),
+        "no condition: Else would never run"
+    );
+
+    add(&mut h, "add_if", "A variable");
+    add(&mut h, "add_any", "Player is in a vehicle");
+    let items = add(&mut h, "add_any", "A variable");
+    add(&mut h, "add_do", "Show a message");
+    add(&mut h, "add_else", "Show a message");
+    let items_before = items;
+    let items = add(&mut h, "add_else", "Send a signal");
+    assert_eq!(
+        block_keys(&items),
+        [
+            "rule Rule 1 of 1",
+            "w A player joins",
+            "i1 A variable",
+            "a1 Player is in a vehicle",
+            "a2 A variable",
+            "d1 Show a message",
+            "e1 Show a message",
+            "e2 Send a signal",
+        ]
+    );
+    assert!(items.iter().any(|item| matches!(
+        item,
+        StudioItem::Block { key, group, .. } if key == "a1" && group == "Any of"
+    )));
+    assert!(field(&items_before, "a2_var").is_some());
+    let sends = set_field(&mut h, &rule, "e1_text", StudioValueArg::Text("Not yet".into()));
+    assert_eq!(answer_of(&sends).map(|a| (a.0, a.1)), Some(("e1_text".into(), true)));
+
+    // Else's blocks move among themselves, and Undo puts them back.
+    let sends = studio_do(&mut h, "block", &rule, "e2", StudioValueArg::Text("up".into()));
+    let (_, items) = form_of(&sends).expect("the rule");
+    assert!(block_keys(&items).contains(&"e1 Send a signal".to_string()));
+    act(&mut h, "undo");
+    // The order of OR conditions decides which is checked first: their blocks move too.
+    let sends = studio_do(&mut h, "block", &rule, "a2", StudioValueArg::Text("up".into()));
+    let (_, items) = form_of(&sends).expect("the rule");
+    assert!(block_keys(&items).contains(&"a1 A variable".to_string()));
+    act(&mut h, "undo");
+    let sends = studio_do(&mut h, "block", &rule, "a1", StudioValueArg::Text("remove".into()));
+    let (_, items) = form_of(&sends).expect("the rule");
+    assert!(block_keys(&items).contains(&"a1 A variable".to_string()));
+    act(&mut h, "undo");
+
+    act(&mut h, "save");
+    let saved = std::fs::read_to_string(dir.join("maps").join("fresh.toml")).expect("saved");
+    let table: toml::Table = saved.parse().expect("toml");
+    let document = crate::maps::parse_document(&table).expect("the core reads it");
+    let r = &document.scenario.expect("a scenario").rules[0];
+    assert_eq!((r.conditions.len(), r.any.len()), (1, 2));
+    assert_eq!(r.any[0], crate::maps::Condition::InVehicle(None));
+    assert_eq!(r.actions.len(), 1);
+    assert!(matches!(
+        r.otherwise.as_slice(),
+        [crate::maps::Action::Message { text, .. }, crate::maps::Action::Signal(_)] if text == "Not yet"
+    ));
+}
+
+// A rule at the limits of every name and list opens whole, its notes and lines too: the form stays within its parts.
+#[test]
+fn a_rule_at_its_limits_opens_with_its_notes_and_lines() {
+    let (mut h, dir, _) = map_editor_world("studio_rule_limits");
+    let long = |prefix: &str, i: usize, len: usize| format!("{prefix}{i:02}{}", "x".repeat(len - prefix.len() - 2));
+    let mut text = String::from("version = 2\n");
+    for i in 0..32 {
+        text += &format!(
+            "[[object]]\nid = \"{}\"\nmodel = 1550\npos = [2490.0, {}.0, 17.1]\nrot = [0.0, 0.0, 0.0]\n",
+            long("o", i, 64),
+            -1690 + i as i32
+        );
+    }
+    for i in 0..18 {
+        text += &format!(
+            "[[scenario.var]]\nname = \"{}\"\nscope = \"player\"\ntype = \"int\"\n",
+            long("v", i, 32)
+        );
+    }
+    let rule = long("r", 0, 64);
+    text += &format!(
+        "[[scenario.rule]]\nid = \"{rule}\"\nname = \"{}\"\nwhen = {{ event = \"start\" }}\n",
+        "n".repeat(48)
+    );
+    // The groups with the longer titles take every block: OR conditions and Else actions.
+    text += "any = [\n";
+    for i in 0..8 {
+        text += &format!(
+            "  {{ check = \"var\", var = \"{}\", op = \"ge\", value = 1 }},\n",
+            long("v", i, 32)
+        );
+    }
+    text += "]\nelse = [\n";
+    for i in 0..32 {
+        text += &format!(
+            "  {{ action = \"attach_bone\", entity = \"{}\", bone = \"left_forearm\", offset = [0.5, 0.5, 0.5], rot = [10.5, 10.5, 10.5] }},\n",
+            long("o", i, 64)
+        );
+    }
+    text += "]\n";
+    std::fs::write(dir.join("maps").join("limits.toml"), text).expect("fixture");
+    open_editor(&mut h, "limits");
+    let sends = on(&mut h, "select", &rule);
+    let (head, items) = form_of(&sends).expect("the rule opens");
+    assert_eq!(head.id, rule);
+    assert!(
+        field(&items, "a8_var").is_some() && field(&items, "e32_entity").is_some(),
+        "every block is there"
+    );
+    assert!(
+        items.iter().any(|item| matches!(item, StudioItem::Note { .. }))
+            && items.iter().any(|item| matches!(item, StudioItem::Link { .. })),
+        "its notes and lines are there"
+    );
+}
+
+// However many variables and timers, and however long their names, each is picked with the mouse from its row, which
+// the search finds; a row the block cannot take is off.
+#[test]
+fn a_rule_picks_any_variable_or_timer_from_its_row() {
+    let (mut h, dir, _) = map_editor_world("studio_logic_pick");
+    let name = |prefix: &str, i: usize| format!("{prefix}{i:02}_{}", "n".repeat(28));
+    let mut text = String::from("version = 2\n");
+    for i in 0..64 {
+        let kind = if i % 2 == 0 { "int" } else { "flag" };
+        text += &format!("[[scenario.var]]\nname = \"{}\"\ntype = \"{kind}\"\n", name("v", i));
+    }
+    for i in 0..32 {
+        text += &format!("[[scenario.timer]]\nname = \"{}\"\nscope = \"player\"\n", name("t", i));
+    }
+    text += "[[scenario.rule]]\nid = \"r1\"\nwhen = { event = \"join\" }\n";
+    std::fs::write(dir.join("maps").join("many.toml"), text).expect("fixture");
+    open_editor(&mut h, "many");
+    on(&mut h, "select", "r1");
+    set_field(&mut h, "r1", "add_do", StudioValueArg::Text("Add to a variable".into()));
+    let (_, items) = form_of(&set_field(
+        &mut h,
+        "r1",
+        "add_do",
+        StudioValueArg::Text("Start a timer".into()),
+    ))
+    .expect("the rule");
+    assert!(matches!(
+        field(&items, "d1_var"),
+        Some(StudioFieldValue::Reference { kind: k, value, flags, .. })
+            if *k == kind("variable")
+                && value == &format!("var.{}", name("v", 0))
+                && *flags == crate::protocol::STUDIO_REF_LOGIC
+    ));
+    let search = |h: &mut Harness, text: &str| {
+        rows_of(&studio_event(
+            h,
+            crate::event::StudioAction {
+                action: "search",
+                target: String::new(),
+                key: String::new(),
+                value: StudioValueArg::Text(text.into()),
+                models: Vec::new(),
+                pos: [0.0; 3],
+                rot: [0.0; 3],
+            },
+        ))
+        .expect("found")
+        .1
+    };
+
+    // The last variable, a whole number: its row is on, a flag's is off, and the pick sets it.
+    studio_do(&mut h, "pick_begin", "r1", "d1_var", StudioValueArg::None);
+    let rows = search(&mut h, "v6");
+    let off = |id: String| rows.iter().find(|r| r.id == id).map(|r| r.off);
+    assert_eq!(off(format!("var.{}", name("v", 62))), Some(false));
+    assert_eq!(off(format!("var.{}", name("v", 63))), Some(true), "a flag adds nothing");
+    let row = rows
+        .iter()
+        .find(|r| r.id == format!("var.{}", name("v", 62)))
+        .expect("v62");
+    assert_eq!(
+        row.name, "number, shared",
+        "the type, beside the id that holds the name"
+    );
+    let sends = on(&mut h, "pick", &format!("var.{}", name("v", 62)));
+    assert_eq!(answer_of(&sends).map(|a| (a.0, a.1)), Some(("d1_var".into(), true)));
+    // A flag is refused, and so is an entity or a timer.
+    studio_do(&mut h, "pick_begin", "r1", "d1_var", StudioValueArg::None);
+    let sends = on(&mut h, "pick", &format!("var.{}", name("v", 63)));
+    assert_eq!(
+        answer_of(&sends),
+        Some(("d1_var".into(), false, "it adds to a whole number variable".into()))
+    );
+    studio_do(&mut h, "pick_begin", "r1", "d2_timer", StudioValueArg::None);
+    let sends = on(&mut h, "pick", &format!("var.{}", name("v", 0)));
+    assert!(answer_of(&sends).is_some_and(|a| !a.1), "a variable is no timer");
+    studio_do(&mut h, "pick_begin", "r1", "d2_timer", StudioValueArg::None);
+    // Every name matches: the timers come first, ahead of a page of variables a timer field cannot take.
+    let rows = search(&mut h, "nnnn");
+    assert!(
+        rows[..32].iter().all(|r| r.id.starts_with("timer.") && !r.off),
+        "{rows:?}"
+    );
+    assert!(rows[32..].iter().all(|r| r.off));
+    let sends = on(&mut h, "pick", &format!("timer.{}", name("t", 31)));
+    let (_, items) = form_of(&sends).expect("the rule");
+    assert_eq!(
+        reference(&items, "d2_timer"),
+        Some((format!("timer.{}", name("t", 31)), kind("timer")))
+    );
+    assert_eq!(
+        reference(&items, "d1_var"),
+        Some((format!("var.{}", name("v", 62)), kind("variable")))
+    );
+}
+
+// The core takes no value for a reference only where the form offered to clear it.
+#[test]
+fn only_a_reference_that_may_name_nothing_takes_no_value() {
+    let (mut h, _dir, _) = map_editor_world("studio_clear_ref");
+    open_editor(&mut h, "fresh");
+    let rule = state_of(&place(&mut h, "logic:rule")).expect("added").selected;
+    set_field(
+        &mut h,
+        &rule,
+        "w_event",
+        StudioValueArg::Text("Player gets in a vehicle".into()),
+    );
+    let form = form_of(&set_field(
+        &mut h,
+        &rule,
+        "add_do",
+        StudioValueArg::Text("Spawn an entity".into()),
+    ))
+    .expect("the rule")
+    .0;
+    let mut event_id = 0;
+    let mut send = |h: &mut Harness, key: &str| {
+        event_id += 1;
+        let mut sends = h.session.handle(
+            Inbound::StudioAction {
+                event_id,
+                action: STUDIO_SET_FIELD,
+                rev: form.rev,
+                target: StudioText::new(&rule).expect("text"),
+                key: StudioText::new(key).expect("text"),
+                value: StudioValue::None,
+                models: StudioModels::default(),
+                pos: [0.0; 3],
+                rot: [0.0; 3],
+            },
+            host_addr(1),
+        );
+        sends.extend(crate::event_dispatch::after_packet(&mut h.session, &mut h.host));
+        sends
+    };
+    assert!(
+        answer_of(&send(&mut h, "d1_entity")).is_none(),
+        "an entity to spawn is never none: dropped by the core"
+    );
+    assert_eq!(
+        answer_of(&send(&mut h, "w_entity")).map(|a| (a.0, a.1)),
+        Some(("w_entity".into(), true))
+    );
+}
+
+// A map to play: a colshape ahead of the player whose entry spawns a car and ends with success, and a bag worn from the
+// join on.
+fn play_map(h: &mut Harness, dir: &std::path::Path, map: &str) -> [f32; 3] {
+    let [x, y, z] = h.session.api().player(PlayerId(0)).expect("player").pos;
+    let goal = [x, y + 20.0, z];
+    std::fs::write(
+        dir.join("maps").join(format!("{map}.toml")),
+        format!(
+            "version = 2
+[[object]]
+id = \"bag\"
+model = 1210
+pos = [{x}, {y}, {z}]
+rot = [0.0, 0.0, 0.0]
+spawn = false
+[[vehicle]]
+id = \"car\"
+model = 562
+pos = [{x}, {}, {z}]
+spawn = false
+[[colshape]]
+id = \"goal\"
+kind = \"sphere\"
+center = [{}, {}, {}]
+radius = 3
+[[scenario.rule]]
+id = \"r1\"
+when = {{ event = \"zone_enter\", entity = \"goal\" }}
+do = [{{ action = \"spawn\", entity = \"car\" }}, {{ action = \"success\" }}]
+[[scenario.rule]]
+id = \"r2\"
+when = {{ event = \"join\" }}
+do = [{{ action = \"attach_bone\", entity = \"bag\", bone = \"head\", offset = [0.0, -0.2, 0.0] }}]
+",
+            y + 10.0,
+            goal[0],
+            goal[1],
+            goal[2]
+        ),
+    )
+    .expect("fixture");
+    goal
+}
+
+fn press(h: &mut Harness, name: &str) -> Vec<crate::session::Send> {
+    host_dispatch(h, |h| {
+        h.dispatch_player_action(&crate::sdk::PlayerActionInput {
+            player: PlayerId(0),
+            name: name.into(),
+            pressed: true,
+        })
+    })
+}
+
+// The player's client reports it at `pos`; the crossings reach the resources.
+fn walk(h: &mut Harness, seq: u32, pos: [f32; 3]) {
+    let mut frame = crate::test_support::test_frame();
+    frame.pos = pos;
+    h.session.handle(Inbound::PlayerSync { seq, frame }, host_addr(1));
+    h.session.tick();
+    crate::event_dispatch::lifecycle(&mut h.session, &mut h.host);
+}
+
+fn worn(sends: &[crate::session::Send]) -> Vec<(bool, u8, [f32; 3])> {
+    sends
+        .iter()
+        .filter_map(|s| match s.packet {
+            Outbound::ObjectState {
+                model: 1210,
+                active,
+                bone,
+                pos,
+                ..
+            } => Some((active, bone, pos)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn cars_in(h: &mut Harness, world: u32) -> usize {
+    let api = h.session.api();
+    api.vehicles()
+        .into_iter()
+        .filter(|&v| api.vehicle(v).is_some_and(|v| v.scope.virtual_world == world))
+        .count()
+}
+
+#[test]
+fn a_play_runs_a_copy_of_the_map_and_its_end_brings_the_session_back_as_it_was() {
+    let (mut h, dir, _) = map_editor_world("studio_play");
+    let goal = play_map(&mut h, &dir, "arena");
+    let file = std::fs::read(dir.join("maps").join("arena.toml")).expect("fixture");
+    open_editor(&mut h, "arena");
+    assert_eq!(player_world(&mut h.session), 1_000_000);
+    let body = h.session.api().player(PlayerId(0)).expect("player").pos;
+
+    // The map as saved, in a world of its own; the joined player wears the bag at once.
+    let sends = act(&mut h, "play");
+    assert_eq!(player_world(&mut h.session), 2_000_000);
+    assert!(!h.session.api().has_edit_session(PlayerId(0)));
+    assert_eq!(edit_active(&sends), Some(false));
+    assert!(worn(&sends).iter().any(|w| w.0 && w.1 != 0), "{:?}", worn(&sends));
+    // A key of the editor does nothing to the map while it plays.
+    press(&mut h, "editor_undo");
+    assert!(!h.session.api().has_edit_session(PlayerId(0)));
+
+    // The goal spawns the car and ends the play with success: the copy goes, the session and its Studio come back.
+    walk(&mut h, 100, goal);
+    assert_eq!(player_world(&mut h.session), 1_000_000);
+    assert!(h.session.api().has_edit_session(PlayerId(0)));
+    assert_eq!(
+        h.session.api().player(PlayerId(0)).expect("player").pos,
+        body,
+        "the body is back where it stood"
+    );
+    assert_eq!(cars_in(&mut h, 2_000_000), 0);
+    assert!(state_of(&on(&mut h, "select", "r1")).is_some_and(|s| s.flags & STUDIO_UNSAVED == 0));
+    assert_eq!(std::fs::read(dir.join("maps").join("arena.toml")).expect("kept"), file);
+    assert!(
+        !dir.join("maps").join(".autosave").join("arena.toml").exists(),
+        "nothing changed: no draft"
+    );
+
+    // A change plays from a draft; the key stops the play and the map's file stays as it was.
+    set_field(&mut h, "r1", "name", StudioValueArg::Text("Goal".into()));
+    walk(&mut h, 101, [goal[0], goal[1] - 20.0, goal[2]]);
+    press(&mut h, "editor_play");
+    assert_eq!(player_world(&mut h.session), 2_000_000);
+    let draft = std::fs::read_to_string(dir.join("maps").join(".autosave").join("arena.toml")).expect("a draft");
+    assert!(draft.contains("Goal"), "{draft}");
+    let sends = press(&mut h, "editor_play");
+    assert_eq!(player_world(&mut h.session), 1_000_000);
+    assert!(h.session.api().has_edit_session(PlayerId(0)));
+    assert!(
+        state_of(&sends).is_some_and(|s| s.flags & STUDIO_UNSAVED != 0),
+        "the change is still unsaved"
+    );
+    assert_eq!(std::fs::read(dir.join("maps").join("arena.toml")).expect("kept"), file);
+}
+
+// Play from the map's spawn point, start over, and come back to the camera the play began from; the run's log tells what
+// each rule did and leads to it.
+#[test]
+fn a_play_starts_where_the_studio_says_starts_over_and_leaves_its_log() {
+    let (mut h, dir, _) = map_editor_world("studio_play_log");
+    let goal = play_map(&mut h, &dir, "logged");
+    let path = dir.join("maps").join("logged.toml");
+    let start = [goal[0] + 5.0, goal[1] - 15.0, goal[2]];
+    let mut text = std::fs::read_to_string(&path).expect("fixture");
+    text += &format!(
+        "[[point]]\nid = \"p1\"\nkind = \"spawn\"\npos = [{}, {}, {}]\nheading = 90.0\n\
+         [[scenario.var]]\nname = \"armed\"\ntype = \"flag\"\n\
+         [[scenario.rule]]\nid = \"r3\"\nname = \"Armed only\"\nwhen = {{ event = \"join\" }}\n\
+         if = [{{ check = \"var\", var = \"armed\", op = \"eq\", value = true }}]\ndo = [{{ action = \"fail\" }}]\n\
+         [[scenario.rule]]\nid = \"r4\"\nname = \"Unarmed\"\nwhen = {{ event = \"join\" }}\n\
+         if = [{{ check = \"var\", var = \"armed\", op = \"eq\", value = true }}]\n\
+         else = [{{ action = \"signal\", name = \"unarmed\" }}]\n\
+         [[scenario.rule]]\nid = \"r5\"\nname = \"Bag up\"\nwhen = {{ event = \"join\" }}\n\
+         if = [{{ check = \"var\", var = \"armed\", op = \"eq\", value = true }}]\n\
+         else = [{{ action = \"move\", entity = \"bag\", by = [0.0, 0.0, 1.0] }}]\n",
+        start[0], start[1], start[2]
+    );
+    std::fs::write(&path, text).expect("fixture");
+    open_editor(&mut h, "logged");
+    let camera = [goal[0], goal[1] - 30.0, goal[2] + 12.0];
+    h.session.handle(
+        Inbound::EditCamera {
+            seq: 1,
+            pos: camera,
+            front: [0.0, 1.0, 0.0],
+        },
+        host_addr(1),
+    );
+    let at_start = |h: &mut Harness| {
+        let pos = h.session.api().player(PlayerId(0)).expect("player").pos;
+        (pos[0] - start[0]).abs() < 0.01 && (pos[1] - start[1]).abs() < 0.01
+    };
+
+    let sends = studio_do(&mut h, "setting", "", "play_spawn", StudioValueArg::Toggle(true));
+    assert!(state_of(&sends).is_some_and(|s| s.flags & crate::protocol::STUDIO_PLAY_SPAWN != 0));
+    act(&mut h, "play");
+    assert!(at_start(&mut h), "the play starts at the spawn point");
+    walk(&mut h, 100, [start[0], start[1] + 3.0, start[2]]);
+    press(&mut h, "editor_restart");
+    assert_eq!(player_world(&mut h.session), 2_000_000, "still playing");
+    assert!(at_start(&mut h), "it starts over where it began");
+
+    // The goal ends the play: the camera comes back where it was.
+    let sends = {
+        h.session.tick();
+        let mut frame = crate::test_support::test_frame();
+        frame.pos = goal;
+        let mut sends = h.session.handle(Inbound::PlayerSync { seq: 101, frame }, host_addr(1));
+        h.session.tick();
+        sends.extend(crate::event_dispatch::lifecycle(&mut h.session, &mut h.host));
+        sends
+    };
+    let opened = sends.iter().find_map(|s| match s.packet {
+        Outbound::EditState {
+            active: true,
+            camera: Some(camera),
+            ..
+        } => Some(camera),
+        _ => None,
+    });
+    assert_eq!(opened, Some((camera, [0.0, 1.0, 0.0])));
+    let shown = state_of(&sends).and_then(|s| s.groups.iter().find(|g| g.key == "log").map(|g| g.count));
+
+    // The log of the last run: the failed condition, the worn bag, the success.
+    let (_, rows) = rows_of(&studio_do(&mut h, "rows", "", "log", StudioValueArg::Integer(0))).expect("the log");
+    assert_eq!(
+        shown,
+        Some(rows.len() as u32),
+        "the Studio counts the firing that ended the play"
+    );
+    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert!(names.contains(&"r3 Armed only: condition 1 did not hold"), "{names:?}");
+    assert!(names.contains(&"r2 join: 1 action"), "{names:?}");
+    assert!(names.contains(&"r4 Unarmed: else, 1 action"), "{names:?}");
+    assert!(names.contains(&"r5 Bag up: else, action 1 failed"), "{names:?}");
+    // The action's error is Else's: the condition only did not hold.
+    let r5 = rows.iter().find(|r| r.name.starts_with("r5")).expect("r5");
+    let (_, items) = form_of(&on(&mut h, "select", &r5.id)).expect("the entry");
+    let notes: Vec<String> = items
+        .iter()
+        .filter_map(|item| match item {
+            StudioItem::Note { group, text, .. } => Some(format!("{group}: {text}")),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notes.contains(&"If: Condition 1 did not hold.".to_string()),
+        "{notes:?}"
+    );
+    assert!(
+        notes.iter().any(|n| n.starts_with("Else: Action 1 failed:")),
+        "{notes:?}"
+    );
+    assert!(names.contains(&"r1 zone_enter: success"), "{names:?}");
+    let r3 = rows.iter().find(|r| r.name.starts_with("r3")).expect("r3");
+    let (head, items) = form_of(&on(&mut h, "select", &r3.id)).expect("the entry");
+    assert_eq!(head.title, "Firing of r3");
+    assert!(matches!(
+        field(&items, "rule"),
+        Some(StudioFieldValue::Reference { value, flags, .. })
+            if value == "r3" && *flags == crate::protocol::STUDIO_REF_GO
+    ));
+    assert!(items.iter().any(|item| matches!(
+        item,
+        StudioItem::Note { text, warning: true, .. } if text == "Condition 1 did not hold."
+    )));
+    assert!(items.iter().any(|item| matches!(
+        item,
+        StudioItem::Note { text, .. } if text == "No action ran: the rule has nothing under Else."
+    )));
+    // Its rule is one click away.
+    let (head, _) = form_of(&on(&mut h, "select", "r3")).expect("the rule");
+    assert_eq!(head.id, "r3");
+}
+
+#[test]
+fn the_bag_of_an_open_rule_sits_on_the_author_s_bone_and_follows_its_fields() {
+    let (mut h, dir, _) = map_editor_world("studio_bone");
+    play_map(&mut h, &dir, "worn");
+    open_editor(&mut h, "worn");
+    let sends = on(&mut h, "select", "r2");
+    let shown = worn(&sends);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    let (active, bone, pos) = shown[0];
+    assert!(active && bone != 0);
+    assert_eq!(pos, [0.0, -0.2, 0.0]);
+    assert!(state_of(&sends).is_some_and(|s| s.hint.contains("body")));
+
+    let sends = set_field(&mut h, "r2", "d1_oy", StudioValueArg::Number(0.5));
+    assert!(
+        worn(&sends).iter().any(|w| w.0 && w.2 == [0.0, 0.5, 0.0]),
+        "{:?}",
+        worn(&sends)
+    );
+    // Another selection takes it off.
+    let sends = on(&mut h, "select", "r1");
+    assert!(worn(&sends).iter().all(|w| !w.0), "{:?}", worn(&sends));
+}
+
+// A firing runs Do or Else: the preview wears the objects of one branch, the one the author changed last.
+#[test]
+fn the_preview_wears_the_branch_the_author_changed_last() {
+    let (mut h, dir, _) = map_editor_world("studio_bone_branch");
+    play_map(&mut h, &dir, "branches");
+    let path = dir.join("maps").join("branches.toml");
+    let mut text = std::fs::read_to_string(&path).expect("fixture");
+    text += "[[scenario.var]]\nname = \"armed\"\ntype = \"flag\"\n\
+             [[scenario.rule]]\nid = \"r6\"\nwhen = { event = \"join\" }\n\
+             if = [{ check = \"var\", var = \"armed\", op = \"eq\", value = true }]\n\
+             do = [{ action = \"attach_bone\", entity = \"bag\", bone = \"head\", offset = [0.0, -0.2, 0.0] }]\n\
+             else = [{ action = \"attach_bone\", entity = \"bag\", bone = \"head\", offset = [0.0, 0.7, 0.0] }]\n";
+    std::fs::write(&path, text).expect("fixture");
+    open_editor(&mut h, "branches");
+    let shown = |sends: &[crate::session::Send]| -> Vec<[f32; 3]> {
+        worn(sends).into_iter().filter(|w| w.0).map(|w| w.2).collect()
+    };
+    assert_eq!(shown(&on(&mut h, "select", "r6")), [[0.0, -0.2, 0.0]], "Do first");
+    let sends = set_field(&mut h, "r6", "e1_oy", StudioValueArg::Number(0.9));
+    assert_eq!(shown(&sends), [[0.0, 0.9, 0.0]], "the branch just changed, alone");
+    let sends = set_field(&mut h, "r6", "d1_oy", StudioValueArg::Number(0.5));
+    assert_eq!(shown(&sends), [[0.0, 0.5, 0.0]]);
+}
+
+// A variable picked again keeps the value its fields hold, and so does another of its type; a change of type starts from
+// that type's default.
+#[test]
+fn a_variable_picked_again_keeps_the_value_of_its_condition_and_action() {
+    let (mut h, dir, _) = map_editor_world("studio_var_repick");
+    std::fs::write(
+        dir.join("maps").join("laps.toml"),
+        "version = 2\n\
+         [[scenario.var]]\nname = \"laps\"\ntype = \"int\"\n\
+         [[scenario.var]]\nname = \"best\"\ntype = \"int\"\n\
+         [[scenario.var]]\nname = \"armed\"\ntype = \"flag\"\n\
+         [[scenario.var]]\nname = \"alarm\"\ntype = \"flag\"\n\
+         [[scenario.rule]]\nid = \"r1\"\nwhen = { event = \"join\" }\n\
+         if = [{ check = \"var\", var = \"laps\", op = \"ge\", value = 5 }]\n\
+         do = [{ action = \"add_var\", var = \"laps\", value = 12 }, \
+         { action = \"set_var\", var = \"armed\", value = true }]\n",
+    )
+    .expect("fixture");
+    open_editor(&mut h, "laps");
+    on(&mut h, "select", "r1");
+    let pick = |h: &mut Harness, key: &str, var: &str| {
+        studio_do(h, "pick_begin", "r1", key, StudioValueArg::None);
+        form_of(&on(h, "pick", &format!("var.{var}"))).expect("the rule").1
+    };
+    let number = |items: &[StudioItem], key: &str| match field(items, key) {
+        Some(StudioFieldValue::Number { value, .. }) => Some(*value),
+        _ => None,
+    };
+    let choice = |items: &[StudioItem], key: &str| match field(items, key) {
+        Some(StudioFieldValue::Choice { options, value }) => Some(options[usize::from(*value)].clone()),
+        _ => None,
+    };
+
+    // The same variable again changes nothing: no step of Undo, and the map stays saved.
+    studio_do(&mut h, "pick_begin", "r1", "i1_var", StudioValueArg::None);
+    let sends = on(&mut h, "pick", "var.laps");
+    assert_eq!(answer_of(&sends).map(|a| (a.0, a.1)), Some(("i1_var".into(), true)));
+    assert!(
+        state_of(&sends).is_none_or(|s| s.undo == 0 && s.flags & STUDIO_UNSAVED == 0),
+        "{:?}",
+        state_of(&sends)
+    );
+    let items = pick(&mut h, "i1_var", "best");
+    assert_eq!(choice(&items, "i1_op").as_deref(), Some("at least"));
+    assert_eq!(number(&items, "i1_value"), Some(5.0), "another whole number");
+    let items = pick(&mut h, "d1_var", "best");
+    assert_eq!(number(&items, "d1_value"), Some(12.0));
+    let items = pick(&mut h, "d2_var", "alarm");
+    assert_eq!(choice(&items, "d2_value").as_deref(), Some("true"), "another flag");
+    let items = pick(&mut h, "i1_var", "armed");
+    assert_eq!(
+        (
+            choice(&items, "i1_op").as_deref(),
+            choice(&items, "i1_value").as_deref()
+        ),
+        (Some("is"), Some("false")),
+        "a flag holds no number"
+    );
+}
+
+// A long run keeps its newest entries and how it ended; a first entry counts the ones that went.
+#[test]
+fn a_long_run_keeps_its_last_entries_and_its_end() {
+    let (mut h, dir, _) = map_editor_world("studio_long_log");
+    let goal = play_map(&mut h, &dir, "long");
+    let path = dir.join("maps").join("long.toml");
+    let start = [goal[0] + 5.0, goal[1] - 15.0, goal[2]];
+    let ring = [start[0], start[1] + 6.0, start[2]];
+    let mut text = std::fs::read_to_string(&path).expect("fixture");
+    text += &format!(
+        "[[point]]\nid = \"p1\"\nkind = \"spawn\"\npos = [{}, {}, {}]\nheading = 0.0\n\
+         [[colshape]]\nid = \"ring\"\nkind = \"sphere\"\ncenter = [{}, {}, {}]\nradius = 2\n\
+         [[scenario.rule]]\nid = \"r3\"\nwhen = {{ event = \"zone_enter\", entity = \"ring\" }}\n\
+         do = [{{ action = \"signal\", name = \"in\" }}]\n\
+         [[scenario.rule]]\nid = \"r4\"\nwhen = {{ event = \"zone_leave\", entity = \"ring\" }}\n\
+         do = [{{ action = \"signal\", name = \"out\" }}]\n",
+        start[0], start[1], start[2], ring[0], ring[1], ring[2]
+    );
+    std::fs::write(&path, text).expect("fixture");
+    open_editor(&mut h, "long");
+    studio_do(&mut h, "setting", "", "play_spawn", StudioValueArg::Toggle(true));
+    act(&mut h, "play");
+    let mut seq = 100;
+    // A sync a tick, as a client sends them.
+    for _ in 0..110 {
+        for pos in [ring, start] {
+            seq += 1;
+            h.session.advance(std::time::Duration::from_millis(50));
+            walk(&mut h, seq, pos);
+        }
+    }
+    walk(&mut h, seq + 1, goal);
+    h.session.tick();
+    crate::event_dispatch::lifecycle(&mut h.session, &mut h.host);
+    assert_ne!(player_world(&mut h.session), 2_000_000, "the goal ended the play");
+
+    let page = |h: &mut Harness, n: i64| {
+        rows_of(&studio_do(h, "rows", "", "log", StudioValueArg::Integer(n)))
+            .expect("the log")
+            .1
+    };
+    let first = page(&mut h, 0);
+    assert!(first[0].name.ends_with(" earlier entries dropped"), "{:?}", first[0]);
+    assert!(!first[0].broken, "a count, not a failure");
+    let last = page(&mut h, 4);
+    assert_eq!(last.len(), 1, "the count and 200 entries");
+    assert!(
+        last[0].name.starts_with("r1 "),
+        "the firing that ended the run: {:?}",
+        last[0]
+    );
+}
+
+// The status line names the chat commands, which work whatever the keys; the prompt shows the key the player bound.
+#[test]
+fn a_play_stops_by_chat_whatever_the_keys() {
+    let (mut h, dir, _) = map_editor_world("studio_play_stop");
+    play_map(&mut h, &dir, "stops");
+    open_editor(&mut h, "stops");
+    assert!(
+        !h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "stop")).0,
+        "no play, nothing to stop"
+    );
+    let sends = act(&mut h, "play");
+    assert_eq!(player_world(&mut h.session), 2_000_000);
+    let status = sends.iter().find_map(|s| match &s.packet {
+        Outbound::HudStatusLine { active: true, text, .. } => {
+            Some(String::from_utf8_lossy(text).trim_end_matches('\0').to_string())
+        }
+        _ => None,
+    });
+    assert_eq!(status.as_deref(), Some("stops: /stop ends it, /restart starts over"));
+    assert!(
+        sends
+            .iter()
+            .any(|s| matches!(s.packet, Outbound::ActionPrompt { active: true, .. }))
+    );
+
+    let (consumed, _) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "restart"));
+    assert!(consumed && player_world(&mut h.session) == 2_000_000, "started over");
+    let (consumed, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "stop"));
+    assert!(consumed);
+    assert_ne!(player_world(&mut h.session), 2_000_000, "back in the editor");
+    let hidden = |sends: &[crate::session::Send]| {
+        sends
+            .iter()
+            .any(|s| matches!(s.packet, Outbound::ActionPrompt { active: false, .. }))
+    };
+    assert!(hidden(&sends));
+
+    // The end of the session during a play takes the prompt down too.
+    act(&mut h, "play");
+    let sends = crate::event_dispatch::console_command(&mut h.session, &mut h.host, "editor_end 0").expect("held");
+    assert!(hidden(&sends), "the session's end");
+}
+
+#[test]
+fn the_inspector_makes_an_entity_wait_for_a_rule_and_undo_brings_it_back() {
+    let (mut h, dir, _) = map_editor_world("studio_waits");
+    play_map(&mut h, &dir, "waits");
+    open_editor(&mut h, "waits");
+    let appears = |items: &[StudioItem]| match field(items, "spawn") {
+        Some(StudioFieldValue::Choice { options, value }) => Some(options[usize::from(*value)].clone()),
+        _ => None,
+    };
+    let (_, items) = form_of(&on(&mut h, "select", "car")).expect("the car");
+    assert_eq!(appears(&items).as_deref(), Some("by a rule"));
+    let sends = set_field(&mut h, "car", "spawn", StudioValueArg::Text("at load".into()));
+    assert_eq!(
+        appears(&form_of(&sends).expect("the car").1).as_deref(),
+        Some("at load")
+    );
+    act(&mut h, "save");
+    let saved = std::fs::read_to_string(dir.join("maps").join("waits.toml")).expect("saved");
+    let doc = crate::maps::parse_document(&saved.parse::<toml::Table>().expect("toml")).expect("valid");
+    assert!(doc.vehicles.iter().all(|v| v.spawn), "{saved}");
+    let sends = act(&mut h, "undo");
+    assert_eq!(
+        appears(&form_of(&sends).expect("the car").1).as_deref(),
+        Some("by a rule")
+    );
+    // A colshape is never spawned: it has no such field.
+    let (_, shape) = form_of(&on(&mut h, "select", "goal")).expect("the colshape");
+    assert_eq!(appears(&shape), None);
 }

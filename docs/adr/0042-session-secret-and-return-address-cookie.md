@@ -22,7 +22,7 @@ This replaces the shared token of [ADR 0004](0004-protocol-v2-envelope.md) with 
   address in `ServerHello`. `player_token` is the public `u32` generation that Server → Client packets carry. They have
   different types, so the server and its tests cannot mix them up.
 - **A stateless cookie proves the return address.** The first answer to a `ClientHello` is
-  [`ConnectChallenge`](../protocol/connection.md#connectchallenge-0x8b), no larger than the request, and the server
+  `ConnectChallenge` (removed by [ADR 0066](0066-encrypted-game-connection.md)), no larger than the request, and the server
   stores nothing for it. A slot, the player's name and the `player_connecting` event come only after the client echoes
   the cookie. The cookie is SipHash-2-4 under a random per-process key over the address, the port and a 10-second time
   window, so it stays valid for one to two windows. See [Handshake](../protocol/connection.md#handshake).

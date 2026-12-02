@@ -329,8 +329,8 @@ pub fn object_offset_ok(pos: [f32; 3]) -> bool {
 // The extent of the world as every side checks it: where a frame, an entity or a camera may report or be placed.
 // The gamemode's input (`ServerApi`), the map loader, the codec and the roster all ask here.
 
-/// How far from the origin a position may be on x and y: past the map, within what every client can hold.
-pub(crate) const WORLD_HALF_EXTENT: f32 = 6000.0;
+/// How far from the origin a position may be on x and y, past the map's edge.
+pub(crate) const WORLD_HALF_EXTENT: f32 = 6650.0;
 /// The lowest z a position may have.
 pub(crate) const WORLD_MIN_Z: f32 = -200.0;
 /// The highest z a position may have.

@@ -1,6 +1,6 @@
 [package]
 name = "darqlinemp-server"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 edition = "2024"
 # The toolchain CI builds and tests on; raised on purpose, never guessed lower.
 rust-version = "1.96"

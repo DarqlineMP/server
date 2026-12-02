@@ -3,7 +3,7 @@
 use super::*;
 
 /// `SetCamera.mode`: the player's own camera, a fixed shot, following another player, flown by the player in an edit
-/// session.
+/// session, following a vehicle.
 pub const CAMERA_OWN: u8 = 0;
 
 pub const CAMERA_FIXED: u8 = 1;
@@ -11,6 +11,8 @@ pub const CAMERA_FIXED: u8 = 1;
 pub const CAMERA_SPECTATE: u8 = 2;
 
 pub const CAMERA_FREE: u8 = 3;
+
+pub const CAMERA_SPECTATE_VEHICLE: u8 = 4;
 
 const PKT_PLAYER_SYNC: u8 = 0x03;
 
@@ -262,7 +264,7 @@ pub const MAX_GRAVITY: f32 = 0.1;
 pub const MAX_PLAYER_STAT: u16 = 1000;
 
 /// `SetWorldBounds` corners stay within the world a frame may report.
-pub const MAX_WORLD_BOUND: f32 = 6000.0;
+pub const MAX_WORLD_BOUND: f32 = 6650.0;
 
 /// Whether a `SetVelocity` speed, units per step, is one the client writes.
 pub fn set_velocity_ok(vel: [f32; 3]) -> bool {

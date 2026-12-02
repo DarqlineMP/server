@@ -5,18 +5,18 @@ use super::*;
 use crate::event::{StudioAction, StudioValueArg};
 use crate::protocol::{
     MAX_STUDIO_ATTRS, STUDIO_ACTION_KEY_LEN, STUDIO_ACTIONS, STUDIO_ANSWER_KEY_LEN, STUDIO_ANSWER_TEXT_LEN,
-    STUDIO_ATTACH_BEGIN, STUDIO_ATTACH_CANCEL, STUDIO_ATTACH_TO, STUDIO_DELETE, STUDIO_DETACH, STUDIO_DUPLICATE,
+    STUDIO_ATTACH_BEGIN, STUDIO_BLOCK, STUDIO_BLOCK_OPS, STUDIO_DELETE, STUDIO_DETACH, STUDIO_DUPLICATE,
     STUDIO_FORM_ATTACH, STUDIO_FORM_ATTRS, STUDIO_FORM_DELETE, STUDIO_FORM_DETACH, STUDIO_FORM_DUPLICATE,
-    STUDIO_FORM_REPLACE, STUDIO_ID_LEN, STUDIO_OPEN, STUDIO_PICKING, STUDIO_PLACE, STUDIO_REMOVE_ATTR, STUDIO_REPLACE,
-    STUDIO_ROWS, STUDIO_SET_ATTR, STUDIO_SET_FIELD, STUDIO_SETTING, StudioFieldValue, StudioFormHead, StudioItem,
-    StudioModels, StudioRow, StudioRowsHead, StudioRowsPart, StudioState, StudioText, StudioValue,
-    studio_catalog_source, studio_text_ok,
+    STUDIO_FORM_REPLACE, STUDIO_ID_LEN, STUDIO_OPEN, STUDIO_PICK, STUDIO_PICK_BEGIN, STUDIO_PICK_CANCEL,
+    STUDIO_PICKING, STUDIO_PLACE, STUDIO_REF_GO, STUDIO_REMOVE_ATTR, STUDIO_REPLACE, STUDIO_ROWS, STUDIO_SET_ATTR,
+    STUDIO_SET_FIELD, STUDIO_SETTING, StudioFieldValue, StudioFormHead, StudioItem, StudioModels, StudioRow,
+    StudioRowsHead, StudioRowsPart, StudioState, StudioText, StudioValue, studio_catalog_source, studio_text_ok,
 };
 
 /// What the core answers a field edit made on an older form with.
 pub(crate) const STUDIO_STALE: &str = "the map changed meanwhile; try again";
 
-/// What a field takes, as its form said.
+/// What a field takes, as its form said. A pick sets a reference; here it takes only none, where it may be cleared.
 #[derive(Debug, Clone, PartialEq)]
 enum FieldCheck {
     Number { min: f64, max: f64, whole: bool },
@@ -24,6 +24,7 @@ enum FieldCheck {
     Text { max_len: u8 },
     Color { allow_none: bool },
     Choice(Vec<String>),
+    Reference { clearable: bool, pickable: bool },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +34,7 @@ struct FormCheck {
     flags: u8,
     fields: Vec<(String, FieldCheck)>,
     attrs: Vec<String>,
+    blocks: Vec<(String, u8)>,
 }
 
 /// The open Studio of a player's edit session.
@@ -81,7 +83,13 @@ fn field_check(value: &StudioFieldValue) -> FieldCheck {
         StudioFieldValue::Color { allow_none, .. } => FieldCheck::Color {
             allow_none: *allow_none,
         },
-        StudioFieldValue::Choice { options, .. } => FieldCheck::Choice(options.clone()),
+        StudioFieldValue::Choice { options, .. } | StudioFieldValue::Add { options } => {
+            FieldCheck::Choice(options.clone())
+        }
+        StudioFieldValue::Reference { empty, flags, .. } => FieldCheck::Reference {
+            clearable: !empty.is_empty(),
+            pickable: flags & STUDIO_REF_GO == 0,
+        },
     }
 }
 
@@ -105,6 +113,7 @@ fn field_value(check: &FieldCheck, value: &StudioValue) -> Option<StudioValueArg
             && (0.0..=f64::from(0xFF_FFFFu32)).contains(n))
         .then_some(StudioValueArg::Color(Some(*n as u32))),
         (FieldCheck::Color { allow_none: true }, StudioValue::None) => Some(StudioValueArg::Color(None)),
+        (FieldCheck::Reference { clearable: true, .. }, StudioValue::None) => Some(StudioValueArg::None),
         (FieldCheck::Choice(options), StudioValue::Text(text)) => options
             .iter()
             .any(|o| o == text.as_str())
@@ -167,7 +176,31 @@ impl StudioCheck {
             STUDIO_DELETE => on_form(STUDIO_FORM_DELETE),
             STUDIO_ATTACH_BEGIN => on_form(STUDIO_FORM_ATTACH),
             STUDIO_DETACH => on_form(STUDIO_FORM_DETACH),
-            STUDIO_ATTACH_TO | STUDIO_ATTACH_CANCEL => self.picking,
+            STUDIO_PICK | STUDIO_PICK_CANCEL => self.picking,
+            STUDIO_PICK_BEGIN => form.is_some_and(|f| {
+                f.id == target
+                    && f.fields
+                        .iter()
+                        .any(|(k, c)| k == key && matches!(c, FieldCheck::Reference { pickable: true, .. }))
+            }),
+            STUDIO_BLOCK => {
+                let Some(form) = form.filter(|f| f.id == target) else {
+                    return Ok(None);
+                };
+                let Some(&(_, flags)) = form.blocks.iter().find(|(k, _)| k == key) else {
+                    return Ok(None);
+                };
+                if a.rev != form.rev {
+                    return Err(key.to_string());
+                }
+                // The decoder took 0, 1 or 2: remove, up, down, each offered by one bit.
+                let op = match a.value {
+                    StudioValue::Number(op) => op as usize,
+                    _ => return Ok(None),
+                };
+                value = StudioValueArg::Text(STUDIO_BLOCK_OPS[op].to_string());
+                flags & (1 << op) != 0
+            }
             STUDIO_PLACE => studio_catalog_source(key).is_some_and(|s| self.sources & s != 0),
             STUDIO_REPLACE => {
                 on_form(STUDIO_FORM_REPLACE) && studio_catalog_source(key).is_some_and(|s| self.sources & s != 0)
@@ -305,14 +338,21 @@ impl Roster {
                 .iter()
                 .filter_map(|item| match item {
                     StudioItem::Field { key, value, .. } => Some((key.clone(), field_check(value))),
-                    StudioItem::Attribute { .. } => None,
+                    _ => None,
                 })
                 .collect(),
             attrs: items
                 .iter()
                 .filter_map(|item| match item {
                     StudioItem::Attribute { key, .. } => Some(key.clone()),
-                    StudioItem::Field { .. } => None,
+                    _ => None,
+                })
+                .collect(),
+            blocks: items
+                .iter()
+                .filter_map(|item| match item {
+                    StudioItem::Block { key, flags, .. } => Some((key.clone(), *flags)),
+                    _ => None,
                 })
                 .collect(),
         });

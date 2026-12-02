@@ -27,7 +27,7 @@ pub(crate) fn parse_effect_scope(t: &Table) -> mlua::Result<EffectScope> {
     })
 }
 
-/// The options of an edit session: `grid`, `angle`, `pick_parent` and `selected`, an object, vehicle, pickup, gang zone
+/// The options of an edit session: `grid`, `angle`, `pick` and `selected`, an object, vehicle, pickup, gang zone
 /// or colshape, or `false` for none.
 /// An explosion request: position, game type, scope fields given and creator.
 pub(crate) struct ExplosionArgs {

@@ -10,6 +10,7 @@ mod http;
 mod hud;
 mod input;
 mod players;
+mod scenario;
 mod secrets;
 mod server;
 mod storage;
@@ -524,6 +525,18 @@ fn build_export_proxy(
     Ok(proxy)
 }
 
+/// `call_export` from a Lua state the host does not run (the developer kit's tests): it has no time limit of its own.
+pub(super) fn call_export_from(
+    caller: &Lua,
+    registries: &SharedRegistries,
+    dispatch: &SharedDispatch,
+    resource: &str,
+    func: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
+    call_export(caller, registries, dispatch, &Watchdog::new(), resource, func, args)
+}
+
 /// One cross-VM call: marshal args out, resolve the target, guard nesting, run the callee (its watchdog, its
 /// `this_resource`), marshal results back.
 fn call_export(
@@ -760,18 +773,20 @@ fn install_registration(
                     .borrow()
                     .now
                     .ok_or_else(|| mlua::Error::RuntimeError("dlmp.set_timer before the first server step".into()))?;
-                let control = Rc::new(TimerControl::new());
+                let control = Rc::new(TimerControl::new(now + delay));
                 let mut reg = reg.borrow_mut();
                 reg.timers.push(TimerEntry {
                     resource: id,
                     interval: delay,
                     remaining: if repeats == 0 { None } else { Some(repeats) },
-                    next_due: now + delay,
                     func,
                     args: args.into_iter().collect(),
                     control: control.clone(),
                 });
-                Ok(LuaTimer { control })
+                Ok(LuaTimer {
+                    control,
+                    ctx: ctx.clone(),
+                })
             },
         )?,
     )?;

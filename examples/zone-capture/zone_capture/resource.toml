@@ -1,0 +1,6 @@
+name = "zone_capture"
+type = "gamemode"
+
+[server]
+scripts = ["server.lua"]
+exports = ["captures"]

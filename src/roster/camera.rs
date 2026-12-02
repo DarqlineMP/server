@@ -2,7 +2,15 @@
 
 use super::*;
 
-/// What a player's camera shows. Spectate names its target by token: a reused id is another player.
+/// What a spectate camera follows. A player is named by token: a reused id is another player. Vehicle ids are never
+/// reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CameraTarget {
+    Player { id: u32, token: u32 },
+    Vehicle(u32),
+}
+
+/// What a player's camera shows.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) enum Camera {
     #[default]
@@ -12,8 +20,7 @@ pub(crate) enum Camera {
         look_at: [f32; 3],
     },
     Spectate {
-        target: u32,
-        token: u32,
+        target: CameraTarget,
         prev_action: u32,
         next_action: u32,
     },
@@ -30,17 +37,15 @@ impl Camera {
             Camera::Fixed { pos, look_at } => (CAMERA_FIXED, pos, look_at, None, 0, 0),
             Camera::Spectate {
                 target,
-                token,
                 prev_action,
                 next_action,
-            } => (
-                CAMERA_SPECTATE,
-                [0.0; 3],
-                [0.0; 3],
-                Some((target, token)),
-                prev_action,
-                next_action,
-            ),
+            } => {
+                let (mode, target) = match target {
+                    CameraTarget::Player { id, token } => (CAMERA_SPECTATE, (id, token)),
+                    CameraTarget::Vehicle(id) => (CAMERA_SPECTATE_VEHICLE, (id, 0)),
+                };
+                (mode, [0.0; 3], [0.0; 3], Some(target), prev_action, next_action)
+            }
             Camera::Free { .. } => (CAMERA_FREE, [0.0; 3], [0.0; 3], None, 0, 0),
         };
         Outbound::SetCamera {
@@ -123,29 +128,42 @@ impl Roster {
         }
         let scope = player.scope;
         let now = self.now;
-        let move_from = (transition_ms > 0).then(|| {
-            let players = self
-                .clients
-                .values()
-                .map(|c| (c.player.id, (c.player.last_pos, c.player.scope)))
-                .collect();
-            player.stream_center(&players)
-        });
-        if let Camera::Spectate { target, token, .. } = camera {
-            if target == id {
-                return Err(CameraError::SpectatesItself);
+        let move_from =
+            (transition_ms > 0).then(|| player.stream_center(&self.player_places(), &self.vehicle_places()));
+        match camera {
+            Camera::Spectate {
+                target: CameraTarget::Player { id: target, token },
+                ..
+            } => {
+                if target == id {
+                    return Err(CameraError::SpectatesItself);
+                }
+                let t = self
+                    .clients
+                    .by_id(target)
+                    .filter(|c| c.conn.token == token)
+                    .ok_or(CameraError::TargetNotFound)?;
+                if !t.player.is_spawned() {
+                    return Err(CameraError::TargetNotSpawned);
+                }
+                if t.player.scope != scope {
+                    return Err(CameraError::TargetInOtherWorld);
+                }
             }
-            let t = self
-                .clients
-                .by_id(target)
-                .filter(|c| c.conn.token == token)
-                .ok_or(CameraError::TargetNotFound)?;
-            if !t.player.is_spawned() {
-                return Err(CameraError::TargetNotSpawned);
+            Camera::Spectate {
+                target: CameraTarget::Vehicle(target),
+                ..
+            } => {
+                let v = self
+                    .vehicles
+                    .iter()
+                    .find(|v| v.id == target)
+                    .ok_or(CameraError::TargetNotFound)?;
+                if v.scope != scope {
+                    return Err(CameraError::TargetInOtherWorld);
+                }
             }
-            if t.player.scope != scope {
-                return Err(CameraError::TargetInOtherWorld);
-            }
+            _ => {}
         }
         let (&addr, c) = self.clients.entry_by_id_mut(id).ok_or(CameraError::PlayerNotFound)?;
         let taken = c.player.frozen_by_mode || camera != Camera::Own;
@@ -177,21 +195,29 @@ impl Roster {
         Ok(out)
     }
 
-    /// A spectate whose target left or changed world ends: the camera returns to its player, once, on the critical lane
-    /// (the gamemode learns from `spectate_lost` and may pick a new target there).
+    /// A spectate whose target is gone or not in the spectator's world ends: the camera returns to its player, once, on
+    /// the critical lane (the gamemode learns from `spectate_lost` and may pick a new target there).
     pub(super) fn end_lost_spectates(&mut self, now: Instant) -> Vec<Send> {
-        let targets: HashMap<u32, (u32, WorldScope, bool)> = self
+        let players: HashMap<u32, (u32, WorldScope, bool)> = self
             .clients
             .values()
             .map(|c| (c.player.id, (c.conn.token, c.player.scope, c.player.is_hidden())))
             .collect();
+        let vehicles: HashMap<u32, WorldScope> = self.vehicles.iter().map(|v| (v.id, v.scope)).collect();
         let mut out = Vec::new();
         for (&addr, c) in self.clients.iter_mut() {
-            let Camera::Spectate { target, token, .. } = c.player.camera else {
+            let Camera::Spectate { target, .. } = c.player.camera else {
                 continue;
             };
-            let live = targets.get(&target).filter(|(t, _, _)| *t == token);
-            if live.is_some_and(|(_, scope, hidden)| *scope == c.player.scope && !hidden) {
+            // Where the target is now and whether the spectator may see it there; None once it is gone.
+            let live = match target {
+                CameraTarget::Player { id, token } => players
+                    .get(&id)
+                    .filter(|(t, _, _)| *t == token)
+                    .map(|&(_, scope, hidden)| (scope, !hidden)),
+                CameraTarget::Vehicle(id) => vehicles.get(&id).map(|&scope| (scope, true)),
+            };
+            if live.is_some_and(|(scope, visible)| scope == c.player.scope && visible) {
                 continue;
             }
             let Some(pkt) = c
@@ -208,7 +234,10 @@ impl Roster {
                 self.now,
                 GameEvent::SpectateLoss(SpectateLoss {
                     player: PlayerId(c.player.id),
-                    target: live.map(|_| PlayerId(target)),
+                    target: live.map(|_| match target {
+                        CameraTarget::Player { id, .. } => SpectateTarget::Player(PlayerId(id)),
+                        CameraTarget::Vehicle(id) => SpectateTarget::Vehicle(VehicleId(id)),
+                    }),
                 }),
             );
         }

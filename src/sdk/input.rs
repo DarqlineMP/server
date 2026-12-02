@@ -115,7 +115,21 @@ impl ServerApi<'_> {
         })
     }
 
-    pub fn hide_action_prompt(&mut self, id: PlayerId) -> Result<Vec<Send>, ApiError> {
-        self.write_hud(HudTarget::Player(id.0), |state, _| state.hide_action_prompt())
+    /// Hides the player's prompt; with `action`, only a prompt of that action, so a caller does not take down the
+    /// prompt another resource has shown since.
+    pub fn hide_action_prompt(&mut self, id: PlayerId, action: Option<&str>) -> Result<Vec<Send>, ApiError> {
+        let Some(action) = action else {
+            return self.write_hud(HudTarget::Player(id.0), |state, _| state.hide_action_prompt());
+        };
+        let action_id = self
+            .roster
+            .input_actions()
+            .iter()
+            .find(|a| a.name == action)
+            .map(|a| a.id)
+            .ok_or(ApiError::ActionNotFound)?;
+        self.write_hud(HudTarget::Player(id.0), |state, _| {
+            state.hide_action_prompt_of(action_id)
+        })
     }
 }

@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use mlua::{AnyUserData, IntoLuaMulti, Lua, MultiValue, Table, UserData, UserDataMethods, Value};
 
-use crate::maps::{self, CHECKPOINT_KINDS, MapCheckpoint, MapPoint};
+use crate::maps::{self, CHECKPOINT_KINDS, MapCheckpoint, MapDocument, MapObject, MapPickup, MapPoint, MapVehicle};
 use crate::sdk::{
     BlipId, BuildingRemovalId, CheckpointId, CheckpointParams, ColshapeId, EffectId, GangZoneId, LabelId, MarkerId,
     ObjectId, PickupId, VehicleId, WorldScope,
@@ -24,6 +24,8 @@ use crate::resource::handles::{
 };
 use crate::resource::ownership::Owned;
 use crate::resource::registry::SharedRegistries;
+
+use super::scenario;
 
 // Well past what a valid document nests: only stops a table that contains itself.
 const MAX_DEPTH: u32 = 16;
@@ -180,8 +182,10 @@ struct LuaMap {
     building_removals: MapEntries<BuildingRemovalId>,
     colshapes: MapEntries<ColshapeId>,
     effects: MapEntries<EffectId>,
-    points: Vec<MapPoint>,
-    checkpoints: Vec<MapCheckpoint>,
+    // The whole document, what waits for `spawn` included: points and checkpoints are read from it, and `spawn` makes
+    // its objects, vehicles and pickups again.
+    document: MapDocument,
+    name: String,
     // Handed out by `give_checkpoint`: `unload` takes them along.
     given: Rc<RefCell<Vec<CheckpointId>>>,
     virtual_world: u32,
@@ -235,6 +239,7 @@ impl UserData for LuaMap {
         methods.add_method("points", |lua, this, kind: Option<String>| {
             let list = lua.create_table()?;
             for point in this
+                .document
                 .points
                 .iter()
                 .filter(|p| kind.as_deref().is_none_or(|k| p.kind == k))
@@ -245,13 +250,13 @@ impl UserData for LuaMap {
         });
         methods.add_method("checkpoints", |lua, this, ()| {
             let list = lua.create_table()?;
-            for c in &this.checkpoints {
+            for c in &this.document.checkpoints {
                 list.raw_set(list.raw_len() + 1, checkpoint_to_lua(lua, c)?)?;
             }
             Ok(list)
         });
         methods.add_method("checkpoint", |lua, this, id: String| -> mlua::Result<Value> {
-            match this.checkpoints.iter().find(|c| c.id == id) {
+            match this.document.checkpoints.iter().find(|c| c.id == id) {
                 Some(c) => Ok(Value::Table(checkpoint_to_lua(lua, c)?)),
                 None => Ok(Value::Nil),
             }
@@ -261,13 +266,13 @@ impl UserData for LuaMap {
             "give_checkpoint",
             |lua, this, (id, player): (String, mlua::AnyUserData)| -> mlua::Result<(Value, Value)> {
                 let player = handles::player_arg(&player)?;
-                let Some(c) = this.checkpoints.iter().find(|c| c.id == id) else {
+                let Some(c) = this.document.checkpoints.iter().find(|c| c.id == id) else {
                     return fail(lua, &format!("no checkpoint '{id}' in the map"));
                 };
                 let next = c
                     .next
                     .as_ref()
-                    .and_then(|next| this.checkpoints.iter().find(|n| n.id == *next))
+                    .and_then(|next| this.document.checkpoints.iter().find(|n| n.id == *next))
                     .map_or(c.pos, |n| n.pos);
                 let params = CheckpointParams {
                     player,
@@ -401,8 +406,88 @@ impl UserData for LuaMap {
             |m| &m.colshapes,
             |id, ctx| LuaColshape { id, ctx },
         );
+        // A standalone object, a vehicle or a pickup of the document, made anew in its document state. A live one is
+        // removed first, so its handles go stale (ADR 0077).
+        methods.add_method("spawn", |lua, this, id: String| -> mlua::Result<(Value, Value)> {
+            let Some(kind) = this.spawnable(&id) else {
+                return fail(lua, &not_spawnable(&id));
+            };
+            if this.carries(&id)? {
+                return fail(lua, &carries(&id));
+            }
+            this.despawn(&id)?;
+            let world = this.virtual_world;
+            let made = dispatch::access(&this.ctx, |api, sends| {
+                let made = match kind {
+                    Spawnable::Object(o) => api.spawn_map_object(o, world).map(|(e, v)| (Owned::from(e), v)),
+                    Spawnable::Vehicle(v) => api.spawn_map_vehicle(v, world).map(|(e, v)| (Owned::from(e), v)),
+                    Spawnable::Pickup(p) => api.spawn_map_pickup(p, world).map(|(e, v)| (Owned::from(e), v)),
+                };
+                made.map(|(entity, v)| {
+                    sends.extend(v);
+                    entity
+                })
+                .map_err(|e| e.to_string())
+            })?;
+            let entity = match made {
+                Ok(entity) => entity,
+                Err(why) => return fail(lua, &why),
+            };
+            this.registries.borrow_mut().owned.own(this.resource, entity);
+            let ctx = this.ctx.clone();
+            let handle = match (kind, entity) {
+                (Spawnable::Object(_), Owned::Object(object)) => {
+                    this.objects.borrow_mut().push((id, object));
+                    lua.create_userdata(LuaObject { id: object, ctx })?
+                }
+                (Spawnable::Vehicle(v), Owned::Vehicle(vehicle)) => {
+                    this.vehicles.borrow_mut().push(MapVehicleEntry {
+                        id,
+                        vehicle,
+                        respawn_delay: v.respawn_delay,
+                        attrs: v.attrs.clone(),
+                    });
+                    lua.create_userdata(LuaVehicle { id: vehicle, ctx })?
+                }
+                (Spawnable::Pickup(p), Owned::Pickup(pickup)) => {
+                    this.pickups.borrow_mut().push(MapEntry {
+                        id,
+                        handle: pickup,
+                        attrs: p.attrs.clone(),
+                    });
+                    lua.create_userdata(LuaPickup { id: pickup, ctx })?
+                }
+                _ => unreachable!("each spawn makes its own family"),
+            };
+            Ok((Value::UserData(handle), Value::Nil))
+        });
+        methods.add_method("despawn", |lua, this, id: String| -> mlua::Result<(Value, Value)> {
+            if this.spawnable(&id).is_none() {
+                return fail(lua, &not_spawnable(&id));
+            }
+            if this.carries(&id)? {
+                return fail(lua, &carries(&id));
+            }
+            this.despawn(&id)?;
+            Ok((Value::Boolean(true), Value::Nil))
+        });
+        // It runs in this VM through the public API only (ADR 0077); the executor keeps one instance per map.
+        methods.add_function(
+            "start_scenario",
+            |lua, (map, opts): (AnyUserData, Option<Table>)| -> mlua::Result<(Value, Value)> {
+                let this = map.borrow::<LuaMap>()?;
+                let Some(scenario) = &this.document.scenario else {
+                    return fail(lua, &format!("the map '{}' has no scenario", this.name));
+                };
+                let data = scenario::scenario_to_lua(lua, &this.name, scenario, &this.document)?;
+                drop(this);
+                scenario::start(lua, map, data, opts)
+            },
+        );
         // What the resource has already destroyed is skipped, and a second call does nothing.
-        methods.add_method("unload", |_, this, ()| {
+        methods.add_function("unload", |lua, map: AnyUserData| {
+            scenario::stop(lua, &map)?;
+            let this = map.borrow::<LuaMap>()?;
             let gone_objects: Vec<ObjectId> = this.objects.borrow_mut().drain(..).map(|(_, o)| o).collect();
             let gone_vehicles: Vec<VehicleId> = this
                 .vehicles
@@ -452,6 +537,76 @@ impl UserData for LuaMap {
             }
             Ok(())
         });
+    }
+}
+
+/// A document entity `Map:spawn` can make again.
+#[derive(Clone, Copy)]
+enum Spawnable<'a> {
+    Object(&'a MapObject),
+    Vehicle(&'a MapVehicle),
+    Pickup(&'a MapPickup),
+}
+
+fn not_spawnable(id: &str) -> String {
+    format!("the map has no standalone object, vehicle or pickup '{id}'")
+}
+
+fn carries(id: &str) -> String {
+    format!("objects hang on the map's object '{id}': detach them first")
+}
+
+impl LuaMap {
+    // Whether the live object of the document id carries objects attached since the load: removing it would take
+    // them along.
+    fn carries(&self, id: &str) -> mlua::Result<bool> {
+        let Some(object) = self
+            .objects
+            .borrow()
+            .iter()
+            .find(|(name, _)| name == id)
+            .map(|(_, o)| *o)
+        else {
+            return Ok(false);
+        };
+        dispatch::read(&self.ctx, |api| api.object_carries(object))
+    }
+
+    fn spawnable(&self, id: &str) -> Option<Spawnable<'_>> {
+        let doc = &self.document;
+        doc.spawnable_object(id)
+            .map(Spawnable::Object)
+            .or_else(|| doc.vehicles.iter().find(|v| v.id == id).map(Spawnable::Vehicle))
+            .or_else(|| doc.pickups.iter().find(|p| p.id == id).map(Spawnable::Pickup))
+    }
+
+    // Removes the live entity of the document id, if any; one the resource already destroyed is only forgotten.
+    fn despawn(&self, id: &str) -> mlua::Result<()> {
+        let live: Option<Owned> = {
+            let mut objects = self.objects.borrow_mut();
+            let mut vehicles = self.vehicles.borrow_mut();
+            let mut pickups = self.pickups.borrow_mut();
+            if let Some(at) = objects.iter().position(|(name, _)| name == id) {
+                Some(objects.remove(at).1.into())
+            } else if let Some(at) = vehicles.iter().position(|e| e.id == id) {
+                Some(vehicles.remove(at).vehicle.into())
+            } else {
+                pickups
+                    .iter()
+                    .position(|e| e.id == id)
+                    .map(|at| pickups.remove(at).handle.into())
+            }
+        };
+        let Some(entity) = live else {
+            return Ok(());
+        };
+        dispatch::access(&self.ctx, |api, sends| {
+            if let Ok(v) = entity.remove(api) {
+                sends.extend(v);
+            }
+        })?;
+        self.registries.borrow_mut().owned.release(entity);
+        Ok(())
     }
 }
 
@@ -520,6 +675,8 @@ pub(super) fn install(
                     return Err("the document must be a table of named sections".to_string());
                 };
                 table.insert("saved_at".to_string(), toml::Value::Integer(now as i64));
+                let version = maps::required_version(&table);
+                table.insert("version".to_string(), toml::Value::Integer(version));
                 maps::write_document(root, &name, autosave, &table)
             });
             match written {
@@ -537,19 +694,22 @@ pub(super) fn install(
         lua.create_function(
             move |lua, (name, opts): (String, Option<Table>)| -> mlua::Result<(Value, Value)> {
                 let virtual_world = opts
+                    .as_ref()
                     .map(|t| t.get::<Option<u32>>("virtual_world"))
                     .transpose()?
                     .flatten()
                     .unwrap_or(0);
-                let document = root
+                let autosave = autosave_opt(opts)?;
+                let whole = root
                     .as_deref()
                     .ok_or_else(no_directory)
-                    .and_then(|root| maps::read_document(root, &name, false))
+                    .and_then(|root| maps::read_document(root, &name, autosave))
                     .and_then(|table| maps::parse_document(&table));
-                let document = match document {
+                let whole = match whole {
                     Ok(document) => document,
                     Err(why) => return fail(lua, &why),
                 };
+                let document = whole.placed();
                 let scope = WorldScope {
                     virtual_world,
                     interior: 0,
@@ -619,8 +779,8 @@ pub(super) fn install(
                         &loaded.colshapes,
                     ),
                     effects: map_entries(document.effects.iter().map(|e| named(&e.id, &e.attrs)), &loaded.effects),
-                    points: document.points,
-                    checkpoints: document.checkpoints,
+                    document: whole,
+                    name: name.clone(),
                     given: Rc::new(RefCell::new(Vec::new())),
                     virtual_world,
                     resource: id,
@@ -640,7 +800,12 @@ pub(super) fn install(
             let player = handles::player_arg(&p)?;
             let params = args::parse_edit(opts)?;
             let result = actions::act(lua, &ctx, |api| {
-                api.begin_edit(player, params.grid.unwrap_or(0.0), params.angle.unwrap_or(0.0))
+                api.begin_edit(
+                    player,
+                    params.grid.unwrap_or(0.0),
+                    params.angle.unwrap_or(0.0),
+                    params.camera,
+                )
             })?;
             if matches!(result.0, Value::Boolean(true)) {
                 let mut reg = reg.borrow_mut();

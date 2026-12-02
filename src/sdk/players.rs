@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use crate::ids::{PlayerId, TeamId};
+use crate::event::SpectateTarget;
+use crate::ids::{PlayerId, TeamId, VehicleId};
 use crate::players::PlayerLifeState;
 use crate::protocol::{
     CHAT_BUBBLE_MAX_MS, CHAT_COLOR_DEFAULT, CHAT_LEN, CHAT_SEGMENTS, ChatSegment, MAX_AREA, MAX_MONEY,
@@ -10,7 +11,9 @@ use crate::protocol::{
     NAMETAG_TEXT_LEN, PLAYER_COLOR_DEFAULT, UI_COLOR_MAX, WEAPON_SKILL_COUNT, is_valid_weapon_type, pos_in_world,
     waypoint_ok,
 };
-use crate::roster::{ArmSpawnError, Camera, ChatBubble, Grant, PlayerSummary, ReliableSendError, RespawnSetError};
+use crate::roster::{
+    ArmSpawnError, Camera, CameraTarget, ChatBubble, Grant, PlayerSummary, ReliableSendError, RespawnSetError,
+};
 use crate::send::Send;
 use crate::spawn::SpawnPoint;
 use crate::vitals::Vital;
@@ -268,7 +271,10 @@ fn view_from(s: PlayerSummary) -> PlayerView {
         camera: match s.camera {
             Camera::Own => CameraView::Own,
             Camera::Fixed { pos, look_at } => CameraView::Fixed { pos, look_at },
-            Camera::Spectate { target, .. } => CameraView::Spectate(PlayerId(target)),
+            Camera::Spectate { target, .. } => CameraView::Spectate(match target {
+                CameraTarget::Player { id, .. } => SpectateTarget::Player(PlayerId(id)),
+                CameraTarget::Vehicle(id) => SpectateTarget::Vehicle(VehicleId(id)),
+            }),
             Camera::Free { .. } => CameraView::Free,
         },
         team: s.team.map(TeamId),

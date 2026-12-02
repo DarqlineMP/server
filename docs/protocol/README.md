@@ -2,7 +2,7 @@
 
 DarqlineMP runs over an encrypted UDP connection on the game's UDP port ([Connection](connection.md#transport)): after
 its handshake, `ClientHello` and `ServerHello` travel in hello frames and every other packet is one datagram. Every multi-byte value is little-endian,
-and every packet starts with `packet_id: u8`. The current wire revision is **`PROTOCOL_VERSION = 178`** (`u16`). The
+and every packet starts with `packet_id: u8`. The current wire revision is **`PROTOCOL_VERSION = 186`** (`u16`). The
 server compares it only during the [handshake](connection.md#handshake), by strict equality: a `ClientHello` with any
 other revision gets no `ServerHello`. The revision is unrelated to the release versions of the client and the server;
 those are not sent on the wire and do not decide compatibility. The connection authenticates and encrypts every packet
@@ -333,7 +333,7 @@ Both sides decode strictly: a malformed packet is dropped whole, never partially
 - **Booleans.** A boolean field is one byte, `0` or `1`; any other value drops the packet.
 - **Server values.** A client drops a server packet whose values are outside the bounds the server holds them to, so a
   hostile or broken server cannot hand its game a value the game was never given: positions within the world (|x|, |y|
-  <= 6000, z in `-200..=4000`) in frames, spawns, teleports and shown vehicles; a relayed velocity within its cap (5
+  <= 6650, z in `-200..=4000`) in frames, spawns, teleports and shown vehicles; a relayed velocity within its cap (5
   units per step for a player, and 1 per step of turn for a vehicle) and a relayed camera direction of unit length or
   zero; a relayed vehicle's driving inputs within the bounds of [`VehicleFrame`](vehicles.md#vehicleframe-0x3a); the
   vehicle models the server spawns (`400..=611` but the carriages 569, 570 and 590), colors up to 127, health within

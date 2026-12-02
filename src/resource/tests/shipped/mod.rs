@@ -14,6 +14,8 @@ use crate::test_support::{Harness, connect};
 mod accounts;
 mod demo;
 mod hello;
+mod local_chat;
+mod migration_example;
 mod sandbox;
 
 /// Mirrors the demo's connect spawn, the main Los Santos point of its map (`demo/maps/freeroam.toml`); player 0 stands

@@ -309,14 +309,20 @@ impl ShownVehicles {
     }
 }
 
-/// The vehicles streamed to a player at `center`: the ones it sits in anywhere, then the nearest in its scope within the
-/// stream distance, up to `MAX_SHOWN_VEHICLES`.
-pub(super) fn shown_vehicles(vehicles: &[Vehicle], me: u32, scope: WorldScope, center: [f32; 3]) -> ShownVehicles {
+/// The vehicles streamed to a player at `center`: the ones it sits in anywhere and the one its camera follows in its
+/// scope at any distance, then the nearest in its scope within the stream distance, up to `MAX_SHOWN_VEHICLES`.
+pub(super) fn shown_vehicles(
+    vehicles: &[Vehicle],
+    me: u32,
+    scope: WorldScope,
+    center: [f32; 3],
+    spectated: Option<u32>,
+) -> ShownVehicles {
     let mut near: Vec<(f32, usize)> = vehicles
         .iter()
         .enumerate()
         .filter_map(|(i, v)| {
-            if v.occupants.contains(&Some(me)) {
+            if v.occupants.contains(&Some(me)) || (spectated == Some(v.id) && v.scope == scope) {
                 return Some((-1.0, i));
             }
             let d2 = (0..3).map(|i| (center[i] - v.pos[i]).powi(2)).sum::<f32>();
@@ -370,9 +376,24 @@ pub(super) struct StreamPass<'a> {
     pub(super) now: Instant,
 }
 
+/// The player a client's camera follows.
 pub(super) fn spectated_by(client: &Client) -> Option<u32> {
     match client.player.camera {
-        Camera::Spectate { target, .. } => Some(target),
+        Camera::Spectate {
+            target: CameraTarget::Player { id, .. },
+            ..
+        } => Some(id),
+        _ => None,
+    }
+}
+
+/// The vehicle a client's camera follows.
+pub(super) fn spectated_vehicle(client: &Client) -> Option<u32> {
+    match client.player.camera {
+        Camera::Spectate {
+            target: CameraTarget::Vehicle(id),
+            ..
+        } => Some(id),
         _ => None,
     }
 }
@@ -1060,9 +1081,9 @@ impl Roster {
                     .is_some_and(|t| now.saturating_duration_since(t) <= CAMERA_MOVE_FRAME_WINDOW);
                 m.advance(live && c.reliable.acked(m.event_id), now);
             }
-            let center = c.player.stream_center(&entities.players);
+            let center = c.player.stream_center(&entities.players, &entities.vehicles);
             reconcile_client(addr, c, center, pickups, now, &mut out);
-            let shown = shown_vehicles(vehicles, c.player.id, c.player.scope, center);
+            let shown = shown_vehicles(vehicles, c.player.id, c.player.scope, center, spectated_vehicle(c));
             hide_stale_vehicles(addr, c, &shown, &pass, &mut out);
             reconcile_vehicles(addr, c, &shown, &pass, changes, &mut out);
             let visible = visible_players(c, &subjects, center, vehicles);

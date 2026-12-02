@@ -735,7 +735,7 @@ explosion has no creator. There is no radius: the strength and the size come fro
 [u8  teammate]
 ```
 
-Total: 32 bytes. A type > 12 and a point outside the world (non-finite, |x| or |y| > 6000, z outside −200..4000, the
+Total: 32 bytes. A type > 12 and a point outside the world (non-finite, |x| or |y| > 6650, z outside −200..4000, the
 bounds of a vehicle frame) are dropped at decode. The server checks in `create_explosion`: the point in the world, the
 type 0..12, the interior 0..255; the creator is a spawned player in the explosion's scope (the default scope is the
 creator's, without a creator the main world). An explosion with a creator becomes that player's cause: explosion damage

@@ -3,7 +3,7 @@
 Server-owned world state shown to each client: pickups, time of day and weather, garage doors, 3D labels, checkpoints,
 radar blips, gang zones, removals of the game's buildings, the sea level, colshape outlines, objects, static actors,
 visual effects and map waypoints. All of it is server-authoritative; the client
-reports only pickup touches, its map waypoint and the sea levels it applied. "World bounds" on this page means |x|, |y| ≤ 6000 and z from −200 to
+reports only pickup touches, its map waypoint and the sea levels it applied. "World bounds" on this page means |x|, |y| ≤ 6650 and z from −200 to
 4000.
 
 Every Server → Client packet here travels on the [reliable event lane](README.md#reliable-event-lane): its `event_id`
@@ -403,7 +403,7 @@ shown object with the new `interior`.
 [u32 event_id]
 [u32 object_id]        // monotonic, never reused
 [u8  active]
-[u16 model]            // with active = 1, from the server's model table, at most 19999
+[u16 model]            // with active = 1, from the server's model table or a weapon model (321..373)
 [f32 x, y, z]          // current pose; the offset from the parent when attached
 [f32 rx, ry, rz]       // degrees, absolute value up to 3600; relative to the parent when attached
 [i32 interior]         // 0..255: the interior of the object's scope or of its parent
@@ -431,7 +431,8 @@ Total: 88 bytes plus 9 a material slot. With `active = 1` the decoder rejects `m
 non-finite values, a position or target outside world bounds, an offset above 1000 on any axis, movement of an
 attached object, `bone` above 17, a nonzero `bone` not on a player, `broken` other than 0 / 1, a broken object on a
 bone, and `scale` out of 0.1..10. It rejects a material list that breaks any rule above, in any state. The client
-checks the model against its own game build and does not create anything that is not an object model.
+checks the model against its own game build and does not create anything that is not an object model or a weapon
+model. A weapon model has no collision: players, vehicles and shots pass through its object.
 With `bone = 0` the offset is from the body's root. An object's rotation is `Rz(rz) Rx(rx) Ry(ry)`; the world pose of
 an attached object is the parent's pose multiplied by its own (offset and rotation), and of a parent player only the
 heading counts.

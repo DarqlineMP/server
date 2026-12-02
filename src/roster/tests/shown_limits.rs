@@ -24,7 +24,7 @@ fn a_player_is_shown_the_nearest_vehicles_up_to_the_pool_and_its_own_first() {
     let seat = r.vehicles.iter_mut().find(|v| v.id == own).expect("added");
     seat.occupants[0] = Some(me);
 
-    let shown = shown_vehicles(&r.vehicles, me, WorldScope::default(), [0.0, 0.0, 3.0]);
+    let shown = shown_vehicles(&r.vehicles, me, WorldScope::default(), [0.0, 0.0, 3.0], None);
     assert_eq!(shown.ids.len(), 1000);
     let order: Vec<u32> = shown.order.iter().map(|&i| r.vehicles[i].id).collect();
     assert_eq!(order[0], own, "its own shows first");
@@ -41,7 +41,7 @@ fn a_player_is_shown_the_nearest_vehicles_up_to_the_pool_and_its_own_first() {
         interior: 0,
     };
     assert_eq!(
-        shown_vehicles(&r.vehicles, me, elsewhere, [0.0, 0.0, 3.0]).ids,
+        shown_vehicles(&r.vehicles, me, elsewhere, [0.0, 0.0, 3.0], None).ids,
         [own].into(),
         "only its own in another world"
     );

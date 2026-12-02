@@ -530,10 +530,18 @@ fn an_action_prompt_needs_a_declared_action_and_goes_with_it() {
         "the prompt of another action stays"
     );
 
-    assert_eq!(s.api().hide_action_prompt(PlayerId(1)).expect("connected").len(), 1);
-    assert!(s.api().hide_action_prompt(PlayerId(1)).expect("connected").is_empty());
+    assert_eq!(
+        s.api().hide_action_prompt(PlayerId(1), None).expect("connected").len(),
+        1
+    );
+    assert!(
+        s.api()
+            .hide_action_prompt(PlayerId(1), None)
+            .expect("connected")
+            .is_empty()
+    );
     assert!(matches!(
-        s.api().hide_action_prompt(PlayerId(9)),
+        s.api().hide_action_prompt(PlayerId(9), None),
         Err(ApiError::PlayerNotFound(_))
     ));
 }

@@ -50,6 +50,20 @@ pub struct Parts {
     pub start: Instant,
 }
 
+/// A console line from a tool in the server's process (the developer kit's MCP server), answered once it has run: a
+/// `resource start` or `reload` when the resource is up or failed to start.
+pub struct ConsoleRequest {
+    pub line: String,
+    pub reply: tokio::sync::oneshot::Sender<ConsoleReply>,
+}
+
+/// The answer to a `ConsoleRequest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsoleReply {
+    pub ok: bool,
+    pub text: String,
+}
+
 /// What the loop waits on besides its own intervals and channels.
 pub struct Inputs<C> {
     pub storage: UnboundedReceiver<crate::storage::Completion>,
@@ -57,6 +71,8 @@ pub struct Inputs<C> {
     pub http: UnboundedReceiver<crate::fetch::Done>,
     /// The operator console, one command per line; the loop stops reading it at its end.
     pub console: Lines<C>,
+    /// Console lines of a tool in the process, each answered to its sender; None without such a tool.
+    pub requests: Option<UnboundedReceiver<ConsoleRequest>>,
     /// Resolves when the process is asked to stop.
     pub stop: Pin<Box<dyn Future<Output = ()>>>,
 }
@@ -139,6 +155,7 @@ impl ServerLoop {
         // resent strictly once its age reaches the RTO.
         let mut reliable_tick = tokio::time::interval(Duration::from_millis(100));
         let mut console_open = true;
+        let mut requests_open = inputs.requests.is_some();
         // The periodic `perf` report; the first one covers a whole interval.
         let mut perf_log = (self.config.metrics_log_interval_seconds > 0).then(|| {
             let period = Duration::from_secs(u64::from(self.config.metrics_log_interval_seconds));
@@ -168,6 +185,15 @@ impl ServerLoop {
                 _ = tick.tick() => self.tick(),
                 _ = reliable_tick.tick() => self.reliable_tick(),
                 Some(input) = control.recv() => self.control_input(input),
+                request = async {
+                    match inputs.requests.as_mut() {
+                        Some(requests) => requests.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if requests_open => match request {
+                    Some(request) => self.console_request(request),
+                    None => requests_open = false, // the tool is gone
+                },
                 res = inputs.console.next_line(), if console_open => match res {
                     Ok(Some(line)) => self.console_line(&line),
                     Ok(None) => console_open = false, // stdin EOF (no tty / closed pipe): the branch is off
@@ -385,6 +411,31 @@ impl ServerLoop {
                 (Some(answer.kind), ())
             }
             None => (None, ()),
+        });
+    }
+
+    /// A console line of a tool in the process: its answer goes back to the tool, not to the log.
+    fn console_request(&mut self, request: ConsoleRequest) {
+        let ConsoleRequest { line, reply } = request;
+        self.step_as(|s| match s.run_console_line(&line) {
+            Some(mut answer) => {
+                if let Some(load) = answer.load.take() {
+                    s.begin_load(load, console::Asker::Tool(reply));
+                    return (Some(answer.kind), ());
+                }
+                if let Some(reason) = &answer.shutdown {
+                    s.shutdown = Some(reason.clone());
+                }
+                let _ = reply.send(console::reply_of(answer.status, answer.text));
+                (Some(answer.kind), ())
+            }
+            None => {
+                let _ = reply.send(ConsoleReply {
+                    ok: false,
+                    text: "an empty line".to_string(),
+                });
+                (None, ())
+            }
         });
     }
 

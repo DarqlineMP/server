@@ -55,3 +55,37 @@ fn a_spectator_gone_before_the_settlement_gets_no_spectate_lost() {
     crate::event_dispatch::lifecycle(&mut h.session, &mut h.host);
     assert_eq!(*log.borrow(), vec!["lost 1"]);
 }
+
+#[test]
+fn a_spectated_vehicle_is_the_target_and_comes_back_in_spectate_lost() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let (id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            dlmp.add_event_handler("spectate_lost", dlmp.root, function(p, target)
+                probe("lost " .. tostring(target == car))
+            end)
+            "#,
+    );
+    assert!(eval(
+        &mut h,
+        id,
+        r#"
+            car = dlmp.create_vehicle({ model = 411, x = 3000, y = 0, z = 3 })
+            local p = dlmp.get_player(0)
+            return p:spectate(car) == true and p:spectate_target() == car and p:camera_mode() == "spectate"
+        "#
+    ));
+    assert!(eval(
+        &mut h,
+        id,
+        "return dlmp.get_player(0):set_virtual_world(5) == true"
+    ));
+
+    crate::event_dispatch::lifecycle(&mut h.session, &mut h.host);
+    assert_eq!(*log.borrow(), vec!["lost true"]);
+    assert!(eval(&mut h, id, "return dlmp.get_player(0):spectate_target() == nil"));
+}

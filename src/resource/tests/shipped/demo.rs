@@ -23,7 +23,7 @@ use crate::storage::Completion;
 use crate::test_support::{Harness, TempDir, connect, session};
 
 // The demo's surface: the handlers of its modules, and /spawn, /city and /hub.
-const DEMO_EVENT_HANDLERS: usize = 31;
+const DEMO_EVENT_HANDLERS: usize = 33;
 const DEMO_COMMANDS: usize = 3;
 // The score tables' and the one that starts the next intercept.
 const DEMO_TIMERS: usize = 2;
@@ -37,6 +37,10 @@ const HEALTH_PICKUP: u32 = 3;
 const HUB: [f32; 3] = [-27.312, -29.278, 1003.55];
 const HUB_INTERIOR: i32 = 4;
 const ROUTE_STEPS: usize = 5;
+// The heist map's start, its yard, and a place past its bounds.
+const HEIST_START: [f32; 3] = [2493.0, -1681.0, 12.3021];
+const HEIST_YARD: [f32; 3] = [2477.0, -1667.0, 13.3];
+const PAST_HEIST: [f32; 3] = [2100.0, -1668.0, 13.3];
 
 // Where the map's cities lie.
 fn in_san_fierro(pos: [f32; 3]) -> bool {
@@ -280,6 +284,28 @@ impl Demo {
             other: None,
         };
         self.event(|h| h.dispatch_player_vehicle_change(&change))
+    }
+
+    // Player 0's client reports it at `pos`; the crossings reach the resources.
+    fn walk(&mut self, seq: u32, pos: [f32; 3]) -> Vec<Send> {
+        let frame = Frame {
+            pos,
+            ..Default::default()
+        };
+        self.h.session.handle(Inbound::PlayerSync { seq, frame }, host_addr(1));
+        self.h.session.tick();
+        let mut sends = crate::event_dispatch::lifecycle(&mut self.h.session, &mut self.h.host);
+        sends.extend(self.settle());
+        sends
+    }
+
+    fn world_of(&mut self, player: u32) -> u32 {
+        self.h
+            .session
+            .api()
+            .player(PlayerId(player))
+            .expect("player")
+            .virtual_world
     }
 
     // Takes the player to the hub and starts its time trial, past the countdown to the start.
@@ -1051,4 +1077,51 @@ fn a_best_time_outlives_a_reconnect_and_a_restart() {
     };
     let (id, _token) = sign_in(&mut demo, 1, "neo", 1);
     assert_eq!(records(&mut demo, id, "neo"), (2, true), "and after a restart");
+}
+
+fn announced(sends: &[Send], text: &str) -> bool {
+    sends.iter().any(|s| match &s.packet {
+        Outbound::HudAnnouncement {
+            active: true, title, ..
+        } => text_of(&title[..]) == text,
+        _ => false,
+    })
+}
+
+#[test]
+fn the_heist_runs_its_map_in_a_world_of_its_own_and_ends_in_the_hub() {
+    let (mut demo, _tokens) = Demo::with_players(1);
+    demo.command(0, "hub");
+    let sends = demo.select(0, "heist");
+    assert_eq!(demo.world_of(0), 3000);
+    assert_eq!(teleport(&sends), Some(HEIST_START));
+    assert_eq!(demo.vehicles(), MAP_VEHICLES, "the getaway car waits for the yard");
+
+    // The yard opens the gate, brings the car and gives the drop; the drop ends it in the hub.
+    demo.walk(2, HEIST_YARD);
+    assert_eq!(demo.vehicles(), MAP_VEHICLES + 1);
+    let sends = demo.enter_checkpoint(0);
+    assert!(announced(&sends, "Heist done"));
+    assert_eq!(demo.world_of(0), 0);
+    assert_eq!(teleport(&sends), Some(HUB));
+    assert_eq!(demo.vehicles(), MAP_VEHICLES, "the run's map is gone");
+    assert!(demo.checkpoints(0).is_empty());
+
+    // Out of the map's bounds the next run fails.
+    demo.select(0, "heist");
+    demo.walk(3, HEIST_YARD);
+    let sends = demo.walk(4, PAST_HEIST);
+    assert!(announced(&sends, "Heist failed"));
+    assert_eq!(demo.world_of(0), 0);
+    assert_eq!(demo.vehicles(), MAP_VEHICLES);
+
+    // A reload of the demo in the middle of a run brings the player back to the freeroam's world.
+    demo.select(0, "heist");
+    assert_eq!(demo.world_of(0), 3000);
+    let id = demo.id;
+    demo.h
+        .run_in_dispatch(|h| h.reload_resource(id))
+        .0
+        .expect("demo reloads");
+    assert_eq!(demo.world_of(0), 0);
 }

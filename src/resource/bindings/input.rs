@@ -115,7 +115,7 @@ pub(super) fn install(
         })?,
     )?;
 
-    // dlmp.show_action_prompt(player, action, text) / dlmp.hide_action_prompt(player) -> true | nil, err
+    // dlmp.show_action_prompt(player, action, text) / dlmp.hide_action_prompt(player[, action]) -> true | nil, err
     let ctx = dispatch.clone();
     let reg = registries.clone();
     dlmp.set(
@@ -131,9 +131,9 @@ pub(super) fn install(
     let ctx = dispatch.clone();
     dlmp.set(
         "hide_action_prompt",
-        lua.create_function(move |lua, p: AnyUserData| {
+        lua.create_function(move |lua, (p, action): (AnyUserData, Option<String>)| {
             let player = handles::player_arg(&p)?;
-            actions::act(lua, &ctx, |api| api.hide_action_prompt(player))
+            actions::act(lua, &ctx, |api| api.hide_action_prompt(player, action.as_deref()))
         })?,
     )?;
     Ok(())

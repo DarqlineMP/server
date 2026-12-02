@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::colshapes::ColshapeForm;
 use crate::effects::EffectKind;
-use crate::object_models::{is_object_model, is_pickup_model, model_scalable, scale_fits};
+use crate::object_models::{is_object_model, is_pickup_model, is_placeable_model, model_scalable, scale_fits};
 use crate::objects::MAX_ATTACH_DEPTH;
 use crate::objects::MAX_MATERIAL_SOURCES;
 use crate::pickups::PickupBehavior;
@@ -26,7 +26,13 @@ use crate::sdk::{
 use crate::text::sanitize_chat;
 use crate::{vehicle_models, vehicle_tuning};
 
+mod scenario;
+
+pub use scenario::{Action, Compare, Condition, Motion, Scenario, Scope, Target, Trigger, VarValue, broken_rules};
+
 pub const MAP_VERSION: i64 = 1;
+/// The version of a document with a `scenario` section or a `spawn` field (ADR 0077).
+pub const MAP_VERSION_SCENARIO: i64 = 2;
 pub const MAX_MAP_OBJECTS: usize = crate::objects::MAX_OBJECTS;
 pub const MAX_MAP_POINTS: usize = 512;
 pub const MAX_MAP_VEHICLES: usize = 256;
@@ -97,6 +103,7 @@ pub struct MapObject {
     pub stream_distance: f32,
     pub scale: f32,                     // times the model's size, as `Object:set_scale`
     pub materials: Vec<ObjectMaterial>, // by slot, each slot once, as `Object:set_material`
+    pub spawn: bool,                    // false: it waits for `Map:spawn`
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -126,6 +133,7 @@ pub struct MapVehicle {
     pub health: f32,
     pub frozen: bool,
     pub respawn_delay: u32, // seconds, 0 = none
+    pub spawn: bool,        // false: it waits for `Map:spawn`
     pub attrs: toml::Table,
 }
 
@@ -140,6 +148,7 @@ pub struct MapPickup {
     pub respawn_delay: u32, // seconds, 0 = none; a collectible's only
     pub scale: f32,
     pub highlight: bool,
+    pub spawn: bool, // false: it waits for `Map:spawn`
     pub attrs: toml::Table,
 }
 
@@ -254,6 +263,42 @@ pub struct MapDocument {
     pub colshapes: Vec<MapColshape>,
     pub checkpoints: Vec<MapCheckpoint>,
     pub effects: Vec<MapEffect>,
+    pub scenario: Option<Scenario>,
+}
+
+impl MapDocument {
+    /// The object `id` if it stands alone: neither attached nor carrying anything, so `Map:spawn` can make it again.
+    pub fn spawnable_object(&self, id: &str) -> Option<&MapObject> {
+        let at = self.objects.iter().position(|o| o.id == id)?;
+        let object = &self.objects[at];
+        let carries = self.objects.iter().any(|o| o.parent == Some(at));
+        (object.parent.is_none() && !carries).then_some(object)
+    }
+
+    /// The document without what waits for `Map:spawn`: what `load_map` places.
+    pub fn placed(&self) -> MapDocument {
+        // A waiting object is neither attached nor a parent, so the parents' indices only shift past the removed ones.
+        let mut index = Vec::with_capacity(self.objects.len());
+        let mut kept = 0;
+        for object in &self.objects {
+            index.push(kept);
+            kept += usize::from(object.spawn);
+        }
+        MapDocument {
+            objects: self
+                .objects
+                .iter()
+                .filter(|o| o.spawn)
+                .map(|o| MapObject {
+                    parent: o.parent.map(|at| index[at]),
+                    ..o.clone()
+                })
+                .collect(),
+            vehicles: self.vehicles.iter().filter(|v| v.spawn).cloned().collect(),
+            pickups: self.pickups.iter().filter(|p| p.spawn).cloned().collect(),
+            ..self.clone()
+        }
+    }
 }
 
 fn number(value: Option<&toml::Value>, what: &str) -> Result<f32, String> {
@@ -325,10 +370,13 @@ fn attrs(entry: &toml::Table, what: &str) -> Result<toml::Table, String> {
 }
 
 fn entries<'a>(document: &'a toml::Table, key: &str, cap: usize) -> Result<Vec<&'a toml::Table>, String> {
-    let Some(value) = document.get(key) else {
-        return Ok(Vec::new());
+    let list = match document.get(key) {
+        None => return Ok(Vec::new()),
+        // Lua cannot tell an emptied list from an empty table, so a resource saves one as the other.
+        Some(toml::Value::Table(t)) if t.is_empty() => return Ok(Vec::new()),
+        Some(toml::Value::Array(list)) => list,
+        Some(_) => return Err(format!("{key} must be a list")),
     };
-    let list = value.as_array().ok_or_else(|| format!("{key} must be a list"))?;
     if list.len() > cap {
         return Err(format!("{} {key} entries, the limit is {cap}", list.len()));
     }
@@ -347,7 +395,7 @@ fn parse_object(entry: &toml::Table) -> Result<(MapObject, Option<String>), Stri
         other => other
             .and_then(toml::Value::as_integer)
             .and_then(|m| u16::try_from(m).ok())
-            .filter(|m| is_object_model(*m))
+            .filter(|m| is_placeable_model(*m))
             .map(MapModel::Game)
             .ok_or_else(|| format!("{what}: not an object model"))?,
     };
@@ -402,6 +450,10 @@ fn parse_object(entry: &toml::Table) -> Result<(MapObject, Option<String>), Stri
         MapModel::Resource { .. } => {}
     }
     let materials = parse_materials(entry, &what)?;
+    let spawn = flag(entry, "spawn", &what)?.unwrap_or(true);
+    if !spawn && parent.is_some() {
+        return Err(format!("{what}: an attached object cannot wait for Map:spawn"));
+    }
     let object = MapObject {
         id,
         model,
@@ -412,6 +464,7 @@ fn parse_object(entry: &toml::Table) -> Result<(MapObject, Option<String>), Stri
         stream_distance,
         scale,
         materials,
+        spawn,
     };
     Ok((object, parent))
 }
@@ -617,6 +670,7 @@ fn parse_vehicle(entry: &toml::Table) -> Result<MapVehicle, String> {
         health,
         frozen: flag(entry, "frozen", &what)?.unwrap_or(false),
         respawn_delay,
+        spawn: flag(entry, "spawn", &what)?.unwrap_or(true),
         attrs: attrs(entry, &what)?,
     })
 }
@@ -664,6 +718,7 @@ fn parse_pickup(entry: &toml::Table) -> Result<MapPickup, String> {
         respawn_delay,
         scale,
         highlight: flag(entry, "highlight", &what)?.unwrap_or(true),
+        spawn: flag(entry, "spawn", &what)?.unwrap_or(true),
         attrs: attrs(entry, &what)?,
     })
 }
@@ -989,13 +1044,40 @@ fn check_material_sources(objects: &[MapObject]) -> Result<(), String> {
     Ok(())
 }
 
+/// The families whose entries may wait for `Map:spawn`.
+const SPAWNABLE: [&str; 3] = ["object", "vehicle", "pickup"];
+
+/// The lowest version that describes the document: 2 once it has a `scenario` section or a `spawn` field.
+pub fn required_version(document: &toml::Table) -> i64 {
+    let spawn_field = SPAWNABLE.iter().any(|family| {
+        document
+            .get(*family)
+            .and_then(toml::Value::as_array)
+            .is_some_and(|list| {
+                list.iter()
+                    .any(|e| e.as_table().is_some_and(|e| e.contains_key("spawn")))
+            })
+    });
+    if spawn_field || document.contains_key("scenario") {
+        MAP_VERSION_SCENARIO
+    } else {
+        MAP_VERSION
+    }
+}
+
 /// Checks the whole document, so that loading it cannot fail half way.
 pub fn parse_document(document: &toml::Table) -> Result<MapDocument, String> {
     match document.get("version").and_then(toml::Value::as_integer) {
-        Some(MAP_VERSION) => {}
+        Some(MAP_VERSION | MAP_VERSION_SCENARIO) => {}
         Some(other) => return Err(format!("map version {other} is not supported")),
         None => return Err("the map has no version".to_string()),
     }
+    if document.get("version").and_then(toml::Value::as_integer) < Some(required_version(document)) {
+        return Err(format!(
+            "a map with a scenario or a spawn field is version {MAP_VERSION_SCENARIO}"
+        ));
+    }
+    let scenario = document.get("scenario").map(scenario::parse_scenario).transpose()?;
     let objects = entries(document, "object", MAX_MAP_OBJECTS)?
         .into_iter()
         .map(parse_object)
@@ -1068,7 +1150,8 @@ pub fn parse_document(document: &toml::Table) -> Result<MapDocument, String> {
         .chain(building_removals.iter().map(|r| &r.id))
         .chain(colshapes.iter().map(|c| &c.id))
         .chain(checkpoints.iter().map(|c| &c.id))
-        .chain(effects.iter().map(|e| &e.id));
+        .chain(effects.iter().map(|e| &e.id))
+        .chain(scenario.iter().flat_map(|s| s.rules.iter().map(|r| &r.id)));
     for id in all_ids {
         if !ids.insert(id.as_str()) {
             return Err(format!("the id '{id}' is used twice"));
@@ -1076,6 +1159,12 @@ pub fn parse_document(document: &toml::Table) -> Result<MapDocument, String> {
     }
     let objects = order_by_parent(objects)?;
     check_material_sources(&objects)?;
+    if let Some(parent) = objects.iter().filter_map(|o| o.parent).find(|&at| !objects[at].spawn) {
+        return Err(format!(
+            "object '{}': an object that carries others cannot wait for Map:spawn",
+            objects[parent].id
+        ));
+    }
     Ok(MapDocument {
         objects,
         points,
@@ -1089,6 +1178,7 @@ pub fn parse_document(document: &toml::Table) -> Result<MapDocument, String> {
         colshapes,
         checkpoints,
         effects,
+        scenario,
     })
 }
 
@@ -1135,6 +1225,15 @@ pub fn read_document(dir: &Path, name: &str, autosave: bool) -> Result<toml::Tab
 
 /// Replaces the document whole: an interrupted write leaves the previous one. `document` must pass `parse_document`.
 pub fn write_document(dir: &Path, name: &str, autosave: bool, document: &toml::Table) -> Result<(), String> {
+    write(dir, name, autosave, document, true)
+}
+
+/// Writes the document `name` only when the resource has none of that name; a document saved meanwhile is kept.
+pub fn write_new_document(dir: &Path, name: &str, document: &toml::Table) -> Result<(), String> {
+    write(dir, name, false, document, false)
+}
+
+fn write(dir: &Path, name: &str, autosave: bool, document: &toml::Table, replace: bool) -> Result<(), String> {
     let name = checked_name(name)?;
     parse_document(document)?;
     let text = toml::to_string(document).map_err(|e| format!("cannot write the map '{name}': {e}"))?;
@@ -1160,7 +1259,13 @@ pub fn write_document(dir: &Path, name: &str, autosave: bool, document: &toml::T
             .map_err(|e| format!("cannot write the map '{name}': the maps directory: {e}"))?;
     }
     let target = folder.join(format!("{name}.toml"));
-    let temporary = folder.join(format!("{name}.toml.tmp"));
+    // A new map takes a temporary name of its own process: neither a save of the same name in progress nor another
+    // import can write into it.
+    let temporary = if replace {
+        folder.join(format!("{name}.toml.tmp"))
+    } else {
+        folder.join(format!("{name}.toml.{}.new", std::process::id()))
+    };
     let written = (|| -> std::io::Result<()> {
         // A new file: a link left in its place would take the write out of the folder.
         let _ = std::fs::remove_file(&temporary);
@@ -1172,10 +1277,19 @@ pub fn write_document(dir: &Path, name: &str, autosave: bool, document: &toml::T
         // On the disk before the name moves: a power cut must not leave the new name on empty contents.
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temporary, &target)
+        if replace {
+            return std::fs::rename(&temporary, &target);
+        }
+        // A link fails when the name exists, so a map saved after any earlier check survives.
+        std::fs::hard_link(&temporary, &target)?;
+        let _ = std::fs::remove_file(&temporary);
+        Ok(())
     })();
     written.map_err(|e| {
         let _ = std::fs::remove_file(&temporary);
+        if !replace && e.kind() == std::io::ErrorKind::AlreadyExists {
+            return format!("the resource already has a map '{name}': pick another name or remove it");
+        }
         format!("cannot write the map '{name}': {e}")
     })
 }
@@ -2033,7 +2147,7 @@ attrs = { lap = 1 }",
     fn a_broken_document_is_refused_with_its_reason() {
         let cases = [
             ("no version", table(&object("a", ""))),
-            ("version", table(&format!("version = 2\n{}", object("a", "")))),
+            ("version", table(&format!("version = 3\n{}", object("a", "")))),
             (
                 "model",
                 document("[[object]]\nid = \"a\"\nmodel = 400\npos = [0, 0, 0]\nrot = [0, 0, 0]\n"),
@@ -2155,7 +2269,7 @@ parent = \"o{}\"",
     #[test]
     fn unknown_sections_survive_a_save() {
         let dir = scratch("unknown");
-        let doc = document(&format!("{}[scenario]\nsteps = [1, 2]\n", object("a", "")));
+        let doc = document(&format!("{}[notes]\nsteps = [1, 2]\n", object("a", "")));
         write_document(&dir, "arena", false, &doc).expect("written");
         let back = read_document(&dir, "arena", false).expect("read");
         assert_eq!(back, doc);
@@ -2242,5 +2356,87 @@ parent = \"o{}\"",
         std::fs::write(folder.join("arena.toml"), "version = ").expect("fixture");
         assert!(read_document(&dir, "arena", false).is_err());
         assert!(read_document(&dir, "missing", false).is_err());
+    }
+
+    #[test]
+    fn a_scenario_survives_a_resave() {
+        let dir = scratch("scenario");
+        let doc = table(&format!(
+            "version = 2\n{}[[scenario.var]]\nname = \"open\"\ntype = \"flag\"\n\
+             [[scenario.rule]]\nid = \"r1\"\nwhen = {{ event = \"zone_enter\", entity = \"gone\" }}\n\
+             do = [{{ action = \"move\", entity = \"a\", by = [0, 0, -6] }}, {{ action = \"set_var\", var = \"open\", value = true }}]\n",
+            object("a", "")
+        ));
+        write_document(&dir, "heist", false, &doc).expect("written");
+        let back = read_document(&dir, "heist", false).expect("read");
+        assert_eq!(back, doc);
+        assert_eq!(
+            parse_document(&back)
+                .expect("valid")
+                .scenario
+                .expect("kept")
+                .rules
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_scenario_or_a_spawn_field_needs_version_two() {
+        let scenario = "[scenario]\n";
+        let waiting = object("a", "spawn = false");
+        for body in [scenario, waiting.as_str()] {
+            let one = document(body);
+            assert_eq!(required_version(&one), MAP_VERSION_SCENARIO, "{body}");
+            assert!(parse_document(&one).is_err(), "{body}");
+            let two = table(&format!("version = 2\n{body}"));
+            assert!(parse_document(&two).is_ok(), "{body}");
+        }
+        let plain = document(&object("a", ""));
+        assert_eq!(required_version(&plain), MAP_VERSION);
+        let two = table(&format!("version = 2\n{}", object("a", "")));
+        assert!(parse_document(&two).is_ok(), "a server reads either version");
+    }
+
+    #[test]
+    fn a_waiting_entity_stands_alone_and_load_map_leaves_it() {
+        let v2 = |body: &str| table(&format!("version = 2\n{body}"));
+        for body in [
+            format!(
+                "{}{}",
+                object("base", "spawn = false"),
+                object("child", "parent = \"base\"")
+            ),
+            format!(
+                "{}{}",
+                object("base", ""),
+                object("child", "parent = \"base\"\nspawn = false")
+            ),
+            object("a", "spawn = 1"),
+        ] {
+            assert!(parse_document(&v2(&body)).is_err(), "{body}");
+        }
+        let body = format!(
+            "{}{}{}[[vehicle]]\nid = \"car\"\nmodel = 562\npos = [1, 2, 3]\nspawn = false\n\
+             [[vehicle]]\nid = \"van\"\nmodel = 482\npos = [1, 2, 3]\n\
+             [[pickup]]\nid = \"hp\"\nmodel = 1240\npos = [1, 2, 3]\nspawn = false\n",
+            object("wait", "spawn = false"),
+            object("base", ""),
+            object("child", "parent = \"base\""),
+        );
+        let doc = parse_document(&v2(&body)).expect("valid");
+        assert!(doc.spawnable_object("wait").is_some());
+        assert!(doc.spawnable_object("base").is_none(), "it carries the child");
+        assert!(doc.spawnable_object("child").is_none(), "it is attached");
+        let placed = doc.placed();
+        let ids = |list: &[MapObject]| list.iter().map(|o| o.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&placed.objects), ["base", "child"]);
+        assert_eq!(placed.objects[1].parent, Some(0), "the child still hangs on its base");
+        assert_eq!(
+            placed.vehicles.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
+            ["van"]
+        );
+        assert!(placed.pickups.is_empty());
+        assert_eq!(doc.objects.len(), 3, "the document keeps what waits");
     }
 }

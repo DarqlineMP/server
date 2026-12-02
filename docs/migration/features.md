@@ -45,8 +45,7 @@ planned items have no dates. [What DarqlineMP adds](#what-darqlinemp-adds) lists
 | Special actions, stats, weapon skills | Available | [`player:set_special_action`](../../resources/.types/dlmp.lua#Player:set_special_action), [`player:set_stat`](../../resources/.types/dlmp.lua#Player:set_stat). |
 | Gravity | Partial | Per player, for the player's own body: [`player:set_gravity`](../../resources/.types/dlmp.lua#Player:set_gravity). Vehicles keep the game's gravity. |
 | Keys | Available | `player_key_change`, and actions with their own keys: [`dlmp.register_action`](../../resources/.types/dlmp.lua#dlmp.register_action). |
-| Camera and spectating players | Available | [`player:set_camera`](../../resources/.types/dlmp.lua#Player:set_camera), [`player:spectate`](../../resources/.types/dlmp.lua#Player:spectate). |
-| Spectating a vehicle | Planned | `spectate` follows players only. |
+| Camera and spectating players and vehicles | Available | [`player:set_camera`](../../resources/.types/dlmp.lua#Player:set_camera), [`player:spectate`](../../resources/.types/dlmp.lua#Player:spectate). |
 | Player list (scoreboard) | Partial | Built in; [`dlmp.set_player_list_scope`](../../resources/.types/dlmp.lua#dlmp.set_player_list_scope) limits whom it shows. It has no score column. |
 
 ## Weapons and damage
@@ -82,7 +81,8 @@ planned items have no dates. [What DarqlineMP adds](#what-darqlinemp-adds) lists
 | Actors | Partial | Characters that stand, play animations, aim a weapon and sit in vehicles: [`Actor`](../../resources/.types/dlmp.lua#Actor). An actor has no health, takes no damage, never fires and raises no hit events. |
 | NPCs that move | Planned | Characters that walk through the world under the server's control. |
 | NPC combat, driving and recordings | Not yet | |
-| Map editor and map files | Available | The bundled `map_editor` resource edits maps in the game's built-in Studio: a library of the game's models and of the running resources' models with previews, placing under the cursor, the scene list and an inspector of typed fields, object sizes and material looks, building removals and preset effects. A game mode loads the maps with [`dlmp.load_map`](../../resources/.types/dlmp.lua#dlmp.load_map) ([ADR 0043](../adr/0043-edit-session-and-map-documents.md), [ADR 0073](../adr/0073-native-studio-driven-by-the-editing-resource.md)); another editing resource drives the same Studio with `dlmp.studio_state`, `studio_rows` and `studio_form`. |
+| Map editor and map files | Available | The bundled `map_editor` resource edits maps in the game's built-in Studio: a library of the game's models and of the running resources' models with previews, placing under the cursor, the scene list and an inspector of typed fields, object sizes and material looks, building removals and preset effects. A game mode loads the maps with [`dlmp.load_map`](../../resources/.types/dlmp.lua#dlmp.load_map) ([ADR 0043](../adr/0043-edit-session-and-map-documents.md), [ADR 0073](../adr/0073-native-studio-driven-by-the-editing-resource.md)); another editing resource drives the same Studio with `dlmp.studio_state`, `studio_rows` and `studio_form`. SA:MP and MTA mappings become maps with [`import-map`](map-import.md). |
+| Map logic without code | Available | A map document holds a scenario: variables, timers and "when, if, do, else" rules over the map's entities, which the server checks with the map. Objects, vehicles and pickups can wait to be created by [`Map:spawn`](../../resources/.types/dlmp.lua#Map:spawn). The game mode that loaded the map runs its scenario with [`Map:start_scenario`](../../resources/.types/dlmp.lua#Map:start_scenario), adds the players and hears the outcomes and signals. The `map_editor` Studio builds the rules on a Logic tab, picking what they name in the world, and plays the map in a world of its own; the `demo` heist is built this way: [Scenarios without code](../guides/scenarios.md), [Maps and scenarios](../scripting/maps.md), [ADR 0077](../adr/0077-map-scenarios-run-in-the-loading-resource.md). |
 
 ## Interface and sound
 
@@ -129,7 +129,8 @@ Built into DarqlineMP; a SA:MP or MTA server usually gets these from plugins and
 - Actions with their own keys, which a player can bind to another key:
   [`dlmp.register_action`](../../resources/.types/dlmp.lua#dlmp.register_action).
 - An in-game map editor; game modes load its maps with
-  [`dlmp.load_map`](../../resources/.types/dlmp.lua#dlmp.load_map).
+  [`dlmp.load_map`](../../resources/.types/dlmp.lua#dlmp.load_map). Maps carry rules built in the editor without code:
+  [Scenarios without code](../guides/scenarios.md).
 
 **Resources**
 

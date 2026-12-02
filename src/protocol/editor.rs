@@ -9,7 +9,7 @@ pub const EDIT_DESELECT: u8 = 1;
 
 pub const EDIT_COMMIT: u8 = 2;
 
-pub const EDIT_PICK_PARENT: u8 = 3;
+pub const EDIT_PICK: u8 = 3;
 
 /// `EntityEdit.kind`, `EditState.selected_kind`.
 pub const EDIT_KIND_OBJECT: u8 = 0;
@@ -32,6 +32,12 @@ const PKT_EDIT_STATE: u8 = 0x8F;
 /// A session's snap: a grid step in meters and an angle step in degrees, 0 = none.
 pub fn edit_snap_ok(grid: f32, angle: f32) -> bool {
     (0.0..=1000.0).contains(&grid) && (0.0..=360.0).contains(&angle)
+}
+
+/// A pose a session's camera starts from: a point the stream can center on and a view direction of at least half a unit.
+pub fn edit_camera_ok(pos: [f32; 3], front: [f32; 3]) -> bool {
+    let length = front.iter().map(|v| v * v).sum::<f32>().sqrt();
+    super::camera_point_ok(pos) && length.is_finite() && length >= 0.5
 }
 
 pub fn edit_kind_ok(kind: u8) -> bool {
@@ -113,18 +119,24 @@ impl Outbound {
                 active,
                 grid,
                 angle,
-                pick_parent,
+                pick,
                 selected_kind,
                 selected,
+                camera,
             } => {
                 let mut b = Writer::new(PKT_EDIT_STATE);
                 b.put(event_id);
                 b.u8(u8::from(active));
                 b.put(grid);
                 b.put(angle);
-                b.u8(u8::from(pick_parent));
+                b.u8(u8::from(pick));
                 b.u8(selected_kind);
                 b.put(selected);
+                b.u8(u8::from(camera.is_some()));
+                let (pos, front) = camera.unwrap_or_default();
+                for v in pos.iter().chain(front.iter()) {
+                    b.put(v);
+                }
                 b.finish()
             }
             _ => return self.encode_studio(),
@@ -138,10 +150,16 @@ impl Outbound {
                 let active = r.flag()?;
                 let grid = r.f32()?;
                 let angle = r.f32()?;
-                let pick_parent = r.flag()?;
+                let pick = r.flag()?;
                 let selected_kind = r.u8()?;
                 let selected = r.u32()?;
-                if !edit_snap_ok(grid, angle) || !edit_kind_ok(selected_kind) {
+                let has_camera = r.flag()?;
+                let camera = (r.vec3()?, r.vec3()?);
+                if !edit_snap_ok(grid, angle)
+                    || !edit_kind_ok(selected_kind)
+                    || (has_camera && !(active && edit_camera_ok(camera.0, camera.1)))
+                    || (!has_camera && camera != ([0.0; 3], [0.0; 3]))
+                {
                     return None;
                 }
                 let packet = Outbound::EditState {
@@ -149,9 +167,10 @@ impl Outbound {
                     active,
                     grid,
                     angle,
-                    pick_parent,
+                    pick,
                     selected_kind,
                     selected,
+                    camera: has_camera.then_some(camera),
                 };
                 r.finish(packet)
             }
@@ -210,7 +229,7 @@ pub const MAX_STUDIO_ROWS: usize = 50;
 
 pub const MAX_STUDIO_ROW_DEPTH: u8 = 64;
 
-pub const MAX_STUDIO_ITEMS: usize = 64;
+pub const MAX_STUDIO_ITEMS: usize = 512;
 
 pub const MAX_STUDIO_OPTIONS: usize = 32;
 
@@ -221,7 +240,7 @@ pub const MAX_STUDIO_SEARCH_MODELS: usize = 64;
 
 pub const MAX_STUDIO_ROWS_PARTS: u8 = 8;
 
-pub const MAX_STUDIO_FORM_PARTS: u8 = 16;
+pub const MAX_STUDIO_FORM_PARTS: u8 = 48;
 
 /// The most bytes a part of a message in parts takes, its header included: with the bundle's framing it fits a datagram.
 pub const STUDIO_PART_LEN: usize = 1000;
@@ -232,6 +251,9 @@ pub const STUDIO_OPEN: u8 = 1;
 pub const STUDIO_UNSAVED: u8 = 2;
 
 pub const STUDIO_PICKING: u8 = 4;
+
+/// Play starts at the map's first spawn point instead of below the camera.
+pub const STUDIO_PLAY_SPAWN: u8 = 8;
 
 /// `StudioState.sources` and the source of a catalog key.
 pub const STUDIO_SOURCE_GAME: u8 = 1;
@@ -278,6 +300,64 @@ pub const STUDIO_FORM_REPLACE: u8 = 32;
 
 const STUDIO_FORM_FLAGS: u8 = 63;
 
+/// What a scene group, a row, a form or a reference is, by its wire number: the client draws its icon, color and
+/// tab. A colshape's names its form.
+pub const STUDIO_KINDS: [&str; 18] = [
+    "",
+    "object",
+    "vehicle",
+    "pickup",
+    "point",
+    "label",
+    "blip",
+    "marker",
+    "gang_zone",
+    "colshape_box",
+    "colshape_sphere",
+    "colshape_cylinder",
+    "checkpoint",
+    "building_removal",
+    "effect",
+    "rule",
+    "variable",
+    "timer",
+];
+
+const MAX_STUDIO_KIND: u8 = STUDIO_KINDS.len() as u8 - 1;
+
+/// `StudioRow.row_flags`.
+const STUDIO_ROW_OFF: u8 = 1;
+
+const STUDIO_ROW_BROKEN: u8 = 2;
+
+/// A block's `block_flags`: the actions the resource offers.
+pub const STUDIO_BLOCK_REMOVE: u8 = 1;
+
+pub const STUDIO_BLOCK_UP: u8 = 2;
+
+pub const STUDIO_BLOCK_DOWN: u8 = 4;
+
+const STUDIO_BLOCK_FLAGS: u8 = 7;
+
+/// A link's `link_flags`.
+pub const STUDIO_LINK_FROM: u8 = 1;
+
+pub const STUDIO_LINK_ON_DEMAND: u8 = 2;
+
+const STUDIO_LINK_FLAGS: u8 = 3;
+
+/// A reference's `ref_flags`: its pick takes a row of the Logic tab; it only leads to the row it names (no pick).
+pub const STUDIO_REF_LOGIC: u8 = 1;
+
+pub const STUDIO_REF_GO: u8 = 2;
+
+const STUDIO_REF_FLAGS: u8 = 3;
+
+/// A note's text, and its `note_flags`.
+pub const STUDIO_NOTE_LEN: usize = 160;
+
+const STUDIO_NOTE_WARNING: u8 = 1;
+
 const STUDIO_ITEM_NUMBER: u8 = 1;
 
 const STUDIO_ITEM_TOGGLE: u8 = 2;
@@ -290,8 +370,18 @@ const STUDIO_ITEM_CHOICE: u8 = 5;
 
 const STUDIO_ITEM_ATTRIBUTE: u8 = 6;
 
+const STUDIO_ITEM_REFERENCE: u8 = 7;
+
+const STUDIO_ITEM_ADD: u8 = 8;
+
+const STUDIO_ITEM_BLOCK: u8 = 9;
+
+const STUDIO_ITEM_NOTE: u8 = 10;
+
+const STUDIO_ITEM_LINK: u8 = 11;
+
 /// `StudioAction.action`, in the order of the specification's table.
-pub const STUDIO_ACTIONS: [&str; 19] = [
+pub const STUDIO_ACTIONS: [&str; 22] = [
     "undo",
     "redo",
     "save",
@@ -305,12 +395,15 @@ pub const STUDIO_ACTIONS: [&str; 19] = [
     "duplicate",
     "delete",
     "attach_begin",
-    "attach_to",
-    "attach_cancel",
+    "pick",
+    "pick_cancel",
     "detach",
     "place",
     "replace",
     "setting",
+    "pick_begin",
+    "block",
+    "play",
 ];
 
 pub const STUDIO_SELECT: u8 = 4;
@@ -331,9 +424,9 @@ pub const STUDIO_DELETE: u8 = 11;
 
 pub const STUDIO_ATTACH_BEGIN: u8 = 12;
 
-pub const STUDIO_ATTACH_TO: u8 = 13;
+pub const STUDIO_PICK: u8 = 13;
 
-pub const STUDIO_ATTACH_CANCEL: u8 = 14;
+pub const STUDIO_PICK_CANCEL: u8 = 14;
 
 pub const STUDIO_DETACH: u8 = 15;
 
@@ -342,6 +435,15 @@ pub const STUDIO_PLACE: u8 = 16;
 pub const STUDIO_REPLACE: u8 = 17;
 
 pub const STUDIO_SETTING: u8 = 18;
+
+pub const STUDIO_PICK_BEGIN: u8 = 19;
+
+pub const STUDIO_BLOCK: u8 = 20;
+
+pub const STUDIO_PLAY: u8 = 21;
+
+/// A `block` action's value: what it does with the block.
+pub const STUDIO_BLOCK_OPS: [&str; 3] = ["remove", "up", "down"];
 
 /// The longest page a `rows` action asks for.
 pub const MAX_STUDIO_PAGE: f64 = 10000.0;
@@ -404,6 +506,7 @@ pub fn studio_catalog_source(key: &str) -> Option<u8> {
 pub struct StudioGroup {
     pub key: String,
     pub label: String,
+    pub kind: u8,
     pub count: u32,
 }
 
@@ -432,9 +535,10 @@ impl StudioState {
             && self.groups.iter().enumerate().all(|(i, g)| {
                 studio_key_ok(&g.key)
                     && studio_text_ok(&g.label, STUDIO_LABEL_LEN)
+                    && g.kind <= MAX_STUDIO_KIND
                     && !self.groups[..i].iter().any(|other| other.key == g.key)
             });
-        self.flags & !(STUDIO_OPEN | STUDIO_UNSAVED | STUDIO_PICKING) == 0
+        self.flags & !(STUDIO_OPEN | STUDIO_UNSAVED | STUDIO_PICKING | STUDIO_PLAY_SPAWN) == 0
             && self.sources & !STUDIO_SOURCES == 0
             && studio_text_ok(&self.title, STUDIO_TITLE_LEN)
             && (self.selected.is_empty() || studio_id_ok(&self.selected))
@@ -448,16 +552,20 @@ impl StudioState {
 pub struct StudioRow {
     pub id: String,
     pub group: u8,
+    /// Its own kind; 0 draws it by its group's.
+    pub kind: u8,
     pub catalog: u8,
     pub model: u16,
     pub name: String,
     pub depth: u8,
     pub off: bool,
+    pub broken: bool,
 }
 
 impl StudioRow {
     fn is_valid(&self) -> bool {
         studio_id_ok(&self.id)
+            && self.kind <= MAX_STUDIO_KIND
             && self.catalog <= STUDIO_CATALOG_MODEL
             && (self.catalog != STUDIO_CATALOG_NONE || self.model == 0)
             && studio_text_ok(&self.name, STUDIO_ROW_NAME_LEN)
@@ -467,26 +575,36 @@ impl StudioRow {
     fn put(&self, b: &mut Writer) {
         put_str8(b, &self.id);
         b.u8(self.group);
+        b.u8(self.kind);
         b.u8(self.catalog);
         b.put(self.model);
         put_str8(b, &self.name);
         b.u8(self.depth);
-        b.u8(u8::from(self.off));
+        b.u8(if self.off { STUDIO_ROW_OFF } else { 0 } | if self.broken { STUDIO_ROW_BROKEN } else { 0 });
     }
 
     fn read(r: &mut Reader) -> Option<Self> {
+        let id = read_str8(r, STUDIO_ID_LEN)?;
+        let group = r.u8()?;
+        let kind = r.u8()?;
+        let catalog = r.u8()?;
+        let model = r.u16()?;
+        let name = read_str8(r, STUDIO_ROW_NAME_LEN)?;
+        let depth = r.u8()?;
+        let flags = r.u8()?;
+        if flags & !(STUDIO_ROW_OFF | STUDIO_ROW_BROKEN) != 0 {
+            return None;
+        }
         let row = StudioRow {
-            id: read_str8(r, STUDIO_ID_LEN)?,
-            group: r.u8()?,
-            catalog: r.u8()?,
-            model: r.u16()?,
-            name: read_str8(r, STUDIO_ROW_NAME_LEN)?,
-            depth: r.u8()?,
-            off: match r.u8()? {
-                0 => false,
-                1 => true,
-                _ => return None,
-            },
+            id,
+            group,
+            kind,
+            catalog,
+            model,
+            name,
+            depth,
+            off: flags & STUDIO_ROW_OFF != 0,
+            broken: flags & STUDIO_ROW_BROKEN != 0,
         };
         row.is_valid().then_some(row)
     }
@@ -549,9 +667,23 @@ pub enum StudioFieldValue {
         options: Vec<String>,
         value: u8,
     },
+    /// Another row, set by a pick: its id (empty for none), its kind (0 when the document lacks it) and its name.
+    /// `empty` says what naming none means; when it is given, `set_field` with no value clears the reference. `flags`:
+    /// `STUDIO_REF_LOGIC`, `STUDIO_REF_GO`.
+    Reference {
+        kind: u8,
+        value: String,
+        shown: String,
+        empty: String,
+        flags: u8,
+    },
+    /// What can be added here; it holds no value.
+    Add {
+        options: Vec<String>,
+    },
 }
 
-/// An item of the inspector: a field or an attribute.
+/// An item of the inspector.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StudioItem {
     Field {
@@ -564,6 +696,40 @@ pub enum StudioItem {
         key: String,
         value: String,
     },
+    /// Holds the fields after it in its group, up to the next block, add, note or group.
+    Block {
+        group: String,
+        key: String,
+        title: String,
+        flags: u8,
+    },
+    Note {
+        group: String,
+        warning: bool,
+        text: String,
+    },
+    /// A place in the world the form names; lines go from each with `STUDIO_LINK_FROM` to the others.
+    Link {
+        kind: u8,
+        flags: u8,
+        pos: [f32; 3],
+        name: String,
+    },
+}
+
+fn studio_options_ok(options: &[String]) -> bool {
+    (1..=MAX_STUDIO_OPTIONS).contains(&options.len())
+        && options
+            .iter()
+            .all(|o| !o.is_empty() && studio_text_ok(o, STUDIO_LABEL_LEN))
+}
+
+fn read_options(r: &mut Reader, count: u8) -> Option<Vec<String>> {
+    let mut options = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        options.push(read_str8(r, STUDIO_LABEL_LEN)?);
+    }
+    Some(options)
 }
 
 impl StudioItem {
@@ -571,6 +737,27 @@ impl StudioItem {
         match self {
             StudioItem::Attribute { key, value } => {
                 studio_attr_key_ok(key) && !value.is_empty() && studio_text_ok(value, STUDIO_ATTR_VALUE_LEN)
+            }
+            StudioItem::Block {
+                group,
+                key,
+                title,
+                flags,
+            } => {
+                studio_text_ok(group, STUDIO_LABEL_LEN)
+                    && studio_key_ok(key)
+                    && studio_text_ok(title, STUDIO_LABEL_LEN)
+                    && flags & !STUDIO_BLOCK_FLAGS == 0
+            }
+            StudioItem::Note { group, text, .. } => {
+                studio_text_ok(group, STUDIO_LABEL_LEN) && !text.is_empty() && studio_text_ok(text, STUDIO_NOTE_LEN)
+            }
+            StudioItem::Link { kind, flags, pos, name } => {
+                *kind <= MAX_STUDIO_KIND
+                    && flags & !STUDIO_LINK_FLAGS == 0
+                    && pos.iter().all(|v| v.is_finite())
+                    && pos_in_world(*pos)
+                    && studio_text_ok(name, STUDIO_ROW_NAME_LEN)
             }
             StudioItem::Field {
                 group,
@@ -599,12 +786,27 @@ impl StudioItem {
                             None => *allow_none,
                         },
                         StudioFieldValue::Choice { options, value } => {
-                            (1..=MAX_STUDIO_OPTIONS).contains(&options.len())
-                                && usize::from(*value) < options.len()
-                                && options
-                                    .iter()
-                                    .all(|o| !o.is_empty() && studio_text_ok(o, STUDIO_LABEL_LEN))
+                            studio_options_ok(options) && usize::from(*value) < options.len()
                         }
+                        StudioFieldValue::Reference {
+                            kind,
+                            value,
+                            shown,
+                            empty,
+                            flags,
+                        } => {
+                            flags & !STUDIO_REF_FLAGS == 0
+                                && (flags & STUDIO_REF_GO == 0 || (!value.is_empty() && empty.is_empty()))
+                                && *kind <= MAX_STUDIO_KIND
+                                && studio_text_ok(shown, STUDIO_ROW_NAME_LEN)
+                                && studio_text_ok(empty, STUDIO_ROW_NAME_LEN)
+                                && if value.is_empty() {
+                                    *kind == 0 && shown.is_empty()
+                                } else {
+                                    studio_id_ok(value) && (*kind != 0 || shown.is_empty())
+                                }
+                        }
+                        StudioFieldValue::Add { options } => studio_options_ok(options),
                     }
             }
         }
@@ -616,6 +818,34 @@ impl StudioItem {
                 b.u8(STUDIO_ITEM_ATTRIBUTE);
                 put_str8(b, key);
                 put_str8(b, value);
+                return;
+            }
+            StudioItem::Block {
+                group,
+                key,
+                title,
+                flags,
+            } => {
+                b.u8(STUDIO_ITEM_BLOCK);
+                put_str8(b, group);
+                put_str8(b, key);
+                put_str8(b, title);
+                b.u8(*flags);
+                return;
+            }
+            StudioItem::Note { group, warning, text } => {
+                b.u8(STUDIO_ITEM_NOTE);
+                put_str8(b, group);
+                b.u8(if *warning { STUDIO_NOTE_WARNING } else { 0 });
+                put_str8(b, text);
+                return;
+            }
+            StudioItem::Link { kind, flags, pos, name } => {
+                b.u8(STUDIO_ITEM_LINK);
+                b.u8(*kind);
+                b.u8(*flags);
+                b.vec3(pos);
+                put_str8(b, name);
                 return;
             }
             StudioItem::Field {
@@ -631,6 +861,8 @@ impl StudioItem {
             StudioFieldValue::Text { .. } => STUDIO_ITEM_TEXT,
             StudioFieldValue::Color { .. } => STUDIO_ITEM_COLOR,
             StudioFieldValue::Choice { .. } => STUDIO_ITEM_CHOICE,
+            StudioFieldValue::Reference { .. } => STUDIO_ITEM_REFERENCE,
+            StudioFieldValue::Add { .. } => STUDIO_ITEM_ADD,
         });
         put_str8(b, group);
         put_str8(b, key);
@@ -664,16 +896,62 @@ impl StudioItem {
                     put_str8(b, option);
                 }
             }
+            StudioFieldValue::Reference {
+                kind,
+                value,
+                shown,
+                empty,
+                flags,
+            } => {
+                b.u8(*kind);
+                put_str8(b, value);
+                put_str8(b, shown);
+                put_str8(b, empty);
+                b.u8(*flags);
+            }
+            StudioFieldValue::Add { options } => {
+                b.u8(options.len() as u8);
+                for option in options {
+                    put_str8(b, option);
+                }
+            }
         }
     }
 
     fn read(r: &mut Reader) -> Option<Self> {
         let tag = r.u8()?;
-        if tag == STUDIO_ITEM_ATTRIBUTE {
-            let item = StudioItem::Attribute {
+        let other = match tag {
+            STUDIO_ITEM_ATTRIBUTE => Some(StudioItem::Attribute {
                 key: read_str8(r, STUDIO_ATTR_KEY_LEN)?,
                 value: read_str8(r, STUDIO_ATTR_VALUE_LEN)?,
-            };
+            }),
+            STUDIO_ITEM_BLOCK => Some(StudioItem::Block {
+                group: read_str8(r, STUDIO_LABEL_LEN)?,
+                key: read_str8(r, STUDIO_KEY_LEN)?,
+                title: read_str8(r, STUDIO_LABEL_LEN)?,
+                flags: r.u8()?,
+            }),
+            STUDIO_ITEM_NOTE => {
+                let group = read_str8(r, STUDIO_LABEL_LEN)?;
+                let flags = r.u8()?;
+                if flags & !STUDIO_NOTE_WARNING != 0 {
+                    return None;
+                }
+                Some(StudioItem::Note {
+                    group,
+                    warning: flags != 0,
+                    text: read_str8(r, STUDIO_NOTE_LEN)?,
+                })
+            }
+            STUDIO_ITEM_LINK => Some(StudioItem::Link {
+                kind: r.u8()?,
+                flags: r.u8()?,
+                pos: r.vec3()?,
+                name: read_str8(r, STUDIO_ROW_NAME_LEN)?,
+            }),
+            _ => None,
+        };
+        if let Some(item) = other {
             return item.is_valid().then_some(item);
         }
         let group = read_str8(r, STUDIO_LABEL_LEN)?;
@@ -712,11 +990,23 @@ impl StudioItem {
             STUDIO_ITEM_CHOICE => {
                 let count = r.u8()?;
                 let value = r.u8()?;
-                let mut options = Vec::with_capacity(usize::from(count));
-                for _ in 0..count {
-                    options.push(read_str8(r, STUDIO_LABEL_LEN)?);
+                StudioFieldValue::Choice {
+                    options: read_options(r, count)?,
+                    value,
                 }
-                StudioFieldValue::Choice { options, value }
+            }
+            STUDIO_ITEM_REFERENCE => StudioFieldValue::Reference {
+                kind: r.u8()?,
+                value: read_str8(r, STUDIO_ID_LEN)?,
+                shown: read_str8(r, STUDIO_ROW_NAME_LEN)?,
+                empty: read_str8(r, STUDIO_ROW_NAME_LEN)?,
+                flags: r.u8()?,
+            },
+            STUDIO_ITEM_ADD => {
+                let count = r.u8()?;
+                StudioFieldValue::Add {
+                    options: read_options(r, count)?,
+                }
             }
             _ => return None,
         };
@@ -729,10 +1019,13 @@ impl StudioItem {
         item.is_valid().then_some(item)
     }
 
-    /// The key it answers to: a field's key, an attribute's `attr:<key>`.
-    pub fn key(&self) -> &str {
+    /// Its key and whether it is an attribute's: fields and blocks share one set of keys, attributes have their own,
+    /// notes and links have none.
+    fn key_of(&self) -> Option<(bool, &str)> {
         match self {
-            StudioItem::Field { key, .. } | StudioItem::Attribute { key, .. } => key,
+            StudioItem::Field { key, .. } | StudioItem::Block { key, .. } => Some((false, key)),
+            StudioItem::Attribute { key, .. } => Some((true, key)),
+            StudioItem::Note { .. } | StudioItem::Link { .. } => None,
         }
     }
 }
@@ -745,6 +1038,7 @@ pub struct StudioFormHead {
     pub title: String,
     pub catalog: u8,
     pub model: u16,
+    pub kind: u8,
     pub parent: String,
     pub flags: u8,
 }
@@ -755,10 +1049,15 @@ impl StudioFormHead {
             && studio_text_ok(&self.title, STUDIO_FORM_TITLE_LEN)
             && self.catalog <= STUDIO_CATALOG_MODEL
             && (self.catalog != STUDIO_CATALOG_NONE || self.model == 0)
+            && self.kind <= MAX_STUDIO_KIND
             && (self.parent.is_empty() || studio_id_ok(&self.parent))
             && self.flags & !STUDIO_FORM_FLAGS == 0
             && (!self.id.is_empty()
-                || (self.title.is_empty() && self.model == 0 && self.parent.is_empty() && self.flags == 0))
+                || (self.title.is_empty()
+                    && self.model == 0
+                    && self.kind == 0
+                    && self.parent.is_empty()
+                    && self.flags == 0))
     }
 }
 
@@ -784,9 +1083,9 @@ pub fn studio_items_ok(head: &StudioFormHead, items: &[StudioItem]) -> bool {
         && (items.is_empty() || !head.id.is_empty())
         && items.iter().enumerate().all(|(i, item)| {
             item.is_valid()
-                && !items[..i].iter().any(|other| {
-                    std::mem::discriminant(other) == std::mem::discriminant(item) && other.key() == item.key()
-                })
+                && item
+                    .key_of()
+                    .is_none_or(|key| !items[..i].iter().any(|other| other.key_of() == Some(key)))
         })
 }
 
@@ -873,6 +1172,7 @@ impl StudioFormHead {
         put_str8(b, &self.title);
         b.u8(self.catalog);
         b.put(self.model);
+        b.u8(self.kind);
         put_str8(b, &self.parent);
         b.u8(self.flags);
     }
@@ -884,6 +1184,7 @@ impl StudioFormHead {
             title: read_str8(r, STUDIO_FORM_TITLE_LEN)?,
             catalog: r.u8()?,
             model: r.u16()?,
+            kind: r.u8()?,
             parent: read_str8(r, STUDIO_ID_LEN)?,
             flags: r.u8()?,
         };
@@ -1021,9 +1322,15 @@ fn studio_action_shape_ok(
     pose_zero_unless(action, pose_zero)
         && (action == STUDIO_SEARCH || no_models)
         && match action {
-            0..=3 | STUDIO_ATTACH_CANCEL => simple(no_target),
-            STUDIO_SELECT | STUDIO_DUPLICATE | STUDIO_DELETE | STUDIO_ATTACH_BEGIN | STUDIO_ATTACH_TO
-            | STUDIO_DETACH => simple(row),
+            0..=3 | STUDIO_PICK_CANCEL | STUDIO_PLAY => simple(no_target),
+            STUDIO_SELECT | STUDIO_DUPLICATE | STUDIO_DELETE | STUDIO_ATTACH_BEGIN | STUDIO_PICK | STUDIO_DETACH => {
+                simple(row)
+            }
+            STUDIO_PICK_BEGIN => row && studio_key_ok(key) && none && rev == 0,
+            STUDIO_BLOCK => {
+                row && studio_key_ok(key)
+                    && matches!(value, StudioValue::Number(op) if op.fract() == 0.0 && (0.0..=2.0).contains(op))
+            }
             STUDIO_ROWS => {
                 (no_target || row)
                     && studio_key_ok(key)
@@ -1066,6 +1373,7 @@ fn studio_action_shape_ok(
                         ("grid", StudioValue::Number(v)) => (0.0..=1000.0).contains(v),
                         ("angle", StudioValue::Number(v)) => (0.0..=360.0).contains(v),
                         ("interior", StudioValue::Number(v)) => v.fract() == 0.0 && (0.0..=255.0).contains(v),
+                        ("play_spawn", StudioValue::Toggle(_)) => true,
                         _ => false,
                     }
             }
@@ -1114,6 +1422,7 @@ fn studio_state_put(b: &mut Writer, s: &StudioState) {
     for g in &s.groups {
         put_str8(b, &g.key);
         put_str8(b, &g.label);
+        b.u8(g.kind);
         b.put(g.count);
     }
 }
@@ -1139,6 +1448,7 @@ fn studio_state_read(r: &mut Reader) -> Option<StudioState> {
         s.groups.push(StudioGroup {
             key: read_str8(r, STUDIO_KEY_LEN)?,
             label: read_str8(r, STUDIO_LABEL_LEN)?,
+            kind: r.u8()?,
             count: r.u32()?,
         });
     }

@@ -16,6 +16,7 @@ use dlmp_server::server_loop::{self, Inputs, Parts, ServerLoop};
 use dlmp_server::session::Session;
 use dlmp_server::transport::Limits as GameLimits;
 
+mod mcp;
 mod rcon;
 
 // Resources root: the working directory (deploy layout); a debug build also falls back to the crate directory (dev run
@@ -101,7 +102,181 @@ fn main() {
         Some("rcon") => std::process::exit(rcon::run(&args[1..])),
         Some("operator-token") => std::process::exit(rcon::operator_token(&args[1..])),
         Some("rotate-identity") => std::process::exit(rotate_identity(&args[1..])),
-        _ => serve(),
+        Some("import-map") => std::process::exit(import_map(&args[1..])),
+        Some("test") => std::process::exit(test_resource(&args[1..])),
+        Some("check-map") => std::process::exit(check_map(&args[1..])),
+        Some("mcp") => serve(Mode::Mcp, &args[1..]),
+        _ => serve(Mode::Console, &args),
+    }
+}
+
+/// How the server is driven: by its console on standard input, or as the developer server of an MCP client.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Console,
+    /// Standard input and output carry the MCP messages (`mcp.rs`); the log goes to standard error, and a startup
+    /// resource that fails stays stopped instead of stopping the server, so the client can read why and fix it.
+    Mcp,
+}
+
+// `test <resource> [filter]`: runs the resource's headless tests and prints the report. Returns the exit code.
+fn test_resource(args: &[String]) -> i32 {
+    let (resource, filter) = match args {
+        [resource] => (resource, None),
+        [resource, filter] => (resource, Some(filter.as_str())),
+        _ => {
+            eprintln!("usage: darqlinemp-server test <resource> [name filter]   (in the server folder)");
+            return 2;
+        }
+    };
+    let Some(resources_dir) = resources_root() else {
+        eprintln!("no 'resources' directory here: run this in the server folder");
+        return 1;
+    };
+    match dlmp_server::devkit::runner::run(&resources_dir, resource, filter) {
+        Ok(report) => {
+            print!("{}", report.text());
+            if report.passed() { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!("test: {e}");
+            1
+        }
+    }
+}
+
+// `check-map <resource> [map]`: checks the resource's map documents and prints what is wrong. Returns the exit code.
+fn check_map(args: &[String]) -> i32 {
+    let (resource, map) = match args {
+        [resource] => (resource, None),
+        [resource, map] => (resource, Some(map.as_str())),
+        _ => {
+            eprintln!("usage: darqlinemp-server check-map <resource> [map]   (in the server folder)");
+            return 2;
+        }
+    };
+    let Some(resources_dir) = resources_root() else {
+        eprintln!("no 'resources' directory here: run this in the server folder");
+        return 1;
+    };
+    match dlmp_server::devkit::map_check::check(&resources_dir, resource, map) {
+        Ok(checks) => {
+            print!("{}", dlmp_server::devkit::map_check::text(resource, &checks));
+            if checks.iter().all(|c| c.problems.is_empty()) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("check-map: {e}");
+            1
+        }
+    }
+}
+
+const IMPORT_MAP_USAGE: &str = "usage: darqlinemp-server import-map <file> <resource> <map> [--interior <0..255>]";
+
+// `import-map`: converts a Pawn or XML `.map` mapping into the map `<map>` of a resource in the server folder and prints
+// what it left out. Returns the exit code.
+fn import_map(args: &[String]) -> i32 {
+    let (source, resource, map, interior) = match args {
+        [source, resource, map] => (source, resource, map, None),
+        [source, resource, map, flag, value] if flag == "--interior" => {
+            match value.parse::<i64>().ok().filter(|i| (0..=255).contains(i)) {
+                Some(interior) => (source, resource, map, Some(interior)),
+                None => {
+                    eprintln!("import-map: the interior must be 0..255");
+                    return 2;
+                }
+            }
+        }
+        _ => {
+            eprintln!("{IMPORT_MAP_USAGE}");
+            return 2;
+        }
+    };
+    let Some(resources_dir) = resources_root() else {
+        eprintln!("no 'resources' directory here: run this in the server folder");
+        return 1;
+    };
+    let resource_dir = resources_dir.join(resource);
+    if !dlmp_server::protocol::resource_name_str_ok(resource) || !resource_dir.join("resource.toml").is_file() {
+        eprintln!("import-map: no resource '{resource}' in {}", resources_dir.display());
+        return 1;
+    }
+    let text = match std::fs::read(source) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) => {
+            eprintln!("import-map: cannot read {source}: {e}");
+            return 1;
+        }
+    };
+    let report = match dlmp_server::map_import::import(&resource_dir, map, &text, interior) {
+        Ok(report) => report,
+        Err(e) => {
+            if let Some(report) = &e.report {
+                print_import_notes(report);
+                println!();
+            }
+            eprintln!("import-map: {e}");
+            return 1;
+        }
+    };
+    print_import_report(&report, resource, map, interior);
+    0
+}
+
+fn print_import_report(report: &dlmp_server::map_import::Report, resource: &str, map: &str, interior: Option<i64>) {
+    println!(
+        "Wrote {resource}/maps/{map}.toml: {} objects, {} building removals.",
+        report.objects, report.removals
+    );
+    if report.every_interior > 0 {
+        println!(
+            "{} entries are shown in every interior in the source; they are placed in interior {}{}.",
+            report.every_interior,
+            interior.unwrap_or(0),
+            if interior.is_none() {
+                " (set another with --interior)"
+            } else {
+                ""
+            }
+        );
+    }
+    if report.every_world > 0 {
+        println!(
+            "{} entries are shown in every virtual world in the source; the map shows them in the one world that \
+             dlmp.load_map is given.",
+            report.every_world
+        );
+    }
+    if !report.notes.is_empty() {
+        println!();
+    }
+    print_import_notes(report);
+}
+
+// The lines left out and changed, each reason with all its lines.
+fn print_import_notes(report: &dlmp_server::map_import::Report) {
+    use dlmp_server::map_import::NoteKind;
+    let mut first = true;
+    for (kind, title) in [
+        (NoteKind::Skipped, "Not imported:"),
+        (NoteKind::Changed, "Imported with changes:"),
+    ] {
+        let notes: Vec<_> = report.notes.iter().filter(|n| n.kind == kind).collect();
+        if notes.is_empty() {
+            continue;
+        }
+        if !std::mem::take(&mut first) {
+            println!();
+        }
+        println!("{title}");
+        for note in notes {
+            let lines: Vec<String> = note.lines.iter().map(usize::to_string).collect();
+            println!("  {} ({}): line {}", note.reason, note.lines.len(), lines.join(", "));
+        }
     }
 }
 
@@ -141,12 +316,12 @@ fn rotate_identity(args: &[String]) -> i32 {
 // The console reads standard input on a blocking thread that waits for a line. At exit the runtime leaves that thread
 // behind instead of waiting for it: with stdin held open (`docker run -i`, Pterodactyl) the process would never end.
 // The server loop has finished all its work, storage writes included, by the time `run_server` returns.
-fn serve() {
+fn serve(mode: Mode, ports: &[String]) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("the async runtime");
-    runtime.block_on(run_server());
+    runtime.block_on(run_server(mode, ports));
     runtime.shutdown_background();
 }
 
@@ -166,10 +341,26 @@ fn exit_on_panic() {
     }));
 }
 
-async fn run_server() {
+async fn run_server(mode: Mode, ports: &[String]) {
     let log_limit = dlmp_server::log_limit::PeerLogLimit::default();
     let suppressed_warnings = log_limit.suppressed_counter();
-    tracing_subscriber::fmt().finish().with(log_limit).init();
+    let logs = match mode {
+        Mode::Console => {
+            tracing_subscriber::fmt().finish().with(log_limit).init();
+            None
+        }
+        Mode::Mcp => {
+            let logs = dlmp_server::devkit::logs::LogBuffer::new(mcp::LOG_LINES);
+            tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .with_ansi(false)
+                .finish()
+                .with(log_limit)
+                .with(logs.clone())
+                .init();
+            Some(logs)
+        }
+    };
     exit_on_panic();
     info!("{}", server_loop::version_text());
     dlmp_server::tcp::raise_descriptor_limit();
@@ -177,9 +368,9 @@ async fn run_server() {
     // Server start, for the console `uptime`/`status` built-ins.
     let start = Instant::now();
 
-    // `darqlinemp-server [game_port [client_files_port]]`, over the config: a second server on one machine takes other
-    // ports.
-    let mut args = std::env::args().skip(1);
+    // `darqlinemp-server [mcp] [game_port [client_files_port]]`, over the config: a second server on one machine takes
+    // other ports.
+    let mut args = ports.iter().cloned();
     let mut cli_port = |what: &str| match args.next() {
         None => None,
         Some(arg) => match arg.parse::<u16>() {
@@ -446,11 +637,16 @@ async fn run_server() {
     let startup: Vec<&str> = cfg.startup_resources.iter().map(String::as_str).collect();
     let startup_order = match resources.plan_startup(&resources_dir, &startup) {
         Ok(order) => order,
+        Err(e) if mode == Mode::Mcp => {
+            error!("resource startup planning failed: {e}; no startup resource is started");
+            Vec::new()
+        }
         Err(e) => {
             error!("resource startup planning failed: {e}; refusing to start (fail-closed)");
             std::process::exit(1);
         }
     };
+    let tools_dir = resources_dir.clone();
     let mut server = ServerLoop::new(Parts {
         game,
         session,
@@ -462,20 +658,50 @@ async fn run_server() {
         suppressed_warnings,
         start,
     });
-    if let Err(e) = server.start_resources(&startup_order) {
+    if mode == Mode::Mcp {
+        for dir in &startup_order {
+            if let Err(e) = server.start_resources(std::slice::from_ref(dir)) {
+                error!("{e}; it stays stopped");
+            }
+        }
+    } else if let Err(e) = server.start_resources(&startup_order) {
         error!("{e}; refusing to start (fail-closed)");
         drop(server); // the storage writes the started resources queued still land
         std::process::exit(1);
     }
-    server
-        .run(Inputs {
-            storage: storage_answers,
-            secrets: secret_answers,
-            http: http_answers,
-            console: BufReader::new(tokio::io::stdin()).lines(),
-            stop: Box::pin(stop_signal()),
-        })
-        .await;
+    match logs {
+        None => {
+            server
+                .run(Inputs {
+                    storage: storage_answers,
+                    secrets: secret_answers,
+                    http: http_answers,
+                    console: BufReader::new(tokio::io::stdin()).lines(),
+                    requests: None,
+                    stop: Box::pin(stop_signal()),
+                })
+                .await;
+        }
+        Some(logs) => {
+            let (requests, requests_rx) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(mcp::serve(mcp::Tools {
+                requests,
+                logs,
+                resources_dir: tools_dir,
+            }));
+            server
+                .run(Inputs {
+                    storage: storage_answers,
+                    secrets: secret_answers,
+                    http: http_answers,
+                    // Standard input carries the MCP messages.
+                    console: BufReader::new(tokio::io::empty()).lines(),
+                    requests: Some(requests_rx),
+                    stop: Box::pin(stop_signal()),
+                })
+                .await;
+        }
+    }
 }
 
 // Ctrl-C, or SIGTERM on Unix (`docker stop`): a shutdown like the console's. A signal that cannot be watched never fires.

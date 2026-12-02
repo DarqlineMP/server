@@ -448,7 +448,7 @@ fn spectating_a_player_ends_when_it_hides() {
         drain!(s, SpectateLoss),
         vec![SpectateLoss {
             player: PlayerId(0),
-            target: Some(PlayerId(1)),
+            target: Some(PlayerId(1).into()),
         }]
     );
 }
@@ -461,7 +461,7 @@ fn an_edit_session_hides_the_player_for_its_length_without_the_gamemodes_word() 
     sync_pos(&mut s, 2, addr(1), [0.0, 0.0, 0.0]);
     sync_pos(&mut s, 2, addr(2), [5.0, 0.0, 0.0]);
     s.tick();
-    s.api().begin_edit(PlayerId(0), 1.0, 15.0).expect("session");
+    s.api().begin_edit(PlayerId(0), 1.0, 15.0, None).expect("session");
     assert!(
         !s.api().is_player_streamed(PlayerId(1), PlayerId(0)),
         "out of the other's stream"

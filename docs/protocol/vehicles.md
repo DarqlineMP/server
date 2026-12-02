@@ -44,9 +44,11 @@ cleanup owner of its vehicles, and stopping it removes them. The packet rides th
 [`ClientAck`](connection.md#clientack-0x0e)); a hide carries zeroed placeholder fields.
 
 **Streaming.** As with pickups, the server keeps a per-player streamed set. A vehicle is shown when it comes within 200 m
-of the player's last known position while both share `virtual_world` and `interior` (the scope is not sent on the wire),
-and hidden when it leaves that distance, the scope changes or it is removed. A player is shown at most 1000 vehicles:
-the ones it sits in, then the nearest. Hides go out before shows, so a client never holds more than 1000; vehicles
+of the player's stream center (its last known position, or its camera's, see [SetCamera](player.md#setcamera-0x73))
+while both share `virtual_world` and `interior` (the scope is not sent on the wire), and hidden when it leaves that
+distance, the scope changes or it is removed. A vehicle the player's camera follows (`SetCamera mode = 4`) is shown at
+any distance within the scope. A player is shown at most 1000 vehicles: the ones it sits in and the one its camera
+follows, then the nearest. Hides go out before shows, so a client never holds more than 1000; vehicles
 with someone in them show first, then the rest, each nearest first. On connect the client gets the vehicles
 visible from its spawn point, then deltas every tick. The client mirrors the set: it creates a vehicle on a show and
 removes it on a hide; a vehicle the local player sits in is removed only after the player has left it. A packet of the
@@ -259,7 +261,7 @@ changes or a door moves, for another ~300 ms after that, and right after it is m
 
 | Field | Bound |
 |---|---|
-| `pos` | inside the world: \|x\|, \|y\| ≤ 6000, z in −200..=4000 |
+| `pos` | inside the world: \|x\|, \|y\| ≤ 6650, z in −200..=4000 |
 | `rot` | \|norm − 1\| ≤ 0.1 |
 | `move_speed` | length ≤ 5 units per step |
 | `turn_speed` | length ≤ 1 radian per step |

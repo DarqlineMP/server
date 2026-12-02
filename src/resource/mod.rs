@@ -22,6 +22,18 @@ mod tasks;
 #[cfg(test)]
 mod tests;
 
+/// The log target of an error that escaped a resource's Lua code; the developer kit tells script errors apart by it.
+pub const SCRIPT_ERRORS: &str = "lua";
+
+/// The models the resource at `dir` declares in its manifest: name and mesh file, relative to `dir`.
+pub(crate) fn declared_models(dir: &Path) -> Result<Vec<(String, String)>, ResourceError> {
+    Ok(manifest::load(dir)?
+        .models
+        .into_iter()
+        .map(|(name, model)| (name, model.mesh))
+        .collect())
+}
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -43,9 +55,10 @@ use crate::sdk::{
     CheckpointEvent, ColshapeEntity, ColshapeEvent, DialogResponse, PLAYER_KEY_NAMES, PickupBehavior, PickupInteracted,
     PlayerId, PlayerInteriorChange, PlayerKeyChange, PlayerRemoteExit, PlayerStateChange, PlayerStreamChange,
     PlayerSuspicion, PlayerVehicleChange, PlayerWeaponFire, RemoteEnterRequest, RemoteExitReason,
-    SatchelDetonateRequest, ServerApi, ShotTarget, SpectateLoss, StealthKillRequest, TrailerHitchRequest,
-    TrailerUnhitch, VehicleControlRequest, VehicleDamageChange, VehicleDeath, VehicleDeathCause, VehicleEnterRequest,
-    VehicleId, VehicleJackRequest, VehicleParam, VehicleSyncerChange, WinchLiftRequest, WinchRelease,
+    SatchelDetonateRequest, ServerApi, ShotTarget, SpectateLoss, SpectateTarget, StealthKillRequest,
+    TrailerHitchRequest, TrailerUnhitch, VehicleControlRequest, VehicleDamageChange, VehicleDeath, VehicleDeathCause,
+    VehicleEnterRequest, VehicleId, VehicleJackRequest, VehicleParam, VehicleSyncerChange, WinchLiftRequest,
+    WinchRelease,
 };
 use crate::sdk::{
     EditEntity, EditEvent, EditEventKind, MenuEvent, MenuEventKind, ObjectId, OfferAnswer, OfferEvent, PickupId,

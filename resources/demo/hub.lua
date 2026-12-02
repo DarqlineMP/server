@@ -6,6 +6,7 @@ local spawn = require("spawn")
 local activity = require("activity")
 local garage = require("garage")
 local route = require("route")
+local heist = require("heist")
 local store = require("store")
 local score = require("score")
 
@@ -16,10 +17,21 @@ local HELP = table.concat({
     "Time trial: drive the city's route against the clock, any time.",
     "Group race: wait for other players here, then start together in the same car.",
     "Intercept: now and then a marked van appears. Deliver it through its points, or stop its driver.",
+    "Heist: a job of its own, alone in a world of its own; the map's rules run it.",
     "Hold P for the score of the session. Best times, wins and completions stay with your profile.",
 }, "\n")
 
 local open_menu
+
+-- The hub and its menu: /hub, and the way back from an activity that ends on its own.
+local function go_home(player)
+    local ok, err = spawn.to_hub(player)
+    if ok then
+        open_menu(player)
+    else
+        report(player, ok, err)
+    end
+end
 
 local function records(player)
     local city = spawn.featured()
@@ -97,6 +109,8 @@ local function on_select(player, name)
         else
             report(player, nil, err)
         end
+    elseif name == "heist" then
+        report(player, heist.start(player, go_home))
     elseif name == "records" then
         records(player)
     elseif name == "help" then
@@ -139,6 +153,11 @@ function open_menu(player)
                         value = city.name,
                         description = "Join or leave the next race: same car for everyone, starts 30 s after the first racer joins.",
                     },
+                    {
+                        name = "heist",
+                        label = "Heist",
+                        description = "Get into the yard, grab the bag and get it to the drop before time runs out.",
+                    },
                     { name = "records", label = "Records", description = "The best times of the city's route." },
                 },
             },
@@ -164,12 +183,7 @@ dlmp.add_event_handler("player_connect", dlmp.root, function(player)
 end)
 
 dlmp.add_command_handler("hub", function(player)
-    local ok, err = spawn.to_hub(player)
-    if ok then
-        open_menu(player)
-    else
-        report(player, ok, err)
-    end
+    go_home(player)
     return true
 end)
 

@@ -635,6 +635,11 @@ impl Objects {
         self.find(id).is_some()
     }
 
+    /// Whether other objects hang on `id` now.
+    pub(crate) fn carries(&self, id: u32) -> bool {
+        self.children_of(id).next().is_some()
+    }
+
     pub(crate) fn spec(&self, id: u32) -> Option<ObjectSpec> {
         self.find(id).map(|o| o.spec)
     }

@@ -2005,3 +2005,33 @@ fn the_steer_bound_has_the_bits_the_client_checks_against() {
     // The client pins the same bits: a frame at the bound passes on both sides.
     assert_eq!(super::super::VEHICLE_MAX_STEER_ANGLE.to_bits(), 0x3FC9_0FDB);
 }
+
+#[test]
+fn a_studio_setting_takes_its_own_kind_of_value() {
+    let setting = |key: &str, value: StudioValue| Inbound::StudioAction {
+        event_id: 1,
+        action: STUDIO_SETTING,
+        rev: 0,
+        target: StudioText::new("").unwrap(),
+        key: StudioText::new(key).unwrap(),
+        value,
+        models: StudioModels::default(),
+        pos: [0.0; 3],
+        rot: [0.0; 3],
+    };
+    for ok in [
+        setting("play_spawn", StudioValue::Toggle(true)),
+        setting("grid", StudioValue::Number(0.5)),
+        setting("interior", StudioValue::Number(3.0)),
+    ] {
+        assert_eq!(Inbound::decode(&ok.encode()), Some(ok));
+    }
+    for bad in [
+        setting("play_spawn", StudioValue::Number(1.0)),
+        setting("grid", StudioValue::Toggle(true)),
+        setting("interior", StudioValue::Number(2.5)),
+        setting("speed", StudioValue::Number(1.0)),
+    ] {
+        assert_eq!(Inbound::decode(&bad.encode()), None);
+    }
+}

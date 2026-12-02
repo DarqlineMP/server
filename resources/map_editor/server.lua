@@ -8,6 +8,12 @@ local MAX_MODEL = 0xFFFF -- a model number of the wire
 -- Resource models take the numbers from here on (docs/protocol/resources.md §ResourceModels); a map names them by name.
 local AUTOSAVE_MS = 60000
 local FIRST_WORLD = 1000000 -- out of the way of any mode's worlds: a session's drafts are seen by nobody
+local PLAY_WORLD = 2000000 -- and a play of the map, out of the way of the sessions too
+local PLAY_STATUS_SLOT = 8 -- the status line that says a play is on and how to end it
+-- The status line cannot know the player's keys: it names the chat commands, which work whatever the keys are, and
+-- the action prompt shows the key bound to Play while the play begins.
+local PLAY_COMMANDS = ": /stop ends it, /restart starts over"
+local PLAY_PROMPT_MS = 8000
 local DEFAULT_GRID = 1.0
 local GRID_STEPS = { 1.0, 0.1, 0.01 } -- the grid key goes down this list and wraps; the Snap form sets any other step
 local DEFAULT_ANGLE = 15.0
@@ -32,6 +38,7 @@ local KNOWN_SECTIONS = {
     checkpoint = true,
     building_removal = true,
     effect = true,
+    scenario = true,
 }
 local LIMITS = {
     object = 65536,
@@ -112,8 +119,10 @@ local MIN_PICKUP_SCALE = 0.1
 local MAX_PICKUP_SCALE = 10
 local PICKUP_EXTENT = 4095 -- the client holds a pickup's place in an int16 of 1/8 m
 local SIRENS = { "the model's own", "yes", "no" }
+local APPEARS = { "at load", "by a rule" }
 local MAX_MAP_NAME = 64
-local WORLD_EXTENT = 6000
+local NAME_LEN = 48 -- bytes of a row's name, an entity's own among them
+local WORLD_EXTENT = 6650
 local WORLD_MIN_Z = -200
 local WORLD_MAX_Z = 4000
 local MAX_ATTACH_OFFSET = 1000
@@ -121,6 +130,7 @@ local MIN_OBJECT_SCALE = 0.1
 local MAX_OBJECT_SCALE = 10
 local MAX_MATERIAL_SLOT = 15
 local MAX_OBJECT_MODEL = 20000
+local MAX_WEAPON = 46
 local DEFAULT_REMOVAL_RADIUS = 5
 -- A building picked in the world: its origin comes exact, its neighbours of the model stay.
 local PICKED_REMOVAL_RADIUS = 1
@@ -136,6 +146,8 @@ local locks = {}
 
 -- Sends the Studio what changed. See the Studio's part below.
 local push_studio
+-- The map's scenario: its rules, variables and timers (scenario.lua).
+local logic = require("scenario")
 
 local function round(v)
     return math.floor(v * 10000 + 0.5) / 10000
@@ -146,7 +158,8 @@ end
 local function show_dialog(session, spec, callback)
     local ok, err = dlmp.show_dialog(session.player, spec, function(...)
         session.dialog_shown = false
-        if sessions[session.id] == session then
+        -- A question asked before a play is not answered during it: "Save and exit" would end the session.
+        if sessions[session.id] == session and not session.playing and not session.returning then
             callback(...)
             push_studio(session)
         end
@@ -172,6 +185,15 @@ local function strip_controls(text)
     return (text:gsub("%c", ""):gsub("\xC2[\x80-\x9F]", ""))
 end
 
+-- An entity's name as a document holds it. The core does not read the key, so a value of another type or size is no
+-- name rather than an error.
+local function entity_name(name)
+    if type(name) == "string" and #name <= NAME_LEN then
+        name = strip_controls(name)
+        return name ~= "" and name or nil
+    end
+end
+
 -- What the player should know: a note in its Studio while one is open, else a chat line. `refused` marks a refusal.
 local function say(player, text, refused)
     local session = sessions[player:id()]
@@ -195,6 +217,11 @@ local function kind_of(record)
         or record.vehicle and "vehicle"
         or record.pickup and "pickup"
         or "object"
+end
+
+-- The kind the Studio draws the record by: a colshape's names its form.
+local function shown_kind(record)
+    return record.colshape and ("colshape_" .. record.form.kind) or kind_of(record)
 end
 
 -- A vehicle spawn point is shown as a vehicle: its handle is one.
@@ -236,7 +263,7 @@ local function next_id(session, prefix)
     repeat
         session.next_number = session.next_number + 1
         id = prefix .. session.next_number
-    until not session.records[id] and not session.extra_ids[id]
+    until not session.records[id] and not session.extra_ids[id] and not logic.has_id(session, id)
     return id
 end
 
@@ -856,6 +883,9 @@ end
 local function select_record(session, record)
     local before = session.selected
     session.selected = record
+    if record then
+        session.logic_selected = nil
+    end
     if (record and record.checkpoint) or (before and before.checkpoint) then
         refresh_checkpoints(session, false)
     end
@@ -1036,6 +1066,15 @@ local function pose_of(record)
     }
 end
 
+-- What `Map:spawn` makes again: an object that neither hangs nor carries, a vehicle or a pickup.
+local function spawnable(session, record)
+    local kind = kind_of(record)
+    if kind == "object" then
+        return record.parent == nil and #children_of(session, record.id) == 0
+    end
+    return kind == "vehicle" or kind == "pickup"
+end
+
 -- What the forms of a kind edit. The tables in it are replaced, never changed in place: undo steps share them.
 local PARAMS = {
     vehicle = { "colors", "paintjob", "components", "plate", "locked", "siren", "health", "frozen", "respawn_delay" },
@@ -1211,10 +1250,20 @@ local function run_step(session, step, direction)
         if record then
             record.attrs = step[side]
         end
+    elseif step.kind == "spawn" then
+        if record then
+            record.spawn = step[side]
+        end
+    elseif step.kind == "name" then
+        if record then
+            record.name = step[side]
+        end
     elseif step.kind == "params" then
         if record then
             ok, err = set_params(session, record, step[side])
         end
+    elseif step.kind == "logic" then
+        logic.apply(session, step, direction)
     elseif (step.kind == "add") == (direction == "redo") then
         ok, err = restore_tree(session, step.snapshot)
         if ok then
@@ -1283,9 +1332,23 @@ local function delete_selected(session)
         return
     end
     local snapshot = snapshot_of(session, record)
+    -- A rule that names what goes stays in the map, off until its author picks another.
+    local users = {}
+    for _, member in ipairs(snapshot) do
+        for _, id in ipairs(logic.used_by(session, member.id)) do
+            users[#users + 1] = id
+        end
+    end
     select_record(session, nil)
     remove_tree(session, record)
     push_undo(session, { kind = "remove", snapshot = snapshot })
+    if #users > 0 then
+        say(
+            session.player,
+            "rules " .. table.concat(users, ", ") .. " named " .. record.id .. " and are off now; Undo brings it back",
+            true
+        )
+    end
 end
 
 local function duplicate_selected(session)
@@ -1342,6 +1405,7 @@ local function document_of(session)
                 pos = pos,
                 interior = record.interior,
                 attrs = record.attrs,
+                name = record.name,
             }
         elseif record.removal then
             removals[#removals + 1] = {
@@ -1351,6 +1415,7 @@ local function document_of(session)
                 radius = round(record.radius),
                 interior = record.interior,
                 attrs = record.attrs,
+                name = record.name,
             }
         elseif record.checkpoint then
             -- A deleted checkpoint leaves nothing to point at.
@@ -1364,10 +1429,12 @@ local function document_of(session)
                 next = next and next.checkpoint and record.next or nil,
                 interior = record.interior,
                 attrs = record.attrs,
+                name = record.name,
             }
         elseif record.colshape then
             local f = record.form
-            local entry = { id = record.id, kind = f.kind, interior = record.interior, attrs = record.attrs }
+            local entry =
+                { id = record.id, kind = f.kind, interior = record.interior, attrs = record.attrs, name = record.name }
             if f.kind == "box" then
                 entry.min = { round(f.min_x), round(f.min_y), round(f.min_z) }
                 entry.max = { round(f.max_x), round(f.max_y), round(f.max_z) }
@@ -1391,9 +1458,11 @@ local function document_of(session)
                 alpha = record.alpha,
                 interior = record.interior,
                 attrs = record.attrs,
+                name = record.name,
             }
         elseif record.mark then
-            local entry = { id = record.id, pos = pos, interior = record.interior, attrs = record.attrs }
+            local entry =
+                { id = record.id, pos = pos, interior = record.interior, attrs = record.attrs, name = record.name }
             for _, key in ipairs(PARAMS[record.mark]) do
                 entry[key] = record[key]
             end
@@ -1409,7 +1478,9 @@ local function document_of(session)
                 respawn_delay = record.respawn_delay,
                 scale = record.scale,
                 highlight = record.highlight,
+                spawn = record.spawn,
                 attrs = record.attrs,
+                name = record.name,
             }
         elseif record.vehicle then
             vehicles[#vehicles + 1] = {
@@ -1428,7 +1499,9 @@ local function document_of(session)
                 health = record.health,
                 frozen = record.frozen,
                 respawn_delay = record.respawn_delay,
+                spawn = record.spawn,
                 attrs = record.attrs,
+                name = record.name,
             }
         elseif record.point then
             points[#points + 1] = {
@@ -1438,6 +1511,7 @@ local function document_of(session)
                 heading = round(record.rot[3]),
                 interior = record.interior,
                 attrs = record.attrs,
+                name = record.name,
             }
         else
             local entry = {
@@ -1448,6 +1522,8 @@ local function document_of(session)
                 stream_distance = record.stream_distance,
                 scale = record.scale and record.scale ~= 1 and round(record.scale) or nil,
                 materials = record.materials and #record.materials > 0 and record.materials or nil,
+                spawn = record.spawn,
+                name = record.name,
             }
             if record.parent then
                 entry.parent = record.parent
@@ -1502,6 +1578,7 @@ local function document_of(session)
         table.sort(effects, by_id)
         doc.effect = effects
     end
+    doc.scenario = logic.section(session)
     return doc
 end
 
@@ -1512,6 +1589,15 @@ local function number_of(id)
     return digits and #digits <= 9 and tonumber(digits) or 0
 end
 
+-- The Scene list's order of two records: by the number their ids end in, then by id.
+local function in_order(a, b)
+    local na, nb = number_of(a.id), number_of(b.id)
+    if na ~= nb then
+        return na < nb
+    end
+    return a.id < b.id
+end
+
 -- Fills the session from a document, parents ahead of children. All or nothing: a later save would drop what is left out.
 local function load_document(session, doc)
     session.extra = {}
@@ -1519,7 +1605,7 @@ local function load_document(session, doc)
     for key, value in pairs(doc) do
         if not KNOWN_SECTIONS[key] then
             session.extra[key] = value
-            -- Ids are one namespace across a map, building removals included: a new entity's id must miss them too.
+            -- Ids are one namespace across a map: a new entity's id must miss those of the sections kept as they are.
             if type(value) == "table" then
                 for _, entry in ipairs(value) do
                     if type(entry) == "table" and type(entry.id) == "string" then
@@ -1529,6 +1615,10 @@ local function load_document(session, doc)
                 end
             end
         end
+    end
+    logic.load(session, doc.scenario)
+    for _, rule in ipairs(session.scenario.rules) do
+        session.next_number = math.max(session.next_number, number_of(rule.id))
     end
     local pending = {}
     for _, entry in ipairs(doc.object or {}) do
@@ -1542,6 +1632,8 @@ local function load_document(session, doc)
             stream_distance = entry.stream_distance,
             scale = entry.scale,
             materials = entry.materials,
+            spawn = entry.spawn,
+            name = entity_name(entry.name),
         }
     end
     for _, entry in ipairs(doc.vehicle or {}) do
@@ -1561,7 +1653,9 @@ local function load_document(session, doc)
             health = entry.health or FULL_VEHICLE_HEALTH,
             frozen = entry.frozen == true,
             respawn_delay = entry.respawn_delay or 0,
+            spawn = entry.spawn,
             attrs = entry.attrs,
+            name = entity_name(entry.name),
         }
     end
     for _, entry in ipairs(doc.pickup or {}) do
@@ -1576,7 +1670,9 @@ local function load_document(session, doc)
             respawn_delay = entry.respawn_delay or 0,
             scale = entry.scale or 1,
             highlight = entry.highlight ~= false,
+            spawn = entry.spawn,
             attrs = entry.attrs,
+            name = entity_name(entry.name),
         }
     end
     for _, mark in ipairs(MARKS) do
@@ -1589,6 +1685,7 @@ local function load_document(session, doc)
                 rot = { 0, 0, 0 },
                 interior = entry.interior or 0,
                 attrs = entry.attrs,
+                name = entity_name(entry.name),
             }
             for key, value in pairs(MARK_DEFAULTS[mark]) do
                 record[key] = value
@@ -1615,6 +1712,7 @@ local function load_document(session, doc)
             alpha = entry.alpha or DEFAULT_ZONE_ALPHA,
             interior = entry.interior or 0,
             attrs = entry.attrs,
+            name = entity_name(entry.name),
         }
     end
     for _, entry in ipairs(doc.effect or {}) do
@@ -1625,6 +1723,7 @@ local function load_document(session, doc)
             pos = entry.pos,
             interior = entry.interior or 0,
             attrs = entry.attrs,
+            name = entity_name(entry.name),
         }
     end
     for _, entry in ipairs(doc.building_removal or {}) do
@@ -1636,6 +1735,7 @@ local function load_document(session, doc)
             radius = entry.radius,
             interior = entry.interior or 0,
             attrs = entry.attrs,
+            name = entity_name(entry.name),
         }
     end
     for _, entry in ipairs(doc.checkpoint or {}) do
@@ -1649,6 +1749,7 @@ local function load_document(session, doc)
             next = entry.next,
             interior = entry.interior or 0,
             attrs = entry.attrs,
+            name = entity_name(entry.name),
         }
     end
     for _, entry in ipairs(doc.colshape or {}) do
@@ -1673,6 +1774,7 @@ local function load_document(session, doc)
             form = form,
             interior = entry.interior or 0,
             attrs = entry.attrs,
+            name = entity_name(entry.name),
         }
     end
     for _, entry in ipairs(doc.point or {}) do
@@ -1684,6 +1786,7 @@ local function load_document(session, doc)
             rot = { 0, 0, entry.heading or 0 },
             interior = entry.interior or 0,
             attrs = entry.attrs,
+            name = entity_name(entry.name),
         }
     end
     while #pending > 0 do
@@ -1746,11 +1849,73 @@ local function autosave(session)
     end
 end
 
+-- What the selected rule puts on bones, worn by the author ------------------------------------------------------------
+
+local function clear_preview(session)
+    for _, object in ipairs(session.worn) do
+        dlmp.destroy_object(object)
+    end
+    session.worn, session.worn_key = {}, nil
+end
+
+-- Playing ----------------------------------------------------------------------------------------------------------
+
+-- What the author carries into a play and where the body stood: given back when the play stops, so a play moves the
+-- body nowhere the session did not.
+local function kit_of(player)
+    local armed = player:armed()
+    local x, y, z = player:position()
+    local kit = {
+        pos = { x, y, z },
+        health = player:health(),
+        armor = player:armor(),
+        armed = armed and armed.weapon,
+        weapons = {},
+    }
+    for weapon = 1, MAX_WEAPON do
+        kit.weapons[#kit.weapons + 1] = player:weapon(weapon)
+    end
+    return kit
+end
+
+local function give_kit(player, kit)
+    player:clear_weapons()
+    for _, entry in ipairs(kit.weapons) do
+        player:give_weapon(entry.weapon, entry.total)
+        player:set_ammo(entry.weapon, entry.total, entry.clip)
+    end
+    player:set_armed_weapon(kit.armed or 0)
+    if kit.health then
+        player:set_health(kit.health)
+    end
+    if kit.armor then
+        player:set_armor(kit.armor)
+    end
+end
+
 -- Ending a session -------------------------------------------------------------------------------------------------
+
+-- The play's prompt goes, if it is still the one on the screen: a mode may have shown its own since.
+local function hide_play_prompt(session, play)
+    if play.prompt then
+        play.prompt:cancel()
+        play.prompt = nil
+        dlmp.hide_action_prompt(session.player, "editor_play")
+    end
+end
 
 -- Everything goes: the map stays in its file and the draft. The player may be gone already.
 local function close_session(session)
     autosave(session)
+    if session.playing then
+        if session.playing.map then
+            session.playing.map:unload()
+        end
+        hide_play_prompt(session, session.playing)
+        session.playing = nil
+        dlmp.clear_status_line(session.player, PLAY_STATUS_SLOT)
+    end
+    clear_preview(session)
     if session.dialog_shown then
         dlmp.hide_dialog(session.player)
     end
@@ -1795,8 +1960,12 @@ end
 
 local function end_session(session)
     local player = session.player
+    local kit = session.playing and session.playing.kit or session.returning
     close_session(session)
     dlmp.end_edit(player)
+    if kit and player:is_alive() then
+        give_kit(player, kit)
+    end
     player:set_virtual_world(session.previous_world)
     if session.previous_interior ~= player:interior() then
         local x, y, z = player:position()
@@ -2011,13 +2180,14 @@ local function start_attach(session)
         return
     end
     session.attaching = session.selected
-    dlmp.update_edit(session.player, { pick_parent = true })
+    dlmp.update_edit(session.player, { pick = true })
     say(session.player, "click the new parent")
 end
 
--- An object carries the one attached unless it is that one or hangs on it.
+-- An object carries the one attached unless it is that one or hangs on it. One that waits for `Map:spawn` neither
+-- hangs nor carries: the map format refuses both.
 local function can_carry(session, parent, record)
-    if kind_of(parent) ~= "object" then
+    if kind_of(parent) ~= "object" or parent.spawn == false or record.spawn == false then
         return false
     end
     local at = parent
@@ -2039,6 +2209,10 @@ local function finish_attach(session, parent)
     end
     if kind_of(parent) ~= "object" then
         say(session.player, "only an object can carry an object", true)
+        return
+    end
+    if parent.spawn == false or record.spawn == false then
+        say(session.player, "an object that waits for Map:spawn cannot hang on another or carry one", true)
         return
     end
     if not can_carry(session, parent, record) then
@@ -2127,7 +2301,7 @@ local studio = {
     IN_WORLD = { object = true, vehicle = true, pickup = true, colshape = true, building_removal = true, effect = true },
     SOURCES = { "game", "vehicle", "pickup", "logic", "effect", "building", "model" },
     PAGE = 50, -- rows of a page of the scene list, also of a search
-    NAME = 48, -- bytes of a row's name
+    NAME = NAME_LEN,
     LABEL = 32, -- bytes of a field's group and label
     -- The inspector's group of a kind's own parameters.
     TITLES = {
@@ -2144,8 +2318,12 @@ local studio = {
     ATTRS = 32, -- attributes of one entity
 }
 
--- What a row shows besides its model: the client names an object, a vehicle and a pickup by its catalog.
+-- What a row shows besides its model: the author's name for it, else what the kind says. The client names an object, a
+-- vehicle and a pickup by its catalog.
 function studio.name_of(record)
+    if record.name then
+        return record.name
+    end
     local kind = kind_of(record)
     if kind == "label" or kind == "marker" then
         return record.text or ""
@@ -2163,6 +2341,15 @@ function studio.name_of(record)
     return ""
 end
 
+-- An entity as a reference or a line names it: its id, then its name or its model.
+function studio.label(record)
+    local name = studio.name_of(record)
+    if name == "" and record.model then
+        name = "model " .. tostring(record.model)
+    end
+    return fit(strip_controls(record.id .. (name ~= "" and ("  " .. name) or "")), studio.NAME)
+end
+
 -- What to do next, by the state of the session.
 function studio.hint(session, count)
     local record = session.selected
@@ -2175,6 +2362,12 @@ function studio.hint(session, count)
     end
     if session.attaching then
         return "Click the object to attach to, in the world or in the scene list"
+    elseif session.picking then
+        local found = logic.find(session, session.picking.row)
+        if found and logic.picks_logic(session, found, session.picking.key) then
+            return "Click the row on the Logic tab of the scene list; its search finds it by name"
+        end
+        return "Click the entity the rule names, in the world or in the scene list"
     elseif count == 0 then
         return "Pick something in the library and place it in the world"
     elseif record and record.gang_zone then
@@ -2183,6 +2376,8 @@ function studio.hint(session, count)
         return "Drag a handle of the gizmo, or change the fields of the inspector"
     elseif record then
         return "Change its fields in the inspector"
+    elseif #session.worn > 0 then
+        return "What the rule puts on a bone is on your body"
     end
     return "Click an entity in the world or in the scene list to select it"
 end
@@ -2199,22 +2394,75 @@ function studio.state(session)
     end
     local groups = {}
     for _, kind in ipairs(studio.KINDS) do
-        groups[#groups + 1] = { key = kind, label = studio.GROUPS[kind], count = counts[kind] }
+        -- Colshapes of every form share a group: each row names its own.
+        local shown = kind ~= "colshape" and kind or nil
+        groups[#groups + 1] = { key = kind, label = studio.GROUPS[kind], kind = shown, count = counts[kind] }
+    end
+    local logic_counts = logic.counts(session)
+    for _, group in ipairs(logic.GROUPS) do
+        groups[#groups + 1] =
+            { key = group.key, label = group.label, kind = group.kind, count = logic_counts[group.key] }
     end
     local record = session.selected
     return {
         title = session.map,
         unsaved = session.dirty,
-        picking = session.attaching ~= nil,
+        picking = session.attaching ~= nil or session.picking ~= nil,
         rev = session.doc_rev,
         undo = math.min(#session.undo, 65535),
         redo = math.min(#session.redo, 65535),
         interior = session.interior,
-        selected = record and record.id or nil,
+        play_spawn = session.play_spawn,
+        selected = record and record.id or session.logic_selected,
         hint = studio.hint(session, count),
         sources = studio.SOURCES,
         groups = groups,
     }
+end
+
+-- The objects the selected rule puts on bones, on the author's body: the session's world is the author's alone. They
+-- follow the fields as they change.
+function studio.sync_preview(session)
+    local found = session.logic_selected and logic.find(session, session.logic_selected)
+    local specs = {}
+    for _, worn in ipairs(found and logic.worn(session, found) or {}) do
+        local model = model_number(worn.record.model)
+        if model then
+            specs[#specs + 1] = {
+                model = model,
+                scale = worn.record.scale,
+                bone = worn.bone,
+                offset = worn.offset,
+                rot = worn.rot,
+            }
+        end
+    end
+    local key = studio.key(specs)
+    if key == session.worn_key then
+        return
+    end
+    clear_preview(session)
+    session.worn_key = key
+    for _, spec in ipairs(specs) do
+        local object, err = dlmp.create_object({
+            model = spec.model,
+            scale = spec.scale,
+            attach_to = session.player,
+            player = session.player,
+            bone = spec.bone,
+            x = spec.offset[1],
+            y = spec.offset[2],
+            z = spec.offset[3],
+            rx = spec.rot[1],
+            ry = spec.rot[2],
+            rz = spec.rot[3],
+        })
+        if object then
+            session.worn[#session.worn + 1] = object
+        else
+            say(session.player, "cannot show what the rule puts on a bone: " .. tostring(err), true)
+        end
+    end
 end
 
 -- Plain data as one text, its keys in order: a message goes only when it changed.
@@ -2238,9 +2486,10 @@ end
 
 -- Each entry point ends with this: the state and the inspector go to the client when they changed.
 push_studio = function(session)
-    if sessions[session.id] ~= session or not session.started then
+    if sessions[session.id] ~= session or not session.started or session.playing or session.returning then
         return
     end
+    studio.sync_preview(session)
     local state = studio.state(session)
     local state_key = studio.key(state)
     if state_key ~= session.sent_state then
@@ -2276,10 +2525,7 @@ function studio.group(session, kind)
             end
         end
     end
-    local function by_number(a, b)
-        return number_of(a.id) < number_of(b.id)
-    end
-    table.sort(roots, by_number)
+    table.sort(roots, in_order)
     -- A stack, not recursion: a chain of attached objects may run as deep as the map's limit.
     local rows, stack = {}, {}
     for i = #roots, 1, -1 do
@@ -2290,7 +2536,7 @@ function studio.group(session, kind)
         rows[#rows + 1] = row
         local list = children[row.record.id]
         if list then
-            table.sort(list, by_number)
+            table.sort(list, in_order)
             for i = #list, 1, -1 do
                 stack[#stack + 1] = { record = list[i], depth = row.depth + 1 }
             end
@@ -2309,19 +2555,26 @@ function studio.model_of(record)
     return catalog, catalog and record.model or nil
 end
 
--- A row as the client shows it; while a parent is picked, one that cannot carry the attached is off.
+-- A row as the client shows it; while a parent is picked, one that cannot carry the attached is off, and while a
+-- rule's entity is picked, one the rule cannot name.
 function studio.row(session, row)
     local record = row.record
     local kind = kind_of(record)
     local catalog, model = studio.model_of(record)
+    local off = session.attaching and not can_carry(session, record, session.attaching)
+    if session.picking then
+        local found = logic.find(session, session.picking.row)
+        off = not (found and logic.fits_pick(session, found, session.picking.key, record))
+    end
     return {
         id = record.id,
         group = kind,
+        kind = shown_kind(record),
         catalog = catalog,
         model = model,
         name = fit((strip_controls((studio.name_of(record):gsub("\n", " ")))), studio.NAME),
         depth = math.min(row.depth, 64),
-        off = session.attaching and not can_carry(session, record, session.attaching) or nil,
+        off = off or nil,
     }
 end
 
@@ -2336,10 +2589,13 @@ end
 function studio.rows(session, args)
     local kind, page = args.group, args.page or 0
     local around = args.around and session.records[args.around]
+    local found = not around and args.around and logic.find(session, args.around)
+    if found or (not around and not one_of(studio.KINDS, kind)) then
+        studio.logic_rows(session, found and found.kind or kind, page, found and args.around)
+        return
+    end
     if around then
         kind = kind_of(around)
-    elseif not one_of(studio.KINDS, kind) then
-        return
     end
     local rows = studio.group(session, kind)
     if around then
@@ -2358,6 +2614,31 @@ function studio.rows(session, args)
     studio.send_rows(session, { group = kind, page = page, total = #rows, around = around and around.id, rows = out })
 end
 
+-- A page of the Logic tab's group: rules, variables, timers or the last play's log.
+function studio.logic_rows(session, group, page, around)
+    if not one_of({ "rule", "variable", "timer", "log" }, group) then
+        return
+    end
+    local rows = logic.rows(session, group)
+    if around then
+        for i, row in ipairs(rows) do
+            if row.id == around then
+                page = (i - 1) // studio.PAGE
+                break
+            end
+        end
+    end
+    page = math.max(0, math.min(page, math.ceil(#rows / studio.PAGE) - 1))
+    local out = {}
+    for i = page * studio.PAGE + 1, math.min(#rows, (page + 1) * studio.PAGE) do
+        local row = rows[i]
+        row.name = fit(strip_controls(row.name), studio.NAME)
+        row.off = studio.logic_row_off(session, row.id)
+        out[#out + 1] = row
+    end
+    studio.send_rows(session, { group = group, page = page, total = #rows, around = around, rows = out })
+end
+
 -- The first page of what matches: a part of the name, the whole id or model number, or a model the client found by the
 -- name in its library.
 function studio.search(session, text, models)
@@ -2370,7 +2651,18 @@ function studio.search(session, text, models)
         wanted[model] = true
     end
     local number = math.tointeger(tonumber(needle))
-    local out, total = {}, 0
+    -- While a pick or an attach is on, the rows that fit come first: a page of rows that do not would hide them.
+    local fits, offs, total = {}, {}, 0
+    local function found(make)
+        total = total + 1
+        if #fits < studio.PAGE then
+            local row = make()
+            local list = row.off and offs or fits
+            if #list < studio.PAGE then
+                list[#list + 1] = row
+            end
+        end
+    end
     for _, kind in ipairs(studio.KINDS) do
         local catalog = studio.CATALOGS[kind]
         for _, row in ipairs(studio.group(session, kind)) do
@@ -2384,12 +2676,27 @@ function studio.search(session, text, models)
                     or (type(record.model) == "string" and record.model:find(needle, 1, true))
                 )
             if by_model or record.id:lower() == needle or studio.name_of(record):lower():find(needle, 1, true) then
-                total = total + 1
-                if #out < studio.PAGE then
-                    out[#out + 1] = studio.row(session, { record = record, depth = 0 })
-                end
+                found(function()
+                    return studio.row(session, { record = record, depth = 0 })
+                end)
             end
         end
+    end
+    for _, group in ipairs(logic.GROUPS) do
+        for _, row in ipairs(logic.rows(session, group.key)) do
+            -- A variable's or a timer's id holds its name.
+            if (row.id .. "  " .. row.name):lower():find(needle, 1, true) then
+                found(function()
+                    row.name = fit(strip_controls(row.name), studio.NAME)
+                    row.off = studio.logic_row_off(session, row.id)
+                    return row
+                end)
+            end
+        end
+    end
+    local out = fits
+    for i = 1, math.min(#offs, studio.PAGE - #fits) do
+        out[#out + 1] = offs[i]
     end
     studio.send_rows(session, { search = text, total = total, rows = out })
 end
@@ -2436,6 +2743,20 @@ function studio.fields(session, record)
         out[#out + 1] = field
         return field
     end
+    -- The author's name for it, which the scene list, the references and the lines show: Yard rather than c2.
+    add({
+        group = "Entity",
+        name = "name",
+        label = "Name",
+        type = "text",
+        max_len = studio.NAME,
+        value = record.name or "",
+        set = function(value)
+            local after = value ~= "" and value or nil
+            push_undo(session, { kind = "name", id = record.id, before = record.name, after = after })
+            record.name = after
+        end,
+    })
     local function number(group, name, label, value, min, max, set, axis)
         return add({
             group = group,
@@ -2831,6 +3152,31 @@ function studio.fields(session, record)
             end)
         )
     end
+    -- One that waits is in the map but not placed by `load_map`: a rule's Spawn action, or `Map:spawn`, makes it.
+    if spawnable(session, record) or record.spawn == false then
+        add({
+            group = "Scenario",
+            name = "spawn",
+            label = "Appears",
+            type = "select",
+            options = APPEARS,
+            value = record.spawn == false and APPEARS[2] or APPEARS[1],
+            set = function(value)
+                local after = nil
+                if value == APPEARS[2] then
+                    after = false
+                end
+                if after == record.spawn then
+                    return
+                end
+                if after == false and not spawnable(session, record) then
+                    return "an object that hangs on another or carries one cannot wait"
+                end
+                push_undo(session, { kind = "spawn", id = record.id, before = record.spawn, after = after })
+                record.spawn = after
+            end,
+        })
+    end
     return out
 end
 
@@ -2972,8 +3318,13 @@ function studio.wire_field(field)
     return out
 end
 
--- The selected record as the inspector shows it: its fields, and the attributes of what is not an object.
+-- The selected record as the inspector shows it: its fields, and the attributes of what is not an object; a rule,
+-- a variable or a timer as the scenario's part shows it.
 function studio.form(session)
+    local found = session.logic_selected and logic.find(session, session.logic_selected)
+    if found then
+        return logic.form(session, found, session.doc_rev)
+    end
     local record = session.selected
     if not record then
         return nil
@@ -2982,6 +3333,23 @@ function studio.form(session)
     local fields = {}
     for i, field in ipairs(studio.fields(session, record)) do
         fields[i] = studio.wire_field(field)
+    end
+    -- What it hangs on, a click away, right under its name.
+    local parent = record.parent and session.records[record.parent]
+    if parent then
+        table.insert(fields, 2, {
+            type = "reference",
+            group = "Entity",
+            key = "parent",
+            label = "Parent",
+            value = parent.id,
+            kind = shown_kind(parent),
+            shown = studio.label(parent),
+            go = true,
+        })
+    end
+    for _, field in ipairs(logic.usage_fields(session, record.id)) do
+        fields[#fields + 1] = field
     end
     local attrs = {}
     if kind ~= "object" then
@@ -3008,16 +3376,45 @@ function studio.form(session)
         title = fit(strip_controls((studio.NAMES[kind] .. (name ~= "" and (" " .. name) or "")):gsub("\n", " ")), 48),
         catalog = catalog,
         model = model,
+        kind = shown_kind(record),
         parent = record.parent,
         attributes = kind ~= "object",
         duplicate = true,
         delete = true,
-        attach = kind == "object" and not session.attaching,
+        attach = kind == "object" and record.spawn ~= false and not session.attaching,
         detach = record.parent ~= nil,
         replace = studio.CATALOGS[kind] ~= nil,
         fields = fields,
         attrs = attrs,
     }
+end
+
+-- The selected rule, variable or timer, when the client names it.
+function studio.logic_target(session, id)
+    if id and session.logic_selected == id then
+        return logic.find(session, id)
+    end
+end
+
+-- A reference's entity, picked in the world or in the scene list, or its variable or timer, picked on the Logic tab:
+-- the answer's key and why it was refused.
+function studio.finish_pick(session, record, id)
+    local picking = session.picking
+    session.picking = nil
+    local found = picking and logic.find(session, picking.row)
+    if not found then
+        return
+    end
+    if not record and not logic.picks_logic(session, found, picking.key) then
+        return picking.key, "nothing of the map was picked"
+    end
+    return picking.key, logic.pick(session, found, picking.key, record, id)
+end
+
+-- While a reference waits for its pick, a row it cannot name is off.
+function studio.logic_row_off(session, id)
+    local found = session.picking and logic.find(session, session.picking.row)
+    return found and not logic.fits_row(session, found, session.picking.key, id) or nil
 end
 
 -- An edit of the selected record only: the client names it, so an edit made behind the selection is refused.
@@ -3031,6 +3428,10 @@ end
 -- Why the value was not applied, or nothing. The core checked its type and limits against the form; this checks it
 -- against the record as it is now.
 function studio.set_field(session, args)
+    local found = studio.logic_target(session, args.id)
+    if found then
+        return logic.set_field(session, found, args.key, args.value)
+    end
     local record = studio.target(session, args.id)
     if not record then
         return "select it first"
@@ -3155,6 +3556,9 @@ end
 function studio.setting(session, key, value)
     if key == "interior" then
         return studio.set_interior(session, math.tointeger(value) or 0)
+    elseif key == "play_spawn" then
+        session.play_spawn = value == true
+        return
     elseif key == "grid" then
         session.grid = value
     else
@@ -3170,6 +3574,17 @@ end
 function studio.place(session, args)
     if session.attaching then
         return "pick the parent first, or cancel it"
+    end
+    -- A rule, a variable or a timer has no place: it goes to the Logic tab.
+    local logic_kind = args.key:match("^logic:(%a+)$")
+    if one_of({ "rule", "variable", "timer" }, logic_kind) then
+        local why, id = logic.add(session, logic_kind)
+        if why then
+            return why
+        end
+        select_record(session, nil)
+        session.logic_selected = id
+        return nil, "Added " .. id
     end
     local record = record_for(session, args.key, { args.x, args.y, args.z }, { args.rx, args.ry, args.rz })
     if not record then
@@ -3232,8 +3647,15 @@ function studio.ask_end(session)
     end)
 end
 
+-- What leaves a rule's pick under way: the field it waits for is named by its place, which any other change may move.
+studio.PICK_KEEPS = { pick = true, pick_cancel = true, pick_begin = true, rows = true, search = true }
+
 -- What an action answers: the key it answers to, why it was refused (or nil) and a note of what was done.
 function studio.action(session, name, args)
+    if session.picking and not studio.PICK_KEEPS[name] then
+        session.picking = nil
+        dlmp.update_edit(session.player, { pick = false })
+    end
     if name == "undo" then
         undo(session)
     elseif name == "redo" then
@@ -3242,25 +3664,49 @@ function studio.action(session, name, args)
         save(session)
     elseif name == "exit" then
         studio.ask_end(session)
+    elseif name == "play" then
+        studio.play(session)
     elseif name == "setting" then
         return args.key, studio.setting(session, args.key, args.value)
     elseif name == "select" then
         local record = session.records[args.id]
         if record then
             select_record(session, record)
+        elseif logic.find(session, args.id) then
+            select_record(session, nil)
+            session.logic_selected = args.id
         end
-    elseif name == "attach_to" then
-        local parent = session.records[args.id]
-        if session.attaching and parent then
-            -- The tool waits for a pick in the world: this one ends it.
-            dlmp.update_edit(session.player, { pick_parent = false })
-            finish_attach(session, parent)
+    elseif name == "pick" then
+        local record = session.records[args.id]
+        -- The tool waits for a pick in the world: this one ends it.
+        dlmp.update_edit(session.player, { pick = false })
+        if session.picking then
+            return studio.finish_pick(session, record, args.id)
+        elseif session.attaching and record then
+            finish_attach(session, record)
         end
-    elseif name == "attach_cancel" then
-        if session.attaching then
-            session.attaching = nil
-            dlmp.update_edit(session.player, { pick_parent = false })
+    elseif name == "pick_cancel" then
+        session.attaching = nil
+        session.picking = nil
+        dlmp.update_edit(session.player, { pick = false })
+    elseif name == "pick_begin" then
+        local found = studio.logic_target(session, args.id)
+        if found and logic.has_reference(session, found, args.key) and not session.attaching then
+            session.picking = { row = args.id, key = args.key }
+            dlmp.update_edit(session.player, { pick = true })
         end
+    elseif name == "block" then
+        local found = studio.logic_target(session, args.id)
+        if not found then
+            return args.key, "select it first"
+        end
+        return args.key, logic.block(session, found, args.key, args.value)
+    elseif (name == "duplicate" or name == "delete") and studio.logic_target(session, args.id) then
+        local found = studio.logic_target(session, args.id)
+        if name == "duplicate" then
+            return "duplicate", logic.duplicate(session, found)
+        end
+        return "delete", logic.delete(session, found)
     elseif name == "rows" then
         studio.rows(session, args)
     elseif name == "search" then
@@ -3287,6 +3733,47 @@ function studio.action(session, name, args)
         end
     end
 end
+
+-- Where an entity is in the world, for a rule's lines; none outside the world, and a zone has no height and draws none.
+local function where(record)
+    local pos
+    if record.colshape then
+        local f = record.form
+        if f.kind == "box" then
+            pos = { (f.min_x + f.max_x) / 2, (f.min_y + f.max_y) / 2, (f.min_z + f.max_z) / 2 }
+        else
+            pos = { f.x, f.y, f.z + (f.height or 0) / 2 }
+        end
+    elseif record.parent then
+        -- An attached object's pose is its offset from the parent, and the SDK gives no place in the world: no line.
+        return nil
+    elseif record.pos then
+        pos = { record.pos[1], record.pos[2], record.pos[3] }
+    end
+    if
+        not pos
+        or math.abs(pos[1]) > WORLD_EXTENT
+        or math.abs(pos[2]) > WORLD_EXTENT
+        or pos[3] < WORLD_MIN_Z
+        or pos[3] > WORLD_MAX_Z
+    then
+        return nil
+    end
+    return pos
+end
+
+logic.setup({
+    record = function(session, id)
+        return session.records[id]
+    end,
+    kind_of = kind_of,
+    shown_kind = shown_kind,
+    label = studio.label,
+    where = where,
+    spawnable = spawnable,
+    push_undo = push_undo,
+    next_id = next_id,
+})
 
 -- Starting a session -----------------------------------------------------------------------------------------------
 
@@ -3319,11 +3806,194 @@ local function start_tool(session, doc)
         autosave(session)
     end)
     session.checkpoint_timer = dlmp.set_timer(CHECKPOINT_REFRESH_MS, 0, function()
-        refresh_checkpoints(session, false)
+        if not session.playing and not session.returning then
+            refresh_checkpoints(session, false)
+        end
     end)
     refresh_checkpoints(session, false)
     push_studio(session)
     say(player, "hold the right mouse button to fly, click to select, F2 hides the Studio")
+end
+
+-- Back in the session from a play, once the player is alive: a dead one comes back at its spawn.
+local function resume(session)
+    local player = session.player
+    if not player:is_alive() then
+        return
+    end
+    local kit = session.returning
+    session.returning = nil
+    player:set_virtual_world(session.world)
+    give_kit(player, kit)
+    player:teleport({ x = kit.pos[1], y = kit.pos[2], z = kit.pos[3], interior = session.interior })
+    -- The camera comes back where the author left it: the edit goes on from the same view.
+    local ok, err = dlmp.begin_edit(player, { grid = session.grid, angle = session.angle, camera = kit.camera })
+    if not ok then
+        say(player, "the session ended: " .. tostring(err) .. "; your work is in the autosave", true)
+        close_session(session)
+        player:set_virtual_world(session.previous_world)
+        return
+    end
+    if session.selected and session.selected.handle then
+        dlmp.update_edit(player, { selected = session.selected.handle })
+    end
+    -- The client's Studio closed with the play: it gets all of it again.
+    session.sent_state, session.sent_form = nil, nil
+    refresh_checkpoints(session, true)
+    push_studio(session)
+end
+
+-- The play's copy of the map goes, and its scenario with it.
+local function stop_play(session)
+    local play = session.playing
+    session.playing = nil
+    -- A play whose new start failed has no map left.
+    if play.map then
+        play.map:unload()
+    end
+    dlmp.clear_status_line(session.player, PLAY_STATUS_SLOT)
+    hide_play_prompt(session, play)
+    session.returning = play.kit
+    resume(session)
+end
+
+-- Where a play starts: at the map's first spawn point in the Scene list when the Studio says so, else on the ground below
+-- the camera, facing where it looks. Nil when there is neither.
+local function play_start(session)
+    if session.play_spawn then
+        local first
+        for _, record in pairs(session.records) do
+            if record.point and record.kind == "spawn" and (not first or in_order(record, first)) then
+                first = record
+            end
+        end
+        if first then
+            local p = first.pos
+            return { x = p[1], y = p[2], z = p[3], heading = first.rot[3], interior = first.interior }
+        end
+        say(session.player, "the map has no spawn point: the play starts below the camera", true)
+    end
+    local x, y, z, front_x, front_y = session.player:edit_camera()
+    if not x then
+        return nil
+    end
+    local heading = math.deg(math.atan(-front_x, front_y))
+    return { x = x, y = y, z = z, ground = true, heading = heading, interior = session.interior }
+end
+
+-- A copy of the map in the play's world, the author at `start` and in its scenario, the log started over.
+local function run_play(session, start)
+    local player = session.player
+    local map, err = dlmp.load_map(session.map, { virtual_world = PLAY_WORLD + session.id, autosave = session.dirty })
+    if not map then
+        return err
+    end
+    session.playing.map = map
+    local log = {}
+    session.play_log = log
+    if start then
+        local moved, why = player:teleport(start)
+        if not moved then
+            say(player, "the play starts where you stand: " .. tostring(why), true)
+        end
+    end
+    dlmp.set_status_line(player, PLAY_STATUS_SLOT, {
+        label = "Playing",
+        -- The commands stay whole: a long map name gives way to them.
+        text = fit(session.map, 63 - #PLAY_COMMANDS) .. PLAY_COMMANDS,
+    })
+    local play = session.playing
+    hide_play_prompt(session, play)
+    dlmp.show_action_prompt(player, "editor_play", "Stop the play")
+    -- Every way out of the play cancels it first.
+    play.prompt = dlmp.set_timer(PLAY_PROMPT_MS, 1, function()
+        play.prompt = nil
+        dlmp.hide_action_prompt(player, "editor_play")
+    end)
+    if #session.scenario.rules == 0 then
+        return nil
+    end
+    local current = function()
+        return session.playing and session.playing.map == map
+    end
+    local scenario, why = map:start_scenario({
+        on_end = function(outcome)
+            if current() then
+                say(player, "the scenario ended: " .. outcome .. "; its log is under Last run", outcome == "fail")
+                stop_play(session)
+            end
+        end,
+        on_signal = function(name)
+            say(player, "signal " .. name)
+        end,
+        on_error = function(text)
+            say(player, fit(strip_controls(text), 160), true)
+        end,
+        -- The run's own log: the firing that ends the play comes after its end, and a new run has a log of its own.
+        -- That last entry reaches a Studio the end has already opened.
+        on_trace = function(entry)
+            logic.trace(log, entry)
+            push_studio(session)
+        end,
+    })
+    if not scenario then
+        say(player, "the scenario did not start: " .. tostring(why), true)
+    elseif current() then
+        scenario:join(player)
+    end
+end
+
+-- The map as it is now, in a world of its own with the author as the scenario's only player. The session's entities
+-- stay as they are: the play has a copy.
+function studio.play(session)
+    local player = session.player
+    if not session.dirty and not session.on_disk then
+        say(player, "nothing to play: the map is empty", true)
+        return
+    end
+    -- The file holds the map unless it changed since: then the draft does, written for the play when it is behind.
+    if session.draft_dirty then
+        local ok, err = dlmp.save_map(session.map, document_of(session), { autosave = true })
+        if not ok then
+            say(player, "cannot play: " .. tostring(err), true)
+            return
+        end
+        session.draft_dirty = false
+    end
+    local start = play_start(session)
+    local x, y, z, front_x, front_y, front_z = player:edit_camera()
+    local kit = kit_of(player)
+    kit.camera = x and { x = x, y = y, z = z, front_x = front_x, front_y = front_y, front_z = front_z }
+    session.attaching, session.picking = nil, nil
+    session.playing = { kit = kit, start = start }
+    dlmp.end_edit(player)
+    clear_preview(session)
+    for _, record in pairs(session.records) do
+        drop_native(record)
+    end
+    player:set_virtual_world(PLAY_WORLD + session.id)
+    local why = run_play(session, start)
+    if why then
+        say(player, "cannot play: " .. tostring(why), true)
+        session.playing = nil
+        session.returning = kit
+        resume(session)
+        return
+    end
+    say(player, "playing " .. session.map)
+end
+
+-- The play starts over from its start, the author's health, armor and weapons as they were when it began.
+local function restart_play(session)
+    local play = session.playing
+    play.map:unload()
+    give_kit(session.player, play.kit)
+    local why = run_play(session, play.start)
+    if why then
+        say(session.player, "cannot start over: " .. tostring(why), true)
+        play.map = nil
+        stop_play(session)
+    end
 end
 
 -- The session starts, after the question of a newer autosave if there is one.
@@ -3389,6 +4059,9 @@ local function open_session(player, map)
         undo = {},
         redo = {},
         extra = {},
+        scenario = { vars = {}, timers = {}, rules = {} },
+        worn = {},
+        play_log = {}, -- the last play's firings and reports, `Map:start_scenario`'s `on_trace`
         next_number = 0,
         grid = DEFAULT_GRID,
         angle = DEFAULT_ANGLE,
@@ -3439,7 +4112,14 @@ dlmp.add_event_handler("entity_select", dlmp.resource_root, function(player, ent
         return
     end
     local record = entity and session.by_handle[tostring(entity)]
-    if mode == "parent" then
+    if mode == "pick" and session.picking then
+        local key, why = studio.finish_pick(session, record)
+        push_studio(session)
+        if key then
+            dlmp.studio_answer(player, key, why == nil, why and fit(strip_controls(why), 160) or nil)
+        end
+        return
+    elseif mode == "pick" then
         if record then
             finish_attach(session, record)
         else
@@ -3449,6 +4129,9 @@ dlmp.add_event_handler("entity_select", dlmp.resource_root, function(player, ent
     else
         local before = session.selected
         session.selected = record
+        if record then
+            session.logic_selected = nil
+        end
         if (record and record.checkpoint) or (before and before.checkpoint) then
             refresh_checkpoints(session, false)
         end
@@ -3493,7 +4176,7 @@ end)
 -- The answer goes after what the action changed: the client shows the server's value, or why there is none.
 dlmp.add_event_handler("studio_action", dlmp.resource_root, function(player, name, args)
     local session = sessions[player:id()]
-    if not session or not session.started then
+    if not session or not session.started or session.playing or session.returning then
         return
     end
     local key, why, note = studio.action(session, name, args)
@@ -3514,6 +4197,13 @@ dlmp.add_event_handler("edit_end", dlmp.resource_root, function(player)
     end
 end)
 
+dlmp.add_event_handler("player_spawn", dlmp.root, function(player)
+    local session = sessions[player:id()]
+    if session and session.returning then
+        resume(session)
+    end
+end)
+
 dlmp.add_event_handler("player_disconnect", dlmp.root, function(player)
     local session = sessions[player:id()]
     if session then
@@ -3529,6 +4219,8 @@ local ACTIONS = {
     { "editor_delete", "Editor: delete", "Delete" },
     { "editor_save", "Editor: save", "Ctrl+S" },
     { "editor_grid", "Editor: grid 1 / 0.1 / 0.01 m", "Ctrl+G" },
+    { "editor_play", "Editor: play the map / stop", "Ctrl+P" },
+    { "editor_restart", "Editor: start the play over", "Ctrl+R" },
 }
 
 dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
@@ -3551,6 +4243,27 @@ dlmp.add_event_handler("player_action", dlmp.root, function(player, name, presse
     if not session or not session.started or not pressed then
         return
     end
+    if name == "editor_play" then
+        if session.playing then
+            stop_play(session)
+        elseif not session.returning then
+            studio.play(session)
+        end
+        push_studio(session)
+        return
+    elseif name == "editor_restart" then
+        if session.playing then
+            restart_play(session)
+        end
+        return
+    elseif session.playing or session.returning then
+        return
+    end
+    -- A key changes the map as an action of the Studio does: a rule's pick under way ends.
+    if session.picking then
+        session.picking = nil
+        dlmp.update_edit(player, { pick = false })
+    end
     if name == "editor_delete" then
         delete_selected(session)
     elseif name == "editor_duplicate" then
@@ -3565,6 +4278,26 @@ dlmp.add_event_handler("player_action", dlmp.root, function(player, name, presse
         cycle_grid(session)
     end
     push_studio(session)
+end)
+
+-- A play ends and starts over by chat too: a player who unbound the keys still has a way back to the editor.
+dlmp.add_command_handler("stop", function(player)
+    local session = sessions[player:id()]
+    if not (session and session.playing) then
+        return
+    end
+    stop_play(session)
+    push_studio(session)
+    return true
+end)
+
+dlmp.add_command_handler("restart", function(player)
+    local session = sessions[player:id()]
+    if not (session and session.playing) then
+        return
+    end
+    restart_play(session)
+    return true
 end)
 
 -- The stop takes the objects and the core's session by itself; the player's place is this resource's to give back.

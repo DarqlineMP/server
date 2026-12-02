@@ -50,7 +50,8 @@ per-recipient set of shown players; the client only creates and removes the copy
   vehicle's radius. Showing and hiding a vehicle that has other players inside, together with those players, is one
   transition: the players first, then the vehicle and its seats. A hide stops the relays at once, and its packets go out
   together once the queue has room; a show that lacks room waits as a whole and goes after the hides not yet sent.
-- **A spectate target** (`SetCamera mode = 2`) is shown at any distance.
+- **A spectate target** (`SetCamera mode = 2`) is shown at any distance; the occupants of a spectated vehicle
+  (`mode = 4`) come with it, as with any shown vehicle.
 - A label or a blip attached to a player is shown only while the player is shown.
 - The resource events `player_stream_in(player, for_player)` and `player_stream_out(player, for_player)` fire on every
   change of the set, scope changes included: they report the server's decision, not the creation of a copy on the
@@ -156,7 +157,7 @@ Example: [`player_sync.bin`](../fixtures/protocol/player_sync.bin).
   `paused`, the position or the life state.
 - A non-finite float, `yaw` outside `-180..=180` or `cam_yaw` outside `-π..=π` fails decoding
   ([strict decoding](README.md#strict-decoding)). The owner wraps both angles into these ranges before sending.
-- A frame is dropped if its position is outside the world (|x|, |y| ≤ 6000, z in `-200..=4000`), `parachute_stage > 3`,
+- A frame is dropped if its position is outside the world (|x|, |y| ≤ 6650, z in `-200..=4000`), `parachute_stage > 3`,
   `special_action > 8` or `jet_thrust` outside `-1..=1`.
 - The server takes the position and the pose (heading, `move_state`, crouch) only from the frame of a living player
   (alive both on the server and in the frame). A living player's position is held to what the body could have covered
@@ -898,22 +899,23 @@ spawn, it takes effect from the spawn. A new connection starts with its own came
 ```
 [u8     packet_id = 0x73]
 [u32    event_id]         // position in the per-recipient reliable stream
-[u8     mode]             // 0 own camera, 1 fixed, 2 spectate, 3 free (map editing session only); others are dropped by the client
+[u8     mode]             // 0 own camera, 1 fixed, 2 spectate a player, 3 free (map editing session only), 4 spectate a
+                          // vehicle; others are dropped by the client
 [f32;3  pos]              // mode 1: camera position, otherwise zeros
 [f32;3  look_at]          // mode 1: look-at point, otherwise zeros
 [u32    transition_ms]    // mode 1: transition from the current view, 0 = at once, at most 60000; otherwise 0
-[u8     target_present]   // mode 2: 1, otherwise 0
-[u32    target_id]
-[u32    target_token]     // generation of the target's id
-[u32    prev_action]      // mode 2: action_id (ActionDeclare) for the spectator panel, 0 = none
+[u8     target_present]   // modes 2 and 4: 1, otherwise 0
+[u32    target_id]        // mode 2: player id; mode 4: vehicle id
+[u32    target_token]     // mode 2: generation of the player id; mode 4: 0 (vehicle ids are not reused)
+[u32    prev_action]      // modes 2 and 4: action_id (ActionDeclare) for the spectator panel, 0 = none
 [u32    next_action]      // the same
 ```
 
 Total: 51 bytes.
 
 - While the camera is not its own, the player has no control ([SetFrozen](#setfrozen-0x72)), and players, vehicles,
-  pickups, blips and labels are streamed from the camera's position (`mode = 2`: from the target's position), not from
-  the body. Touching a pickup is still checked against the body.
+  pickups, blips and labels are streamed from the camera's position (`mode = 2` and `4`: from the target's position),
+  not from the body. Touching a pickup is still checked against the body.
 - Order on the lane: a foreign camera goes after `SetFrozen`, the return of the own camera before it.
 - A transition (`transition_ms > 0`) moves the camera from the current view to `pos` along the curve
   `(1 - cos(π·t)) / 2`; the stream center follows the same curve from the previous center. Server and client clocks are
@@ -924,6 +926,11 @@ Total: 51 bytes.
   spectating; while the client has no copy of the target, the view holds still. The panel shows the target's name and
   the keys the player bound to the two actions ([ActionDeclare](ui.md#actiondeclare-0x63)); pressing them is handled by
   the gamemode, there are no new Client → Server packets.
+- `mode = 4`: the vehicle is in the player's scope, with or without anyone in it. It is shown to the player at any
+  distance ([VehicleSync](vehicles.md#vehiclesync-0x36)). When the player changes scope or the vehicle is removed, the
+  server sends `mode = 0` and fires `spectate_lost(player, vehicle)` (`nil` once removed). An explosion and a respawn do
+  not end the spectating; while the client has no copy of the vehicle (a new life not yet created), the view holds
+  still. The panel shows the vehicle's model name and the same keys.
 - `mode = 3` starts from the current view, with zero position fields; the client flies the camera and reports its
   position ([EditCamera](editor.md#editcamera-0x8e)), and the world streams from it. It exists only in a map editing
   session ([EntityEdit](editor.md#entityedit-0x8d)); the end of the session returns the own camera, and while the
@@ -1068,7 +1075,7 @@ drives. It survives death and respawn; a new connection starts with the whole wo
 [u8  packet_id = 0x94]
 [u32 event_id]         // position in the per-recipient reliable stream
 [u8  enabled]          // 1 rectangle, 0 the whole world; > 1 fails decoding
-[f32 min_x]            // ─┐ with enabled = 1: finite, |v| <= 6000, min < max;
+[f32 min_x]            // ─┐ with enabled = 1: finite, |v| <= 6650, min < max;
 [f32 min_y]            //  │ with enabled = 0: zeros; otherwise the packet fails decoding
 [f32 max_x]            //  │
 [f32 max_y]            // ─┘
@@ -1096,7 +1103,7 @@ stops it when the session ends.
 [f32 pos_z]            // ─┘
 ```
 
-Total: 20 bytes. World bounds: |x|, |y| ≤ 6000 and z from −200 to 4000.
+Total: 20 bytes. World bounds: |x|, |y| ≤ 6650 and z from −200 to 4000.
 
 Example: [`play_sound.bin`](../fixtures/protocol/play_sound.bin), [`play_sound_interface.bin`](../fixtures/protocol/play_sound_interface.bin).
 

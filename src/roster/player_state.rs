@@ -667,11 +667,21 @@ impl PlayerState {
     }
 
     /// Where its world is streamed around: what its camera shows, not where its body stands.
-    pub(super) fn stream_center(&self, players: &HashMap<u32, ([f32; 3], WorldScope)>) -> [f32; 3] {
+    pub(super) fn stream_center(
+        &self,
+        players: &HashMap<u32, ([f32; 3], WorldScope)>,
+        vehicles: &HashMap<u32, ([f32; 3], WorldScope)>,
+    ) -> [f32; 3] {
         match self.camera {
             Camera::Own => self.last_pos,
             Camera::Fixed { pos, .. } => self.camera_move.map_or(pos, |m| m.center(pos)),
-            Camera::Spectate { target, .. } => players.get(&target).map_or(self.last_pos, |p| p.0),
+            Camera::Spectate { target, .. } => {
+                let place = match target {
+                    CameraTarget::Player { id, .. } => players.get(&id),
+                    CameraTarget::Vehicle(id) => vehicles.get(&id),
+                };
+                place.map_or(self.last_pos, |p| p.0)
+            }
             Camera::Free { pos } => pos,
         }
     }

@@ -257,8 +257,8 @@ function Player:color() end
 ---@return string|nil mode, string|nil err
 function Player:camera_mode() end
 
----The player its camera follows; nil unless it is spectating.
----@return Player|nil target, string|nil err
+---The player or vehicle its camera follows; nil unless it is spectating.
+---@return Player|Vehicle|nil target, string|nil err
 function Player:spectate_target() end
 
 ---True while the player is burning, as reported by its own client (set alight by `set_on_fire` or by any fire).
@@ -591,12 +591,13 @@ function Player:clear_chat_bubble() end
 ---@return boolean|nil ok, string|nil err
 function Player:set_camera(x, y, z, look_x, look_y, look_z, transition_ms) end
 
----Makes this player's camera follow another player, on foot and in vehicles; the mouse orbits the target. The target
----must be spawned and in this player's world; it may die and respawn. When it leaves that world or the server, the
----camera returns to the player and `spectate_lost` fires. `prev` and `next` name actions from `dlmp.register_action`;
----the spectator panel shows their keys. Switching the target on a key press is up to the gamemode, with another
----`spectate`.
----@param target Player
+---Makes this player's camera follow another player, on foot and in vehicles, or a vehicle, with or without anyone in
+---it; the mouse orbits the target. The target must be in this player's world, and a player target must be spawned; it
+---is shown to this player at any distance. A player target may die and respawn, and a vehicle may blow up and respawn.
+---When the target leaves that world or the server, or the vehicle is destroyed, the camera returns to the player and
+---`spectate_lost` fires. `prev` and `next` name actions from `dlmp.register_action`; the spectator panel shows their
+---keys. Switching the target on a key press is up to the gamemode, with another `spectate`.
+---@param target Player|Vehicle
 ---@param opts { prev: string|nil, next: string|nil }|nil
 ---@return boolean|nil ok, string|nil err
 function Player:spectate(target, opts) end
@@ -1453,8 +1454,86 @@ function Map:checkpoint(id) end
 ---@return Checkpoint|nil checkpoint, string|nil err
 function Map:give_checkpoint(id, player) end
 
----Removes everything the map placed. Stopping the resource does the same.
+---Creates the map's object, vehicle or pickup `id` anew in its document state, in the map's world: one marked
+---`spawn = false` that `load_map` left out, or one already placed, which is removed first, so its old handles stop
+---working. An object that the document attaches or hangs others on cannot be spawned alone, and one that objects were
+---attached to since the load is refused until they are detached. Fails when the server has no room or an object's
+---resource model is not running.
+---@param id string
+---@return Object|Vehicle|Pickup|nil entity, string|nil err
+function Map:spawn(id) end
+
+---Removes the live entity of the map's object, vehicle or pickup `id`; nothing to remove is not an error. `spawn`
+---makes it again. Refused for an object that others hang on, as `spawn` is.
+---@param id string
+---@return boolean|nil ok, string|nil err
+function Map:despawn(id) end
+
+---A firing of a rule as `on_trace` hears it, or a report of the scenario that belongs to no firing (`report`).
+---@class ScenarioTrace
+---@field seq number The order the firings began in; a report sits after the firing under way.
+---@field rule string|nil The rule's id; with `report`, the rule it is about, if any.
+---@field name string|nil The rule's name, empty for none.
+---@field event string|nil Its trigger's event.
+---@field player Player|nil Whom it fired for; nil for nobody.
+---@field failed_if integer|nil The condition of `if` that did not hold, or failed with `error`.
+---@field failed_any boolean|nil None of the conditions of `any` held, or one failed with `error`.
+---@field branch "do"|"else"|nil Which actions ran: `do` when the conditions held, `else` when they did not; nil when
+---neither had any to run or a condition failed with `error`.
+---@field done integer|nil The actions of `branch` that ran.
+---@field failed_do integer|nil The action of `branch` that failed with `error`.
+---@field error string|nil
+---@field outcome "success"|"fail"|nil The outcome an action reached.
+---@field ended boolean|nil The player's part or the scenario ended before the rest of the actions.
+---@field report string|nil A report of no firing: a dropped signal or a rule that is off.
+
+---Starts the map's scenario in this resource: its `start` rules fire at once, and the rules of the players the game
+---mode adds with `Scenario:join` fire as they act. One instance runs at a time, and `unload` stops it. Fails when the map
+---has no scenario or it is already running. A rule that names something the map lacks stays off, and an action that
+---fails ends that firing of its rule; both go to the server log and to `on_error`. Raises a Lua error when a callback
+---is not a function. `on_end` hears an outcome: for one player, who has left the scenario, or for everyone (`player`
+---nil), when the scenario has stopped. `on_signal` hears the scenario's `signal` actions. `on_trace`, for an editor or a
+---test, hears each firing once it is over, and each report that belongs to no firing (`ScenarioTrace`).
+---@param opts? { on_end: (fun(outcome: "success"|"fail", player: Player|nil))|nil, on_signal: (fun(name: string, player: Player|nil))|nil, on_error: (fun(text: string))|nil, on_trace: (fun(entry: ScenarioTrace))|nil }
+---@return Scenario|nil scenario, string|nil err
+function Map:start_scenario(opts) end
+
+---Removes everything the map placed or spawned and stops its scenario. Stopping the resource does the same.
 function Map:unload() end
+
+---A running scenario of a loaded map (`Map:start_scenario`).
+---@class Scenario
+local Scenario = {}
+
+---Adds the player: per-player variables start from their initial values, and the `join` rules fire. A player who
+---leaves the server leaves the scenario.
+---@param player Player
+---@return boolean|nil ok, string|nil err
+function Scenario:join(player) end
+
+---Removes the player: the `leave` rules fire, then the player's variables, timers, countdowns, worn objects and
+---checkpoints go. A player who does not take part is no error.
+---@param player Player
+---@return boolean ok
+function Scenario:leave(player) end
+
+---Fires the scenario's `signal` rules named `name`, for the player or for nobody. Fails when the signal is dropped: it is
+---sent again while its own rules run, or the event that led here sent 64 signals already.
+---@param name string
+---@param player? Player
+---@return boolean|nil ok, string|nil err
+function Scenario:signal(name, player) end
+
+---The players taking part.
+---@return Player[]
+function Scenario:players() end
+
+---@return boolean running
+function Scenario:is_running() end
+
+---Ends the scenario without firing `leave` rules: participants, timers, countdowns, worn objects and checkpoints go, the
+---map's entities stay as they are.
+function Scenario:stop() end
 
 ---A timer handle returned by `dlmp.set_timer`.
 ---@class Timer
@@ -1465,6 +1544,10 @@ function Timer:cancel() end
 
 ---@return boolean active
 function Timer:is_active() end
+
+---Milliseconds until the timer fires next, counted from the current server step; 0 once it is cancelled or done.
+---@return integer ms
+function Timer:remaining_ms() end
 
 ---A preset visual effect: smoke, a flare, dust or water, at a point or on a player or vehicle. Each client plays it
 ---only for show: it causes no damage or fire, has no collision and stops nothing. It is removed when its duration ends,
@@ -1874,8 +1957,9 @@ function DlmpHttp.request_await(request) end
 ---`vehicle_jack` fires when a player starts taking a vehicle from its driver (only while `dlmp.vehicle_jacking()`),
 ---after `vehicle_start_enter` allowed it; return `false` to refuse it, and the jacker takes a free passenger seat
 ---instead, as when jacking is disabled.
----`spectate_lost` fires when a spectate ends on its own: the target changed world or left the server (`target` nil). By
----then the camera is back with the player; a handler may spectate someone else. Observe-only.
+---`spectate_lost` fires when a spectate ends on its own: the target (a player or a vehicle) is no longer in the
+---spectator's world, or it left the server or was destroyed (`target` nil). By then the camera is back with the player;
+---a handler may spectate someone else. Observe-only.
 ---`player_stream_in` / `player_stream_out` fire when the server starts or stops showing `player` to `for_player`: they
 ---share a world and are within stream distance (a seated player follows its vehicle; a spectated player is always
 ---shown). This is the server's decision; the client may create the player a moment later. A disconnect raises only
@@ -2174,7 +2258,7 @@ function dlmp.send_message(player, message) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.send_chat(sender, recipients, text) end
 
----@class SpawnPoint The point must lie within the world (|x|, |y| <= 6000, -200 <= z <= 4000).
+---@class SpawnPoint The point must lie within the world (|x|, |y| <= 6650, -200 <= z <= 4000).
 ---@field x number
 ---@field y number
 ---@field z number
@@ -2253,7 +2337,7 @@ function dlmp.set_skin(player, model, variant) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.set_wanted(player, level) end
 
----@class TeleportArgs The point must lie within the world (|x|, |y| <= 6000, -200 <= z <= 4000).
+---@class TeleportArgs The point must lie within the world (|x|, |y| <= 6650, -200 <= z <= 4000).
 ---@field x number
 ---@field y number
 ---@field z? number Required unless `ground` is set. With `ground`, the height the server assumes for the player until
@@ -2514,7 +2598,7 @@ function dlmp.clear_world_bounds(player) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.play_sound(player, sound, x, y, z) end
 
----@class AudioStreamOpts The position must lie within the world: |x|, |y| <= 6000, -200 <= z <= 4000.
+---@class AudioStreamOpts The position must lie within the world: |x|, |y| <= 6650, -200 <= z <= 4000.
 ---@field volume? number 0..1, default 1
 ---@field x? number
 ---@field y? number
@@ -2549,7 +2633,7 @@ function dlmp.set_camera(player, x, y, z, look_x, look_y, look_z, transition_ms)
 
 ---Same as `Player:spectate`.
 ---@param player Player
----@param target Player
+---@param target Player|Vehicle
 ---@param opts { prev: string|nil, next: string|nil }|nil
 ---@return boolean|nil ok, string|nil err
 function dlmp.spectate(player, target, opts) end
@@ -2677,7 +2761,7 @@ function dlmp.is_weapon_allowed(weapon) end
 
 ---An explosion of one of the game's types: 0 grenade, 1 molotov, 2 rocket, 3 weak rocket, 4 car, 5 quick car, 6 boat,
 ---7 aircraft, 8 mine, 9 object, 10 tank shell, 11 small, 12 tiny.
----@class ExplosionSpec The point must lie within the world: |x|, |y| <= 6000, -200 <= z <= 4000.
+---@class ExplosionSpec The point must lie within the world: |x|, |y| <= 6650, -200 <= z <= 4000.
 ---@field x number
 ---@field y number
 ---@field z number
@@ -2700,7 +2784,7 @@ function dlmp.create_explosion(spec) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.detonate_satchels(player) end
 
----@class FireSpec The point must lie within the world: |x|, |y| <= 6000, -200 <= z <= 4000.
+---@class FireSpec The point must lie within the world: |x|, |y| <= 6650, -200 <= z <= 4000.
 ---@field x number
 ---@field y number
 ---@field z number
@@ -2710,7 +2794,7 @@ function dlmp.detonate_satchels(player) end
 ---@field virtual_world? integer Defaults to the creator's world, or 0 without a creator.
 ---@field interior? integer Defaults to the creator's interior, or 0 without a creator.
 
----@class ExtinguishSpec The point must lie within the world: |x|, |y| <= 6000, -200 <= z <= 4000.
+---@class ExtinguishSpec The point must lie within the world: |x|, |y| <= 6650, -200 <= z <= 4000.
 ---@field x number
 ---@field y number
 ---@field z number
@@ -2961,8 +3045,9 @@ function dlmp.create_colshape(spec) end
 function dlmp.destroy_colshape(colshape) end
 
 ---@class ObjectSpec
----@field model integer A game object model, or a resource model from `dlmp.get_model`. LOD, vehicle and ped models are
----rejected. A resource model keeps its size and goes, with its objects, when its resource stops.
+---@field model integer A game object model, a weapon model (321..373), or a resource model from `dlmp.get_model`.
+---LOD, vehicle and ped models are rejected. A weapon model keeps its size and has no collision: players, vehicles and
+---shots pass through its object. A resource model keeps its size and goes, with its objects, when its resource stops.
 ---@field x? number Required unless attached; when attached, the offset (default 0).
 ---@field y? number
 ---@field z? number
@@ -3077,10 +3162,13 @@ function dlmp.list_maps() end
 ---@return table|nil document, string|nil err
 function dlmp.read_map(name, opts) end
 
----Validates the document and replaces the whole file; on any failure the previous map is kept. Sets `saved_at`.
+---Validates the document and replaces the whole file; on any failure the previous map is kept. Sets `saved_at` and
+---`version`: 2 when the document has a `scenario` section or a `spawn` field, 1 otherwise.
 ---@param name string
----@param document table `version = 1` and the lists `object`, `vehicle`, `pickup`, `point`, `label`, `blip`, `marker`,
----`gang_zone`, `building_removal`, `colshape`, `checkpoint` and `effect`; other sections are kept as is. An object's
+---@param document table The lists `object`, `vehicle`, `pickup`, `point`, `label`, `blip`, `marker`, `gang_zone`,
+---`building_removal`, `colshape`, `checkpoint` and `effect`, and the `scenario` section (see Maps and scenarios);
+---other sections are kept as is. An object, a vehicle or a pickup with `spawn = false` waits for `Map:spawn`; an object
+---that is attached or carries others cannot wait. An object's
 ---`model` is a game model number or `"resource/model"`, a model a resource ships, which `load_map` finds among the
 ---running resources and which keeps its size. An object takes `scale` (0.1..10, as `Object:set_scale`) and
 ---`materials`, a list of `{ slot, color?, model?, model_slot? }` that `Object:set_material` takes, each slot once; past the world's 64 source models the document is refused. An
@@ -3093,10 +3181,12 @@ function dlmp.save_map(name, document, opts) end
 ---Creates a map's contents in a virtual world: objects, vehicles, pickups, labels, blips and markers at their
 ---coordinates, gang zones and building removals for everyone in that world, and colshapes, whose outlines are shown
 ---to nobody.
----Checkpoints remain templates (`Map:give_checkpoint`). Creation is all or nothing: nothing is created if the server
----has no room for everything or an object names a model of a resource that is not running. The created elements belong to this resource. Never reads an autosave.
+---Checkpoints remain templates (`Map:give_checkpoint`), and entities marked `spawn = false` wait for `Map:spawn`.
+---Creation is all or nothing: nothing is created if the server has no room for everything or an object names a model
+---of a resource that is not running. The created elements belong to this resource. `autosave` loads the draft that
+---`save_map` wrote with `autosave`, so an editor can play what it is editing.
 ---@param name string
----@param opts { virtual_world: integer|nil }|nil
+---@param opts { virtual_world: integer|nil, autosave: boolean|nil }|nil
 ---@return Map|nil map, string|nil err
 function dlmp.load_map(name, opts) end
 
@@ -3117,7 +3207,9 @@ function dlmp.load_map(name, opts) end
 ---The client's Studio, the session's workspace, is driven with `dlmp.studio_state`, `studio_rows` and `studio_form`;
 ---the player's actions in it come as `studio_action(player, name, args)` (docs/protocol/editor.md §StudioAction).
 ---@param player Player
----@param opts { grid: number|nil, angle: number|nil }|nil Snap steps: meters 0..1000 and degrees 0..360, 0 = none.
+---@param opts { grid: number|nil, angle: number|nil, camera: EditCameraPose|nil }|nil Snap steps: meters 0..1000 and degrees
+---0..360, 0 = none. `camera`: where the session's camera starts, as `Player:edit_camera` reports it; without it, where the
+---player looks.
 ---@return boolean|nil ok, string|nil err
 function dlmp.begin_edit(player, opts) end
 
@@ -3125,22 +3217,37 @@ function dlmp.begin_edit(player, opts) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.end_edit(player) end
 
----Updates the edit session: the snap steps, whether the next pick selects a parent (`entity_select` with mode
----`"parent"`, objects only), and the selected entity.
+---Updates the edit session: the snap steps, whether the next click on an entity is a pick (`entity_select` with mode
+---`"pick"`: an entity named for this resource, such as a parent to attach to or what a reference names; the selection
+---stays), and the selected entity.
 ---@param player Player
----@param opts { grid: number|nil, angle: number|nil, pick_parent: boolean|nil, selected: Object|Vehicle|Pickup|GangZone|Colshape|false|nil }
+---@param opts { grid: number|nil, angle: number|nil, pick: boolean|nil, selected: Object|Vehicle|Pickup|GangZone|Colshape|false|nil }
 ---@return boolean|nil ok, string|nil err
 function dlmp.update_edit(player, opts) end
+
+---What a scene group, a row, a form, a reference or a link is: the client draws each kind with its own icon and
+---color, and shows `rule`, `variable` and `timer` on the scene list's Logic tab. A colshape's kind names its form.
+---@alias StudioKind "object"|"vehicle"|"pickup"|"point"|"label"|"blip"|"marker"|"gang_zone"|"colshape_box"|"colshape_sphere"|"colshape_cylinder"|"checkpoint"|"building_removal"|"effect"|"rule"|"variable"|"timer"
 
 ---@class StudioGroup
 ---@field key string 1..16 of a-z, 0-9 and _.
 ---@field label string Up to 32 bytes.
+---@field kind StudioKind|nil What its rows are; nil when they differ, and each row names its own.
 ---@field count integer|nil Rows in the group.
+
+---@class EditCameraPose A camera's place and the direction it looks along, at least 0.5 long.
+---@field x number
+---@field y number
+---@field z number
+---@field front_x number
+---@field front_y number
+---@field front_z number
 
 ---@class StudioStateSpec
 ---@field title string|nil The document's name, up to 64 bytes.
 ---@field unsaved boolean|nil
----@field picking boolean|nil The next pick is a parent: the scene list offers parents.
+---@field picking boolean|nil A pick is under way: the next click on a row or an entity is a pick.
+---@field play_spawn boolean|nil Play starts at the map's first spawn point; the player sets it (`setting` `play_spawn`).
 ---@field rev integer|nil The document's revision; a field edit carries the revision of its form.
 ---@field undo integer|nil Steps that can be undone.
 ---@field redo integer|nil
@@ -3164,12 +3271,14 @@ function dlmp.studio_state(player, state) end
 ---@class StudioRowSpec
 ---@field id string
 ---@field group string The key of its group in the last state.
+---@field kind StudioKind|nil What it is; nil: its group's kind.
 ---@field catalog "game"|"vehicle"|"pickup"|"model"|nil The library its model is of: the client names the row by it;
 ---`model`: a resource model by the number `dlmp.get_model` gives.
 ---@field model integer|nil
 ---@field name string|nil Up to 48 bytes; empty or nil: the client names it by its model.
 ---@field depth integer|nil 0..64: the levels it hangs under another row.
 ---@field off boolean|nil It cannot be picked now.
+---@field broken boolean|nil It names what the document lacks.
 
 ---@class StudioRowsSpec
 ---@field group string|nil Its group's key; nil for a search.
@@ -3185,19 +3294,41 @@ function dlmp.studio_state(player, state) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.studio_rows(player, page) end
 
+---An item of the inspector, in order. A field (`number`, `toggle`, `text`, `color`, `choice`) holds a value;
+---`reference` names another row, which the player picks (`pick_begin`, then `pick` or `entity_select` with mode
+---`"pick"`); `add` offers what can be added (`set_field` with one of its options); `block` holds the fields after it
+---in its group, up to the next block, add, note or group; `note` is a line of text; `link` is a place in the world the
+---form names, and the client draws lines from each link with `from` to the others.
 ---@class StudioFieldSpec
----@field type "number"|"toggle"|"text"|"color"|"choice"
----@field key string 1..16 of a-z, 0-9 and _: what `set_field` names.
+---@field type "number"|"toggle"|"text"|"color"|"choice"|"reference"|"add"|"block"|"note"|"link"
+---@field key string|nil 1..16 of a-z, 0-9 and _: what `set_field`, `pick_begin` and `block` name; fields and blocks
+---share them. None for a note or a link.
 ---@field group string|nil The inspector's group, up to 32 bytes.
 ---@field label string|nil Up to 32 bytes.
----@field value number|boolean|string|integer|nil A number within min..max, a toggle, a text within max_len, a color 0xRRGGBB (nil for none where `none` allows), a choice among `options`.
+---@field value number|boolean|string|integer|nil A number within min..max, a toggle, a text within max_len, a color 0xRRGGBB (nil for none where `none` allows), a choice among `options`, a reference's row id (nil for none).
 ---@field min number|nil Number: required.
 ---@field max number|nil Number: required.
 ---@field whole boolean|nil Number: whole values only.
 ---@field axis "x"|"y"|"z"|nil Number: shown as that axis of a triple.
 ---@field max_len integer|nil Text: 1..255, required.
 ---@field none boolean|nil Color: none is allowed.
----@field options string[]|nil Choice: 1..32 of 1..32 bytes.
+---@field options string[]|nil Choice and add: 1..32 of 1..32 bytes.
+---@field kind StudioKind|nil Reference: the kind of the row it names, nil when the document lacks it. Link: what is there.
+---@field shown string|nil Reference: the name of the row it names, up to 48 bytes.
+---@field empty string|nil Reference: what naming none means, up to 48 bytes; given, the player may clear it (`set_field`
+---with no value).
+---@field logic boolean|nil Reference: its pick takes a row of the Logic tab, a variable or a timer.
+---@field go boolean|nil Reference: it only leads to the row it names, which a click selects; no pick begins.
+---@field title string|nil Block: up to 32 bytes.
+---@field remove boolean|nil Block: the actions offered (`block` with `args.value` `"remove"`, `"up"` or `"down"`).
+---@field up boolean|nil
+---@field down boolean|nil
+---@field text string|nil Note: 1..160 bytes.
+---@field warning boolean|nil Note: drawn as a warning.
+---@field pos number[]|nil Link: `{ x, y, z }` in the world.
+---@field name string|nil Link: up to 48 bytes.
+---@field from boolean|nil Link: the lines start here.
+---@field on_demand boolean|nil Link: it waits for `Map:spawn`.
 
 ---@class StudioFormSpec
 ---@field id string The row it edits.
@@ -3205,6 +3336,7 @@ function dlmp.studio_rows(player, page) end
 ---@field title string|nil Up to 48 bytes.
 ---@field catalog "game"|"vehicle"|"pickup"|"model"|nil
 ---@field model integer|nil
+---@field kind StudioKind|nil What it edits.
 ---@field parent string|nil The id of the row it hangs on.
 ---@field attributes boolean|nil It has attributes the player may edit.
 ---@field duplicate boolean|nil The actions offered.
@@ -3212,13 +3344,13 @@ function dlmp.studio_rows(player, page) end
 ---@field attach boolean|nil
 ---@field detach boolean|nil
 ---@field replace boolean|nil Replace its model with another library entry.
----@field fields StudioFieldSpec[]|nil In order; with the attributes, up to 64.
+---@field fields StudioFieldSpec[]|nil In order; with the attributes, up to 512.
 ---@field attrs { key: string, value: string }[]|nil Keys of A-Z a-z 0-9 _ up to 32 bytes, values of 1..64 bytes.
 
 ---Sends the inspector of the player's Studio; `nil` clears it. The core checks every `set_field`, `set_attr`,
----`remove_attr`, `duplicate`, `delete`, `attach_begin`, `detach` and `replace` against the last form sent: its id,
----revision, keys, types and limits. An edit made on an older revision is answered by the core and never reaches this
----resource. When a form fails to go, the core drops the last one too and takes no action on a form until one goes.
+---`remove_attr`, `duplicate`, `delete`, `attach_begin`, `detach`, `replace`, `pick_begin` and `block` against the last
+---form sent: its id, revision, keys, types and limits. An edit or a block action made on an older revision is answered
+---by the core and never reaches this resource. When a form fails to go, the core drops the last one too and takes no action on a form until one goes.
 ---@param player Player
 ---@param form StudioFormSpec|nil
 ---@return boolean|nil ok, string|nil err
@@ -3696,13 +3828,16 @@ function dlmp.reset_platform_action_key(action) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.show_action_prompt(player, action, text) end
 
+---Hides the player's action prompt. With `action`, it hides only a prompt of that action, so a script does not take
+---down a prompt another resource has shown since; an undeclared action fails with `nil, err`.
 ---@param player Player
+---@param action? string
 ---@return boolean|nil ok, string|nil err
-function dlmp.hide_action_prompt(player) end
+function dlmp.hide_action_prompt(player, action) end
 
 -- --- Vehicles ---
 
----@class VehicleSpec The position must lie within the world (|x|, |y| <= 6000, -200 <= z <= 4000).
+---@class VehicleSpec The position must lie within the world (|x|, |y| <= 6650, -200 <= z <= 4000).
 ---@field model integer Vehicle model id (400..611). A train engine spawns a whole train on the track nearest to x, y, z: 537 (freight, three flatcars), 538 (passenger, three coaches), 449 (a tram); carriages (569, 570, 590) cannot be spawned on their own.
 ---@field x number
 ---@field y number
@@ -3842,7 +3977,7 @@ function dlmp.vehicle_jacking() end
 function dlmp.respawn_vehicle(vehicle) end
 
 ---Moves a vehicle and its occupants for everyone and stops it there (a frozen vehicle is held there). A vehicle on a
----tow link or a winch is released first. The position must be within the world (|x|, |y| <= 6000, -200 <= z <= 4000).
+---tow link or a winch is released first. The position must be within the world (|x|, |y| <= 6650, -200 <= z <= 4000).
 ---Not for trains or wrecks.
 ---@param vehicle Vehicle
 ---@param x number

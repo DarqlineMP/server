@@ -31,6 +31,8 @@ resources are a good starting point:
 - `sandbox` adds chat commands for testing each API feature manually. It gives any player vehicles, weapons and money,
   so do not run it on a public server.
 - `map_editor` is an in-game map editor.
+- `local_chat` limits chat to the players nearby, with whisper, shout and global chat commands. Run it with a game
+  mode that does not handle chat itself.
 - `accounts` signs players in with accounts tied to their launcher installation.
 
 The documentation site [docs.darqline.com](https://docs.darqline.com) is built from `docs/`.
@@ -44,6 +46,9 @@ The documentation site [docs.darqline.com](https://docs.darqline.com) is built f
   TypeScript and Preact; [`resources/.types/darqlinemp.d.ts`](resources/.types/darqlinemp.d.ts) types the page API.
 - [`examples/web-auth-provider/`](examples/web-auth-provider/README.md) is a minimal web sign-in provider for the
   `accounts` resource.
+- [`examples/migration-deathmatch/`](docs/migration/example.md) is a small Pawn game mode and its port to a resource.
+- [`examples/zone-capture/`](docs/guides/testing.md) is a small game mode with headless tests, the example of the
+  testing and coding agent guides.
 
 ## Repository layout
 
@@ -57,7 +62,7 @@ The documentation site [docs.darqline.com](https://docs.darqline.com) is built f
 | `docs/api/` | the API reference pages, built from `resources/.types/dlmp.lua` |
 | `docs/adr/` | architecture decisions: what was decided about the server, the protocol and the SDK, and why |
 | `docs/.vitepress/` | the documentation site ([VitePress](https://vitepress.dev)) |
-| `examples/` | programs that work with the server from outside |
+| `examples/` | programs that work with the server from outside, and example resources for the guides |
 
 ## Development
 

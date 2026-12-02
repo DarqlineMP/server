@@ -1366,6 +1366,7 @@ fn a_map_with_a_size_the_world_has_no_room_for_creates_nothing() {
         stream_distance: 100.0,
         scale,
         materials: Vec::new(),
+        spawn: true,
     };
     let document = MapDocument {
         objects: vec![at(1.0, 1.0), at(2.0, 0.5)],
@@ -1413,6 +1414,7 @@ fn a_map_object_of_a_resource_model_loads_while_its_resource_runs() {
         stream_distance: 100.0,
         scale: 1.0,
         materials: Vec::new(),
+        spawn: true,
     };
     let document = MapDocument {
         objects: vec![

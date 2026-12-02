@@ -14,6 +14,7 @@ fn an_action_prompt_goes_with_its_writer_or_its_action() {
             function drop(name) return dlmp.unregister_action(name) end
             function show(id, name) return dlmp.show_action_prompt(dlmp.get_player(id), name, "Sit") end
             function hide(id) return dlmp.hide_action_prompt(dlmp.get_player(id)) end
+            function hide_of(id, name) return dlmp.hide_action_prompt(dlmp.get_player(id), name) end
             function to_root(name) return (pcall(dlmp.show_action_prompt, dlmp.root, name, "Sit")) end
             function empty(id, name) return dlmp.show_action_prompt(dlmp.get_player(id), name, " ") end
         "#;
@@ -54,6 +55,17 @@ fn an_action_prompt_goes_with_its_writer_or_its_action() {
     let ((ok, _), sends) = call(&mut h, a, format!("return hide({first})"));
     assert_eq!(ok, Some(true));
     assert_eq!(hidden(&sends), 1, "taken down from Lua");
+
+    // Naming its action, a caller takes down that prompt and no other.
+    call(&mut h, a, "return declare('stand')".into());
+    call(&mut h, a, show.clone());
+    let ((ok, _), sends) = call(&mut h, a, format!("return hide_of({first}, 'stand')"));
+    assert_eq!((ok, hidden(&sends)), (Some(true), 0), "another action's prompt stays");
+    let ((ok, err), _) = call(&mut h, a, format!("return hide_of({first}, 'nope')"));
+    assert!(ok.is_none() && err.is_some(), "no such action");
+    let ((ok, _), sends) = call(&mut h, a, format!("return hide_of({first}, 'sit')"));
+    assert_eq!((ok, hidden(&sends)), (Some(true), 1));
+    call(&mut h, a, "return drop('stand')".into());
 
     call(&mut h, a, show.clone());
     let (_, sends) = call(&mut h, a, "return drop('sit')".into());

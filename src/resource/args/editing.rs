@@ -4,10 +4,12 @@ use mlua::{Table, Value};
 
 use crate::protocol::{
     MAX_STUDIO_GROUPS, MAX_STUDIO_ITEMS, MAX_STUDIO_ROW_DEPTH, MAX_STUDIO_ROWS, STUDIO_ATTR_KEY_LEN,
-    STUDIO_ATTR_VALUE_LEN, STUDIO_CATALOG_GAME, STUDIO_CATALOG_MODEL, STUDIO_CATALOG_NONE, STUDIO_CATALOG_PICKUP,
-    STUDIO_CATALOG_VEHICLE, STUDIO_FORM_ATTACH, STUDIO_FORM_ATTRS, STUDIO_FORM_DELETE, STUDIO_FORM_DETACH,
-    STUDIO_FORM_DUPLICATE, STUDIO_FORM_REPLACE, STUDIO_FORM_TITLE_LEN, STUDIO_HINT_LEN, STUDIO_ID_LEN, STUDIO_KEY_LEN,
-    STUDIO_LABEL_LEN, STUDIO_OPEN, STUDIO_PICKING, STUDIO_ROW_NAME_LEN, STUDIO_SEARCH_LEN, STUDIO_SOURCE_BUILDING,
+    STUDIO_ATTR_VALUE_LEN, STUDIO_BLOCK_DOWN, STUDIO_BLOCK_REMOVE, STUDIO_BLOCK_UP, STUDIO_CATALOG_GAME,
+    STUDIO_CATALOG_MODEL, STUDIO_CATALOG_NONE, STUDIO_CATALOG_PICKUP, STUDIO_CATALOG_VEHICLE, STUDIO_FORM_ATTACH,
+    STUDIO_FORM_ATTRS, STUDIO_FORM_DELETE, STUDIO_FORM_DETACH, STUDIO_FORM_DUPLICATE, STUDIO_FORM_REPLACE,
+    STUDIO_FORM_TITLE_LEN, STUDIO_HINT_LEN, STUDIO_ID_LEN, STUDIO_KEY_LEN, STUDIO_KINDS, STUDIO_LABEL_LEN,
+    STUDIO_LINK_FROM, STUDIO_LINK_ON_DEMAND, STUDIO_NOTE_LEN, STUDIO_OPEN, STUDIO_PICKING, STUDIO_PLAY_SPAWN,
+    STUDIO_REF_GO, STUDIO_REF_LOGIC, STUDIO_ROW_NAME_LEN, STUDIO_SEARCH_LEN, STUDIO_SOURCE_BUILDING,
     STUDIO_SOURCE_EFFECT, STUDIO_SOURCE_GAME, STUDIO_SOURCE_LOGIC, STUDIO_SOURCE_MODEL, STUDIO_SOURCE_PICKUP,
     STUDIO_SOURCE_VEHICLE, STUDIO_TEXT_LEN, STUDIO_TITLE_LEN, STUDIO_UNSAVED, StudioFieldValue, StudioFormHead,
     StudioGroup, StudioItem, StudioRow, StudioRowsHead, StudioState, studio_id_ok, studio_items_ok, studio_key_ok,
@@ -39,11 +41,19 @@ pub(crate) fn parse_edit(opts: Option<Table>) -> mlua::Result<EditParams> {
             return Err(mlua::Error::RuntimeError(SELECTED_KINDS.into()));
         }
     };
+    let camera = match t.get::<Option<Table>>("camera")? {
+        None => None,
+        Some(c) => Some((
+            [c.get("x")?, c.get("y")?, c.get("z")?],
+            [c.get("front_x")?, c.get("front_y")?, c.get("front_z")?],
+        )),
+    };
     Ok(EditParams {
         grid: t.get("grid")?,
         angle: t.get("angle")?,
-        pick_parent: t.get("pick_parent")?,
+        pick: t.get("pick")?,
         selected,
+        camera,
     })
 }
 
@@ -61,6 +71,38 @@ fn studio_text(t: &Table, what: &str, name: &str, max: usize) -> mlua::Result<St
 
 fn studio_bad(what: &str, why: &str) -> mlua::Error {
     mlua::Error::RuntimeError(format!("{what}: {why}"))
+}
+
+/// A kind by its name (`STUDIO_KINDS`); none when absent.
+fn studio_kind(t: &Table, what: &str) -> mlua::Result<u8> {
+    let Some(name) = t.get::<Option<String>>("kind")? else {
+        return Ok(0);
+    };
+    match STUDIO_KINDS.iter().skip(1).position(|k| *k == name) {
+        Some(at) => Ok(at as u8 + 1),
+        None => Err(studio_bad(
+            what,
+            "a kind is object, vehicle, pickup, point, label, blip, marker, gang_zone, colshape_box, \
+             colshape_sphere, colshape_cylinder, checkpoint, building_removal, effect, rule, variable or timer",
+        )),
+    }
+}
+
+/// Whether the flag `name` is set in `t`.
+fn studio_flag(t: &Table, name: &str, flag: u8) -> mlua::Result<u8> {
+    Ok(if t.get::<Option<bool>>(name)?.unwrap_or(false) {
+        flag
+    } else {
+        0
+    })
+}
+
+fn studio_key(t: &Table, what: &str) -> mlua::Result<String> {
+    let key = studio_text(t, what, "key", STUDIO_KEY_LEN)?;
+    if !studio_key_ok(&key) {
+        return Err(studio_bad(what, "a field's key is 1 to 16 of a-z, 0-9 and _"));
+    }
+    Ok(key)
 }
 
 /// What a row's or a form's model is: its catalog by name and the number.
@@ -101,6 +143,9 @@ pub(crate) fn parse_studio_state(state: Option<Table>) -> mlua::Result<StudioSta
     if t.get::<Option<bool>>("picking")?.unwrap_or(false) {
         flags |= STUDIO_PICKING;
     }
+    if t.get::<Option<bool>>("play_spawn")?.unwrap_or(false) {
+        flags |= STUDIO_PLAY_SPAWN;
+    }
     let mut sources = 0;
     if let Some(list) = t.get::<Option<Table>>("sources")? {
         for name in list.sequence_values::<String>() {
@@ -132,6 +177,7 @@ pub(crate) fn parse_studio_state(state: Option<Table>) -> mlua::Result<StudioSta
             groups.push(StudioGroup {
                 key,
                 label: studio_text(&group, WHAT, "label", STUDIO_LABEL_LEN)?,
+                kind: studio_kind(&group, WHAT)?,
                 count: group.get::<Option<u32>>("count")?.unwrap_or(0),
             });
         }
@@ -192,11 +238,13 @@ pub(crate) fn parse_studio_rows(t: Table) -> mlua::Result<(StudioRowsHead, Vec<(
                 StudioRow {
                     id,
                     group: 0,
+                    kind: studio_kind(&row, WHAT)?,
                     catalog,
                     model,
                     name: studio_text(&row, WHAT, "name", STUDIO_ROW_NAME_LEN)?,
                     depth,
                     off: row.get::<Option<bool>>("off")?.unwrap_or(false),
+                    broken: row.get::<Option<bool>>("broken")?.unwrap_or(false),
                 },
             ));
         }
@@ -210,10 +258,36 @@ pub(crate) fn parse_studio_rows(t: Table) -> mlua::Result<(StudioRowsHead, Vec<(
 fn studio_field(f: &Table) -> mlua::Result<StudioItem> {
     const WHAT: &str = "studio_form";
     let kind: String = f.get("type")?;
-    let key = studio_text(f, WHAT, "key", STUDIO_KEY_LEN)?;
-    if !studio_key_ok(&key) {
-        return Err(studio_bad(WHAT, "a field's key is 1 to 16 of a-z, 0-9 and _"));
+    match kind.as_str() {
+        "block" => {
+            return Ok(StudioItem::Block {
+                group: studio_text(f, WHAT, "group", STUDIO_LABEL_LEN)?,
+                key: studio_key(f, WHAT)?,
+                title: studio_text(f, WHAT, "title", STUDIO_LABEL_LEN)?,
+                flags: studio_flag(f, "remove", STUDIO_BLOCK_REMOVE)?
+                    | studio_flag(f, "up", STUDIO_BLOCK_UP)?
+                    | studio_flag(f, "down", STUDIO_BLOCK_DOWN)?,
+            });
+        }
+        "note" => {
+            return Ok(StudioItem::Note {
+                group: studio_text(f, WHAT, "group", STUDIO_LABEL_LEN)?,
+                warning: f.get::<Option<bool>>("warning")?.unwrap_or(false),
+                text: studio_text(f, WHAT, "text", STUDIO_NOTE_LEN)?,
+            });
+        }
+        "link" => {
+            let pos: [f32; 3] = f.get("pos")?;
+            return Ok(StudioItem::Link {
+                kind: studio_kind(f, WHAT)?,
+                flags: studio_flag(f, "from", STUDIO_LINK_FROM)? | studio_flag(f, "on_demand", STUDIO_LINK_ON_DEMAND)?,
+                pos,
+                name: studio_text(f, WHAT, "name", STUDIO_ROW_NAME_LEN)?,
+            });
+        }
+        _ => {}
     }
+    let key = studio_key(f, WHAT)?;
     let value = match kind.as_str() {
         "number" => StudioFieldValue::Number {
             value: f.get("value")?,
@@ -248,10 +322,20 @@ fn studio_field(f: &Table) -> mlua::Result<StudioItem> {
                 value: u8::try_from(at).unwrap_or(u8::MAX),
             }
         }
+        "reference" => StudioFieldValue::Reference {
+            kind: studio_kind(f, WHAT)?,
+            value: studio_text(f, WHAT, "value", STUDIO_ID_LEN)?,
+            shown: studio_text(f, WHAT, "shown", STUDIO_ROW_NAME_LEN)?,
+            empty: studio_text(f, WHAT, "empty", STUDIO_ROW_NAME_LEN)?,
+            flags: studio_flag(f, "logic", STUDIO_REF_LOGIC)? | studio_flag(f, "go", STUDIO_REF_GO)?,
+        },
+        "add" => StudioFieldValue::Add {
+            options: f.get("options")?,
+        },
         _ => {
             return Err(studio_bad(
                 WHAT,
-                "a field's type is number, toggle, text, color or choice",
+                "a field's type is number, toggle, text, color, choice, reference, add, block, note or link",
             ));
         }
     };
@@ -297,6 +381,7 @@ pub(crate) fn parse_studio_form(form: Option<Table>) -> mlua::Result<(StudioForm
         title: studio_text(&t, WHAT, "title", STUDIO_FORM_TITLE_LEN)?,
         catalog,
         model,
+        kind: studio_kind(&t, WHAT)?,
         parent,
         flags,
     };
@@ -316,13 +401,15 @@ pub(crate) fn parse_studio_form(form: Option<Table>) -> mlua::Result<(StudioForm
         }
     }
     if items.len() > MAX_STUDIO_ITEMS {
-        return Err(studio_bad(WHAT, "up to 64 fields and attributes together"));
+        return Err(studio_bad(WHAT, "up to 512 fields and attributes together"));
     }
     if !studio_items_ok(&head, &items) {
         return Err(studio_bad(
             WHAT,
-            "a field breaks its limits (a number in min..max, a choice of 1..32 options, a text within max_len 1..255, \
-             a color 0..0xFFFFFF or none where allowed), a key repeats, or an attribute's key or value is malformed",
+            "a field breaks its limits (a number in min..max, a choice or an add of 1..32 options, a text within \
+             max_len 1..255, a color 0..0xFFFFFF or none where allowed, a reference's value an id and its kind 0 \
+             without one, a note of 1..160 bytes, a link within the world), a key repeats, or an attribute's key or \
+             value is malformed",
         ));
     }
     Ok((head, items))

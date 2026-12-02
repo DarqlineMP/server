@@ -92,10 +92,10 @@ pub use crate::event::{
     PlayerDamage, PlayerDeath, PlayerInteriorChange, PlayerKeyChange, PlayerPause, PlayerProjectileCreate,
     PlayerRemoteExit, PlayerStateChange, PlayerStreamChange, PlayerSuspicion, PlayerVehicleChange, PlayerVoice,
     PlayerWaypoint, PlayerWeaponFire, PlayerWeaponReload, PlayerWeaponSwitch, RemoteEnterRequest, RemoteExitReason,
-    SatchelDetonateRequest, ServerEvent, ShotTarget, SpectateLoss, StealthKillRequest, StudioAction, StudioEvent,
-    StudioValueArg, TrailerHitchRequest, TrailerUnhitch, VehicleControlRequest, VehicleDamageChange, VehicleDeath,
-    VehicleDeathCause, VehicleEnterRequest, VehicleJackRequest, VehicleSyncerChange, ViewActionEvent, ViewClosed,
-    ViewReady, VoiceChannelChange, WinchLiftRequest, WinchRelease,
+    SatchelDetonateRequest, ServerEvent, ShotTarget, SpectateLoss, SpectateTarget, StealthKillRequest, StudioAction,
+    StudioEvent, StudioValueArg, TrailerHitchRequest, TrailerUnhitch, VehicleControlRequest, VehicleDamageChange,
+    VehicleDeath, VehicleDeathCause, VehicleEnterRequest, VehicleJackRequest, VehicleSyncerChange, ViewActionEvent,
+    ViewClosed, ViewReady, VoiceChannelChange, WinchLiftRequest, WinchRelease,
 };
 pub use crate::hud::{HudOwner, HudTarget};
 pub use crate::ids::{

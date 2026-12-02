@@ -11,7 +11,7 @@ use crate::test_support::{Harness, connect};
 
 // The sandbox's surface: every module's handlers and commands.
 const SANDBOX_EVENT_HANDLERS: usize = 54;
-const SANDBOX_COMMANDS: usize = 145;
+const SANDBOX_COMMANDS: usize = 146;
 
 #[test]
 fn rmb_removes_buildings_around_the_caller_and_off_brings_them_back() {

@@ -30,23 +30,25 @@ impl EditTarget {
 pub(super) struct EditSession {
     pub(super) grid: f32,
     pub(super) angle: f32,
-    pub(super) pick_parent: bool,
+    pub(super) pick: bool,
     pub(super) selected: Option<EditTarget>,
     pub(super) front: [f32; 3],
     pub(super) camera_seq: Option<u32>, // of the last report taken; each session starts over
 }
 
 impl EditSession {
-    pub(super) fn packet(&self, event_id: u32) -> Outbound {
+    /// The state of the session; `camera` only on the state that opens it.
+    pub(super) fn packet(&self, event_id: u32, camera: Option<([f32; 3], [f32; 3])>) -> Outbound {
         let (selected_kind, selected) = self.selected.map_or((EDIT_KIND_OBJECT, 0), EditTarget::wire);
         Outbound::EditState {
             event_id,
             active: true,
             grid: self.grid,
             angle: self.angle,
-            pick_parent: self.pick_parent,
+            pick: self.pick,
             selected_kind,
             selected,
+            camera,
         }
     }
 }
@@ -72,7 +74,7 @@ pub(crate) enum EditError {
 pub(crate) struct EditUpdate {
     pub grid: Option<f32>,
     pub angle: Option<f32>,
-    pub pick_parent: Option<bool>,
+    pub pick: Option<bool>,
     pub selected: Option<Option<EditTarget>>,
 }
 
@@ -84,7 +86,7 @@ pub(crate) type EditOutcome = (Option<(u32, EditInput)>, Vec<Send>);
 pub(crate) enum EditInput {
     Select(EditTarget),
     Deselect,
-    PickParent(u32),
+    Pick(EditTarget),
     Commit {
         target: EditTarget,
         pos: [f32; 3],
@@ -99,13 +101,16 @@ pub(crate) enum EditInput {
 impl Roster {
     /// Opens the player's edit session: its camera flies free and its controls are taken until the session ends. Only a
     /// living player on foot: its death would end it at once, and a seat would leave its vehicle to a syncer.
-    pub(crate) fn begin_edit(&mut self, id: u32, grid: f32, angle: f32) -> Result<Vec<Send>, EditError> {
+    /// `camera`, a position and a view direction, is where the camera starts; None leaves it where the player looks.
+    pub(crate) fn begin_edit(
+        &mut self,
+        id: u32,
+        grid: f32,
+        angle: f32,
+        camera: Option<([f32; 3], [f32; 3])>,
+    ) -> Result<Vec<Send>, EditError> {
         let seated = self.vehicle_seat_of(id).is_some();
-        let players: HashMap<u32, ([f32; 3], WorldScope)> = self
-            .clients
-            .values()
-            .map(|c| (c.player.id, (c.player.last_pos, c.player.scope)))
-            .collect();
+        let (players, vehicles) = (self.player_places(), self.vehicle_places());
         let now = self.now;
         let (&addr, c) = self.clients.entry_by_id_mut(id).ok_or(EditError::PlayerNotFound)?;
         if !c.player.is_spawned() || !c.player.alive {
@@ -123,13 +128,14 @@ impl Roster {
         let edit = EditSession {
             grid,
             angle,
-            pick_parent: false,
+            pick: false,
             selected: None,
-            front: [1.0, 0.0, 0.0],
+            front: camera.map_or([1.0, 0.0, 0.0], |(_, front)| front),
             camera_seq: None,
         };
+        let start = camera;
         let camera = Camera::Free {
-            pos: c.player.stream_center(&players),
+            pos: start.map_or_else(|| c.player.stream_center(&players, &vehicles), |(pos, _)| pos),
         };
         let mut out = Vec::new();
         out.extend(sync_camera_controls(addr, c, true, now));
@@ -142,7 +148,7 @@ impl Roster {
         out.push(Send::one(addr, camera_packet));
         let state = c
             .reliable
-            .enqueue_critical(now, |event_id| edit.packet(event_id))
+            .enqueue_critical(now, |event_id| edit.packet(event_id, start))
             .ok_or(EditError::QueueFull)?;
         c.player.edit = Some(edit);
         c.player.studio = None;
@@ -165,9 +171,10 @@ impl Roster {
                     active: false,
                     grid: 0.0,
                     angle: 0.0,
-                    pick_parent: false,
+                    pick: false,
                     selected_kind: EDIT_KIND_OBJECT,
                     selected: 0,
+                    camera: None,
                 })
                 .map(|packet| Send::one(addr, packet)),
         );
@@ -207,11 +214,11 @@ impl Roster {
         let mut edit = c.player.edit.ok_or(EditError::NotOpen)?;
         edit.grid = update.grid.unwrap_or(edit.grid);
         edit.angle = update.angle.unwrap_or(edit.angle);
-        edit.pick_parent = update.pick_parent.unwrap_or(edit.pick_parent);
+        edit.pick = update.pick.unwrap_or(edit.pick);
         edit.selected = update.selected.unwrap_or(edit.selected);
         let packet = c
             .reliable
-            .enqueue(now, |event_id| edit.packet(event_id))
+            .enqueue(now, |event_id| edit.packet(event_id, None))
             .ok_or(EditError::QueueFull)?;
         c.player.edit = Some(edit);
         Ok(vec![Send::one(addr, packet)])
@@ -265,7 +272,7 @@ impl Roster {
                 });
                 spec.and_then(|spec| match action {
                     EDIT_SELECT => Some(EditInput::Select(EditTarget::Object(id))),
-                    EDIT_PICK_PARENT => edit.pick_parent.then_some(EditInput::PickParent(id)),
+                    EDIT_PICK => edit.pick.then_some(EditInput::Pick(EditTarget::Object(id))),
                     EDIT_COMMIT => {
                         let place_ok = if spec.parent.is_some() {
                             object_offset_ok(pos)
@@ -301,6 +308,7 @@ impl Roster {
                 });
                 vehicle.and_then(|v| match action {
                     EDIT_SELECT => Some(EditInput::Select(EditTarget::Vehicle(id))),
+                    EDIT_PICK => edit.pick.then_some(EditInput::Pick(EditTarget::Vehicle(id))),
                     EDIT_COMMIT => (edit.selected == Some(EditTarget::Vehicle(id))
                         && u32::from(v.pose_rev) == rev
                         && pos_in_world(pos)
@@ -321,6 +329,7 @@ impl Roster {
                     .find(|p| p.id == id && p.active && c.player.streamed.contains(&id) && p.scope == c.player.scope);
                 pickup.and_then(|p| match action {
                     EDIT_SELECT => Some(EditInput::Select(EditTarget::Pickup(id))),
+                    EDIT_PICK => edit.pick.then_some(EditInput::Pick(EditTarget::Pickup(id))),
                     EDIT_COMMIT => (edit.selected == Some(EditTarget::Pickup(id))
                         && p.rev == rev
                         && pickup_pos_in_world(pos)
@@ -342,6 +351,7 @@ impl Roster {
                     .filter(|(spec, _)| c.shown_elements.has_gang_zone(id) && spec.scope == c.player.scope);
                 zone.and_then(|(_, zone_rev)| match action {
                     EDIT_SELECT => Some(EditInput::Select(EditTarget::GangZone(id))),
+                    EDIT_PICK => edit.pick.then_some(EditInput::Pick(EditTarget::GangZone(id))),
                     EDIT_COMMIT => (edit.selected == Some(EditTarget::GangZone(id))
                         && zone_rev == rev
                         && pos[2] == 0.0
@@ -364,6 +374,7 @@ impl Roster {
                     .filter(|_| c.shown_elements.has_colshape(id));
                 shape.and_then(|(form, shape_rev)| match action {
                     EDIT_SELECT => Some(EditInput::Select(EditTarget::Colshape(id))),
+                    EDIT_PICK => edit.pick.then_some(EditInput::Pick(EditTarget::Colshape(id))),
                     EDIT_COMMIT if edit.selected == Some(EditTarget::Colshape(id)) && shape_rev == rev => {
                         ColshapeForm::from_wire(form.wire().0, pos, rot)
                             .filter(ColshapeForm::is_valid)
@@ -378,7 +389,7 @@ impl Roster {
             Some(input) => {
                 match input {
                     EditInput::Select(target) => edit.selected = Some(target),
-                    EditInput::PickParent(_) => edit.pick_parent = false,
+                    EditInput::Pick(_) => edit.pick = false,
                     EditInput::Commit { .. } | EditInput::Reshape { .. } | EditInput::Deselect => {}
                 }
                 c.player.edit = Some(edit);
@@ -403,8 +414,8 @@ impl Roster {
                 c.shown_elements.stale_colshape(id);
                 (None, Vec::new())
             }
-            None if action == EDIT_SELECT || action == EDIT_PICK_PARENT => {
-                let packet = c.reliable.enqueue(now, |event_id| edit.packet(event_id));
+            None if action == EDIT_SELECT || action == EDIT_PICK => {
+                let packet = c.reliable.enqueue(now, |event_id| edit.packet(event_id, None));
                 (None, packet.map(|packet| Send::one(addr, packet)).into_iter().collect())
             }
             None => (None, Vec::new()),

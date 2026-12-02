@@ -1,8 +1,9 @@
 //! A player's camera: fixed, spectating and reset.
 
+use crate::event::SpectateTarget;
 use crate::ids::PlayerId;
 use crate::protocol::camera_point_ok;
-use crate::roster::{Camera, CameraError};
+use crate::roster::{Camera, CameraError, CameraTarget};
 use crate::send::Send;
 
 use super::ServerApi;
@@ -16,7 +17,7 @@ pub enum CameraView {
         pos: [f32; 3],
         look_at: [f32; 3],
     },
-    Spectate(PlayerId),
+    Spectate(SpectateTarget),
     /// Flown by the player in its edit session.
     Free,
 }
@@ -48,13 +49,15 @@ impl ServerApi<'_> {
         self.set_camera(id, Camera::Fixed { pos, look_at }, transition_ms)
     }
 
-    /// Follows `target` with the player's camera, on foot and in a vehicle. The target must be spawned and in the player's
-    /// world; when it leaves that world or the server the camera returns (`spectate_lost`). `prev` / `next` name
-    /// the declared actions the spectator panel shows for changing the target; the gamemode handles their presses.
+    /// Follows `target` with the player's camera: another player, on foot and in a vehicle, or a vehicle, with or without
+    /// anyone in it. The target must be in the player's world, a player also spawned; it is streamed to the player at
+    /// any distance. When the target leaves that world or the server, or the vehicle is removed, the camera returns
+    /// (`spectate_lost`); a death, an explosion and a respawn do not end it. `prev` / `next` name the declared actions
+    /// the spectator panel shows for changing the target; the gamemode handles their presses.
     pub fn spectate(
         &mut self,
         id: PlayerId,
-        target: PlayerId,
+        target: impl Into<SpectateTarget>,
         prev: Option<&str>,
         next: Option<&str>,
     ) -> Result<Vec<Send>, ApiError> {
@@ -69,15 +72,20 @@ impl ServerApi<'_> {
                 .ok_or(ApiError::InvalidCamera("no action of that name")),
         };
         let (prev_action, next_action) = (action(prev)?, action(next)?);
-        let token = self
-            .roster
-            .player_token(target.0)
-            .ok_or(ApiError::InvalidCamera("the target is gone"))?;
+        let target = match target.into() {
+            SpectateTarget::Player(target) => CameraTarget::Player {
+                id: target.0,
+                token: self
+                    .roster
+                    .player_token(target.0)
+                    .ok_or(ApiError::InvalidCamera("the target is gone"))?,
+            },
+            SpectateTarget::Vehicle(target) => CameraTarget::Vehicle(target.0),
+        };
         self.set_camera(
             id,
             Camera::Spectate {
-                target: target.0,
-                token,
+                target,
                 prev_action,
                 next_action,
             },

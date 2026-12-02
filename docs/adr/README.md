@@ -65,3 +65,5 @@ numbering is shared with decisions about parts of DarqlineMP that are not in thi
 | [0074](0074-resource-models.md) | Resources ship object models as glTF meshes with optional COL3 collision, numbered by the server |
 | [0075](0075-resource-models-at-scale.md) | Thousands of resource models: free model numbers, manifests over HTTP, models loaded on demand |
 | [0076](0076-outbound-https-from-resources.md) | Resources make HTTPS requests to public addresses, answered off the server loop |
+| [0077](0077-map-scenarios-run-in-the-loading-resource.md) | A map's scenario runs in the resource that loaded the map |
+| [0078](0078-developer-kit.md) | Resources are tested without the game: a headless world and a developer MCP server |

@@ -28,13 +28,22 @@ const guide: DefaultTheme.SidebarItem[] = [
       '/scripting/',
       '/scripting/resources',
       '/scripting/elements',
+      '/scripting/maps',
       '/scripting/events',
       '/scripting/errors-and-sandbox',
     ].map(page),
   },
   {
     text: 'Guides',
-    items: ['/guides/chat-and-commands', '/guides/dialogs-and-hud', '/guides/views', '/guides/storage'].map(page),
+    items: [
+      '/guides/chat-and-commands',
+      '/guides/dialogs-and-hud',
+      '/guides/views',
+      '/guides/storage',
+      '/guides/scenarios',
+      '/guides/testing',
+      '/guides/agents',
+    ].map(page),
   },
   {
     text: 'Catalogs',
@@ -48,7 +57,7 @@ const guide: DefaultTheme.SidebarItem[] = [
       '/catalog/animations',
     ].map(page),
   },
-  { text: 'Migration', items: ['/migration/', '/migration/features', '/migration/samp', '/migration/mta'].map(page) },
+  { text: 'Migration', items: ['/migration/', '/migration/features', '/migration/samp', '/migration/mta', '/migration/example', '/migration/map-import'].map(page) },
 ]
 
 const reference: DefaultTheme.SidebarItem[] = [

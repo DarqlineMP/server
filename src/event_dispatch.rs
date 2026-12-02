@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use tracing::{info, warn};
 
 use crate::event::GameEvent;
-use crate::event::{DisconnectReason, ServerEvent, SpectateLoss, VehicleJackRequest};
+use crate::event::{DisconnectReason, ServerEvent, SpectateLoss, SpectateTarget, VehicleJackRequest};
 use crate::resource::ResourceHost;
 use crate::session::{Hello, HelloGate, Send, Session};
 use crate::text::name_str;
@@ -415,7 +415,10 @@ fn route(session: &mut Session, resources: &mut ResourceHost, event: GameEvent, 
                 return;
             }
             let loss = SpectateLoss {
-                target: loss.target.filter(|&target| api.player(target).is_some()),
+                target: loss.target.filter(|&target| match target {
+                    SpectateTarget::Player(id) => api.player(id).is_some(),
+                    SpectateTarget::Vehicle(id) => api.vehicle(id).is_some(),
+                }),
                 ..loss
             };
             dispatch(session, resources, out, |host| host.dispatch_spectate_lost(&loss));

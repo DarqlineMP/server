@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::actors::{ActorAim, ActorAnim, ActorSeatError, ActorSpec};
 use crate::ids::{ActorId, ObjectId, PickupId, PlayerId, VehicleId};
-use crate::object_models::{is_object_model, is_pickup_model, model_scalable, scale_fits};
+use crate::object_models::{is_object_model, is_pickup_model, is_placeable_model, model_scalable, scale_fits};
 use crate::objects::{ObjectEditError, ObjectParent, ObjectSpec, PedBone};
 use crate::pickups::PickupSpec;
 use crate::protocol::{
@@ -181,7 +181,7 @@ impl ServerApi<'_> {
         }
     }
 
-    fn object_error(id: ObjectId, error: ObjectEditError) -> ApiError {
+    pub(super) fn object_error(id: ObjectId, error: ObjectEditError) -> ApiError {
         match error {
             ObjectEditError::NotFound => ApiError::ObjectNotFound(id),
             ObjectEditError::Attached => ApiError::ObjectAttached(id),
@@ -223,7 +223,7 @@ impl ServerApi<'_> {
     pub fn add_object(&mut self, params: ObjectParams) -> Result<(ObjectId, Vec<Send>), ApiError> {
         // A resource model (ADR 0074) keeps its own size: clients do not scale one.
         let resource_model = self.roster.is_resource_model(params.model);
-        if !resource_model && !is_object_model(params.model) {
+        if !resource_model && !is_placeable_model(params.model) {
             return Err(ApiError::InvalidPrimitive("not an object model"));
         }
         if !object_rotation_ok(params.rot) {
@@ -501,6 +501,11 @@ impl ServerApi<'_> {
 
     pub fn object_model(&self, id: ObjectId) -> Option<u16> {
         self.roster.object_spec(id.0).map(|s| s.model)
+    }
+
+    /// Whether other objects hang on the object now; false for an unknown one.
+    pub fn object_carries(&self, id: ObjectId) -> bool {
+        self.roster.object_carries(id.0)
     }
 
     /// The current position and rotation: relative to the parent when attached.

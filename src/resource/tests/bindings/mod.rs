@@ -21,6 +21,7 @@ mod input;
 mod lifecycle;
 mod map_editor;
 mod players;
+mod scenario;
 mod server;
 mod vehicles;
 mod voice;
@@ -38,4 +39,32 @@ fn spawn_player(session: &mut Session, a: SocketAddr, id: u32) {
     session.api().spawn_player(PlayerId(id), sp, 9, 1).expect("arm spawn");
     session.handle(Inbound::RequestSpawn, a);
     assert!(session.api().player(PlayerId(id)).expect("player").spawned);
+}
+
+/// A resource directory of one script, for the map functions that need a folder.
+pub(super) fn map_resource(tag: &str, script: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir()
+        .join(format!("dlmp_map_{}", std::process::id()))
+        .join(tag);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("fixture");
+    std::fs::write(
+        dir.join("resource.toml"),
+        format!("name = \"{tag}\"\ntype = \"gamemode\"\n\n[server]\nscripts = [\"s.lua\"]\n"),
+    )
+    .expect("fixture");
+    std::fs::write(dir.join("s.lua"), script).expect("fixture");
+    dir
+}
+
+/// Evaluates `code` in the resource's VM within a dispatch; a Lua error fails the test.
+pub(super) fn eval(h: &mut crate::test_support::Harness, id: crate::resource::ResourceId, code: &str) -> bool {
+    h.run_in_dispatch(|h| {
+        h.vm_of(id)
+            .expect("vm")
+            .load(code)
+            .eval::<bool>()
+            .unwrap_or_else(|e| panic!("{code}: {e}"))
+    })
+    .0
 }

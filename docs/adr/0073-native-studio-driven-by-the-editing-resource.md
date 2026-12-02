@@ -1,6 +1,7 @@
 # The Studio is a client tool that the editing resource drives with typed data
 
-Status: Accepted (2026-11-29)
+Status: Accepted (2026-11-29); clarified 2026-12-01: forms gain references, blocks and lines to what they name, scene
+groups gain a kind, and a pick names an entity of any kind
 
 ## Context
 
@@ -26,6 +27,15 @@ from clients that run without the web view.
   The client sends typed actions back: a field value with the revision it was based on, a selection, a placement, a
   command such as undo or save. The core checks every action against the session and the field it names before the
   resource sees it. The Lua API lives on the edit session.
+- **Rules are edited with the same parts.** A map's scenario
+  ([ADR 0077](0077-map-scenarios-run-in-the-loading-resource.md)) is edited in the Studio like its entities, so the
+  inspector gains three parts that any editing resource can use. A reference names another row; the player picks it in
+  the world or in the scene list, and the resource accepts or refuses the pick. A block is a group of fields the player
+  removes or moves up and down, and new blocks are added from a list the form offers. A form can also name places in
+  the world, and the client draws lines between them. Each scene group says what kind of thing its rows are: the
+  client draws each kind with its own icon and color, fixed like the gizmo's axes so a theme cannot make two kinds look
+  alike, and shows rules, variables and timers on a tab of their own. The resource still decides every form, and the
+  core checks each pick and block action against the last one.
 - **Placing is a proposal with a pose.** The player places a catalog entry by clicking the world, by dragging it from
   the catalog, or by a double click that puts it ahead of the camera. The client shows the model under the cursor
   locally and sends the entry and the pose; the resource creates the entity or refuses. Hovering the catalog creates no

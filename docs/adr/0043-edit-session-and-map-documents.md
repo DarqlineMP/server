@@ -1,7 +1,8 @@
 # Map editing proposes and the owning resource applies; maps are documents the core validates
 
 Status: Accepted (2026-11-02); clarified 2026-12-01: the game's buildings are picked with a ray, server entities still
-by their boxes
+by their boxes; `load_map` reads the draft when asked, and entities may wait for `Map:spawn`
+([ADR 0077](0077-map-scenarios-run-in-the-loading-resource.md))
 
 ## Context
 
@@ -23,9 +24,11 @@ be loadable by another resource on a server where the editor is not installed. W
 - **The map format is in the core, the file is the resource's.** `dlmp.list_maps`, `read_map`, `save_map` and `load_map`
   work only with `maps/<name>.toml` of the calling resource. This is not a file API: the name is checked
   (`a-z`, `0-9`, `-`, `_`, up to 64 bytes), the content can only be a map document, and a save replaces the file whole
-  and atomically. A separate autosave draft exists for the editor; `load_map` never reads it.
+  and atomically. A separate autosave draft exists for the editor; `load_map` reads it only when the resource asks with
+  `autosave = true`, so that the editor can play the draft it is editing.
 - **Loading is all or nothing.** The whole document is validated before the first entity is created; when the server
-  has no room for everything, nothing is created and `load_map` fails.
+  has no room for everything, nothing is created and `load_map` fails. An entity marked `spawn = false` is validated
+  but waits for `Map:spawn`, which can fail on its own when the server is full.
 - **A map point is data.** The game mode gives meaning to a point's `kind` (a spawn, a flag base); the
   core knows only the shape of the record.
 - **The camera position is a separate packet, only in a session.**
@@ -34,8 +37,9 @@ be loadable by another resource on a server where the editor is not installed. W
 
 ## Consequences
 
-- The map format is a public contract with a version number (currently 1). Sections the core does not know survive a
-  resave, so tools can store their own data in a map.
+- The map format is a public contract with a version number: 1, or 2 for a map with a scenario or with entities that
+  wait for `Map:spawn` (ADR 0077). Sections the core does not know survive a resave, so tools can store their own data
+  in a map.
 - A map reaches a game mode by copying its file into the game mode's resource; there is no other path.
 - A game mode must handle a refused `load_map`: a busy server may not have room for the map.
 - Picking is by the bounding boxes of shown entities, so it is imprecise in the empty parts of a box (an arch's opening);

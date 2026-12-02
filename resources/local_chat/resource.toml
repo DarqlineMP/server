@@ -1,0 +1,5 @@
+name = "local_chat"
+type = "library"
+
+[server]
+scripts = ["server.lua"]

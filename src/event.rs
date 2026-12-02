@@ -289,7 +289,8 @@ pub struct MenuEvent {
 pub enum EditEventKind {
     Select(EditEntity),
     Deselect,
-    PickParent(ObjectId),
+    /// An entity named for the resource (a parent, what a reference names); the selection stays.
+    Pick(EditEntity),
     /// For a vehicle `rot` is pitch, roll and heading, as `set_vehicle_rotation` takes them.
     Commit {
         entity: EditEntity,
@@ -642,11 +643,31 @@ pub struct VehicleSyncerChange {
     pub previous: Option<PlayerId>,
 }
 
-/// A spectate that ended by itself: its target left the server (None) or the spectator's world.
+/// What a spectate camera follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpectateTarget {
+    Player(PlayerId),
+    Vehicle(VehicleId),
+}
+
+impl From<PlayerId> for SpectateTarget {
+    fn from(id: PlayerId) -> Self {
+        SpectateTarget::Player(id)
+    }
+}
+
+impl From<VehicleId> for SpectateTarget {
+    fn from(id: VehicleId) -> Self {
+        SpectateTarget::Vehicle(id)
+    }
+}
+
+/// A spectate that ended by itself: its target left the server or was removed (None), or it is not in the spectator's
+/// world.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpectateLoss {
     pub player: PlayerId,
-    pub target: Option<PlayerId>,
+    pub target: Option<SpectateTarget>,
 }
 
 /// A player was shown to or hidden from another: the server's decision, whatever the client has built by then.

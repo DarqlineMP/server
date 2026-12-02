@@ -1,0 +1,161 @@
+saved_at = 1796097914
+version = 2
+
+[[checkpoint]]
+color = 16711680
+id = "r7"
+interior = 0
+kind = "normal"
+name = "Drop"
+pos = [2310.0, -1659.0, 13.0]
+radius = 5.0
+
+[[colshape]]
+center = [2477.0, -1667.0, 12.0]
+id = "c2"
+interior = 0
+kind = "sphere"
+name = "Yard"
+radius = 4.0
+
+[[colshape]]
+center = [2491.0, -1676.0, 12.0]
+id = "c3"
+interior = 0
+kind = "sphere"
+name = "Area"
+radius = 300.0
+
+[[object]]
+id = "o1"
+interior = 0
+model = 980
+name = "Gate"
+pos = [2477.0, -1662.0, 15.0754]
+rot = [0.0, 0.0, 0.0]
+
+[[object]]
+id = "o6"
+interior = 0
+model = 1550
+name = "Bag"
+pos = [2491.0, -1660.0, 12.6954]
+rot = [0.0, 0.0, 0.0]
+spawn = false
+
+[[point]]
+heading = 0.0
+id = "p4"
+interior = 0
+kind = "spawn"
+name = "Start"
+pos = [2493.0, -1681.0, 12.3021]
+
+[[scenario.rule]]
+id = "r8"
+name = "Gate opens"
+
+[[scenario.rule.do]]
+action = "move"
+to = [2477.0, -1662.0, 9.0754]
+entity = "o1"
+ms = 2500
+
+[[scenario.rule.do]]
+action = "spawn"
+entity = "v5"
+
+[[scenario.rule.do]]
+action = "attach_bone"
+bone = "spine"
+entity = "o6"
+offset = [0, -0.2, 0]
+rot = [0, 90.0, 0]
+
+[[scenario.rule.do]]
+action = "timer_start"
+seconds = 90.0
+timer = "escape"
+
+[[scenario.rule.do]]
+action = "give_checkpoint"
+entity = "r7"
+
+[[scenario.rule.do]]
+action = "message"
+seconds = 5.0
+subtitle = "Take the car and get the bag to the drop"
+text = "The gate is open"
+
+[[scenario.rule.do]]
+action = "set_var"
+value = true
+var = "gate_open"
+
+[[scenario.rule.if]]
+check = "var"
+op = "eq"
+value = false
+var = "gate_open"
+
+[scenario.rule.when]
+entity = "c2"
+event = "zone_enter"
+
+[[scenario.rule]]
+id = "r9"
+name = "Drop"
+
+[[scenario.rule.do]]
+action = "success"
+
+[scenario.rule.when]
+entity = "r7"
+event = "checkpoint_enter"
+
+[[scenario.rule]]
+id = "r10"
+name = "Out of bounds"
+
+[[scenario.rule.do]]
+action = "fail"
+
+[scenario.rule.when]
+entity = "c3"
+event = "zone_leave"
+
+[[scenario.rule]]
+id = "r11"
+name = "Too slow"
+
+[[scenario.rule.do]]
+action = "fail"
+
+[scenario.rule.when]
+event = "timer"
+timer = "escape"
+
+[[scenario.timer]]
+hud = "Escape"
+name = "escape"
+scope = "player"
+
+[[scenario.var]]
+initial = false
+name = "gate_open"
+scope = "shared"
+type = "flag"
+
+[[vehicle]]
+colors = [0, 0]
+frozen = false
+health = 1000
+id = "v5"
+interior = 0
+locked = false
+model = 560
+name = "Getaway car"
+pos = [2477.0, -1656.0, 13.307]
+respawn_delay = 0
+rot = [0.0, 0.0, 180.0]
+spawn = false

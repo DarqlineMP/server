@@ -1,13 +1,14 @@
 # Moving a game mode
 
-DarqlineMP has no compatibility layer for SA:MP, open.mp or MTA scripts: game modes have to be ported, not loaded
-unchanged. Most systems of those platforms have counterparts here under different names, and these pages map them. The
-mapping is a draft that covers the main functions and events; for anything it does not list, search the
-[API reference](../api/README.md).
+Port your game mode to a DarqlineMP Lua resource. Use the [SA:MP and open.mp](samp.md) or [MTA](mta.md) tables to
+find replacements for the functions and events your mode uses. The [deathmatch example](example.md) shows how
+spawning, pickups and scoring work in a ported resource.
 
 - [Feature status](features.md): which systems DarqlineMP has, plans or will not add
 - [From SA:MP and open.mp](samp.md)
 - [From MTA](mta.md)
+- [Example: porting a deathmatch](example.md): a small Pawn game mode and its Lua resource
+- [Importing a mapping](map-import.md): SA:MP and MTA objects and building removals into a map
 
 ## What is different
 
@@ -21,9 +22,9 @@ Clients report what their player does and the server decides what to accept; dam
 takes it. Setters change the server's state and clients follow it, so the values you read back are the server's own.
 
 **Handles instead of ids.** Functions take and return handles: you write `player:set_health(50)` rather than passing a
-player id. Ids are still available (`player:id()`) for table keys and for data you pass between resources. A handle,
-however, stays bound to its original player: after that player leaves and the id is reassigned, the handle returns
-`nil, err` instead of affecting the new player.
+player id. Ids are still available (`player:id()`) for table keys and for data you pass between resources. A `Player`
+handle, however, belongs to one connection: after the player disconnects, `id()` still returns the old id, and calls
+that need a connected player return `nil, err`, even if another player now has that id.
 
 **Ownership.** Everything a resource creates (vehicles, pickups, objects, labels, timers, dialogs) belongs to it and is
 removed when the resource stops. A reload starts from a clean state, with nothing to clean up by hand.
@@ -55,3 +56,13 @@ See [Storing data](../guides/storage.md).
 3. Key your data by account, not by player name: the bundled `accounts` resource gives each launcher installation a
    stable account id.
 4. Rebuild text draws and client GUIs as HUD widgets, dialogs or a view.
+5. Bring the maps: [import](map-import.md) a mapping into the `map_editor` resource, open it in the Studio
+   (`resource start map_editor`, then `editor <player id> <map>` on the console) and save it there. Then copy `resources/map_editor/maps/<map>.toml` into
+   the `maps/` folder of your game mode and load it from the game mode with
+   [`dlmp.load_map`](../../resources/.types/dlmp.lua#dlmp.load_map); a map saved in the Studio moves the same way.
+
+```lua
+dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+    local map = assert(dlmp.load_map("garage"))
+end)
+```

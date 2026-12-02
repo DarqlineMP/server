@@ -15,7 +15,7 @@ resource stopping, the player disconnecting or the player's death (event `edit_e
 ```
 [u8  packet_id = 0x8D]
 [u32 event_id]         // position in the Client → Server reliable stream
-[u8  action]           // 0 select, 1 deselect, 2 edit, 3 parent
+[u8  action]           // 0 select, 1 deselect, 2 edit, 3 pick
 [u8  kind]             // 0 object, 1 vehicle, 2 pickup, 3 gang zone, 4 colshape
 [u32 id]               // the entity of this kind; 0 on deselect
 [u32 rev]              // edit: object — the revision from the last ObjectState, vehicle — pose_rev from the last
@@ -31,7 +31,7 @@ resource stopping, the player disconnecting or the player's death (event `edit_e
 Total: 39 bytes. Dropped silently (but acknowledged) when there is no session, `kind` is unknown, the entity is not
 shown to this player or not in their scope, `action` is unknown, the edit is of an entity that is not selected or is not
 at its current revision, values are not finite, the position is outside the world, an offset is above 1000 on any axis,
-a rotation's absolute value is above 3600, the parent is not an object or the resource did not ask for a parent, or the
+a rotation's absolute value is above 3600, a pick the resource did not ask for, or the
 per-connection limit of 20 at once and 10 per second is exceeded; rejected proposals spend the limit as well. An entity
 of another resource is refused the same way.
 
@@ -43,10 +43,10 @@ Which entities can be edited:
   with a position outside the pickup bounds ([PickupSync](world.md#pickupsync-0x12)).
 - **Gang zone:** shown to this player (visible to them and in their scope). An edit is refused with a nonzero third
   coordinate on either corner, with min not below max on any axis and with a corner outside world bounds
-  (|x|, |y| ≤ 6000). A zone is never a parent.
+  (|x|, |y| ≤ 6650).
 - **Colshape:** its outline is shown to this player ([ColshapeShape](world.md#colshapeshape-0x95)). An edit is read in
   the terms of its current form (an edit does not change the kind of form) and is refused by the same rules as the
-  `ColshapeShape` decoder. A colshape is never a parent.
+  `ColshapeShape` decoder.
 
 After a refused selection the client receives [EditState](#editstate-0x8f) with the previous selection. The client
 keeps the proposed pose of its copy until the next state of the entity:
@@ -69,7 +69,8 @@ The session's resource applies an edit: `entity_edit(player, entity, x, y, z, rx
 `Pickup:set_position` of a pickup; for a zone `entity_edit(player, zone, min_x, min_y, max_x, max_y)` and
 `GangZone:set_area`; for a colshape `entity_edit(player, colshape, form)` with a form table as in
 `dlmp.create_colshape`, and `Colshape:set_form`. A selection raises `entity_select(player, entity|nil, mode)`, with
-`mode` `"select"` or `"parent"`.
+`mode` `"select"` or `"pick"`: a pick names an entity for the resource (a parent to attach to, what a reference field
+names) and leaves the selection as it was.
 
 Example: [`entity_edit.bin`](../fixtures/protocol/entity_edit.bin).
 
@@ -104,13 +105,18 @@ critical on open and close. A fresh connection has no session.
 [u8  active]           // 1 open, 0 closed; with 0 the other fields are zeros
 [f32 grid]             // grid step, meters, 0..1000; 0 = no grid
 [f32 angle]            // angle step, degrees, 0..360; 0 = no step
-[u8  pick_parent]      // 1: the client sends the next click as a parent pick
+[u8  pick]             // 1: the client sends the next click on an entity as a pick
 [u8  selected_kind]    // kind of the selected entity, as EntityEdit.kind
 [u32 selected]         // its id, 0 = none
+[u8  camera]           // 1: the session's camera starts at the pose below; only on a state with active 1
+[f32 x, y, z]          // where the camera starts; zeros with camera 0
+[f32 front_x, front_y, front_z]  // the direction it looks along, at least 0.5 long; zeros with camera 0
 ```
 
-Total: 20 bytes. The decoder rejects steps out of range, non-finite values, an unknown `selected_kind`, and `active` or
-`pick_parent` other than 0 / 1. The steps are only a hint for the tool: an edit is checked by the rules of
+Total: 45 bytes. The decoder rejects steps out of range, non-finite values, an unknown `selected_kind`, `active`, `pick`
+or `camera` other than 0 / 1, a camera on a closing state and a camera pose of a state without one. Without a
+camera the client starts the session's camera where the player looks; a camera's pose outside the bounds of
+[EditCamera](#editcamera-0x8e) is ignored. The steps are only a hint for the tool: an edit is checked by the rules of
 [EntityEdit](#entityedit-0x8d), not against the grid.
 
 Example: [`edit_state.bin`](../fixtures/protocol/edit_state.bin).
@@ -135,6 +141,12 @@ Common encodings:
   effect by its name), `building` (a building of the game's map the player picked in the world, the name its
   model number; placed at the building's origin, it removes that building) and `model` (an object model of a running
   resource, the name `<resource>/<model>`, as [ResourceModels](resources.md#resourcemodels-0xb4) loads it). The client lists only the models the installed game can draw.
+- A **kind** says what a scene group, a row, a form or a reference is, and the client draws it by its kind: its icon
+  and color, fixed by the client like the gizmo's axes, and the tab of the scene list it is on. 0 none, 1 object,
+  2 vehicle, 3 pickup, 4 point, 5 label, 6 blip, 7 marker, 8 gang zone, 9 box colshape, 10 sphere colshape,
+  11 cylinder colshape, 12 checkpoint, 13 building removal, 14 effect on the Entities tab; 15 rule, 16 variable,
+  17 timer on the Logic tab. A group whose rows differ in kind, such as colshapes of several forms, has kind 0 and its
+  rows name their own.
 - A message too long for one packet goes in **parts**: `[u16 serial][u8 part][u8 parts]` at the start of each, `part`
   below `parts`. The client keeps the parts of the newest serial and shows the message once it has all of them; the
   parts of an older serial are dropped. Serials grow by one per message of that kind, wrapping through 0.
@@ -148,7 +160,8 @@ edit session; the end of the session closes the Studio too.
 [u8  packet_id = 0xAF]
 [u32 event_id]
 [u8  flags]            // bit 0 open (0: closed, every other field zero or empty), bit 1 unsaved changes,
-                       // bit 2 the next pick is a parent (the scene list offers parents)
+                       // bit 2 a pick is under way: the next click on a row or an entity is a pick,
+                       // bit 3 Play starts at the map's first spawn point instead of below the camera
 [u32 rev]              // the document's revision: a field edit carries the one its form had
 [str8 title]           // the document's name, up to 64 bytes
 [u16 undo]             // steps that can be undone
@@ -162,12 +175,13 @@ edit session; the end of the session closes the Studio too.
 group_count × {
   [str8 key]           // group key
   [str8 label]         // up to 32 bytes
+  [u8  kind]           // what its rows are
   [u32 count]          // rows in the group
 }
 ```
 
 The decoder rejects unknown flag or source bits, a closed state with any field set, a malformed `str8`, an id or key
-out of its alphabet and two groups with one key.
+out of its alphabet, an unknown kind and two groups with one key.
 
 Example: [`studio_state.bin`](../fixtures/protocol/studio_state.bin).
 
@@ -190,11 +204,14 @@ parts; every part repeats the header.
 row_count × {
   [str8 id]
   [u8  group]          // index of its group in the last StudioState
+  [u8  kind]           // its own kind; 0: its group's
   [u8  catalog]        // 0 none, 1 game, 2 vehicle, 3 pickup, 4 model (a resource model's number): what `model` is
   [u16 model]          // 0 with catalog 0
-  [str8 name]          // up to 48 bytes; empty: the client names it by its model
+  [str8 name]          // up to 48 bytes; empty: the client names it by its model; a variable's or a timer's row
+                       // (by its group's kind) shows it beside the id, which holds the name
   [u8  depth]          // 0 to 64: levels it hangs under another row
-  [u8  row_flags]      // bit 0 off: it cannot be picked now (a parent that cannot carry the attached)
+  [u8  row_flags]      // bit 0 off: it cannot be picked now (a parent that cannot carry the attached);
+                       // bit 1 broken: it names what the document lacks (a rule that stays off)
 }
 ```
 
@@ -208,18 +225,19 @@ every part repeats the header, the items follow in order across the parts.
 ```
 [u8  packet_id = 0xB1]
 [u32 event_id]
-[u16 serial][u8 part][u8 parts]  // parts: 1 to 16
+[u16 serial][u8 part][u8 parts]  // parts: 1 to 48
 [u32 rev]              // the document's revision the form shows
 [str8 id]              // the row it edits; empty: nothing is selected and no item follows
 [str8 title]           // up to 48 bytes; empty: the client names it by its model
 [u8  catalog][u16 model]  // as a row's
+[u8  kind]             // what it edits
 [str8 parent]          // the id of the row it hangs on, empty for none
 [u8  form_flags]       // bit 0 it has attributes, bit 1 duplicate, bit 2 delete, bit 3 attach, bit 4 detach,
                        // bit 5 replace model: the actions the resource offers
-[u8  item_count]       // in this part, up to 64 in all parts together
+[u8  item_count]       // in this part, up to 255, and up to 512 in all parts together
 item_count × {
   [u8  tag]
-  tag 1..5, a field: [str8 group][str8 key][str8 label]  // group and label up to 32 bytes, key a group key
+  tag 1..5, 7, 8, a field: [str8 group][str8 key][str8 label]  // group and label up to 32 bytes, key a group key
   tag 1 number:  [u8 number_flags][f64 value][f64 min][f64 max]
                  // bit 0 whole, bits 1-2 the axis it shows as (0 none, 1 x, 2 y, 3 z); finite, min <= value <= max
   tag 2 toggle:  [u8 value]                  // 0 / 1
@@ -228,11 +246,26 @@ item_count × {
   tag 5 choice:  [u8 count][u8 value][count × str8 option]  // 1..32 options of 1..32 bytes, value below count
   tag 6 attribute: [str8 key][str8 value]    // key 1..32 bytes of A-Z a-z 0-9 _, not a digit first;
                                              // value 1..64 bytes
+  tag 7 reference: [u8 kind][str8 value][str8 shown][str8 empty][u8 ref_flags]
+                 // value: the id of the row it names, empty for none; kind: that row's, 0 when the document lacks
+                 // it (or for none); shown: its name, up to 48 bytes, empty with kind 0; empty: up to 48 bytes, what
+                 // naming none means, shown for none; when given, the reference may be cleared; ref_flags: bit 0 its
+                 // pick takes a row of the Logic tab (a variable or a timer), bit 1 it only leads to the row it names:
+                 // a click selects that row, no pick begins (value set, empty empty)
+  tag 8 add:     [u8 count][count × str8 option]  // 1..32 options of 1..32 bytes: what can be added here
+  tag 9 block:   [str8 group][str8 key][str8 title][u8 block_flags]
+                 // title up to 32 bytes; bit 0 remove, bit 1 up, bit 2 down: the actions the resource offers
+  tag 10 note:   [str8 group][u8 note_flags][str8 text]  // bit 0 a warning; text 1..160 bytes
+  tag 11 link:   [u8 kind][u8 link_flags][f32 x, y, z][str8 name]
+                 // a place in the world the form names; bit 0 the source the lines start from, bit 1 waits for
+                 // `Map:spawn`; name up to 48 bytes
 }
 ```
 
-The decoder rejects a field key or an attribute key that repeats, an item with an empty `id`, an unknown tag or bit
-and a value out of its limits.
+Items keep their order, across the parts too. A block holds the fields that follow it in its group, up to the next
+block, add, note or group. The client draws a line from each link with bit 0 to every other link; a form without one
+draws none. The decoder rejects a key of a field, a block or an attribute that repeats, an item with an empty `id`, an
+unknown tag, kind or bit, a link outside the world and a value out of its limits.
 
 Example: [`studio_form.bin`](../fixtures/protocol/studio_form.bin).
 
@@ -249,8 +282,8 @@ The resource's answer to an action, after the messages the action changed. Serve
 [str8 text]            // why it was refused, or a note of what was done; up to 160 bytes, may be empty
 ```
 
-The core answers a field edit made on an older form itself, and the resource never sees it: `ok` 0 and the text
-`the map changed meanwhile; try again`.
+The core answers a field edit or a block action made on an older form itself, and the resource never sees it: `ok` 0
+and the text `the map changed meanwhile; try again`.
 
 Example: [`studio_answer.bin`](../fixtures/protocol/studio_answer.bin).
 
@@ -262,7 +295,7 @@ A player's action in the Studio. Client → Server, reliable event lane.
 [u8  packet_id = 0xB3]
 [u32 event_id]
 [u8  action]
-[u32 rev]              // set_field: the form's `rev`; otherwise 0
+[u32 rev]              // set_field and block: the form's `rev`; otherwise 0
 [str8 target]          // a row id, as the action says; otherwise empty
 [str8 key]             // as the action says, up to 64 bytes; otherwise empty
 [u8  value_kind]       // 0 none, 1 number, 2 toggle, 3 text
@@ -281,18 +314,21 @@ model_count × [u16 model]
 | 4 | `select` | row id | — | none | |
 | 5 | `rows` | row id or empty (`around`) | group key | number: page | the group is in the last StudioState; page whole, 0..10000 |
 | 6 | `search` | — | — | text, up to 32 bytes | the models: library entries whose names match the text, as the client found them |
-| 7 | `set_field` | the form's id | a field key | as the field's type | the form is the last StudioForm and `rev` its own; number finite, whole when the field is, within its limits; toggle; text within `max_len`; color: a whole number 0..0xFFFFFF, or none where allowed; choice: text, one of its options |
+| 7 | `set_field` | the form's id | a field key | as the field's type | the form is the last StudioForm and `rev` its own; number finite, whole when the field is, within its limits; toggle; text within `max_len`; color: a whole number 0..0xFFFFFF, or none where allowed; choice and add: text, one of its options; a reference is set by a pick, and here takes only none, which clears it, when its form gave it `empty` |
 | 8 | `set_attr` | the form's id | attribute key | text, 1..64 bytes | the form has attributes; at most 32 of them, counting a new one |
 | 9 | `remove_attr` | the form's id | attribute key | none | the form holds that attribute |
 | 10 | `duplicate` | the form's id | — | none | the form offers it |
 | 11 | `delete` | the form's id | — | none | the form offers it |
 | 12 | `attach_begin` | the form's id | — | none | the form offers attach |
-| 13 | `attach_to` | row id | — | none | the state asks for a parent |
-| 14 | `attach_cancel` | — | — | none | the state asks for a parent |
+| 13 | `pick` | row id | — | none | a pick is under way |
+| 14 | `pick_cancel` | — | — | none | a pick is under way |
 | 15 | `detach` | the form's id | — | none | the form offers detach |
 | 16 | `place` | — | catalog key | none | the source is one the state takes; the position in the world, a rotation's absolute value up to 3600 |
 | 17 | `replace` | the form's id | catalog key | none | the form offers replace; the source is one the state takes |
-| 18 | `setting` | — | `grid`, `angle` or `interior` | number | grid 0..1000, angle 0..360, interior whole 0..255 |
+| 18 | `setting` | — | `grid`, `angle`, `interior` or `play_spawn` | number, or a toggle for `play_spawn` | grid 0..1000, angle 0..360, interior whole 0..255 |
+| 19 | `pick_begin` | the form's id | a reference's key | none | the form has that reference, and it is not one that only leads to its row |
+| 20 | `block` | the form's id | a block's key | number: 0 remove, 1 up, 2 down | the form is the last StudioForm and `rev` its own; the block offers it |
+| 21 | `play` | — | — | none | |
 
 A color set to none is sent as value kind 0. Dropped silently (but acknowledged) when there is no edit session or no
 open Studio, the action is unknown, a field is set that the action does not use, a text is malformed, a check above
@@ -303,5 +339,6 @@ full), the core drops the one before it as well, and every action on a form is d
 The session's resource, and no other, gets `studio_action(player, name, args)` with what the action carries: `args.id`
 (the target), `args.key`, `args.value` (a number, a boolean, a string, or nil for a color set to none), `args.page`,
 `args.around`, `args.text`, `args.models` (a list), and `args.x`, `args.y`, `args.z`, `args.rx`, `args.ry`, `args.rz`.
+A `block` action's `args.value` is `"remove"`, `"up"` or `"down"`.
 
 Example: [`studio_action.bin`](../fixtures/protocol/studio_action.bin).

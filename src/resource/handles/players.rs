@@ -12,9 +12,9 @@ use crate::resource::actions;
 use crate::resource::args;
 use crate::resource::dispatch::{self, SharedDispatch};
 use crate::resource::elements::{ElementId, LuaElement};
-use crate::sdk::{CameraView, ChatRecipients, PLAYER_KEY_NAMES, PlayerId, PlayerView, TeamId};
+use crate::sdk::{CameraView, ChatRecipients, PLAYER_KEY_NAMES, PlayerId, PlayerView, SpectateTarget, TeamId};
 
-use super::vehicles::LuaVehicle;
+use super::vehicles::{LuaVehicle, vehicle_arg};
 
 /// The player verbs that are also `dlmp` functions taking the player first, as (`dlmp` name, `Player` method): the method
 /// is the one implementation, the function forwards to it.
@@ -246,8 +246,15 @@ impl UserData for LuaPlayer {
         });
         methods.add_method("spectate_target", |lua, this, ()| {
             match dispatch::read(&this.ctx, |api| api.player(this.id()).map(|v| v.camera))? {
-                Some(CameraView::Spectate(id)) => Ok((
+                Some(CameraView::Spectate(SpectateTarget::Player(id))) => Ok((
                     Value::UserData(lua.create_userdata(LuaPlayer::new(id, &this.ctx))?),
+                    Value::Nil,
+                )),
+                Some(CameraView::Spectate(SpectateTarget::Vehicle(id))) => Ok((
+                    Value::UserData(lua.create_userdata(LuaVehicle {
+                        id,
+                        ctx: this.ctx.clone(),
+                    })?),
                     Value::Nil,
                 )),
                 Some(_) => Ok((Value::Nil, Value::Nil)),
@@ -689,7 +696,13 @@ impl UserData for LuaPlayer {
             },
         );
         methods.add_method("spectate", |lua, this, (target, opts): (AnyUserData, Option<Table>)| {
-            let target = player_arg(&target)?;
+            let target = match (player_arg(&target), vehicle_arg(&target)) {
+                (Ok(p), _) => SpectateTarget::Player(p),
+                (_, Ok(v)) => SpectateTarget::Vehicle(v),
+                _ => {
+                    return Err(mlua::Error::RuntimeError("expected a player or vehicle handle".into()));
+                }
+            };
             let (prev, next) = args::spectate_actions(opts)?;
             actions::act(lua, &this.ctx, |api| {
                 api.spectate(this.id(), target, prev.as_deref(), next.as_deref())

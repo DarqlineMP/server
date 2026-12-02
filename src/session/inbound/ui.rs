@@ -12,7 +12,7 @@ use crate::event::StudioEvent;
 use crate::event::{
     DialogResponse, EditEntity, EditEvent, EditEventKind, MenuEvent, MenuEventKind, PlayerChat, PlayerCommand,
 };
-use crate::ids::{ColshapeId, DialogId, MenuId, ObjectId, PlayerId};
+use crate::ids::{ColshapeId, DialogId, MenuId, PlayerId};
 use crate::protocol::{
     CHAT_LEN, DIALOG_FORM_VALUES_LEN, DIALOG_INPUT, DIALOG_INPUT_LEN, DIALOG_LIST, DIALOG_NO_ITEM, DIALOG_TABLE,
     MENU_INPUT_HOVER, Outbound, VIEW_FIELDS_LEN, VIEW_NAME_LEN,
@@ -278,7 +278,7 @@ impl Session {
                 kind: match input {
                     EditInput::Select(target) => EditEventKind::Select(EditEntity::from(target)),
                     EditInput::Deselect => EditEventKind::Deselect,
-                    EditInput::PickParent(object) => EditEventKind::PickParent(ObjectId(object)),
+                    EditInput::Pick(target) => EditEventKind::Pick(EditEntity::from(target)),
                     EditInput::Commit { target, pos, rot } => EditEventKind::Commit {
                         entity: EditEntity::from(target),
                         pos,

@@ -11,7 +11,7 @@ use mlua::{AnyUserData, Function, Lua, UserData, UserDataMethods, Value};
 use crate::sdk::{DialogId, MenuId, OfferId, PlatformAction, PlayerId, ViewId};
 
 use super::ResourceId;
-use super::dispatch::Watchdog;
+use super::dispatch::{SharedDispatch, Watchdog};
 use super::elements::ElementId;
 use super::ownership::Ownership;
 
@@ -142,19 +142,20 @@ pub(crate) struct DialogEntry {
     pub func: Function,
 }
 
-/// Flags shared between the registry entry and the Lua timer handle, so `timer:cancel()` needs no registry borrow
-/// mid-tick.
+/// State shared between the registry entry and the Lua timer handle, so the handle needs no registry borrow mid-tick.
 #[derive(Debug)]
 pub(crate) struct TimerControl {
     pub cancelled: Cell<bool>,
     pub active: Cell<bool>,
+    pub next_due: Cell<Instant>,
 }
 
 impl TimerControl {
-    pub(crate) fn new() -> TimerControl {
+    pub(crate) fn new(next_due: Instant) -> TimerControl {
         TimerControl {
             cancelled: Cell::new(false),
             active: Cell::new(true),
+            next_due: Cell::new(next_due),
         }
     }
 }
@@ -164,15 +165,15 @@ pub(crate) struct TimerEntry {
     pub interval: Duration,
     /// None = infinite (`repeats=0`).
     pub remaining: Option<u32>,
-    pub next_due: Instant,
     pub func: Function,
     pub args: Vec<Value>,
     pub control: Rc<TimerControl>,
 }
 
-/// Opaque Lua handle over a timer: `timer:cancel()`, `timer:is_active()`.
+/// Opaque Lua handle over a timer: `timer:cancel()`, `timer:is_active()`, `timer:remaining_ms()`.
 pub(crate) struct LuaTimer {
     pub control: Rc<TimerControl>,
+    pub ctx: SharedDispatch,
 }
 
 impl UserData for LuaTimer {
@@ -184,6 +185,17 @@ impl UserData for LuaTimer {
         });
         methods.add_method("is_active", |_, this, ()| {
             Ok(this.control.active.get() && !this.control.cancelled.get())
+        });
+        // Counted from the step time, as the timer itself is.
+        methods.add_method("remaining_ms", |_, this, ()| {
+            let now = this.ctx.borrow().now;
+            if !this.control.active.get() || this.control.cancelled.get() {
+                return Ok(0);
+            }
+            let left = now.map_or(Duration::ZERO, |now| {
+                this.control.next_due.get().saturating_duration_since(now)
+            });
+            Ok(u64::try_from(left.as_millis()).unwrap_or(u64::MAX))
         });
     }
 }

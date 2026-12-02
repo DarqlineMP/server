@@ -9,12 +9,12 @@ use crate::ids::{
     BlipId, BuildingRemovalId, ColshapeId, EffectId, GangZoneId, LabelId, MarkerId, ObjectId, PickupId, PlayerId,
     VehicleId,
 };
-use crate::maps::{MapDocument, MapModel, MapVehicle};
+use crate::maps::{MapDocument, MapModel, MapObject, MapPickup, MapVehicle};
 use crate::objects::{ObjectParent, ObjectSpec};
 use crate::pickups::PickupSpec;
 use crate::protocol::VEHICLE_FULL_HEALTH;
-use crate::protocol::edit_snap_ok;
 use crate::protocol::{StudioFormHead, StudioItem, StudioRow, StudioRowsHead, StudioState};
+use crate::protocol::{edit_camera_ok, edit_snap_ok};
 use crate::roster::{EditError, EditTarget, EditUpdate, StudioError};
 use crate::send::Send;
 use crate::vehicles::{VehicleParam, VehicleSpec};
@@ -58,19 +58,34 @@ impl From<EditEntity> for EditTarget {
 pub struct EditParams {
     pub grid: Option<f32>,
     pub angle: Option<f32>,
-    pub pick_parent: Option<bool>,
+    pub pick: Option<bool>,
     pub selected: Option<Option<EditEntity>>,
+    /// `begin_edit` only: where the camera starts, a position and a view direction.
+    pub camera: Option<([f32; 3], [f32; 3])>,
 }
 
 impl ServerApi<'_> {
     /// Opens the player's edit session. Its camera flies free and its controls are taken until `end_edit`, its death or its
     /// departure. `grid` in meters and `angle` in degrees are the tool's snap, 0 = none.
-    pub fn begin_edit(&mut self, id: PlayerId, grid: f32, angle: f32) -> Result<Vec<Send>, ApiError> {
+    /// `camera`, a position and a view direction, is where the session's camera starts; None leaves it where the player
+    /// looks.
+    pub fn begin_edit(
+        &mut self,
+        id: PlayerId,
+        grid: f32,
+        angle: f32,
+        camera: Option<([f32; 3], [f32; 3])>,
+    ) -> Result<Vec<Send>, ApiError> {
         if !edit_snap_ok(grid, angle) {
             return Err(ApiError::InvalidEdit("the snap is out of range"));
         }
+        if camera.is_some_and(|(pos, front)| !edit_camera_ok(pos, front)) {
+            return Err(ApiError::InvalidEdit(
+                "the camera is out of the world or has no direction",
+            ));
+        }
         self.roster
-            .begin_edit(id.0, grid, angle)
+            .begin_edit(id.0, grid, angle, camera)
             .map_err(|e| Self::edit_error(id, e))
     }
 
@@ -88,7 +103,7 @@ impl ServerApi<'_> {
         let update = EditUpdate {
             grid: params.grid,
             angle: params.angle,
-            pick_parent: params.pick_parent,
+            pick: params.pick,
             selected: params.selected.map(|s| s.map(EditTarget::from)),
         };
         self.roster
@@ -137,8 +152,16 @@ impl ServerApi<'_> {
         self.roster.resend_pickup_pose(id.0, pickup.0).into_iter().collect()
     }
 
-    /// Refuses a pick of an entity the session's resource does not own.
-    pub fn refuse_edit_pick(&mut self, id: PlayerId, entity: EditEntity) -> Vec<Send> {
+    /// Refuses a click on an entity the session's resource does not own. A selection goes to none; a pick leaves the
+    /// selection as it was and the pick still asked for, as the resource left them.
+    pub fn refuse_edit_pick(&mut self, id: PlayerId, entity: EditEntity, pick: bool) -> Vec<Send> {
+        if pick {
+            let update = EditUpdate {
+                pick: Some(true),
+                ..EditUpdate::default()
+            };
+            return self.roster.update_edit(id.0, update).unwrap_or_default();
+        }
         let update = EditUpdate {
             selected: Some(None),
             ..EditUpdate::default()
@@ -338,19 +361,7 @@ impl ServerApi<'_> {
                 sends.extend(v);
             }
             for pickup in &document.pickups {
-                let spec = PickupSpec {
-                    model: pickup.model,
-                    pos: pickup.pos,
-                    scale: pickup.scale,
-                    highlight: pickup.highlight,
-                    behavior: pickup.behavior,
-                    respawn: (pickup.respawn_delay > 0).then(|| Duration::from_secs(u64::from(pickup.respawn_delay))),
-                };
-                let scope = WorldScope {
-                    virtual_world: scope.virtual_world,
-                    interior: pickup.interior,
-                };
-                let (id, v) = api.add_pickup_scoped(spec, scope)?;
+                let (id, v) = api.load_map_pickup(pickup, scope.virtual_world)?;
                 loaded.pickups.push(id);
                 sends.extend(v);
             }
@@ -479,6 +490,85 @@ impl ServerApi<'_> {
         }
         sends.extend(self.roster.reconcile_streaming());
         Ok((loaded, sends))
+    }
+
+    /// Creates a standalone object of a checked map document in `virtual_world`, as `load_map` places it: what
+    /// `Map:spawn` makes (ADR 0077). An attached object or one that carries others is refused.
+    pub fn spawn_map_object(
+        &mut self,
+        object: &MapObject,
+        virtual_world: u32,
+    ) -> Result<(ObjectId, Vec<Send>), ApiError> {
+        if object.parent.is_some() {
+            return Err(ApiError::InvalidPrimitive(
+                "an attached map object cannot be spawned alone",
+            ));
+        }
+        let model = match &object.model {
+            MapModel::Game(model) => Some(*model),
+            MapModel::Resource { resource, model } => self.roster.resource_model(resource, model),
+        }
+        .ok_or(ApiError::InvalidPrimitive(
+            "a map object names a model of a resource that is not running",
+        ))?;
+        let sources = object.materials.iter().filter_map(|m| m.source.map(|(model, _)| model));
+        if !self.roster.has_object_room() || !self.roster.object_looks_room([(model, object.scale)], sources) {
+            return Err(ApiError::TooManyPrimitives);
+        }
+        let spec = ObjectSpec {
+            model,
+            pos: object.pos,
+            rot: object.rot,
+            stream_distance: object.stream_distance,
+            parent: None,
+            viewer: None,
+            scope: WorldScope {
+                virtual_world,
+                interior: object.interior,
+            },
+            scale: object.scale,
+        };
+        let (id, mut sends) = self
+            .roster
+            .add_object(spec)
+            .map_err(|e| Self::object_error(ObjectId(0), e))?;
+        // The room for the looks was checked above.
+        for material in &object.materials {
+            if let Ok((_, out)) = self.roster.set_object_material(id, material.slot, Some(*material)) {
+                sends.extend(out);
+            }
+        }
+        Ok((ObjectId(id), sends))
+    }
+
+    /// Creates a vehicle of a checked map document in `virtual_world`, as `load_map` places it.
+    pub fn spawn_map_vehicle(
+        &mut self,
+        v: &MapVehicle,
+        virtual_world: u32,
+    ) -> Result<(VehicleId, Vec<Send>), ApiError> {
+        self.load_map_vehicle(v, virtual_world)
+    }
+
+    /// Creates a pickup of a checked map document in `virtual_world`, as `load_map` places it.
+    pub fn spawn_map_pickup(&mut self, p: &MapPickup, virtual_world: u32) -> Result<(PickupId, Vec<Send>), ApiError> {
+        self.load_map_pickup(p, virtual_world)
+    }
+
+    fn load_map_pickup(&mut self, p: &MapPickup, virtual_world: u32) -> Result<(PickupId, Vec<Send>), ApiError> {
+        let spec = PickupSpec {
+            model: p.model,
+            pos: p.pos,
+            scale: p.scale,
+            highlight: p.highlight,
+            behavior: p.behavior,
+            respawn: (p.respawn_delay > 0).then(|| Duration::from_secs(u64::from(p.respawn_delay))),
+        };
+        let scope = WorldScope {
+            virtual_world,
+            interior: p.interior,
+        };
+        self.add_pickup_scoped(spec, scope)
     }
 
     fn load_map_vehicle(&mut self, v: &MapVehicle, virtual_world: u32) -> Result<(VehicleId, Vec<Send>), ApiError> {

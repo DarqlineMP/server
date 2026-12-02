@@ -360,6 +360,13 @@ impl Roster {
         self.vehicles.iter().map(|v| (v.id, (v.pos, v.scope))).collect()
     }
 
+    pub(super) fn player_places(&self) -> HashMap<u32, ([f32; 3], WorldScope)> {
+        self.clients
+            .values()
+            .map(|c| (c.player.id, (c.player.last_pos, c.player.scope)))
+            .collect()
+    }
+
     /// Sits actor `id` in `seat` of `vehicle_id`, or stands it at its own place with `None`. The seat must be one of the
     /// vehicle's own (a train's carriages are not) and free of players and other actors; the vehicle may be a wreck.
     pub(crate) fn seat_actor(&mut self, id: u32, seat: Option<(u32, u8)>) -> Result<Vec<Send>, ActorSeatError> {
@@ -490,6 +497,10 @@ impl Roster {
 
     pub(crate) fn object_exists(&self, id: u32) -> bool {
         self.objects.contains(id)
+    }
+
+    pub(crate) fn object_carries(&self, id: u32) -> bool {
+        self.objects.carries(id)
     }
 
     pub(crate) fn object_spec(&self, id: u32) -> Option<ObjectSpec> {

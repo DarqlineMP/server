@@ -65,4 +65,5 @@ in an editor with the Lua extension to get completion and type checking in your 
 - [Resources](../scripting/resources.md): the manifest, modules, dependencies, storage and the resource lifecycle.
 - [Events, commands and timers](../scripting/events.md): every event and the order in which handlers run.
 - [Guides](../guides/chat-and-commands.md): chat, dialogs, the HUD and storage, with code from the bundled resources.
+- [Testing without the game](../guides/testing.md): tests that join virtual players and check what the resource does.
 - The [`demo`](../../resources/demo/) resource: a complete freeroam game mode.

@@ -273,7 +273,7 @@ pub(crate) fn take_errors() -> Vec<String> {
 }
 
 fn failed(owner: &Owner, pending: Option<PendingKey>, error: &str) {
-    warn!("resource '{}': task error: {error}", owner.name);
+    warn!(target: super::SCRIPT_ERRORS, "resource '{}': task error: {error}", owner.name);
     #[cfg(test)]
     ERRORS.with_borrow_mut(|errors| errors.push(error.to_string()));
     if let Some((id, token)) = pending {

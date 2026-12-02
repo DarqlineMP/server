@@ -7,7 +7,7 @@ use std::rc::Rc;
 use super::*;
 use crate::protocol::{
     CAMERA_FREE, CAMERA_OWN, COLSHAPE_CYLINDER, COLSHAPE_MAX_SIZE, EDIT_COMMIT, EDIT_DESELECT, EDIT_KIND_COLSHAPE,
-    EDIT_KIND_GANG_ZONE, EDIT_KIND_OBJECT, EDIT_KIND_PICKUP, EDIT_KIND_VEHICLE, EDIT_PICK_PARENT, EDIT_SELECT,
+    EDIT_KIND_GANG_ZONE, EDIT_KIND_OBJECT, EDIT_KIND_PICKUP, EDIT_KIND_VEHICLE, EDIT_PICK, EDIT_SELECT,
 };
 use crate::resource::ResourceId;
 use crate::sdk::{CameraView, ColshapeId, EditEntity, EditParams, GangZoneId, ObjectId, PickupId, VehicleId};
@@ -92,7 +92,7 @@ const EDITOR: &str = r#"
         end
         function begin() return (dlmp.begin_edit(dlmp.get_player(0), { grid = 1.0, angle = 15.0 })) end
         function finish() return (dlmp.end_edit(dlmp.get_player(0))) end
-        function pick_parent() return (dlmp.update_edit(dlmp.get_player(0), { pick_parent = true })) end
+        function pick() return (dlmp.update_edit(dlmp.get_player(0), { pick = true })) end
         function select_own() return (dlmp.update_edit(dlmp.get_player(0), { selected = own })) end
         function camera() return dlmp.get_player(0):edit_camera() ~= nil end
         function fixed() return (dlmp.set_camera(dlmp.get_player(0), 0, 0, 10, 1, 1, 10)) end
@@ -756,8 +756,8 @@ fn only_the_resources_own_zones_shown_to_the_player_can_be_picked() {
     assert!(f.call(editor, "return to_interior(0)"));
     f.edit_entity(EDIT_SELECT, EDIT_KIND_GANG_ZONE, 999_999, 0, [0.0; 3], [0.0; 3]);
     assert!(f.log().is_empty(), "no such zone");
-    f.edit_entity(EDIT_PICK_PARENT, EDIT_KIND_GANG_ZONE, own, 0, [0.0; 3], [0.0; 3]);
-    assert!(f.log().is_empty(), "a zone is no parent");
+    f.edit_entity(EDIT_PICK, EDIT_KIND_GANG_ZONE, own, 0, [0.0; 3], [0.0; 3]);
+    assert!(f.log().is_empty(), "a pick nobody asked for");
     f.edit_entity(EDIT_SELECT, EDIT_KIND_GANG_ZONE, own, 0, [0.0; 3], [0.0; 3]);
     assert_eq!(f.log(), ["select zone select"]);
 
@@ -903,8 +903,8 @@ fn only_the_resources_own_colshapes_shown_to_the_player_can_be_picked() {
     f.edit_entity(EDIT_SELECT, EDIT_KIND_COLSHAPE, own, 0, [0.0; 3], [0.0; 3]);
     assert!(f.log().is_empty(), "a colshape of another interior");
     assert!(f.call(editor, "return to_interior(0)"));
-    f.edit_entity(EDIT_PICK_PARENT, EDIT_KIND_COLSHAPE, own, 0, [0.0; 3], [0.0; 3]);
-    assert!(f.log().is_empty(), "a colshape is no parent");
+    f.edit_entity(EDIT_PICK, EDIT_KIND_COLSHAPE, own, 0, [0.0; 3], [0.0; 3]);
+    assert!(f.log().is_empty(), "a pick nobody asked for");
     f.edit_entity(EDIT_SELECT, EDIT_KIND_COLSHAPE, own, 0, [0.0; 3], [0.0; 3]);
     assert_eq!(f.log(), ["select shape select"]);
 
@@ -1036,8 +1036,8 @@ fn only_the_resources_own_free_vehicles_can_be_picked() {
     assert!(f.log().is_empty(), "no such kind");
 
     let (own, _) = f.vehicle(editor, 12.0);
-    f.edit_entity(EDIT_PICK_PARENT, EDIT_KIND_VEHICLE, own, 0, [0.0; 3], [0.0; 3]);
-    assert!(f.log().is_empty(), "a vehicle is no parent");
+    f.edit_entity(EDIT_PICK, EDIT_KIND_VEHICLE, own, 0, [0.0; 3], [0.0; 3]);
+    assert!(f.log().is_empty(), "a pick nobody asked for");
 
     connect(&mut f.h.session, host_addr(2));
     spawn_player(&mut f.h.session, host_addr(2), 1);
@@ -1118,18 +1118,37 @@ fn only_the_resources_own_shown_objects_can_be_picked() {
 }
 
 #[test]
-fn a_pick_for_a_parent_needs_the_resource_to_ask() {
+fn a_pick_needs_the_resource_to_ask() {
     let mut f = Fixture::new();
     let editor = f.editor;
     let (object, _) = f.object(editor, 10.0);
     assert!(f.call(editor, "return begin()"));
-    f.edit(EDIT_PICK_PARENT, object, 0, [0.0; 3], [0.0; 3]);
+    f.edit(EDIT_PICK, object, 0, [0.0; 3], [0.0; 3]);
     assert!(f.log().is_empty());
-    assert!(f.call(editor, "return pick_parent()"));
-    f.edit(EDIT_PICK_PARENT, object, 0, [0.0; 3], [0.0; 3]);
-    assert_eq!(f.log(), ["select 3095 parent"]);
-    f.edit(EDIT_PICK_PARENT, object, 0, [0.0; 3], [0.0; 3]);
+    assert!(f.call(editor, "return pick()"));
+    f.edit(EDIT_PICK, object, 0, [0.0; 3], [0.0; 3]);
+    assert_eq!(f.log(), ["select 3095 pick"]);
+    f.edit(EDIT_PICK, object, 0, [0.0; 3], [0.0; 3]);
     assert!(f.log().is_empty(), "one pick per ask");
+
+    // Any kind is picked: what it means is the resource's.
+    let (car, _) = f.vehicle(editor, 12.0);
+    assert!(f.call(editor, "return pick()"));
+    // Another resource's entity is refused, and the pick and the selection stay as the resource left them.
+    let (foreign, _) = f.zone(f.other, 5.0, false);
+    f.edit_entity(EDIT_PICK, EDIT_KIND_GANG_ZONE, foreign, 0, [0.0; 3], [0.0; 3]);
+    assert!(f.log().is_empty(), "another resource's zone");
+    let states: Vec<bool> = f
+        .sends
+        .iter()
+        .filter_map(|send| match send.packet {
+            Outbound::EditState { pick, .. } => Some(pick),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(states, [true], "the pick is still asked for");
+    f.edit_entity(EDIT_PICK, EDIT_KIND_VEHICLE, car, 0, [0.0; 3], [0.0; 3]);
+    assert_eq!(f.log().len(), 1);
 }
 
 #[test]
@@ -1294,21 +1313,6 @@ fn a_console_line_reaches_the_one_resource_that_holds_it_until_its_stop() {
     assert!(crate::event_dispatch::console_command(&mut h.session, &mut h.host, "grant 1 arena").is_none());
 }
 
-fn map_resource(tag: &str, script: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir()
-        .join(format!("dlmp_map_{}", std::process::id()))
-        .join(tag);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("fixture");
-    std::fs::write(
-        dir.join("resource.toml"),
-        format!("name = \"{tag}\"\ntype = \"gamemode\"\n\n[server]\nscripts = [\"s.lua\"]\n"),
-    )
-    .expect("fixture");
-    std::fs::write(dir.join("s.lua"), script).expect("fixture");
-    dir
-}
-
 const MAP_SCRIPT: &str = r#"
         function doc()
             return {
@@ -1344,14 +1348,14 @@ const MAP_SCRIPT: &str = r#"
                 colshape = {
                     { id = "gate", kind = "box", min = { 100, 100, 5 }, max = { 110, 104, 9 }, attrs = { opens = "door" } },
                 },
-                scenario = { steps = { "open", "close" } },
+                notes = { steps = { "open", "close" } },
             }
         end
         function save() return (dlmp.save_map("arena", doc())) end
         function bad_save(name, d) return (dlmp.save_map(name, d)) end
         function round_trip()
             local d = dlmp.read_map("arena")
-            return d.scenario.steps[2] == "close" and d.saved_at > 0 and #d.object == 2 and #dlmp.list_maps() == 1
+            return d.notes.steps[2] == "close" and d.saved_at > 0 and #d.object == 2 and #dlmp.list_maps() == 1
         end
         function load()
             map, err = dlmp.load_map("arena", { virtual_world = 5 })
@@ -1396,17 +1400,6 @@ const MAP_SCRIPT: &str = r#"
         end
         function failed_reason() return err end
     "#;
-
-fn eval(h: &mut Harness, id: ResourceId, code: &str) -> bool {
-    h.run_in_dispatch(|h| {
-        h.vm_of(id)
-            .expect("vm")
-            .load(code)
-            .eval::<bool>()
-            .unwrap_or_else(|e| panic!("{code}: {e}"))
-    })
-    .0
-}
 
 #[test]
 fn a_mode_hands_a_checkpoint_of_the_map_to_a_player_and_unload_takes_it() {
@@ -1605,7 +1598,7 @@ fn a_bad_save_or_load_refuses_and_keeps_what_there_is() {
     assert!(eval(&mut h, id, "return save()"));
     for code in [
         "return bad_save('arena', { version = 1, object = { { id = 'a', model = 400, pos = { 0, 0, 0 }, rot = { 0, 0, 0 } } } })",
-        "return bad_save('arena', { version = 2 })",
+        "return bad_save('arena', { version = 1, scenario = { rule = { { id = 'r' } } } })",
         "return bad_save('arena', { version = 1, extra = print })",
         "return bad_save('arena', { version = 1, extra = 0 / 0 })",
         "return bad_save('../arena', { version = 1 })",
@@ -1665,4 +1658,224 @@ fn a_resource_from_memory_has_no_maps() {
     let id = h.run_in_dispatch(|h| start_probed(h, "mem", MAP_SCRIPT)).0.0;
     assert!(!eval(&mut h, id, "return save() == true"));
     assert!(eval(&mut h, id, "return #dlmp.list_maps() == 0"));
+}
+
+const SPAWN_SCRIPT: &str = r#"
+        function save()
+            return (dlmp.save_map("yard", {
+                version = 1,
+                object = {
+                    { id = "bag", model = 1550, pos = { 10, 0, 5 }, rot = { 0, 0, 0 }, spawn = false },
+                    { id = "base", model = 3095, pos = { 20, 0, 5 }, rot = { 0, 0, 0 } },
+                    { id = "child", model = 3095, pos = { 0, 0, 1 }, rot = { 0, 0, 0 }, parent = "base" },
+                },
+                vehicle = { { id = "car", model = 562, pos = { 30, 0, 5 }, rot = { 0, 0, 90 }, spawn = false, attrs = { lap = 1 } } },
+                pickup = { { id = "hp", model = 1240, pos = { 40, 0, 5 } } },
+            }))
+        end
+        function load()
+            map = assert(dlmp.load_map("yard", { virtual_world = 7 }))
+            return map:object("bag") == nil and map:vehicle("car") == nil and #map:vehicles() == 0
+                and map:object("base") ~= nil and map:pickup("hp") ~= nil
+        end
+        function spawn(id)
+            local e, err = map:spawn(id)
+            return e and e:id() or err
+        end
+        function refused(id)
+            local e, err = map:spawn(id)
+            local ok, err2 = map:despawn(id)
+            return e == nil and type(err) == "string" and ok == nil and type(err2) == "string"
+        end
+        function despawn(id) return map:despawn(id) == true end
+        function refused_carrying(id)
+            local e, err = map:spawn(id)
+            local ok, err2 = map:despawn(id)
+            return e == nil and err:find("hang on") ~= nil and ok == nil and err2:find("hang on") ~= nil
+        end
+        function car_listed() return #map:vehicles() == 1 and map:vehicles()[1].attrs.lap == 1 end
+        function unload() map:unload() return true end
+    "#;
+
+fn number(h: &mut Harness, id: ResourceId, code: &str) -> u32 {
+    h.run_in_dispatch(|h| h.vm_of(id).expect("vm").load(code).eval::<u32>().expect("an id"))
+        .0
+}
+
+#[test]
+fn a_waiting_entity_comes_with_map_spawn_and_goes_with_despawn() {
+    let dir = map_resource("yard", SPAWN_SCRIPT);
+    let mut h = Harness::new();
+    let id = { h.run_in_dispatch(|h| h.start_resource_from_dir(&dir)).0.expect("start") };
+    assert!(eval(&mut h, id, "return save()"));
+    let file: toml::Table = std::fs::read_to_string(dir.join("maps").join("yard.toml"))
+        .expect("saved")
+        .parse()
+        .expect("toml");
+    assert_eq!(
+        file.get("version"),
+        Some(&toml::Value::Integer(2)),
+        "save_map writes the version it needs"
+    );
+    let objects = h.session.api().object_room();
+    assert!(eval(&mut h, id, "return load()"));
+    assert_eq!(h.session.api().object_room(), objects - 2, "the bag waits");
+    assert_eq!(h.host.owned_vehicle_count(id), 0);
+
+    let car = VehicleId(number(&mut h, id, "return spawn('car')"));
+    let view = h.session.api().vehicle(car).expect("spawned");
+    assert_eq!(view.pos, [30.0, 0.0, 5.0]);
+    assert!((view.heading - 90.0).abs() < 0.01);
+    assert_eq!(h.host.owned_vehicle_count(id), 1);
+    assert!(eval(&mut h, id, "return car_listed()"));
+    let again = VehicleId(number(&mut h, id, "return spawn('car')"));
+    assert_ne!(again, car, "a second spawn makes it anew");
+    assert!(h.session.api().vehicle(car).is_none(), "and takes the live one");
+    assert_eq!(h.host.owned_vehicle_count(id), 1);
+    assert!(eval(
+        &mut h,
+        id,
+        "return despawn('car') and despawn('car') and map:vehicle('car') == nil"
+    ));
+    assert!(h.session.api().vehicle(again).is_none());
+    assert_eq!(h.host.owned_vehicle_count(id), 0);
+
+    let bag = ObjectId(number(&mut h, id, "return spawn('bag')"));
+    let scope = h.session.api().object_scope(bag).expect("spawned");
+    assert_eq!(scope.virtual_world, 7, "in the map's world");
+    assert_eq!(h.session.api().object_pose(bag).expect("there").0, [10.0, 0.0, 5.0]);
+    let hp = PickupId(number(&mut h, id, "return map:pickup('hp'):id()"));
+    let fresh = PickupId(number(&mut h, id, "return spawn('hp')"));
+    assert_ne!(fresh, hp, "a placed entity starts over too");
+    assert_eq!(h.session.api().pickup_pose_rev(hp), None);
+    assert_eq!(h.host.owned_pickup_count(id), 1);
+
+    for name in ["child", "base", "none"] {
+        assert!(eval(&mut h, id, &format!("return refused('{name}')")), "{name}");
+    }
+    assert!(eval(&mut h, id, "return unload()"));
+    assert!(
+        h.session.api().object_scope(bag).is_none(),
+        "the unload takes what was spawned"
+    );
+    assert_eq!(h.host.owned_pickup_count(id), 0);
+    assert_eq!(h.session.api().object_room(), objects);
+}
+
+#[test]
+fn a_map_object_that_carries_what_the_mode_attached_is_not_spawned_over_it() {
+    let dir = map_resource("yard_hold", SPAWN_SCRIPT);
+    let mut h = Harness::new();
+    let id = { h.run_in_dispatch(|h| h.start_resource_from_dir(&dir)).0.expect("start") };
+    assert!(eval(&mut h, id, "return save() and load()"));
+    assert!(eval(
+        &mut h,
+        id,
+        "lamp = dlmp.create_object({ model = 1238, x = 0, y = 0, z = 0 })
+         bag = map:spawn('bag')
+         return lamp:attach(bag, 0, 0, 1) == true"
+    ));
+    let lamp = ObjectId(number(&mut h, id, "return lamp:id()"));
+    assert!(eval(&mut h, id, "return refused_carrying('bag')"));
+    assert!(h.session.api().object_pose(lamp).is_some(), "the attached object stays");
+    assert!(eval(&mut h, id, "return lamp:detach() == true and despawn('bag')"));
+    assert!(h.session.api().object_pose(lamp).is_some());
+}
+
+#[test]
+fn a_scenario_goes_through_read_map_and_save_map_and_the_version_follows_it() {
+    let dir = map_resource(
+        "heist_lua",
+        r#"
+        function save()
+            return (dlmp.save_map("heist", {
+                version = 1,
+                scenario = {
+                    var = { { name = "open", type = "flag" } },
+                    rule = {
+                        { id = "r1", when = { event = "join" }, ["do"] = { { action = "set_var", var = "open", value = true } } },
+                    },
+                },
+            }))
+        end
+        function resave_without_rules()
+            local d = dlmp.read_map("heist")
+            local same = d.scenario.rule[1]["do"][1].value == true
+            table.remove(d.scenario.rule, 1)
+            return same and dlmp.save_map("heist", d) == true
+        end
+        function drop_scenario()
+            local d = dlmp.read_map("heist")
+            d.scenario = nil
+            return dlmp.save_map("heist", d) == true
+        end
+    "#,
+    );
+    let mut h = Harness::new();
+    let id = { h.run_in_dispatch(|h| h.start_resource_from_dir(&dir)).0.expect("start") };
+    let saved = |dir: &std::path::Path| -> toml::Table {
+        std::fs::read_to_string(dir.join("maps").join("heist.toml"))
+            .expect("saved")
+            .parse()
+            .expect("toml")
+    };
+    assert!(eval(&mut h, id, "return save()"));
+    assert_eq!(saved(&dir).get("version"), Some(&toml::Value::Integer(2)));
+    assert!(
+        eval(&mut h, id, "return resave_without_rules()"),
+        "an emptied list saves"
+    );
+    let doc = crate::maps::parse_document(&saved(&dir)).expect("valid");
+    let scenario = doc.scenario.expect("kept");
+    assert!(scenario.rules.is_empty());
+    assert_eq!(scenario.vars.len(), 1);
+    assert!(eval(&mut h, id, "return drop_scenario()"));
+    assert_eq!(
+        saved(&dir).get("version"),
+        Some(&toml::Value::Integer(1)),
+        "back to the lowest version"
+    );
+}
+
+#[test]
+fn load_map_reads_the_draft_only_when_asked() {
+    let dir = map_resource(
+        "drafts",
+        r#"
+        function save() return (dlmp.save_map("lab", { version = 1, point = { { id = "p", kind = "spawn", pos = { 1, 2, 3 } } } }, { autosave = true })) end
+        function load(opts) return dlmp.load_map("lab", opts) ~= nil end
+    "#,
+    );
+    let mut h = Harness::new();
+    let id = { h.run_in_dispatch(|h| h.start_resource_from_dir(&dir)).0.expect("start") };
+    assert!(eval(&mut h, id, "return save()"));
+    assert!(!eval(&mut h, id, "return load()"), "the map itself was never saved");
+    assert!(eval(&mut h, id, "return load({ autosave = true })"));
+}
+
+#[test]
+fn an_imported_map_takes_an_edit_and_loads_with_it() {
+    let dir = map_resource(
+        "imported",
+        r#"
+        function edit()
+            local doc = assert(dlmp.read_map("yard"))
+            doc.object[1].pos = { 110, 120, 15 }
+            return (dlmp.save_map("yard", doc))
+        end
+        function load()
+            map = assert(dlmp.load_map("yard", { virtual_world = 4 }))
+            local x, y, z = map:object("o1"):position()
+            return x == 110 and y == 120 and z == 15 and map:object("o2") ~= nil and #map:building_removals() == 1
+        end
+    "#,
+    );
+    let source = "CreateObject(1337, 100.0, 100.0, 10.0, 0.0, 0.0, 90.0);\n\
+                  CreateObject(1225, 105.0, 100.0, 10.0, 0.0, 0.0, 0.0);\n\
+                  RemoveBuildingForPlayer(playerid, 17697, 2494.3, -1696.2, 17.1, 0.25);\n";
+    crate::map_import::import(&dir, "yard", source, None).expect("import");
+    let mut h = Harness::new();
+    let id = { h.run_in_dispatch(|h| h.start_resource_from_dir(&dir)).0.expect("start") };
+    assert!(eval(&mut h, id, "return edit()"));
+    assert!(eval(&mut h, id, "return load()"));
 }

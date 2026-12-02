@@ -96,6 +96,19 @@ Ctrl-C and SIGTERM trigger the same shutdown as `shutdown`. Resources can regist
 The same commands run from another machine through the [remote console](remote-console.md), for the operators the
 configuration lists.
 
+## Developer tools
+
+Three more commands of the binary, run in the server folder, check resources without the game:
+
+- `darqlinemp-server test <resource> [filter]` runs the resource's headless tests ([Testing without the game](../guides/testing.md)).
+- `darqlinemp-server check-map <resource> [map]` checks the resource's maps as `dlmp.load_map` would.
+- `darqlinemp-server mcp` runs a developer server for a coding agent ([Developing with a coding agent](../guides/agents.md)).
+
+## Importing a mapping
+
+`darqlinemp-server import-map <file> <resource> <map>`, run in the server folder, converts a SA:MP or MTA mapping into a
+map of a resource and prints what it left out. See [Importing a mapping](../migration/map-import.md).
+
 ## Performance report
 
 The server always keeps performance counters. The `perf` command prints them, and `[metrics] log_interval_seconds` in

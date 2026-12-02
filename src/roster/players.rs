@@ -1110,9 +1110,10 @@ impl Roster {
                 active: false,
                 grid: 0.0,
                 angle: 0.0,
-                pick_parent: false,
+                pick: false,
                 selected_kind: EDIT_KIND_OBJECT,
                 selected: 0,
+                camera: None,
             })
         {
             out.push(Send::one(addr, pkt));

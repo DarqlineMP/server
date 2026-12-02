@@ -470,7 +470,8 @@ Example: [`action_input.bin`](../fixtures/protocol/action_input.bin).
 ### ActionPrompt (0x79)
 
 Server → Client, reliable event lane, critical: the prompt of a declared action for one player. One slot on screen; a
-new prompt replaces the previous one. It is removed by `dlmp.hide_action_prompt`, by the action's withdrawal
+new prompt replaces the previous one. It is removed by `dlmp.hide_action_prompt` (with an action, only that action's
+prompt), by the action's withdrawal
 (`active=0` before `ActionRemove`) and by the stop of the resource that wrote it last; death does not remove it, and it
 is not part of a new connection's snapshot. A write with the same action and text is not sent.
 

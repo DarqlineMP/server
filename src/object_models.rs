@@ -63,12 +63,22 @@ pub(crate) fn model_reach(model: u16) -> Option<f32> {
     object_model(model).map(|m| m.reach)
 }
 
-/// The weapons' models: a pickup shows them, an object cannot.
+/// The weapons' models. They have no collision: a pickup shows one, and an object of one stands where nothing hits it.
 const WEAPON_MODELS: [std::ops::RangeInclusive<u32>; 4] = [321..=328, 330..=331, 333..=339, 341..=373];
+
+/// True if `model` is a weapon's.
+pub(crate) fn is_weapon_model(model: u32) -> bool {
+    WEAPON_MODELS.iter().any(|r| r.contains(&model))
+}
+
+/// True if `create_object` takes `model`: an object model or a weapon's, which keeps its size.
+pub(crate) fn is_placeable_model(model: u16) -> bool {
+    is_object_model(model) || is_weapon_model(model.into())
+}
 
 /// True if a pickup can show `model`: an object model or a weapon's.
 pub(crate) fn is_pickup_model(model: u32) -> bool {
-    WEAPON_MODELS.iter().any(|r| r.contains(&model)) || u16::try_from(model).is_ok_and(is_object_model)
+    is_weapon_model(model) || u16::try_from(model).is_ok_and(is_object_model)
 }
 
 /// True if the game breaks a placed object of `model`: only such an object can be broken.
@@ -83,7 +93,10 @@ pub(crate) fn model_scalable(model: u16) -> bool {
 
 /// True if `model` at `scale` times its size is no larger than the largest model at its own size.
 pub(crate) fn scale_fits(model: u16, scale: f32) -> bool {
-    object_model(model).is_some_and(|m| m.radius * scale <= MAX_OBJECT_RADIUS)
+    match object_model(model) {
+        Some(m) => m.radius * scale <= MAX_OBJECT_RADIUS,
+        None => scale == 1.0 && is_weapon_model(model.into()),
+    }
 }
 
 #[cfg(test)]
@@ -112,6 +125,20 @@ mod tests {
         assert!(!is_pickup_model(0));
         assert!(!is_pickup_model(784));
         assert!(!is_pickup_model(70_000));
+    }
+
+    #[test]
+    fn an_object_stands_of_an_object_or_a_weapon_model_at_its_own_size() {
+        assert!(is_placeable_model(3095));
+        assert!(is_placeable_model(355));
+        assert!(!is_placeable_model(329));
+        assert!(!is_placeable_model(784));
+        assert!(!is_placeable_model(411));
+        assert!(!model_scalable(355));
+        assert!(scale_fits(355, 1.0));
+        assert!(!scale_fits(355, 2.0));
+        assert!(!model_breakable(355));
+        assert_eq!(model_reach(355), None, "no collision: nothing hits it");
     }
 
     #[test]

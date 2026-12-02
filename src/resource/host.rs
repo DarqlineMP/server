@@ -48,7 +48,7 @@ impl ResourceHost {
             drop(guard);
             if let Some(entry) = self.entry_of(call.resource) {
                 if let Err(e) = result {
-                    warn!("resource '{}': password callback error: {e}", entry.name);
+                    warn!(target: SCRIPT_ERRORS, "resource '{}': password callback error: {e}", entry.name);
                 }
                 clear_context(&entry.lua);
             }
@@ -701,7 +701,7 @@ impl ResourceHost {
             .timers
             .iter()
             .filter(|t| t.control.active.get() && !t.control.cancelled.get())
-            .map(|t| t.next_due)
+            .map(|t| t.control.next_due.get())
             .min()
     }
 
@@ -713,7 +713,7 @@ impl ResourceHost {
             reg.timers.retain(|t| !t.control.cancelled.get());
             let mut due = Vec::new();
             for t in reg.timers.iter_mut() {
-                if t.next_due > now {
+                if t.control.next_due.get() > now {
                     continue;
                 }
                 due.push((t.resource, t.func.clone(), t.args.clone(), t.control.clone()));
@@ -723,10 +723,10 @@ impl ResourceHost {
                         if *n == 0 {
                             t.control.active.set(false);
                         } else {
-                            t.next_due = now + t.interval;
+                            t.control.next_due.set(now + t.interval);
                         }
                     }
-                    None => t.next_due = now + t.interval,
+                    None => t.control.next_due.set(now + t.interval),
                 }
             }
             reg.timers.retain(|t| t.control.active.get());
@@ -745,7 +745,7 @@ impl ResourceHost {
             let result = func.call::<()>(MultiValue::from_vec(args));
             drop(guard);
             if let Err(e) = result {
-                warn!("timer callback error: {e}");
+                warn!(target: SCRIPT_ERRORS, "timer callback error: {e}");
             }
             if let Some(entry) = self.entry_of(rid) {
                 clear_context(&entry.lua);
@@ -859,14 +859,13 @@ impl ResourceHost {
         drop(guard);
         if let Some(entry) = self.entry_of(resource) {
             if let Err(e) = result {
-                warn!("resource '{}': {kind} callback error: {e}", entry.name);
+                warn!(target: SCRIPT_ERRORS, "resource '{}': {kind} callback error: {e}", entry.name);
             }
             clear_context(&entry.lua);
         }
     }
 
     /// Storage requests still waiting for their answer, with the writes a stopped resource left behind.
-    #[cfg(test)]
     pub(crate) fn storage_pending(&self) -> usize {
         self.registries.borrow().storage_calls.len()
     }
@@ -875,6 +874,23 @@ impl ResourceHost {
     #[cfg(test)]
     pub(crate) fn http_pending(&self) -> usize {
         self.registries.borrow().http_calls.len()
+    }
+
+    /// Calls the export `func` of the running `resource` from `caller`, a Lua state outside the host, as one resource
+    /// calls another. Run it inside `with_api`: the callee may act through the facade.
+    pub(crate) fn call_export(
+        &self,
+        caller: &Lua,
+        resource: &str,
+        func: &str,
+        args: MultiValue,
+    ) -> mlua::Result<MultiValue> {
+        bindings::call_export_from(caller, &self.registries, &self.dispatch, resource, func, args)
+    }
+
+    /// Password jobs still waiting for their answer.
+    pub(crate) fn secrets_pending(&self) -> usize {
+        self.registries.borrow().secret_calls.len()
     }
 
     /// Tasks waiting for an answer.

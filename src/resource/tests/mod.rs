@@ -359,6 +359,8 @@ fn timers_follow_resource_timer_semantics() {
         t_cancel:cancel()
         assert(t_cancel:is_active() == false)
         assert(t_rep:is_active() == true)
+        assert(t_inf:remaining_ms() == 60)
+        assert(t_cancel:remaining_ms() == 0)
         "#,
     );
     let base = h.session.now();
@@ -374,6 +376,7 @@ fn timers_follow_resource_timer_semantics() {
 
     assert_eq!(*log.borrow(), vec!["rep xy", "inf", "rep xy", "inf", "inf"]);
     assert!(!eval_bool(&h.host, id, "return t_rep:is_active()"));
+    assert!(eval_bool(&h.host, id, "return t_rep:remaining_ms() == 0"));
     assert!(eval_bool(&h.host, id, "return t_inf:is_active()"));
     assert_eq!(h.host.timer_count(id), 1);
     assert!(h.host.next_timer_deadline().is_some());
@@ -1078,8 +1081,9 @@ fn lua_stub_documents_exactly_the_bound_api() {
             H.Marker = assert(dlmp.create_marker({ x = 0, y = 0, z = 3 }))
             H.Timer = dlmp.set_timer(1000, 1, function() end)
             H.View = assert(dlmp.open_view(player, { entry = "index.html" }))
-            assert(dlmp.save_map("probe", { version = 1 }))
+            assert(dlmp.save_map("probe", { version = 1, scenario = {} }))
             H.Map = assert(dlmp.load_map("probe"))
+            H.Scenario = assert(H.Map:start_scenario())
         end)
     "#;
     let dir = std::env::temp_dir()
@@ -1204,13 +1208,20 @@ fn lua_stub_documents_exactly_the_bound_api() {
         classes.difference(&held).collect::<Vec<_>>()
     );
     for class in held {
-        let handle: mlua::AnyUserData = handles.get(class.as_str()).expect("a handle");
-        // A class without methods (an element of the tree) has no method table.
-        let index: Option<mlua::Table> = handle
-            .metatable()
-            .expect("metatable")
-            .get("__index")
-            .expect("method table");
+        // A class without methods (an element of the tree) has no method table. A scenario is a Lua table, not userdata.
+        let index: Option<mlua::Table> = match handles.get::<mlua::Value>(class.as_str()).expect("a handle") {
+            mlua::Value::UserData(handle) => handle
+                .metatable()
+                .expect("metatable")
+                .get("__index")
+                .expect("method table"),
+            mlua::Value::Table(handle) => handle
+                .metatable()
+                .expect("metatable")
+                .get("__index")
+                .expect("method table"),
+            other => panic!("{class} is a {}", other.type_name()),
+        };
         let methods = index.map(keys).unwrap_or_default();
         assert_eq!(
             documented(&format!("{class}:")),

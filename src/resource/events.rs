@@ -88,7 +88,7 @@ impl ResourceHost {
                     if fail_fast {
                         return Err(ResourceError::Script(format!("'{event}' handler: {e}")));
                     }
-                    warn!("'{event}' handler error: {e}");
+                    warn!(target: SCRIPT_ERRORS, "'{event}' handler error: {e}");
                     refusal.refused = true;
                     refusal.failed = true;
                 }
@@ -280,7 +280,7 @@ impl ResourceHost {
         drop(guard);
         if let Some(vm) = self.entry_of(entry.resource) {
             if let Err(e) = result {
-                warn!("resource '{}': web auth callback error: {e}", vm.name);
+                warn!(target: SCRIPT_ERRORS, "resource '{}': web auth callback error: {e}", vm.name);
             }
             clear_context(&vm.lua);
         }
@@ -682,14 +682,16 @@ impl ResourceHost {
         });
     }
 
-    /// A spectate that ended by itself -> `spectate_lost(player, target)`, sourced at the player. Observe-only.
+    /// A spectate that ended by itself -> `spectate_lost(player, target)`, sourced at the player; `target` is a player
+    /// or a vehicle handle, nil once it is gone. Observe-only.
     pub fn dispatch_spectate_lost(&self, loss: &SpectateLoss) {
         let _ = self.dispatch_event_with("spectate_lost", ElementId::Player(loss.player.0), false, |lua| {
-            (
-                self.player_handle(loss.player),
-                loss.target.map(|id| self.player_handle(id)),
-            )
-                .into_lua_multi(lua)
+            let target = match loss.target {
+                Some(SpectateTarget::Player(id)) => self.player_handle(id).into_lua(lua)?,
+                Some(SpectateTarget::Vehicle(id)) => self.vehicle_handle(id).into_lua(lua)?,
+                None => Value::Nil,
+            };
+            (self.player_handle(loss.player), target).into_lua_multi(lua)
         });
     }
 
@@ -918,7 +920,7 @@ impl ResourceHost {
         let args = match args(&host.lua) {
             Ok(args) => args,
             Err(e) => {
-                warn!(resource = %host.name, "view callback arguments failed: {e}");
+                warn!(target: SCRIPT_ERRORS, resource = %host.name, "view callback arguments failed: {e}");
                 return;
             }
         };
@@ -929,7 +931,7 @@ impl ResourceHost {
         let result = func.call::<Value>(all);
         drop(guard);
         if let Err(e) = result {
-            warn!(resource = %host.name, "view callback failed: {e}");
+            warn!(target: SCRIPT_ERRORS, resource = %host.name, "view callback failed: {e}");
         }
     }
 
@@ -955,7 +957,7 @@ impl ResourceHost {
         {
             Some(Ok(table)) => Some(table),
             Some(Err(e)) => {
-                warn!(resource = %host.name, "form values failed: {e}");
+                warn!(target: SCRIPT_ERRORS, resource = %host.name, "form values failed: {e}");
                 return;
             }
             None => None,
@@ -970,7 +972,7 @@ impl ResourceHost {
         ));
         drop(guard);
         if let Err(e) = result {
-            warn!(resource = %host.name, "dialog callback failed: {e}");
+            warn!(target: SCRIPT_ERRORS, resource = %host.name, "dialog callback failed: {e}");
         }
     }
 
@@ -987,9 +989,8 @@ impl ResourceHost {
                 .find(|(_, p)| *p == event.player)
                 .map(|(r, _)| *r);
             let entity = match event.kind {
-                EditEventKind::Select(e) | EditEventKind::Commit { entity: e, .. } => Some(e),
+                EditEventKind::Select(e) | EditEventKind::Pick(e) | EditEventKind::Commit { entity: e, .. } => Some(e),
                 EditEventKind::Reshape { colshape, .. } => Some(EditEntity::Colshape(colshape)),
-                EditEventKind::PickParent(o) => Some(EditEntity::Object(o)),
                 EditEventKind::Deselect | EditEventKind::Ended => None,
             };
             let owns = |owner: ResourceId, entity: EditEntity| reg.owned.owns(owner, entity);
@@ -998,7 +999,8 @@ impl ResourceHost {
                 (Some(owner), Some(entity)) if !owns(owner, entity) => {
                     drop(reg);
                     let _ = dispatch::access(&self.dispatch, |api, sends| {
-                        sends.extend(api.refuse_edit_pick(event.player, entity));
+                        let pick = matches!(event.kind, EditEventKind::Pick(_));
+                        sends.extend(api.refuse_edit_pick(event.player, entity, pick));
                     });
                     return;
                 }
@@ -1058,12 +1060,9 @@ impl ResourceHost {
             EditEventKind::Select(entity) => self.dispatch_event_with("entity_select", on(entity), false, |lua| {
                 (player(), handle(lua, entity)?, "select").into_lua_multi(lua)
             }),
-            EditEventKind::PickParent(object) => {
-                let entity = EditEntity::Object(object);
-                self.dispatch_event_with("entity_select", on(entity), false, |lua| {
-                    (player(), handle(lua, entity)?, "parent").into_lua_multi(lua)
-                })
-            }
+            EditEventKind::Pick(entity) => self.dispatch_event_with("entity_select", on(entity), false, |lua| {
+                (player(), handle(lua, entity)?, "pick").into_lua_multi(lua)
+            }),
             EditEventKind::Deselect => self.dispatch_event_with("entity_select", root, false, |lua| {
                 (player(), Value::Nil, "select").into_lua_multi(lua)
             }),
@@ -1183,7 +1182,7 @@ impl ResourceHost {
                     args.set("text", value)?;
                     args.set("models", lua.create_sequence_from(a.models.iter().copied())?)?;
                 }
-                "setting" | "set_field" | "set_attr" => args.set("value", value)?,
+                "setting" | "set_field" | "set_attr" | "block" => args.set("value", value)?,
                 "place" => {
                     for (name, v) in ["x", "y", "z", "rx", "ry", "rz"]
                         .iter()
@@ -1236,7 +1235,7 @@ impl ResourceHost {
         };
         drop(guard);
         if let Err(e) = result {
-            warn!(resource = %host.name, "menu callback failed: {e}");
+            warn!(target: SCRIPT_ERRORS, resource = %host.name, "menu callback failed: {e}");
         }
     }
 
@@ -1271,7 +1270,7 @@ impl ResourceHost {
         let result = func.call::<Value>((player, answer));
         drop(guard);
         if let Err(e) = result {
-            warn!(resource = %host.name, "offer callback failed: {e}");
+            warn!(target: SCRIPT_ERRORS, resource = %host.name, "offer callback failed: {e}");
         }
     }
 
@@ -1412,7 +1411,7 @@ impl ResourceHost {
             match result {
                 Ok(Value::Boolean(true)) => return true,
                 Ok(_) => {}
-                Err(e) => warn!("'/{name}' handler error: {e}"),
+                Err(e) => warn!(target: SCRIPT_ERRORS, "'/{name}' handler error: {e}"),
             }
         }
         false
@@ -1448,7 +1447,7 @@ impl ResourceHost {
         Some(match result {
             Ok(_) => Ok(output),
             Err(e) => {
-                warn!("console command '{name}' failed: {e}");
+                warn!(target: SCRIPT_ERRORS, "console command '{name}' failed: {e}");
                 Err(format!("console command '{name}' failed: {e}"))
             }
         })
