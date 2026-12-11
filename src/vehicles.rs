@@ -1,5 +1,5 @@
-//! What the gamemode passes for a vehicle: the spec it is created from, its switchable params and doors, its params
-//! for one player, and the winch kinds of a helicopter.
+//! What the gamemode passes for a vehicle: the spec it is created from, its variant, its switchable params and doors,
+//! its params for one player, and the winch kinds of a helicopter.
 
 /// The caller-supplied description of a vehicle to create (the roster assigns the id and takes the scope).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -10,7 +10,15 @@ pub struct VehicleSpec {
     pub colors: [u8; 2],
     /// A train: it faces along its track (ignored for other vehicles).
     pub clockwise: bool,
+    /// The extras it shows; None picks them at random by the model's rules, as the game does.
+    pub variant: Option<VehicleVariant>,
+    /// Its dirt level, 0 ..= `MAX_VEHICLE_DIRT`; None picks one at random, as the game does.
+    pub dirt: Option<u8>,
 }
+
+/// The extras a vehicle shows, the same on every client: two of its model's alternative parts (the frames `extra1` ..
+/// `extra6`, by index from 0), None for none.
+pub type VehicleVariant = [Option<u8>; 2];
 
 /// One server-owned param of a vehicle, switched on or off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

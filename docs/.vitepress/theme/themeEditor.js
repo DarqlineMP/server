@@ -6,6 +6,7 @@ const DEFAULTS = {
   show_nametags: true,
   show_corner_label: true,
   show_player_list: true,
+  show_player_list_ping: true,
   show_announcement: true,
   show_countdown: true,
   show_status: true,
@@ -166,6 +167,7 @@ const SHOWS = [
   ['show_nametags', 'Name tags'],
   ['show_corner_label', 'Corner label'],
   ['show_player_list', 'Player list'],
+  ['show_player_list_ping', 'Ping in the player list'],
   ['show_announcement', 'Announcement'],
   ['show_countdown', 'Countdown'],
   ['show_status', 'Status lines'],
@@ -2170,7 +2172,8 @@ const DRAW = {
       'Sasha',
       'dead_pixel',
     ]
-    const ids = [0, 3, 5, 7, 12, 14, 15, 18, 21, 22, 26, 27, 31, 33, 40, 41],
+    const ids = [0, 3, 5, 7, 12, 14, 15, 18, 21, 22, 26, 27, 31, 33, 40, 41]
+    const pings = [38, 61, 112, 45, 29, 87, 140, 52, 33, 74, 0, 95, 41, 66, 203, 58],
       per = 8,
       rowH = fs() + 26,
       col = 435,
@@ -2190,10 +2193,22 @@ const DRAW = {
         node(xx + 16, yy + rowH / 2, 6)
       }
       text(String(ids[i]), xx + 34 + tw('0000', fs()), tyy, fs(), T.color_time, { align: 'right', shadow: false })
+      // As the client: the name stops short of the ping column, which stands at the column's right edge.
+      const pingEnd = xx + col - 24,
+        nameEnd = T.show_player_list_ping ? pingEnd - tw('00000 ms', fs()) - 12 : pingEnd
+      g.save()
+      g.beginPath()
+      g.rect(xx, yy, nameEnd - xx, rowH)
+      g.clip()
       text(n, xx + 48 + tw('0000', fs()), tyy, fs(), i === 0 ? 0xffffff : T.color_text, {
         w: i === 0 ? 600 : 400,
         shadow: false,
       })
+      g.restore()
+      if (T.show_player_list_ping) {
+        const ping = pings[i] ? `${pings[i]} ms` : '-'
+        text(ping, pingEnd, tyy, fs(), T.color_time, { align: 'right', shadow: false })
+      }
     })
   },
   keys() {

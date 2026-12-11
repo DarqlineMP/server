@@ -10,7 +10,7 @@ use crate::event::{AuthIdentityEvent, PendingAuthEvent};
 use crate::ids::PlayerId;
 use crate::protocol::AUTH_ASSERTION_LEN;
 use crate::protocol::{CONNECT_REJECT_TEXT_LEN, ConnectRefusal, Outbound, PROTOCOL_VERSION};
-use crate::roster::Flood;
+use crate::roster::{EntityKey, Flood};
 use crate::session::{CloseCode, Hello, Refusal, Send, Session, WORLD};
 use crate::web_auth::Rejection;
 
@@ -30,8 +30,18 @@ impl Session {
             self.close(from, CloseCode::ProtocolError);
             return vec![];
         }
-        if let Err(refusal) = self.check_new_connection(hello, from) {
-            return vec![self.refusal_send(from, &hello.name, refusal)];
+        match self.check_new_connection(hello, from) {
+            Err(refusal) => return vec![self.refusal_send(from, &hello.name, refusal)],
+            // Only `take_over` ends a holder: its departure reaches the resources first, and it frees the slot only then.
+            Ok(admission) if admission.replaces.is_some() => {
+                let refusal = Refusal {
+                    reason: ConnectRefusal::NameTaken,
+                    text: [0; CONNECT_REJECT_TEXT_LEN],
+                    ban_seconds: 0,
+                };
+                return vec![self.refusal_send(from, &hello.name, refusal)];
+            }
+            Ok(_) => {}
         }
         let Ok(credential) = self.check_credential(hello) else {
             let refusal = Refusal {
@@ -44,7 +54,10 @@ impl Session {
         let name = hello.name;
         // A new connection waits in PreAuth when an auth resource decides (ADR 0052): a session and a slot, no player yet.
         let (id, token, joined) = if let Some(timeout) = self.auth_timeout {
-            let Some((id, token)) = self.roster.register_pending(from, name, credential, now + timeout) else {
+            let Some((id, token)) = self
+                .roster
+                .register_pending(from, name, credential, hello.binding, now + timeout)
+            else {
                 error!(%from, "ClientHello dropped: no OS randomness for the session secret");
                 self.close(from, CloseCode::Busy);
                 return vec![];
@@ -55,7 +68,7 @@ impl Session {
             }));
             (id, token, None)
         } else {
-            let Some((id, skin, _variant, token)) = self.roster.register(from, name) else {
+            let Some((id, skin, _variant, token)) = self.roster.register(from, name, hello.binding) else {
                 error!(%from, "ClientHello dropped: no OS randomness for the session secret");
                 self.close(from, CloseCode::Busy);
                 return vec![];
@@ -65,7 +78,6 @@ impl Session {
             }
             (id, token, Some(skin))
         };
-        self.roster.set_binding(from, hello.binding);
         let Some(secret) = self.roster.secret(from) else {
             return vec![]; // unreachable: it was registered just above
         };
@@ -166,7 +178,7 @@ impl Session {
             if client.player.is_respawning() {
                 // Re-send the in-flight grant at the point resolved on the first grant (stored), so a lost
                 // RespawnPlayer self-heals to the SAME spot. A flood of requests must not buy a send each.
-                if !client.allow(Flood::RespawnResend, now) {
+                if !client.allow(Flood::GrantResend, now) {
                     return Ok(vec![]);
                 }
                 let spawn = client.player.granted_spawn().unwrap_or(fallback);
@@ -237,12 +249,21 @@ impl Session {
         if !client.player.awaiting_connect_spawn() {
             return Ok(vec![]);
         }
+        // A repeat while the grant is in flight sends it again and streams the player anew: a flood of them must not
+        // buy a pass each.
+        if client.player.is_spawned() && !client.allow(Flood::GrantResend, now) {
+            return Ok(vec![]);
+        }
         // Gamemode gate: no SpawnPlayer until `spawn_player` armed the connect spawn-info. A bare pull (not yet
         // armed) is the PreSpawn keepalive — liveness was refreshed above, nothing to send.
+        let skin = client.player.skin;
         let Some(cs) = client.player.grant_connect_spawn(now) else {
             return Ok(vec![]);
         };
         let player = client.player.id;
+        if cs.skin != skin {
+            self.roster.drop_entity_surfaces(EntityKey::Player(player));
+        }
         // Ahead of the grant, so the client has the floor when it lands.
         let mut sends: Vec<Send> = self
             .roster

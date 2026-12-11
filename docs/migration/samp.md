@@ -124,7 +124,7 @@ adapt the part of your game mode that uses that function or event.
 | `TogglePlayerClock`, `PlayerHasClockEnabled` | `dlmp.set_game_hud_visible(player, "clock", visible)` |
 | `SetWeather`, `GetWeather` | `player:set_weather(weather)` for each of `dlmp.players()`. If you need to read it later, store the value in your resource. |
 | `SetPlayerWeather`, `GetPlayerWeather` | `player:set_weather(weather)`. If you need to read it later, store the value in your resource. |
-| `SetGravity`, `GetGravity` | `player:set_gravity(gravity)` for each player; vehicles keep the game's gravity |
+| `SetGravity`, `GetGravity` | `dlmp.set_world_gravity({ gravity = g })` for each virtual world and interior you use; it pulls vehicles, objects and the bodies of players without their own gravity. If you need to read it later, store the value in your resource. |
 | `CreateExplosion`, `CreateExplosionForPlayer` | `dlmp.create_explosion(spec)` in a virtual world and interior |
 | `RemoveBuildingForPlayer`, `GetPlayerBuildingsRemoved` | `dlmp.remove_buildings(spec)`: for everyone in a virtual world and interior rather than one player, undone by `dlmp.restore_buildings(removal)`; model `-1` is a spec without `model`, limited to 250 m. A mapping's lines become a map's building removals with [`import-map`](map-import.md) |
 
@@ -158,7 +158,7 @@ adapt the part of your game mode that uses that function or event.
 | `SetPlayerTeam`, `GetPlayerTeam` | `player:set_team(team)`, `player:team()` with a team from `dlmp.create_team` |
 | `SetPlayerVelocity`, `GetPlayerVelocity` | `player:set_velocity(x, y, z)`, `player:velocity()` |
 | `SetPlayerDrunkLevel`, `GetPlayerDrunkLevel` | `player:set_drunk_level(level)`, `player:drunk_level()` |
-| `SetPlayerGravity`, `GetPlayerGravity` | `player:set_gravity(gravity)`, `player:gravity()` |
+| `SetPlayerGravity`, `GetPlayerGravity` | `player:set_gravity(gravity)`, `player:gravity()`; it pulls only the player's body, not the vehicle the player drives |
 | `SetPlayerWorldBounds`, `GetPlayerWorldBounds`, `ClearPlayerWorldBounds` | `player:set_world_bounds(min_x, min_y, max_x, max_y)`, `player:world_bounds()`, `player:clear_world_bounds()` |
 | `TogglePlayerControllable`, `IsPlayerControllable` | `player:set_frozen(frozen)`, `player:is_frozen()` (the opposite flag) |
 | `TogglePlayerGhostMode`, `GetPlayerGhostMode`, `DisableRemoteVehicleCollisions` | none |
@@ -218,7 +218,7 @@ adapt the part of your game mode that uses that function or event.
 
 | SA:MP / open.mp | DarqlineMP |
 |---|---|
-| `CreateVehicle`, `AddStaticVehicle`, `AddStaticVehicleEx` | [`dlmp.create_vehicle(spec)`](../../resources/.types/dlmp.lua#dlmp.create_vehicle); a map's vehicles with `dlmp.load_map` |
+| `CreateVehicle`, `AddStaticVehicle`, `AddStaticVehicleEx` | [`dlmp.create_vehicle(spec)`](../../resources/.types/dlmp.lua#dlmp.create_vehicle); a map's vehicles with `dlmp.load_map`. Coordinates carry over: `z` is the height of the bottom of the vehicle |
 | `DestroyVehicle` | `dlmp.destroy_vehicle(vehicle)` |
 | `SetVehicleToRespawn`, `GetVehicleRespawnTick`, `SetVehicleRespawnDelay`, `GetVehicleRespawnDelay` | `dlmp.respawn_vehicle(vehicle)`; a map vehicle has `respawn_delay`, other delays are a timer |
 | `SetVehicleSpawnInfo`, `GetVehicleSpawnInfo` | none: destroy and create the vehicle |
@@ -354,7 +354,7 @@ The HUD widgets take the theme of the server ([Dialogs and the HUD](../guides/di
 | `SetPVarInt`, `SetPVarFloat`, `SetPVarString`, `GetPVarInt`, `GetPVarFloat`, `GetPVarString`, `DeletePVar`, `GetPVarType`, `GetPVarsUpperIndex`, `GetPVarNameAtIndex` | A Lua table keyed by `player:id()`; another resource reads it through an export |
 | `SetSVarInt`, `SetSVarFloat`, `SetSVarString`, `GetSVarInt`, `GetSVarFloat`, `GetSVarString`, `DeleteSVar`, `GetSVarType`, `GetSVarsUpperIndex`, `GetSVarNameAtIndex` | A Lua table of the resource |
 | `db_open`, `db_query`, `db_close`, the other `db_*` natives and `DB_*` natives | [`dlmp.db`](../guides/storage.md): each resource has its own database with a schema and migrations; `dlmp.db.query(sql, params, callback)` |
-| `AddSimpleModel`, `AddSimpleModelTimed`, `AddCharModel`, `IsValidCustomModel`, `GetCustomModelPath`, `FindModelFileNameFromCRC`, `FindTextureFileNameFromCRC`, `RedirectDownload` | object models of a resource from glTF files: [ADR 0074](../adr/0074-resource-models.md), [`dlmp.get_model`](../../resources/.types/dlmp.lua#dlmp.get_model); skins of a resource are planned |
+| `AddSimpleModel`, `AddSimpleModelTimed`, `AddCharModel`, `IsValidCustomModel`, `GetCustomModelPath`, `FindModelFileNameFromCRC`, `FindTextureFileNameFromCRC`, `RedirectDownload` | object, vehicle and ped models of a resource from glTF files ([Models](../scripting/resources.md#models), [`dlmp.get_model`](../../resources/.types/dlmp.lua#dlmp.get_model)); `AddSimpleModelTimed`'s hours are the model's `hours`; the DFF and TXD files become such models with [`import-model`](model-import.md) |
 | `NPC_...` natives of the open.mp NPC component | none yet: NPCs that move are [planned](features.md#world); [actors](#pickups-labels-checkpoints-zones-and-actors) stand and play animations |
 
 ## Plugins
@@ -376,3 +376,4 @@ The HUD widgets take the theme of the server ([Dialogs and the HUD](../guides/di
 | Discord connectors | `dlmp.http.request` to the Discord API |
 | Pawn.RakNet, anti-cheats | none: the server owns the state and checks what clients send |
 | Mapping (Texture Studio, MTA converters) | [`import-map`](map-import.md) and the `map_editor` Studio |
+| Model converters (DFF, TXD and COL to other formats) | [`import-model`](model-import.md) |

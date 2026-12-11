@@ -78,11 +78,41 @@ const PKT_AUDIO_STREAM_PLAY: u8 = 0xA5;
 
 const PKT_AUDIO_STREAM_STOP: u8 = 0xA6;
 
+const PKT_SOUND_STATE: u8 = 0xC0;
+
 const PKT_SET_ON_FIRE: u8 = 0x58;
 
 const PKT_SET_SPECIAL_ACTION: u8 = 0x59;
 
 const PKT_SCOPE_CHANGED: u8 = 0x5D;
+
+const PKT_PLAYER_CLOTHES: u8 = 0xB7;
+
+/// S->C reliable: the server-set traits of a player shown to the recipient and its relation to the recipient.
+const PKT_PLAYER_TRAITS: u8 = 0xC7;
+
+/// Body slots of the player character's clothing (ADR 0086).
+pub const CLOTHING_SLOTS: usize = 17;
+
+/// The first number the registry gives a resource clothing item; the game's items are numbered below it.
+pub const FIRST_RESOURCE_ITEM: u16 = 1024;
+
+/// Resource clothing items running at a time: their numbers are `FIRST_RESOURCE_ITEM..FIRST_RESOURCE_ITEM + this`.
+pub const MAX_RESOURCE_ITEMS: usize = 1024;
+
+/// Whether `item` is a number a resource clothing item takes.
+pub fn resource_item_number_ok(item: u16) -> bool {
+    (FIRST_RESOURCE_ITEM..FIRST_RESOURCE_ITEM + MAX_RESOURCE_ITEMS as u16).contains(&item)
+}
+
+/// Whether every slot holds nothing, a game item of that slot or a resource item number.
+pub fn outfit_ok(items: &[u16; CLOTHING_SLOTS]) -> bool {
+    items.iter().enumerate().all(|(slot, &item)| {
+        item == 0
+            || resource_item_number_ok(item)
+            || crate::clothing::game_item_entry(item).is_some_and(|(_, s)| usize::from(s) == slot)
+    })
+}
 
 /// The game sounds a `PlaySound` may name, ascending: interface sounds, world sounds and the starts and stops of the
 /// music tracks. Mirrored by the C++ codec. See docs/protocol/player.md §PlaySound.
@@ -94,6 +124,25 @@ pub const SOUNDS: [u16; 53] = [
 
 pub fn sound_ok(sound: u16) -> bool {
     SOUNDS.binary_search(&sound).is_ok()
+}
+
+/// The sounds of `SOUNDS` that play at a place in the world, ascending: only these may follow an entity.
+pub const WORLD_SOUNDS: [u16; 18] = [
+    1002, 1009, 1027, 1039, 1095, 1100, 1101, 1130, 1131, 1132, 1135, 1136, 1140, 1141, 1145, 1147, 1148, 1190,
+];
+
+pub fn world_sound_ok(sound: u16) -> bool {
+    WORLD_SOUNDS.binary_search(&sound).is_ok()
+}
+
+/// Whether a `PlaySound` names a place it can play at: a point, an entity of a kind a sound follows, or neither for an
+/// interface sound; only a world sound follows an entity.
+pub fn play_sound_place_ok(sound: u16, positional: bool, attach_kind: u8, attach_id: u32) -> bool {
+    match attach_kind {
+        ATTACH_NONE => attach_id == 0,
+        ATTACH_PLAYER | ATTACH_VEHICLE | ATTACH_OBJECT | ATTACH_ACTOR => !positional && world_sound_ok(sound),
+        _ => false,
+    }
 }
 
 /// `AudioStreamPlay.url`: the field, and the longest URL it holds.
@@ -112,6 +161,24 @@ pub fn audio_stream_volume_ok(volume: f32) -> bool {
 
 pub fn audio_stream_distance_ok(distance: f32) -> bool {
     distance > 0.0 && distance <= MAX_AUDIO_STREAM_DISTANCE
+}
+
+/// `SoundState`: how far from its entity an attached sound may stand on each axis, m.
+pub const MAX_SOUND_OFFSET: f32 = 50.0;
+
+/// Whether a shown `SoundState` is playable: a volume and distance in range, a known attach kind, and a position within
+/// the world, or an offset in range when attached.
+pub fn sound_state_ok(volume: f32, pos: [f32; 3], distance: f32, attach_kind: u8) -> bool {
+    audio_stream_volume_ok(volume)
+        && audio_stream_distance_ok(distance)
+        && pos.iter().all(|v| v.is_finite())
+        && match attach_kind {
+            ATTACH_NONE => pos_in_world(pos),
+            ATTACH_PLAYER | ATTACH_VEHICLE | ATTACH_OBJECT | ATTACH_ACTOR => {
+                pos.iter().all(|v| v.abs() <= MAX_SOUND_OFFSET)
+            }
+            _ => false,
+        }
 }
 
 /// An audio stream's address: `http://` or `https://`, a host, an optional port and an optional path and query of
@@ -232,11 +299,6 @@ pub const JET_STRAFE_MAX: f32 = 3.0;
 
 pub const JET_ANGLE_MAX: f32 = 1.5;
 
-/// Bounds of the angles in a frame: `yaw` in degrees, `cam_yaw` in radians. A frame outside them fails decoding.
-const MAX_FRAME_YAW: f32 = 180.0;
-
-const MAX_FRAME_CAM_YAW: f32 = std::f32::consts::PI;
-
 /// Highest interior (the game's area code) a spawn or teleport may carry; clients drop a packet above it.
 pub const MAX_AREA: i32 = 255;
 
@@ -315,15 +377,21 @@ pub const ANIM_FLAG_RETAIN_STATE: u8 = 0x20;
 /// `Frame::aim_target` of a player aiming at no other player.
 pub const NO_AIM_TARGET: u16 = 0xFFFF;
 
-/// Per-tick motion + input payload of `PlayerSync` and `RemotePlayerSync`; the server relays it without interpreting
-/// most fields. Fixed-size, little-endian, 102 bytes:
-/// pos(3*f32) yaw(f32) keys(u16) ducked(u8) cam(3*f32) vel(3*f32) shift(2*f32) move_state(u8) on_ground(u8) hp(f32)
-/// armor(f32) alive(u8) death_epoch(u16) weapon(u8) state(u8) clip(u16) total(u16) cam_yaw(f32) weapon_rev(u16)
-/// parachute_stage(u8) paused(u8) on_fire(u8) special_action(u8) special_rev(u16) jet_thrust(i8) jet_stop(u8)
-/// jet_strafe(f32) jet_angle(f32) aim_target(u16) physics_rev(u16) vital_rev(u16) damage_seq(u32).
-/// The server reads `hp`/`armor` (never relays a lethal hp while it holds the sender alive, ADR 0017), `alive` /
-/// `death_epoch` (life state and generation; death actuation itself rides the reliable events) and the weapon fields
-/// (inventory observation). Field semantics: docs/protocol/README.md.
+/// `Frame` flags byte: the booleans and whether the jetpack block follows; the other bits are 0.
+const FRAME_DUCKED: u8 = 0x01;
+const FRAME_ON_GROUND: u8 = 0x02;
+const FRAME_ALIVE: u8 = 0x04;
+const FRAME_PAUSED: u8 = 0x08;
+const FRAME_ON_FIRE: u8 = 0x10;
+const FRAME_JETPACK: u8 = 0x20;
+const FRAME_FLAGS: u8 = 0x3F;
+
+/// Per-tick motion + input of a player: `PlayerSync` carries it with the owner's echoes, `RemotePlayerSync` without them
+/// (`encode_motion`, `encode_echo`). The wire is fixed point (`fixed`): the position in mm-steps, the angles in 1/65536 of
+/// a turn, the vectors in i16, health and armor in 1/64; the jetpack block travels only while a control is not 0.
+/// Server-set traits of the player ride `PlayerTraits`. The server reads `hp`/`armor` (never relays a lethal hp while it
+/// holds the sender alive, ADR 0017), `alive` (life state; death actuation itself rides the reliable events) and the
+/// weapon fields (inventory observation). Field semantics: docs/protocol/player.md.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Frame {
     pub pos: [f32; 3],
@@ -332,13 +400,11 @@ pub struct Frame {
     pub ducked: bool,
     pub cam: [f32; 3],
     pub vel: [f32; 3],
-    pub shift: [f32; 2],
     pub move_state: u8,
     pub on_ground: bool,
     pub hp: f32,
     pub armor: f32,
     pub alive: bool,
-    pub death_epoch: u16,
     pub weapon: u8,
     pub state: u8,
     pub clip: u16,
@@ -346,7 +412,7 @@ pub struct Frame {
     pub cam_yaw: f32,
     // Last APPLIED inventory revision echoed by the client: weapon/ammo observations count only when it equals the
     // current rev, so a frame racing an in-flight mutation can't drag the store down. u16 so a mutation burst can't wrap
-    // within one frame's flight.
+    // within one frame's flight. Not relayed.
     pub weapon_rev: u16,
     // The sender's parachute stage (0 none, 1 skydive, 2 open, 3 canopy), relayed verbatim.
     pub parachute_stage: u8,
@@ -359,7 +425,7 @@ pub struct Frame {
     // frame can only end the action the server set.
     pub special_action: u8,
     // Last APPLIED `SetSpecialAction` revision echoed by the client: the observation counts only when it equals the
-    // current rev, so a frame from before the set can't end it.
+    // current rev, so a frame from before the set can't end it. Not relayed.
     pub special_rev: u16,
     // The sender's jetpack controls after its input step, 0 without a jetpack: thrust (-1 down, 0, 1 up), stop, strafe
     // (-3..=3) and thrust angle (radians). Every receiver flies the sender's copy with them.
@@ -367,21 +433,21 @@ pub struct Frame {
     pub jet_stop: bool,
     pub jet_strafe: f32,
     pub jet_angle: f32,
-    // The player the sender aims at (`NO_AIM_TARGET`: none), a claim the server checks. Never relayed.
+    // The player the sender aims at (`NO_AIM_TARGET`: none), a claim the server checks. Not relayed.
     pub aim_target: u16,
     // Last APPLIED `SetVelocity` / `SetGravity` revision echoed by the client: the movement check takes what those
-    // commands allow up to it. Never relayed.
+    // commands allow up to it. Not relayed.
     pub physics_rev: u16,
     // Last health / armor command revision the client took, applied or dropped: the vitals count against the server's
-    // only when it is the current one. Never relayed.
+    // only when it is the current one. Not relayed.
     pub vital_rev: u16,
     // The seq of the last `DamageReport` the client sent when it took these vitals: the server takes the report first.
-    // Never relayed.
+    // Not relayed.
     pub damage_seq: u32,
 }
 
 /// Hand-rolled so the zero/keepalive frame is GROUNDED, matching the C++ default; a derived `Default` would make it
-/// airborne.
+/// airborne. The echoes are what a decoded `RemotePlayerSync` carries.
 impl Default for Frame {
     fn default() -> Self {
         Frame {
@@ -391,15 +457,13 @@ impl Default for Frame {
             ducked: false,
             cam: [0.0; 3],
             vel: [0.0; 3],
-            shift: [0.0; 2],
             move_state: 0,
             on_ground: true,
             hp: 0.0,
             armor: 0.0,
             alive: true, // a fresh/keepalive frame is a connected, living player (death is latched false)
-            death_epoch: 0,
-            weapon: 0, // WEAPON_UNARMED
-            state: 0,  // WEAPONSTATE_READY
+            weapon: 0,   // WEAPON_UNARMED
+            state: 0,    // WEAPONSTATE_READY
             clip: 0,
             total: 0,
             cam_yaw: 0.0,
@@ -422,111 +486,165 @@ impl Default for Frame {
 }
 
 impl Frame {
-    /// Wire size in bytes.
-    pub const SIZE: usize = 102;
+    /// Wire size of the motion without the jetpack block.
+    pub const MOTION_SIZE: usize = 9 + 2 + 2 + 1 + 6 + 6 + 1 + 2 + 2 + 1 + 2 + 2 + 2 + 1;
+    /// Wire size of the jetpack block.
+    pub const JETPACK_SIZE: usize = 1 + 1 + 2 + 2;
+    /// Wire size of the owner's echoes.
+    pub const ECHO_SIZE: usize = 2 + 2 + 2 + 2 + 2 + 4;
 
-    /// True if every float field is finite and the angles are within their bounds: guards game memory from NaN/Inf and
-    /// from angles a receiver's normalization cannot handle. `decode` rejects a frame that fails this.
-    fn floats_valid(&self) -> bool {
-        self.pos.iter().all(|v| v.is_finite())
-            && self.yaw.abs() <= MAX_FRAME_YAW
-            && self.cam.iter().all(|v| v.is_finite())
-            && self.vel.iter().all(|v| v.is_finite())
-            && self.shift.iter().all(|v| v.is_finite())
-            && self.hp.is_finite()
-            && self.armor.is_finite()
-            && self.cam_yaw.abs() <= MAX_FRAME_CAM_YAW
-            && self.jet_strafe.is_finite()
-            && self.jet_angle.is_finite()
+    /// Whether the jetpack block travels: a control is not 0.
+    fn has_jetpack_block(&self) -> bool {
+        self.jet_thrust != 0 || self.jet_stop || self.jet_strafe != 0.0 || self.jet_angle != 0.0
     }
 
-    /// Appends the frame's little-endian bytes to `b` (field order = wire order).
-    pub(super) fn encode_into(&self, b: &mut Writer) {
-        for v in self.pos {
-            b.put(v);
-        }
-        b.put(self.yaw);
+    /// Appends the motion, the part both directions carry (field order = wire order).
+    pub(super) fn encode_motion(&self, b: &mut Writer) {
+        let jetpack = self.has_jetpack_block();
+        b.position(&self.pos);
+        b.turn(self.yaw, TURN_DEGREES);
         b.put(self.keys);
-        b.u8(self.ducked as u8);
+        let flags = [
+            (self.ducked, FRAME_DUCKED),
+            (self.on_ground, FRAME_ON_GROUND),
+            (self.alive, FRAME_ALIVE),
+            (self.paused, FRAME_PAUSED),
+            (self.on_fire, FRAME_ON_FIRE),
+            (jetpack, FRAME_JETPACK),
+        ]
+        .into_iter()
+        .fold(0, |acc, (set, bit)| if set { acc | bit } else { acc });
+        b.u8(flags);
         for v in self.cam {
-            b.put(v);
+            b.fixed_i16(v, UNIT_SCALE);
         }
         for v in self.vel {
-            b.put(v);
+            b.fixed_i16(v, VELOCITY_SCALE);
         }
-        for v in self.shift {
-            b.put(v);
-        }
-        b.u8(self.move_state);
-        b.u8(self.on_ground as u8);
-        b.put(self.hp);
-        b.put(self.armor);
-        b.u8(self.alive as u8);
-        b.put(self.death_epoch);
+        b.u8((self.move_state & 0x07) | (self.state & 0x07) << 3 | (self.parachute_stage & 0x03) << 6);
+        b.put(fixed::vital_steps(self.hp));
+        b.put(fixed::vital_steps(self.armor));
         b.u8(self.weapon);
-        b.u8(self.state);
         b.put(self.clip);
         b.put(self.total);
-        b.put(self.cam_yaw);
-        b.put(self.weapon_rev);
-        b.u8(self.parachute_stage);
-        b.u8(self.paused as u8);
-        b.u8(self.on_fire as u8);
+        b.turn(self.cam_yaw, TURN_RADIANS);
         b.u8(self.special_action);
+        if jetpack {
+            b.put(self.jet_thrust);
+            b.u8(self.jet_stop as u8);
+            b.fixed_i16(self.jet_strafe, WIDE_SCALE);
+            b.fixed_i16(self.jet_angle, WIDE_SCALE);
+        }
+    }
+
+    /// Appends the owner's echoes, which only `PlayerSync` carries.
+    pub(super) fn encode_echo(&self, b: &mut Writer) {
+        b.put(self.weapon_rev);
         b.put(self.special_rev);
-        b.put(self.jet_thrust);
-        b.u8(self.jet_stop as u8);
-        b.put(self.jet_strafe);
-        b.put(self.jet_angle);
         b.put(self.aim_target);
         b.put(self.physics_rev);
         b.put(self.vital_rev);
         b.put(self.damage_seq);
     }
 
-    /// Decodes a frame from the front of `p`. `None` if too short or if a float is non-finite or out of bounds.
-    #[cfg(test)]
-    pub(super) fn decode(p: &[u8]) -> Option<Frame> {
-        Self::read(&mut Reader::new(p))
-    }
-
-    /// Reads a frame; `None` if a float is non-finite or out of bounds.
-    pub(super) fn read(r: &mut Reader) -> Option<Frame> {
-        let frame = Frame {
-            pos: [r.f32()?, r.f32()?, r.f32()?],
-            yaw: r.f32()?,
-            keys: r.u16()?,
-            ducked: r.bool()?,
-            cam: [r.f32()?, r.f32()?, r.f32()?],
-            vel: [r.f32()?, r.f32()?, r.f32()?],
-            shift: [r.f32()?, r.f32()?],
-            move_state: r.u8()?,
-            on_ground: r.bool()?,
-            hp: r.f32()?,
-            armor: r.f32()?,
-            alive: r.bool()?,
-            death_epoch: r.u16()?,
+    /// Reads the motion; the echoes keep their defaults. `None` for a flags bit outside `FRAME_FLAGS`.
+    pub(super) fn read_motion(r: &mut Reader) -> Option<Frame> {
+        let pos = r.position()?;
+        let yaw = r.turn(TURN_DEGREES)?;
+        let keys = r.u16()?;
+        let flags = r.u8()?;
+        if flags & !FRAME_FLAGS != 0 {
+            return None;
+        }
+        let cam = [
+            r.fixed_i16(UNIT_SCALE)?,
+            r.fixed_i16(UNIT_SCALE)?,
+            r.fixed_i16(UNIT_SCALE)?,
+        ];
+        let vel = [
+            r.fixed_i16(VELOCITY_SCALE)?,
+            r.fixed_i16(VELOCITY_SCALE)?,
+            r.fixed_i16(VELOCITY_SCALE)?,
+        ];
+        let pose = r.u8()?;
+        let mut frame = Frame {
+            pos,
+            yaw,
+            keys,
+            ducked: flags & FRAME_DUCKED != 0,
+            cam,
+            vel,
+            move_state: pose & 0x07,
+            on_ground: flags & FRAME_ON_GROUND != 0,
+            hp: r.fixed_u16(VITAL_SCALE)?,
+            armor: r.fixed_u16(VITAL_SCALE)?,
+            alive: flags & FRAME_ALIVE != 0,
             weapon: r.u8()?,
-            state: r.u8()?,
+            state: pose >> 3 & 0x07,
             clip: r.u16()?,
             total: r.u16()?,
-            cam_yaw: r.f32()?,
-            weapon_rev: r.u16()?,
-            parachute_stage: r.u8()?,
-            paused: r.bool()?,
-            on_fire: r.bool()?,
+            cam_yaw: r.turn(TURN_RADIANS)?,
+            parachute_stage: pose >> 6,
+            paused: flags & FRAME_PAUSED != 0,
+            on_fire: flags & FRAME_ON_FIRE != 0,
             special_action: r.u8()?,
-            special_rev: r.u16()?,
-            jet_thrust: r.i8()?,
-            jet_stop: r.bool()?,
-            jet_strafe: r.f32()?,
-            jet_angle: r.f32()?,
-            aim_target: r.u16()?,
-            physics_rev: r.u16()?,
-            vital_rev: r.u16()?,
-            damage_seq: r.u32()?,
+            ..Frame::default()
         };
-        frame.floats_valid().then_some(frame)
+        if flags & FRAME_JETPACK != 0 {
+            frame.jet_thrust = r.i8()?;
+            frame.jet_stop = r.bool()?;
+            frame.jet_strafe = r.fixed_i16(WIDE_SCALE)?;
+            frame.jet_angle = r.fixed_i16(WIDE_SCALE)?;
+        }
+        Some(frame)
+    }
+
+    /// Reads the owner's echoes into the frame.
+    pub(super) fn read_echo(mut self, r: &mut Reader) -> Option<Frame> {
+        self.weapon_rev = r.u16()?;
+        self.special_rev = r.u16()?;
+        self.aim_target = r.u16()?;
+        self.physics_rev = r.u16()?;
+        self.vital_rev = r.u16()?;
+        self.damage_seq = r.u32()?;
+        Some(self)
+    }
+}
+
+/// What the server sets of a player and its observers show on its copy, apart from the frame: model, appearance,
+/// styles, head, damage group and body gravity. `PlayerTraits` carries them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerTraits {
+    pub skin: u32,
+    pub variant: u16,
+    pub walk_style: u8,
+    pub fight_style: u8,
+    pub headless: bool,
+    pub damage_group: u32,
+    pub gravity: f32,
+}
+
+impl PlayerTraits {
+    fn encode_into(&self, b: &mut Writer) {
+        b.put(self.skin);
+        b.put(self.variant);
+        b.u8(self.walk_style);
+        b.u8(self.fight_style);
+        b.u8(self.headless as u8);
+        b.put(self.damage_group);
+        b.put(self.gravity);
+    }
+
+    fn read(r: &mut Reader) -> Option<PlayerTraits> {
+        Some(PlayerTraits {
+            skin: r.u32()?,
+            variant: r.u16()?,
+            walk_style: r.u8()?,
+            fight_style: r.u8()?,
+            headless: r.bool()?,
+            damage_group: r.u32()?,
+            gravity: r.f32().filter(|&g| gravity_ok(g))?,
+        })
     }
 }
 
@@ -536,7 +654,7 @@ impl Inbound {
             PKT_PLAYER_SYNC => {
                 let mut r = Reader::new(payload);
                 let seq = r.u32()?;
-                let frame = Frame::read(&mut r)?;
+                let frame = Frame::read_motion(&mut r)?.read_echo(&mut r)?;
                 let packet = Inbound::PlayerSync { seq, frame };
                 r.finish(packet)
             }
@@ -560,7 +678,8 @@ impl Inbound {
             Inbound::PlayerSync { seq, frame } => {
                 let mut b = Writer::new(PKT_PLAYER_SYNC);
                 b.put(seq);
-                frame.encode_into(&mut b);
+                frame.encode_motion(&mut b);
+                frame.encode_echo(&mut b);
                 b.finish()
             }
             Inbound::RespawnRequest => Writer::new(PKT_RESPAWN_REQUEST).finish(),
@@ -591,28 +710,27 @@ impl Outbound {
                 player_token,
                 seq,
                 frame,
-                skin,
-                variant,
-                walk_style,
-                fight_style,
-                headless,
-                damage_group,
-                relation,
-                gravity,
             } => {
                 let mut b = Writer::new(PKT_REMOTE_PLAYER_SYNC);
                 b.put(id);
                 b.put(player_token);
                 b.put(seq);
-                frame.encode_into(&mut b);
-                b.put(skin);
-                b.put(variant); // appearance variant (appended)
-                b.u8(walk_style); // walking style (appended)
-                b.u8(fight_style); // fighting style (appended)
-                b.u8(headless as u8); // headless (appended)
-                b.put(damage_group); // damage group (appended)
-                wr_relation(&mut b, &relation); // relation to the recipient (appended)
-                b.put(gravity); // gravity (appended)
+                frame.encode_motion(&mut b);
+                b.finish()
+            }
+            Outbound::PlayerTraits {
+                id,
+                player_token,
+                event_id,
+                traits,
+                relation,
+            } => {
+                let mut b = Writer::new(PKT_PLAYER_TRAITS);
+                b.put(id);
+                b.put(player_token);
+                b.put(event_id);
+                traits.encode_into(&mut b);
+                wr_relation(&mut b, &relation);
                 b.finish()
             }
             Outbound::PlayerStreamOut {
@@ -807,6 +925,21 @@ impl Outbound {
                 b.u8(style);
                 b.finish()
             }
+            Outbound::PlayerClothes {
+                id,
+                player_token,
+                event_id,
+                items,
+            } => {
+                let mut b = Writer::new(PKT_PLAYER_CLOTHES);
+                b.put(id);
+                b.put(player_token);
+                b.put(event_id);
+                for item in items {
+                    b.put(item);
+                }
+                b.finish()
+            }
             Outbound::SetFightingStyle { event_id, style } => {
                 let mut b = Writer::new(PKT_SET_FIGHTING_STYLE);
                 b.put(event_id);
@@ -909,12 +1042,20 @@ impl Outbound {
                 }
                 b.finish()
             }
-            Outbound::PlaySound { event_id, sound, pos } => {
+            Outbound::PlaySound {
+                event_id,
+                sound,
+                pos,
+                attach_kind,
+                attach_id,
+            } => {
                 let mut b = Writer::new(PKT_PLAY_SOUND);
                 b.put(event_id);
                 b.put(sound);
                 b.u8(pos.is_some() as u8);
                 b.vec3(&pos.unwrap_or_default());
+                b.u8(attach_kind);
+                b.put(attach_id);
                 b.finish()
             }
             Outbound::AudioStreamPlay {
@@ -936,6 +1077,29 @@ impl Outbound {
             Outbound::AudioStreamStop { event_id } => {
                 let mut b = Writer::new(PKT_AUDIO_STREAM_STOP);
                 b.put(event_id);
+                b.finish()
+            }
+            Outbound::SoundState {
+                event_id,
+                sound_id,
+                active,
+                volume,
+                pos,
+                distance,
+                attach_kind,
+                attach_id,
+                ref url,
+            } => {
+                let mut b = Writer::new(PKT_SOUND_STATE);
+                b.put(event_id);
+                b.put(sound_id);
+                b.u8(u8::from(active));
+                b.put(volume);
+                b.vec3(&pos);
+                b.put(distance);
+                b.u8(attach_kind);
+                b.put(attach_id);
+                b.bytes(&url[..]);
                 b.finish()
             }
             Outbound::ScopeChanged { event_id } => {
@@ -965,15 +1129,18 @@ impl Outbound {
                     id: r.u32()?,
                     player_token: r.u32()?,
                     seq: r.u32()?,
-                    frame: Frame::read(&mut r)?,
-                    skin: r.u32()?,
-                    variant: r.u16()?,
-                    walk_style: r.u8()?,
-                    fight_style: r.u8()?,
-                    headless: r.bool()?,
-                    damage_group: r.u32()?,
+                    frame: Frame::read_motion(&mut r)?,
+                };
+                r.finish(packet)
+            }
+            PKT_PLAYER_TRAITS => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::PlayerTraits {
+                    id: r.u32()?,
+                    player_token: r.u32()?,
+                    event_id: r.u32()?,
+                    traits: PlayerTraits::read(&mut r)?,
                     relation: r.relation()?,
-                    gravity: r.f32().filter(|&g| gravity_ok(g))?,
                 };
                 r.finish(packet)
             }
@@ -1181,6 +1348,23 @@ impl Outbound {
                 };
                 r.finish(packet)
             }
+            PKT_PLAYER_CLOTHES => {
+                let mut r = Reader::new(payload);
+                let (id, player_token, event_id) = (r.u32()?, r.u32()?, r.u32()?);
+                let mut items = [0u16; CLOTHING_SLOTS];
+                for item in &mut items {
+                    *item = r.u16()?;
+                }
+                if !outfit_ok(&items) {
+                    return None;
+                }
+                r.finish(Outbound::PlayerClothes {
+                    id,
+                    player_token,
+                    event_id,
+                    items,
+                })
+            }
             PKT_SET_FIGHTING_STYLE => {
                 let mut r = Reader::new(payload);
                 let packet = Outbound::SetFightingStyle {
@@ -1304,7 +1488,17 @@ impl Outbound {
                 let sound = r.u16().filter(|&s| sound_ok(s))?;
                 let positional = r.flag()?;
                 let pos = r.point(positional)?;
-                r.finish(Outbound::PlaySound { event_id, sound, pos })
+                let (attach_kind, attach_id) = (r.u8()?, r.u32()?);
+                if !play_sound_place_ok(sound, positional, attach_kind, attach_id) {
+                    return None;
+                }
+                r.finish(Outbound::PlaySound {
+                    event_id,
+                    sound,
+                    pos,
+                    attach_kind,
+                    attach_id,
+                })
             }
             PKT_AUDIO_STREAM_PLAY => {
                 let mut r = Reader::new(payload);
@@ -1333,6 +1527,31 @@ impl Outbound {
             PKT_AUDIO_STREAM_STOP => {
                 let mut r = Reader::new(payload);
                 let packet = Outbound::AudioStreamStop { event_id: r.u32()? };
+                r.finish(packet)
+            }
+            PKT_SOUND_STATE => {
+                let mut r = Reader::new(payload);
+                let (event_id, sound_id) = (r.u32()?, r.u32()?);
+                let active = r.flag()?;
+                let volume = r.f32()?;
+                let pos = r.vec3()?;
+                let distance = r.f32()?;
+                let (attach_kind, attach_id) = (r.u8()?, r.u32()?);
+                let url: [u8; AUDIO_STREAM_URL_LEN] = r.array()?;
+                if active && !(sound_state_ok(volume, pos, distance, attach_kind) && audio_stream_url_ok(&url)) {
+                    return None;
+                }
+                let packet = Outbound::SoundState {
+                    event_id,
+                    sound_id,
+                    active,
+                    volume,
+                    pos,
+                    distance,
+                    attach_kind,
+                    attach_id,
+                    url: Box::new(url),
+                };
                 r.finish(packet)
             }
             PKT_SCOPE_CHANGED => {

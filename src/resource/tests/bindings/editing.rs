@@ -1644,6 +1644,7 @@ fn a_bad_save_or_load_refuses_and_keeps_what_there_is() {
                 viewer: None,
                 scope: crate::sdk::WorldScope::default(),
                 scale: 1.0,
+                collision: true,
             })
             .expect("room");
     }

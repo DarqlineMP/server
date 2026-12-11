@@ -328,6 +328,7 @@ fn object(name: &str, args: &[&str], line: usize, report: &mut Report) -> Option
         every_world: true,
         stream_distance: None,
         scale: 1.0,
+        collision: true,
         name: None,
     };
     if !dynamic {

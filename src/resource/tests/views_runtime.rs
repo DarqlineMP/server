@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use super::super::{ResourceHost, ResourceId};
 use crate::event::{ViewActionEvent, ViewClosed, ViewReady};
-use crate::protocol::Outbound;
+use crate::protocol::{MAX_CLIENT_FILES, Outbound};
 use crate::sdk::{PlayerId, ViewCloseReason, ViewValue};
 use crate::session::Send;
 use crate::test_support::{Harness, addr, connect};
@@ -351,8 +351,8 @@ fn a_client_folder_is_held_to_the_rules_of_listed_files() {
         (
             "count",
             "\"ui/\"",
-            (0..2049).map(|i| (format!("ui/f{i:04}.js"), 1)).collect(),
-            "'ui/f2048.js' is one too many",
+            (0..=MAX_CLIENT_FILES).map(|i| (format!("ui/f{i:04}.js"), 1)).collect(),
+            "'ui/f4096.js' is one too many",
         ),
         (
             "file_size",

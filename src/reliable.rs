@@ -5,13 +5,16 @@
 //! - tx: assign monotonic `event_id`s, hold events until acked, resend past the RTO.
 //!
 //! An outgoing event is a bundle: the payloads enqueued for the connection within one step share its `event_id` while
-//! they fit in one datagram, and travel, get acked and get resent together (ADR 0057). `seal` ends the open bundle when
-//! its payloads leave for the wire.
+//! they fit in one datagram, and travel, get acked and get resent together (ADR 0007). `Lanes::seal_all` ends the open
+//! bundle of every lane when the payloads leave for the wire.
 //!
 //! `event_id` is 1-based and resets with the endpoint, so reconnect / id reuse needs no per-event generation tag: the
 //! game connection's lifetime, which is the endpoint's, isolates generations.
 
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::perf::LaneStats;
@@ -38,7 +41,7 @@ pub(crate) fn bundles_for(count: usize, wire_len: usize) -> usize {
     count.div_ceil(per_bundle)
 }
 
-/// The retransmission timeout before the first round-trip sample, and its floor after (ADR 0058): a link that acks
+/// The retransmission timeout before the first round-trip sample, and its floor after (ADR 0007): a link that acks
 /// within it resends as with a fixed RTO. The tick that drives resends is only the wakeup granularity; the age of an
 /// event's last send gates its resend.
 pub(crate) const RELIABLE_RTO_MIN: Duration = Duration::from_millis(250);
@@ -64,16 +67,61 @@ pub(crate) const RELIABLE_RESEND_BUDGET: usize = 32;
 /// peer sends; a lossy one drains slowly, but keeps moving.
 pub(crate) const RELIABLE_STALL_LIMIT: Duration = Duration::from_secs(15);
 
+/// A lane whose acks may still wait in the server's own inbox is stalled only past this: the inbox lags one pass over
+/// the connections, far less, so only a client that keeps its packets waiting without acking reaches it.
+pub(crate) const WAITING_STALL_LIMIT: Duration = Duration::from_secs(RELIABLE_STALL_LIMIT.as_secs() * 2);
+
 /// Acks in a row that leave the oldest unacked bundle pending: the peer receives later datagrams but not that one, so it
-/// is resent without waiting for its RTO (fast retransmit, ADR 0059).
-const FAST_RESEND_DUP_ACKS: u32 = 2;
+/// is resent without waiting for its RTO (fast retransmit, ADR 0007).
+pub(crate) const FAST_RESEND_DUP_ACKS: u32 = 2;
+
+/// What the lanes of one server share: the hand-offs of its sends to the wire, each of which ends every open bundle at
+/// once; the lanes that may hold unacked bundles, which the resend tick visits instead of every connection; and the
+/// counters of all of them (`perf`).
+#[derive(Clone, Default)]
+pub(crate) struct Lanes(Rc<SharedLanes>);
+
+#[derive(Default)]
+struct SharedLanes {
+    handoffs: Cell<u64>,
+    busy: RefCell<Vec<SocketAddr>>,
+    stats: RefCell<LaneStats>,
+}
+
+impl Lanes {
+    /// Ends the open bundle of every lane: what was enqueued so far leaves for the wire.
+    pub(crate) fn seal_all(&self) {
+        self.0.handoffs.set(self.0.handoffs.get().wrapping_add(1));
+    }
+
+    /// The lanes that held unacked bundles since the last call, each once. `due_resends` lists a lane again while it
+    /// still holds some.
+    pub(crate) fn take_busy(&self) -> Vec<SocketAddr> {
+        let mut busy = self.0.busy.take();
+        busy.sort_unstable();
+        busy.dedup();
+        busy
+    }
+
+    /// The counters of every lane since the last call: delivery times and resends as they happen, depth and RTO as the
+    /// resend tick sampled them (`drain_stats`).
+    pub(crate) fn take_stats(&self) -> LaneStats {
+        self.0.stats.take()
+    }
+
+    fn handoff(&self) -> u64 {
+        self.0.handoffs.get()
+    }
+}
 
 /// One bundle: the events of one step for the connection that fit in a datagram.
 struct Pending<P> {
     event_id: u32,
     payloads: Vec<P>,
     len: usize, // the bundle's datagram length, as `Outbound::encode_bundle` writes it
-    open: bool, // still takes the events of this step: not handed to the wire yet
+    // Takes the events of this step until a hand-off to the wire after `handoff`, or a resend, ends it.
+    open: bool,
+    handoff: u64,
     last_sent: Instant,
     first_sent: Instant,
     timeouts: u32, // resends by the timer: each doubles the wait before the next while the peer is silent
@@ -94,14 +142,17 @@ pub(crate) struct ReliableEndpoint<P> {
     rtt_var: Duration,     // how far the samples stray from it
     dup_acks: u32,         // acks in a row that moved nothing
     last_progress: Instant, // the last ack that covered an event, or the first event into an empty queue
-    // Performance counters since the last `drain_stats`: the deepest the tx queue got and each acked event's time from
-    // enqueue to ack.
+    // The deepest the tx queue got since the last `drain_stats`.
     peak_depth: usize,
-    acked_ages: Vec<Duration>,
+    lanes: Lanes,
+    // The connection's address, by which `Lanes` lists it, and whether it is listed.
+    addr: SocketAddr,
+    listed: bool,
 }
 
 impl<P: LanePayload> ReliableEndpoint<P> {
-    pub(crate) fn new(now: Instant) -> Self {
+    /// The lane of the connection at `addr`, one of `lanes`.
+    pub(crate) fn new(now: Instant, lanes: &Lanes, addr: SocketAddr) -> Self {
         Self {
             rx_expected: 1,
             tx_next: 1,
@@ -112,8 +163,16 @@ impl<P: LanePayload> ReliableEndpoint<P> {
             dup_acks: 0,
             last_progress: now,
             peak_depth: 0,
-            acked_ages: Vec::new(),
+            lanes: lanes.clone(),
+            addr,
+            listed: false,
         }
+    }
+
+    /// A lane sharing nothing with any other.
+    #[cfg(test)]
+    pub(crate) fn detached(now: Instant) -> Self {
+        Self::new(now, &Lanes::default(), SocketAddr::from(([127, 0, 0, 1], 0)))
     }
 
     /// Returns `(deliver, ack)`: deliver only the next in-order event; the cumulative ack is returned even for a
@@ -145,6 +204,21 @@ impl<P: LanePayload> ReliableEndpoint<P> {
     fn note_first_unacked(&mut self, now: Instant) {
         if self.tx_unacked.is_empty() {
             self.last_progress = now;
+            self.list();
+        }
+    }
+
+    /// Whether the lane is on the list of `Lanes::take_busy`. An address there may belong to a lane that has since closed
+    /// and to a new one that took the address and is not listed.
+    pub(crate) fn listed(&self) -> bool {
+        self.listed
+    }
+
+    // Puts the lane on the resend tick's list.
+    fn list(&mut self) {
+        if !self.listed {
+            self.listed = true;
+            self.lanes.0.busy.borrow_mut().push(self.addr);
         }
     }
 
@@ -166,7 +240,8 @@ impl<P: LanePayload> ReliableEndpoint<P> {
     }
 
     fn push(&mut self, now: Instant, cap: usize, mut build: impl FnMut(u32) -> P) -> Option<P> {
-        if let Some(open) = self.tx_unacked.back_mut().filter(|p| p.open) {
+        let handoff = self.lanes.handoff();
+        if let Some(open) = self.tx_unacked.back_mut().filter(|p| p.open && p.handoff == handoff) {
             let payload = build(open.event_id);
             let len = open.len + RELIABLE_BUNDLE_ITEM_LEN + payload.wire_len();
             if open.payloads.len() < RELIABLE_BUNDLE_MAX_COUNT && len <= RELIABLE_BUNDLE_MAX_LEN {
@@ -188,6 +263,7 @@ impl<P: LanePayload> ReliableEndpoint<P> {
             len: RELIABLE_BUNDLE_HEADER_LEN + RELIABLE_BUNDLE_ITEM_LEN + payload.wire_len(),
             payloads: vec![payload.clone()],
             open: true,
+            handoff,
             last_sent: now,
             first_sent: now,
             timeouts: 0,
@@ -198,7 +274,8 @@ impl<P: LanePayload> ReliableEndpoint<P> {
         Some(payload)
     }
 
-    /// Ends the open bundle: its events are on their way to the wire, so a later event must not share its `event_id`.
+    /// Ends this lane's open bundle: its events are on their way to the wire, so a later event must not share its
+    /// `event_id`.
     pub(crate) fn seal(&mut self) {
         if let Some(open) = self.tx_unacked.back_mut() {
             open.open = false;
@@ -220,7 +297,9 @@ impl<P: LanePayload> ReliableEndpoint<P> {
         while self.tx_unacked.front().is_some_and(|p| p.event_id <= ack) {
             newest = self.tx_unacked.pop_front();
             if let Some(p) = &newest {
-                self.acked_ages.push(now.saturating_duration_since(p.first_sent));
+                let age = now.saturating_duration_since(p.first_sent);
+                let us = age.as_micros().try_into().unwrap_or(u64::MAX);
+                self.lanes.0.stats.borrow_mut().delivery_us.record(us);
             }
         }
         let Some(p) = newest else {
@@ -280,7 +359,7 @@ impl<P: LanePayload> ReliableEndpoint<P> {
     }
 
     /// The connection's retransmission timeout: the smoothed round trip plus four times its variation, within
-    /// `RELIABLE_RTO_MIN..=RELIABLE_RTO_MAX` (ADR 0058).
+    /// `RELIABLE_RTO_MIN..=RELIABLE_RTO_MAX` (ADR 0007).
     pub(crate) fn rto(&self) -> Duration {
         self.rtt
             .map_or(RELIABLE_RTO_MIN, |rtt| rtt + self.rtt_var * 4)
@@ -314,7 +393,8 @@ impl<P: LanePayload> ReliableEndpoint<P> {
     /// tx: the events of the oldest unacked bundles the acks showed lost or whose age has reached the RTO, up to
     /// `RELIABLE_RESEND_BUDGET` bundles, marking them resent at `now`. `heard` is the last packet from the peer: silent
     /// since a bundle's last send, it waits the RTO doubled for each earlier resend by the timer (at most
-    /// `RELIABLE_RTO_MAX`); a live peer lost a datagram, not its link. A resent bundle is sealed.
+    /// `RELIABLE_RTO_MAX`); a live peer lost a datagram, not its link. A resent bundle is sealed. The lane stays on the
+    /// list of `Lanes::take_busy` while bundles remain unacked.
     pub(crate) fn due_resends(&mut self, now: Instant, heard: Option<Instant>) -> Vec<P> {
         let rto = self.rto();
         let mut out = Vec::new();
@@ -341,26 +421,38 @@ impl<P: LanePayload> ReliableEndpoint<P> {
                 bundles += 1;
             }
         }
+        self.lanes.0.stats.borrow_mut().resends += out.len() as u64;
+        self.listed = false;
+        if !self.tx_unacked.is_empty() {
+            self.list();
+        }
         out
     }
 
-    /// Moves the counters since the previous call into `stats`: the queue's peak depth in bundles as one sample, then
-    /// each acked bundle's delivery time. The next peak starts from the current depth.
-    pub(crate) fn drain_stats(&mut self, stats: &mut LaneStats) {
+    /// Records the queue's peak depth in bundles since the previous call and the current RTO, one sample each, into the
+    /// counters of `Lanes`. The next peak starts from the current depth.
+    pub(crate) fn drain_stats(&mut self) {
+        let mut stats = self.lanes.0.stats.borrow_mut();
         stats.depth.record(self.peak_depth as u64);
         stats
             .rto_us
             .record(self.rto().as_micros().try_into().unwrap_or(u64::MAX));
         self.peak_depth = self.tx_unacked.len();
-        for age in self.acked_ages.drain(..) {
-            stats.delivery_us.record(age.as_micros().try_into().unwrap_or(u64::MAX));
-        }
     }
 
     /// tx: whether events have waited with no ack moving for `RELIABLE_STALL_LIMIT`: the peer stopped acking, even if it
     /// keeps the connection alive with other packets.
     pub(crate) fn is_stalled(&self, now: Instant) -> bool {
-        !self.tx_unacked.is_empty() && now.saturating_duration_since(self.last_progress) > RELIABLE_STALL_LIMIT
+        self.stall(now) > RELIABLE_STALL_LIMIT
+    }
+
+    /// tx: how long events have waited with no ack moving; zero when nothing is unacked.
+    pub(crate) fn stall(&self, now: Instant) -> Duration {
+        if self.tx_unacked.is_empty() {
+            Duration::ZERO
+        } else {
+            now.saturating_duration_since(self.last_progress)
+        }
     }
 }
 
@@ -379,7 +471,7 @@ mod tests {
 
     // A reliable stream of distinct payloads, so a test can assert WHICH event was delivered/resent.
     fn ep() -> ReliableEndpoint<u32> {
-        ReliableEndpoint::new(Instant::now())
+        ReliableEndpoint::detached(Instant::now())
     }
 
     // One event in a step of its own: a bundle of one.
@@ -467,7 +559,7 @@ mod tests {
                 1
             }
         }
-        let mut e = ReliableEndpoint::<Empty>::new(Instant::now());
+        let mut e = ReliableEndpoint::<Empty>::detached(Instant::now());
         let now = Instant::now();
         for _ in 0..RELIABLE_BUNDLE_MAX_COUNT {
             e.enqueue(now, |_| Empty);
@@ -508,21 +600,73 @@ mod tests {
     #[test]
     fn drain_stats_reports_peak_depth_and_delivery_times() {
         let start = Instant::now();
-        let mut e = ReliableEndpoint::<u32>::new(start);
+        let lanes = Lanes::default();
+        let mut e = ReliableEndpoint::<u32>::new(start, &lanes, SocketAddr::from(([127, 0, 0, 1], 1)));
         for _ in 0..3 {
             one(&mut e, start, |id| id);
         }
         e.ack(2, start + Duration::from_millis(40));
-        let mut stats = LaneStats::default();
-        e.drain_stats(&mut stats);
+        e.drain_stats();
+        let stats = lanes.take_stats();
         assert_eq!((stats.depth.count(), stats.depth.max()), (1, 3));
         assert_eq!(stats.delivery_us.count(), 2);
         assert_eq!(stats.delivery_us.max(), 40_000);
 
         // The next window's peak starts from what is still queued.
-        let mut next = LaneStats::default();
-        e.drain_stats(&mut next);
+        e.drain_stats();
+        let next = lanes.take_stats();
         assert_eq!((next.depth.max(), next.delivery_us.count()), (1, 0));
+    }
+
+    #[test]
+    fn a_handoff_of_the_lanes_ends_every_open_bundle() {
+        let now = Instant::now();
+        let lanes = Lanes::default();
+        let mut a = ReliableEndpoint::<u32>::new(now, &lanes, SocketAddr::from(([127, 0, 0, 1], 1)));
+        let mut b = ReliableEndpoint::<u32>::new(now, &lanes, SocketAddr::from(([127, 0, 0, 1], 2)));
+        assert_eq!((a.enqueue(now, |id| id), b.enqueue(now, |id| id)), (Some(1), Some(1)));
+        assert_eq!(a.enqueue(now, |id| id), Some(1), "the bundle of the step is open");
+        lanes.seal_all();
+        assert_eq!((a.enqueue(now, |id| id), b.enqueue(now, |id| id)), (Some(2), Some(2)));
+    }
+
+    #[test]
+    fn only_lanes_with_unacked_bundles_are_busy() {
+        let now = Instant::now();
+        let lanes = Lanes::default();
+        let (at_a, at_b) = (
+            SocketAddr::from(([127, 0, 0, 1], 1)),
+            SocketAddr::from(([127, 0, 0, 1], 2)),
+        );
+        let mut a = ReliableEndpoint::<u32>::new(now, &lanes, at_a);
+        let _idle = ReliableEndpoint::<u32>::new(now, &lanes, at_b);
+        a.enqueue(now, |id| id);
+        a.enqueue(now, |id| id);
+        assert_eq!(lanes.take_busy(), vec![at_a]);
+        assert!(lanes.take_busy().is_empty(), "taken once");
+        // Still unacked after the tick's visit: listed again.
+        assert!(a.due_resends(now, None).is_empty());
+        assert_eq!(lanes.take_busy(), vec![at_a]);
+        a.ack(1, now);
+        assert!(a.due_resends(now, None).is_empty());
+        assert!(lanes.take_busy().is_empty(), "nothing left to resend");
+        // The next event lists it again.
+        lanes.seal_all();
+        a.enqueue(now, |id| id);
+        assert_eq!(lanes.take_busy(), vec![at_a]);
+    }
+
+    #[test]
+    fn a_lane_that_takes_the_address_of_a_busy_one_is_not_listed() {
+        let now = Instant::now();
+        let lanes = Lanes::default();
+        let at = SocketAddr::from(([127, 0, 0, 1], 1));
+        let mut closed = ReliableEndpoint::<u32>::new(now, &lanes, at);
+        closed.enqueue(now, |id| id);
+        drop(closed);
+        let next = ReliableEndpoint::<u32>::new(now, &lanes, at);
+        assert_eq!(lanes.take_busy(), vec![at], "the address outlives its lane");
+        assert!(!next.listed());
     }
 
     #[test]

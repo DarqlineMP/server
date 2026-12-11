@@ -18,7 +18,7 @@ target/release/darqlinemp-server            # Linux; game port 23277 (UDP), clie
 .\target\release\darqlinemp-server.exe      # Windows, in PowerShell
 ```
 
-[Run a server](docs/start/README.md) covers joining it and Docker; [Hosting](docs/server/README.md) the files the server
+[Run a server](docs/start/README.md) covers building it from source and joining it; [Hosting](docs/server/README.md) the files the server
 keeps, its identity key, ports and console; [`server.toml`](server.toml) lists every setting.
 
 ## Writing game modes
@@ -34,6 +34,10 @@ resources are a good starting point:
 - `local_chat` limits chat to the players nearby, with whisper, shout and global chat commands. Run it with a game
   mode that does not handle chat itself.
 - `accounts` signs players in with accounts tied to their launcher installation.
+- `model_showcase` places one example of each kind of model a resource can bring: see its
+  [README](resources/model_showcase/README.md).
+- `screen_showcase` shows the resource's own web pages and camera views on surfaces in the world: see its
+  [README](resources/screen_showcase/README.md).
 
 The documentation site [docs.darqline.com](https://docs.darqline.com) is built from `docs/`.
 

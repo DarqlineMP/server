@@ -154,6 +154,45 @@ pub(super) fn install(
     registries: &SharedRegistries,
     dispatch: &SharedDispatch,
 ) -> mlua::Result<()> {
+    // dlmp.send_screen(screen, topic, data) -> true | nil, err (ADR 0108): the latest snapshot of `topic` for screen
+    // `screen` of this resource, which every player's page of the screen gets.
+    let ctx = dispatch.clone();
+    let resource = name.to_string();
+    dlmp.set(
+        "send_screen",
+        lua.create_function(move |lua, (screen, topic, data): (String, String, Value)| {
+            let encoded = json::encode(&data, MAX_VIEW_SNAPSHOT_LEN)?;
+            actions::act(lua, &ctx, |api| api.send_screen(&resource, &screen, &topic, &encoded))
+        })?,
+    )?;
+
+    // dlmp.set_effect(effect, properties [, duration_ms]) -> true | nil, err (ADR 0107): changes the properties
+    // `properties` names of effect `effect` (`<resource>.<effect>`, or one of this resource's) for every player, who see
+    // the surfaces move to the new values over `duration_ms`.
+    let ctx = dispatch.clone();
+    let resource = name.to_string();
+    dlmp.set(
+        "set_effect",
+        lua.create_function(move |lua, (effect, t, duration_ms): (String, Table, Option<u32>)| {
+            let patch = args::parse_effect_patch(&t)?;
+            actions::act(lua, &ctx, |api| {
+                api.set_effect(&effect, &resource, &patch, duration_ms.unwrap_or(0))
+            })
+        })?,
+    )?;
+
+    // dlmp.set_screen_camera(screen, {x, y, z, look_x, look_y, look_z, fov?, virtual_world?, interior?}) -> true | nil,
+    // err (ADR 0108): places the camera of camera screen `screen` of this resource for the players of its scope.
+    let ctx = dispatch.clone();
+    let resource = name.to_string();
+    dlmp.set(
+        "set_screen_camera",
+        lua.create_function(move |lua, (screen, t): (String, Table)| {
+            let camera = args::parse_screen_camera(&t)?;
+            actions::act(lua, &ctx, |api| api.set_screen_camera(&resource, &screen, camera))
+        })?,
+    )?;
+
     // dlmp.open_view(player, {entry, input?, actions?}, {on_ready?, on_action?, on_close?}) -> view | nil, err. Replaces
     // the player's open view; a replaced or failed view gets on_close(view, reason), one closed by `view:close()`, a
     // stop or a departure calls back no more.

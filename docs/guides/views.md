@@ -115,12 +115,16 @@ A page runs isolated from the game, the network and the player's files. The rule
 - **WebGL 2 works** on the player's graphics card, so a page can draw 3D, for example with three.js. Ship models as
   `.glb` client files and load them by relative URL, for example with three.js `GLTFLoader`.
 
+The same page can be a [screen](../scripting/resources.md#screens) that surfaces in the world show: it renders at the
+screen's size, gets the snapshots of `dlmp.send_screen` through `darqlinemp.on` and the theme through
+`darqlinemp.onTheme`, and gets no input, HUD or voice state; `action` and `secure` go nowhere from it.
+
 ## Files a build may produce
 
 The limits of [Resource client files](../protocol/resources.md#resource-client-files) apply to every file of a declared
 folder, and a file that breaks them refuses the resource's start with its name in the error:
 
-- up to 2048 files, 4 MiB each and 256 MiB together;
+- up to 4096 files, 4 MiB each and 256 MiB together;
 - extensions `html`, `js`, `css`, `json`, `png`, `jpg`, `webp`, `svg`, `woff2`, `ttf`, `glb`: turn source maps off or write
   them elsewhere;
 - names of lowercase letters, digits, `_`, `.` and `-`: name source assets in lowercase, since a bundler copies their

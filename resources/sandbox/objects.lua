@@ -3,7 +3,7 @@ local report = require("util").report
 
 -- Objects: /obj plate | lift | slide | spin | flag | target | cover | chain | pad | put <model> | break <id> | fix |
 -- scale <id> <scale> | look <id> <slot> <RRGGBB|-|off> [<model> [<model_slot>]] | shift <id> <dx> <dy> <dz> |
--- grid <model> <count> | clear.
+-- move <id> <dx> <dy> <dz> <ms> | col <id> on|off | grid <model> <count> | clear.
 -- What it made goes with the resource too.
 local made_objects = {}
 
@@ -162,6 +162,41 @@ dlmp.add_command_handler("obj", function(player, name, arg, value, ...)
         player:send_message("no sandbox object " .. tostring(arg))
         return true
     end
+    -- Over `ms` by an offset: a movement, as a lift's.
+    if name == "move" then
+        local dy, dz, ms = ...
+        for _, object in ipairs(made_objects) do
+            if object:id() == tonumber(arg) then
+                local x, y, z = object:position()
+                report(
+                    player,
+                    object:move(
+                        x + (tonumber(value) or 0),
+                        y + (tonumber(dy) or 0),
+                        z + (tonumber(dz) or 0),
+                        math.floor(tonumber(ms) or 0)
+                    )
+                )
+                return true
+            end
+        end
+        player:send_message("no sandbox object " .. tostring(arg))
+        return true
+    end
+    if name == "col" then
+        if value ~= "on" and value ~= "off" then
+            player:send_message("usage: /obj col <id> on|off")
+            return true
+        end
+        for _, object in ipairs(made_objects) do
+            if object:id() == tonumber(arg) then
+                report(player, object:set_collision(value == "on"))
+                return true
+            end
+        end
+        player:send_message("no sandbox object " .. tostring(arg))
+        return true
+    end
     -- A load test: `value` objects of model `arg` in a square around the player, 2.5 m apart.
     if name == "grid" then
         local x, y, z = player:position()
@@ -184,6 +219,16 @@ dlmp.add_command_handler("obj", function(player, name, arg, value, ...)
         player:send_message(string.format("%d objects%s", made, err and (": " .. err) or ""))
         return true
     end
+    if name == "model" then
+        for _, object in ipairs(made_objects) do
+            if object:id() == tonumber(arg) then
+                report(player, object:set_model(math.floor(tonumber(value) or 0)))
+                return true
+            end
+        end
+        player:send_message("no sandbox object " .. tostring(arg))
+        return true
+    end
     if name == "break" then
         for _, object in ipairs(made_objects) do
             if object:id() == tonumber(arg) then
@@ -197,9 +242,9 @@ dlmp.add_command_handler("obj", function(player, name, arg, value, ...)
     local scene = object_scenes[name]
     if not scene then
         player:send_message(
-            "usage: /obj plate|lift|slide|spin|flag|target|hat|bat|pack|cover|chain|pad|put <model>|break <id>|"
+            "usage: /obj plate|lift|slide|spin|flag|target|hat|bat|pack|cover|chain|pad|put <model>|break <id>|model <id> <model>|"
                 .. "scale <id> <scale>|look <id> <slot> <RRGGBB|-|off> [<model> [<slot>]]|shift <id> <dx> <dy> <dz>|"
-                .. "grid <model> <count>|fix|clear"
+                .. "move <id> <dx> <dy> <dz> <ms>|col <id> on|off|grid <model> <count>|fix|clear"
         )
         return true
     end

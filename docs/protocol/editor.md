@@ -302,7 +302,11 @@ A player's action in the Studio. Client → Server, reliable event lane.
   1: [f64 number]  2: [u8 0/1]  3: [str8 text]   // text up to 255 bytes
 [u8  model_count]      // search only, up to 64; otherwise 0
 model_count × [u16 model]
-[f32 x, y, z][f32 rx, ry, rz]  // place only; otherwise zeros
+[u8  entity_kind]      // select_group: an EntityEdit.kind; otherwise 0
+[u8  entity_count]     // select_group only, 1 to 128, each id once and not 0; otherwise 0
+entity_count × [u32 id]
+[f32 x, y, z][f32 rx, ry, rz]  // place: the pose; place_area: the min corner (x, y, 0) and the max corner
+                               // (rx, ry, 0); otherwise zeros
 ```
 
 | `action` | Name | Target | Key | Value | Checked by the core |
@@ -329,6 +333,9 @@ model_count × [u16 model]
 | 19 | `pick_begin` | the form's id | a reference's key | none | the form has that reference, and it is not one that only leads to its row |
 | 20 | `block` | the form's id | a block's key | number: 0 remove, 1 up, 2 down | the form is the last StudioForm and `rev` its own; the block offers it |
 | 21 | `play` | — | — | none | |
+| 22 | `reload_models` | — | a resource name, `[a-z0-9_-]`, 1..31 bytes | none | the state takes the `model` source |
+| 23 | `place_area` | — | catalog key | none | the source is one the state takes; min below max on both axes, both corners within world bounds (\|x\|, \|y\| ≤ 6650) |
+| 24 | `select_group` | — | — | none | entity kind 3 (gang zone); every zone is shown to this player, as an `EntityEdit` selection |
 
 A color set to none is sent as value kind 0. Dropped silently (but acknowledged) when there is no edit session or no
 open Studio, the action is unknown, a field is set that the action does not use, a text is malformed, a check above
@@ -338,7 +345,16 @@ full), the core drops the one before it as well, and every action on a form is d
 
 The session's resource, and no other, gets `studio_action(player, name, args)` with what the action carries: `args.id`
 (the target), `args.key`, `args.value` (a number, a boolean, a string, or nil for a color set to none), `args.page`,
-`args.around`, `args.text`, `args.models` (a list), and `args.x`, `args.y`, `args.z`, `args.rx`, `args.ry`, `args.rz`.
-A `block` action's `args.value` is `"remove"`, `"up"` or `"down"`.
+`args.around`, `args.text`, `args.models` (a list), `args.x`, `args.y`, `args.z`, `args.rx`, `args.ry`, `args.rz`
+(`place`), `args.min_x`, `args.min_y`, `args.max_x`, `args.max_y` (`place_area`) and `args.entities`, a list of entity
+handles (`select_group`). A `select_group` that names a zone not shown to the player, or an entity of another
+resource, is refused whole: the resource does not hear it and the core answers with `StudioAnswer` `select_group`,
+`ok` 0. A `select_group` from an open Studio within the rate limit thus gets exactly one answer, in order, from the core
+or from the resource. The editor's zone
+map sends `place_area` for a zone drawn on the empty map and `select_group` for zones selected together; a resource may
+answer the latter with one form for all of them, whose field and attribute edits then apply to each.
+A `block` action's `args.value` is `"remove"`, `"up"` or `"down"`. A `reload_models` action asks for a reload of the
+models of the resource `args.key` names ([ADR 0074](../adr/0074-resource-models.md)); the session's resource
+decides whether the server reads them (`dlmp.reload_models`).
 
 Example: [`studio_action.bin`](../fixtures/protocol/studio_action.bin).

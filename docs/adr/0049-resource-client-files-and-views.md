@@ -1,8 +1,7 @@
 # Resources ship web pages as views; the server keeps all authority
 
-Status: Accepted (2026-11-06); amended 2026-11-27: the cache is kept per server; `[client].files` takes folders;
-amended 2026-11-30 by [ADR 0075](0075-resource-models-at-scale.md): the manifest over HTTP with its hash in the
-session, larger limits and cache
+Status: Accepted (2026-11-06); revised 2026-12-05: the cache is kept per server, `[client].files` takes folders, the
+manifest travels over HTTP with its hash in the session, and a reload of models announces a new manifest.
 
 ## Context
 
@@ -29,7 +28,9 @@ download over it would hold up chat messages and deaths until it finishes.
   folder never holds a file the players do not get. Clients and the wire see only the resulting list.
 - On start and reload the server reads the files, hashes them with SHA-256 and keeps the bytes in memory: it serves
   exactly what it announced, even if the files on disk change. Every start of a resource gets a new `generation` from a
-  counter shared by the whole server process.
+  counter shared by the whole server process. A reload of the start's models
+  ([ADR 0074](0074-resource-models.md)) keeps the generation and announces a new manifest of it, every file
+  at its index.
 - **HTTP over TCP, by default on the same port number as the game's UDP.** A host may choose another TCP port
   (`client_files_port`, [ADR 0050](0050-server-config-file.md));
   [ServerHello](../protocol/connection.md#serverhello-0x02) announces it, and the client downloads from the game
@@ -41,7 +42,7 @@ download over it would hold up chat messages and deaths until it finishes.
   SHA-256 of the manifest go on the reliable lane ([ResourceFiles](../protocol/resources.md#resourcefiles-0x96)): on
   connect for every running resource with client files, to everyone on start or reload, and a removal on stop
   ([ResourceRemove](../protocol/resources.md#resourceremove-0x97)). The manifest itself, the path, size and SHA-256 of
-  each file, is fetched over HTTP and used only when it matches ([ADR 0075](0075-resource-models-at-scale.md)). The HTTP
+  each file, is fetched over HTTP and used only when it matches ([ADR 0074](0074-resource-models.md)). The HTTP
   source is therefore untrusted, and the client checks size and hash before using a file. An external CDN base URL is
   left for when a real consumer needs it; the wire does not carry one.
 - **The client caches by content, per server.** Files are stored by SHA-256 and written under their hash only after the

@@ -8,20 +8,23 @@ use crate::clock::{MAX_UTC_OFFSET_MIN, MIN_UTC_OFFSET_MIN};
 use crate::effects::{EffectLimit, MAX_EFFECTS, MAX_EFFECTS_PER_ENTITY, MAX_EFFECTS_PER_OWNER};
 use crate::ids::{
     ActorId, BlipId, BuildingRemovalId, CheckpointId, ColshapeId, EffectId, GangZoneId, LabelId, MarkerId, ObjectId,
-    PickupId, PlayerId, SeaLevelId, TeamId, VehicleId, VoiceChannelId,
+    PickupId, PlayerId, SeaLevelId, SoundId, TeamId, VehicleId, VoiceChannelId, WorldGravityId, WorldMarkerId,
 };
 use crate::objects::MAX_OBJECTS;
 use crate::protocol::VEHICLE_MAX_HEALTH;
 use crate::protocol::{
     ANIM_NAME_LEN, CHAT_SEGMENTS, CONNECT_REJECT_TEXT_LEN, DRIVEBY_FIRST_WEAPON, DRIVEBY_WEAPON_COUNT, GARAGE_COUNT,
     KICK_REASON_LEN, MAX_ACTOR_HEADING, MAX_ANIM_SPEED, MAX_AREA, MAX_DAMAGE_MULTIPLIER, MAX_DRIVEBY_INTERVAL_MS,
-    MAX_EXPLOSION_TYPE, MAX_EXTINGUISH_RADIUS, MAX_FIRE_SIZE, MAX_MINUTE_MS, MAX_MONEY, MAX_PASSWORD_BYTES,
-    MAX_TIME_HOURS, MAX_TIME_MINUTES, MAX_VEHICLE_DIRT, MAX_VEHICLE_NITRO, MAX_VITAL_REWARD, MAX_VITAL_SET,
-    MAX_WANTED_LEVEL, MAX_WEAPON_AMMO, MAX_WEAPON_SKILL, MAX_WEAPON_TYPE, MAX_WEATHER, MIN_DRIVEBY_INTERVAL_MS,
-    MIN_FIRE_SIZE, MIN_MINUTE_MS, MIN_MONEY, VEHICLE_MAX_COLOR, VEHICLE_PLATE_LEN, WEAPON_SKILL_COUNT,
+    MAX_EXPLOSION_TYPE, MAX_EXTINGUISH_RADIUS, MAX_FIRE_SIZE, MAX_MINUTE_MS, MAX_MODEL_DRAW_DISTANCE,
+    MAX_MODEL_DRAW_DISTANCES, MAX_MODEL_HOUR_OFF, MAX_MODEL_HOUR_ON, MAX_MODEL_HOURS, MAX_MODEL_PHYSICS, MAX_MONEY,
+    MAX_PASSWORD_BYTES, MAX_SURFACE_PROPERTIES, MAX_TIME_HOURS, MAX_TIME_MINUTES, MAX_VEHICLE_DIRT, MAX_VEHICLE_NITRO,
+    MAX_VITAL_REWARD, MAX_VITAL_SET, MAX_WANTED_LEVEL, MAX_WEAPON_AMMO, MAX_WEAPON_SKILL, MAX_WEAPON_TYPE, MAX_WEATHER,
+    MIN_DRIVEBY_INTERVAL_MS, MIN_FIRE_SIZE, MIN_MINUTE_MS, MIN_MODEL_DRAW_DISTANCE, MIN_MONEY,
+    MODEL_PHYSICS_PROPERTIES, VEHICLE_MAX_COLOR, VEHICLE_PLATE_LEN, WEAPON_SKILL_COUNT,
 };
 use crate::protocol::{WORLD_HALF_EXTENT, WORLD_MAX_Z, WORLD_MIN_Z};
 use crate::roster::{RC_MAX_RANGE, ReliableSendError, VEHICLE_TOW_DISTANCE};
+use crate::sounds::{MAX_SOUNDS, MAX_SOUNDS_PER_ENTITY, SoundLimit};
 use crate::world_elements::MAX_CHECKPOINTS_PER_PLAYER;
 use crate::world_elements::MAX_ELEMENTS;
 
@@ -47,6 +50,8 @@ pub enum ApiError {
     TooManyBuildingRemovals,
     SeaLevelNotFound(SeaLevelId),
     TooManySeaLevels,
+    WorldGravityNotFound(WorldGravityId),
+    TooManyWorldGravities,
     ObjectNotFound(ObjectId),
     TooManyObjects,
     TooManyVehicles,
@@ -77,6 +82,7 @@ pub enum ApiError {
     OfferBusy(PlayerId),
     NoOpenOffer(PlayerId),
     MarkerNotFound(MarkerId),
+    WorldMarkerNotFound(WorldMarkerId),
     InvalidHud(&'static str),
     NoOpenDialog(PlayerId),
     /// Parameters `ViewParams::check` refuses; the Lua binding raises its detail as an argument error first.
@@ -113,6 +119,35 @@ pub enum ApiError {
     InvalidVital(f32),
     InvalidSkin(u32),
     InvalidVariant(u16),
+    /// No game clothing item or clothing item of a running resource of this name (ADR 0086).
+    UnknownClothingItem,
+    UnknownClothingSlot,
+    /// No image or screen of that name of the calling resource or, as `<resource>.<image>`, of a running resource
+    /// (ADR 0087, ADR 0108).
+    UnknownEntityImage,
+    /// A snapshot for a screen of the calling resource was refused (ADR 0108).
+    Screen(crate::roster::screens::ScreenError),
+    InvalidTextureName,
+    /// The resource model has no material of that name.
+    UnknownModelMaterial(u32),
+    PaintjobOnlyOnVehicles,
+    TooManyEntityTextures,
+    /// No effect of that name of the calling resource or, as `<resource>.<effect>`, of a running resource (ADR 0107).
+    UnknownEffect,
+    /// An effect goes on a texture or a material, not on a vehicle's livery.
+    EffectOnPaintjob,
+    /// A scrolling effect draws only on static meshes: an object's.
+    ScrollOnlyOnObjects,
+    TooManyEntityEffects,
+    /// A change names a property the effect does not declare.
+    UndeclaredEffectProperty(&'static str),
+    /// A value or the duration of a change of an effect breaks this rule.
+    InvalidEffectChange(&'static str),
+    /// A `<resource>.<block>` library that no running resource has, or a clip its block does not have (ADR 0088).
+    UnknownResourceClip,
+    /// A clip of the game named outside the form of its block and clip names.
+    InvalidGameClip,
+    TooManyAnimationReplacements,
     InvalidTime(u8, u8),
     InvalidWeather(u8),
     InvalidMinuteMs(u32),
@@ -133,6 +168,34 @@ pub enum ApiError {
     NoDamageMultiplier(u32),
     InvalidDamageMultiplier(f32),
     InvalidGarage(u32),
+    /// A number that is no object model of the game nor of a running resource.
+    NoDrawDistanceModel(u32),
+    /// No running resource replaces the game model (ADR 0081).
+    NotReplaced(u32),
+    /// No running resource retextures this texture of the game model (ADR 0082), or of every game model with None.
+    NotRetextured(Option<u32>),
+    InvalidDrawDistance(f32),
+    /// Another running resource set the draw distance of the model.
+    DrawDistanceHeld(u16),
+    TooManyDrawDistances,
+    /// A number that is neither a timed object model of the game nor a running resource's object model with hours
+    /// (ADR 0104).
+    NoModelHours(u32),
+    /// Hours on and off a resource may not give a model.
+    InvalidModelHours(u32, u32),
+    TooManyModelHours,
+    /// A number that is not an object model of the game with physical properties (ADR 0109).
+    NoModelPhysics(u32),
+    /// A physical property, by name, with a value a resource may not give a model.
+    InvalidModelPhysics(&'static str, f32),
+    /// A fixed model with a mass.
+    FixedModelMass,
+    TooManyModelPhysics,
+    /// A number that is not a surface of the game (ADR 0110).
+    NoSurface(u32),
+    /// Surface properties with a value the game does not take.
+    InvalidSurfaceProperties,
+    TooManySurfaceProperties,
     PlayerNotAnimating(PlayerId),
     /// The two vehicles cannot be hitched: a pair the game does not hitch, or a hitch that would loop or chain more
     /// than four links.
@@ -165,6 +228,13 @@ pub enum ApiError {
     /// A handling property the gamemode cannot set, or a value outside its range.
     UnknownHandlingProperty(usize),
     InvalidHandlingValue(&'static str, f32),
+    /// Handling of a vehicle with a suspension limit set whose upper limit is not 0.01 m above its lower one, or whose
+    /// suspension force is below 0.01.
+    InvalidHandlingSuspension(VehicleId),
+    /// A model handling profile that breaks the rule of `InvalidHandlingSuspension` on the model's own values.
+    InvalidModelHandlingSuspension(u16),
+    /// A model handling profile past the 1024 the server holds.
+    TooManyModelHandlings,
     /// A `send_message` line with more colored runs than `CHAT_SEGMENTS`.
     TooManyChatSegments(usize),
     /// A chat line with nothing left after the chat policy.
@@ -218,6 +288,12 @@ pub enum ApiError {
     InvalidVehicleColor(u8),
     /// A train keeps its place on its track: no transform or freeze.
     VehicleIsTrain(VehicleId),
+    /// A train keeps its model, and no vehicle becomes a train (ADR 0105).
+    VehicleTrainModel(VehicleId),
+    /// An extra (by index from 0) that vehicles of the model lack.
+    VehicleNoExtra(u16, u8),
+    /// A variant that names one extra twice.
+    VehicleExtraTwice(u8),
     /// A frozen vehicle takes no velocity.
     VehicleFrozen(VehicleId),
     InvalidNametag(&'static str),
@@ -231,6 +307,10 @@ pub enum ApiError {
     /// A sound's or an audio stream's point is not finite or outside the world.
     InvalidSoundPosition,
     InvalidAudioStream(&'static str),
+    /// An interface sound or music track has no place to follow an entity from.
+    SoundNotInWorld(u16),
+    SoundNotFound(SoundId),
+    TooManySounds(SoundLimit),
     /// The player has no live satchel to blow up.
     NoSatchels(PlayerId),
     InvalidExplosionType(u8),
@@ -295,6 +375,12 @@ impl fmt::Display for ApiError {
                 "too many sea levels (the server holds {})",
                 crate::world_elements::MAX_SEA_LEVELS
             ),
+            ApiError::WorldGravityNotFound(id) => write!(f, "no such world gravity id {}", id.0),
+            ApiError::TooManyWorldGravities => write!(
+                f,
+                "too many world gravities (the server holds {})",
+                crate::world_elements::MAX_WORLD_GRAVITIES
+            ),
             ApiError::ObjectNotFound(id) => write!(f, "no such object id {}", id.0),
             ApiError::TooManyObjects => write!(f, "too many objects (the server holds {MAX_OBJECTS})"),
             ApiError::TooManyVehicles => write!(f, "too many vehicles (the server holds {MAX_ELEMENTS})"),
@@ -355,7 +441,8 @@ impl fmt::Display for ApiError {
             ApiError::InvalidOffer(why) => write!(f, "invalid offer: {why}"),
             ApiError::OfferBusy(id) => write!(f, "player {} already has an open offer", id.0),
             ApiError::NoOpenOffer(id) => write!(f, "player {} has no open offer", id.0),
-            ApiError::MarkerNotFound(id) => write!(f, "no such marker id {}", id.0),
+            ApiError::MarkerNotFound(id) => write!(f, "no such objective marker id {}", id.0),
+            ApiError::WorldMarkerNotFound(id) => write!(f, "no such world marker id {}", id.0),
             ApiError::InvalidHud(why) => write!(f, "invalid HUD value: {why}"),
             ApiError::NoOpenDialog(id) => write!(f, "player {} has no open dialog", id.0),
             ApiError::InvalidView(why) => write!(f, "invalid view: {why}"),
@@ -414,6 +501,20 @@ impl fmt::Display for ApiError {
             ApiError::VehicleNoNitro(id) => write!(f, "vehicle id {} has no nitro", id.0),
             ApiError::UnknownHandlingProperty(i) => write!(f, "unknown handling property {i}"),
             ApiError::InvalidHandlingValue(p, v) => write!(f, "handling {p} value {v} out of range"),
+            ApiError::InvalidHandlingSuspension(v) => write!(
+                f,
+                "vehicle {}: with a suspension limit set, the upper limit must stay 0.01 above the lower one and the                  suspension force at least 0.01, over every handling profile of its model",
+                v.0
+            ),
+            ApiError::InvalidModelHandlingSuspension(m) => write!(
+                f,
+                "model {m}: with a suspension limit set, the upper limit must stay 0.01 above the lower one and the                  suspension force at least 0.01"
+            ),
+            ApiError::TooManyModelHandlings => write!(
+                f,
+                "too many model handling profiles (the server holds {})",
+                crate::roster::MAX_MODEL_HANDLINGS
+            ),
             ApiError::TooManyChatSegments(n) => write!(f, "{n} message segments, at most {CHAT_SEGMENTS}"),
             ApiError::EmptyChatLine => write!(f, "chat line is empty"),
             ApiError::InvalidUiColor(c) => write!(f, "color {c:#X} is not 0xRRGGBB"),
@@ -469,6 +570,17 @@ impl fmt::Display for ApiError {
             ),
             ApiError::InvalidVehicleColor(c) => write!(f, "vehicle color {c} out of range (0..={VEHICLE_MAX_COLOR})"),
             ApiError::VehicleIsTrain(id) => write!(f, "vehicle id {} is a train (it keeps to its track)", id.0),
+            ApiError::VehicleTrainModel(id) => write!(
+                f,
+                "vehicle id {}: a train keeps its model, and no vehicle becomes a train",
+                id.0
+            ),
+            ApiError::VehicleNoExtra(model, extra) => {
+                write!(f, "vehicle model {model} has no extra {}", u16::from(*extra) + 1)
+            }
+            ApiError::VehicleExtraTwice(extra) => {
+                write!(f, "extra {} is given twice", u16::from(*extra) + 1)
+            }
             ApiError::VehicleFrozen(id) => write!(f, "vehicle id {} is frozen", id.0),
             ApiError::InvalidNametag(why) => write!(f, "invalid nametag: {why}"),
             ApiError::InvalidPlayerName(why) => write!(f, "invalid player name: {why}"),
@@ -481,6 +593,20 @@ impl fmt::Display for ApiError {
                 "sound position must be finite and within the world (|x|, |y| <= {WORLD_HALF_EXTENT}, \n                 {WORLD_MIN_Z} <= z <= {WORLD_MAX_Z})"
             ),
             ApiError::InvalidAudioStream(why) => write!(f, "invalid audio stream: {why}"),
+            ApiError::SoundNotInWorld(sound) => {
+                write!(
+                    f,
+                    "sound {sound} plays without a place in the world, so it cannot follow an entity"
+                )
+            }
+            ApiError::SoundNotFound(id) => write!(f, "no such sound id {}", id.0),
+            ApiError::TooManySounds(limit) => {
+                let (whose, max) = match limit {
+                    SoundLimit::Server => ("server", MAX_SOUNDS),
+                    SoundLimit::Entity => ("entity", MAX_SOUNDS_PER_ENTITY),
+                };
+                write!(f, "too many sounds (the {whose} holds {max})")
+            }
             ApiError::InvalidTrainSpeed(v) => {
                 write!(
                     f,
@@ -538,6 +664,76 @@ impl fmt::Display for ApiError {
             }
             ApiError::InvalidSkin(m) => write!(f, "model {m} not in the allowed player-skin catalog"),
             ApiError::InvalidVariant(v) => write!(f, "appearance variant {v} invalid (must be non-zero)"),
+            ApiError::UnknownClothingItem => write!(
+                f,
+                "no clothing item of that name: a game item of the clothing catalog or <resource>.<item> of a running                  resource"
+            ),
+            ApiError::UnknownClothingSlot => {
+                write!(
+                    f,
+                    "no body slot of that name: one of {}",
+                    crate::clothing::SLOT_NAMES.join(", ")
+                )
+            }
+            ApiError::UnknownEntityImage => write!(
+                f,
+                "no image or screen of that name: one of [images] or [screens] of this resource, or <resource>.<name> of                  a running resource"
+            ),
+            ApiError::Screen(e) => write!(f, "{e}"),
+            ApiError::InvalidTextureName => write!(
+                f,
+                "no texture name: the game's texture name of [a-z0-9_-], or a pattern of one with * and ?, 1..63 bytes, \
+                 without T_ and _BC, or paintjob"
+            ),
+            ApiError::UnknownModelMaterial(model) => {
+                write!(f, "resource model {model} has no material of that name in its glb")
+            }
+            ApiError::PaintjobOnlyOnVehicles => write!(f, "only a vehicle has a paintjob livery"),
+            ApiError::UnknownEffect => write!(
+                f,
+                "no effect of that name: one of [effects] of this resource, or <resource>.<effect> of a running resource"
+            ),
+            ApiError::EffectOnPaintjob => write!(f, "an effect goes on a texture or a material, not on the paintjob"),
+            ApiError::ScrollOnlyOnObjects => {
+                write!(
+                    f,
+                    "a scrolling effect draws only on objects, not on vehicles, players or actors"
+                )
+            }
+            ApiError::TooManyEntityEffects => {
+                write!(
+                    f,
+                    "an entity holds at most {} effects",
+                    crate::protocol::MAX_ENTITY_EFFECTS
+                )
+            }
+            ApiError::UndeclaredEffectProperty(name) => {
+                write!(
+                    f,
+                    "the effect declares no {name}: a change sets only the properties [effects] declares"
+                )
+            }
+            ApiError::InvalidEffectChange(rule) => write!(f, "{rule}"),
+            ApiError::TooManyEntityTextures => {
+                write!(
+                    f,
+                    "an entity holds at most {} textures",
+                    crate::protocol::MAX_ENTITY_TEXTURES
+                )
+            }
+            ApiError::UnknownResourceClip => write!(
+                f,
+                "no clip of that name: a clip of block <block> of [animations] of running resource <resource>, named <resource>.<block>"
+            ),
+            ApiError::InvalidGameClip => write!(
+                f,
+                "a clip of the game is named by its block, 1..=15 printable ASCII characters without spaces or a dot, and its name, 1..=23 printable ASCII characters without spaces"
+            ),
+            ApiError::TooManyAnimationReplacements => write!(
+                f,
+                "a player or an actor holds at most {} animation replacements",
+                crate::protocol::MAX_ANIMATION_REPLACEMENTS
+            ),
             ApiError::InvalidTime(h, m) => {
                 write!(
                     f,
@@ -553,6 +749,69 @@ impl fmt::Display for ApiError {
                 )
             }
             ApiError::InvalidGarage(id) => write!(f, "garage {id} out of range (0..{GARAGE_COUNT})"),
+            ApiError::NoDrawDistanceModel(model) => {
+                write!(
+                    f,
+                    "model {model} is not an object model of the game or of a running resource"
+                )
+            }
+            ApiError::NotReplaced(model) => write!(f, "no running resource replaces game model {model}"),
+            ApiError::NotRetextured(Some(model)) => {
+                write!(f, "no running resource retextures that texture of game model {model}")
+            }
+            ApiError::NotRetextured(None) => {
+                write!(f, "no running resource retextures that texture of every game model")
+            }
+            ApiError::InvalidDrawDistance(meters) => write!(
+                f,
+                "draw distance {meters} out of range ({MIN_MODEL_DRAW_DISTANCE}..={MAX_MODEL_DRAW_DISTANCE} m)"
+            ),
+            ApiError::DrawDistanceHeld(model) => {
+                write!(f, "another resource set the draw distance of model {model}")
+            }
+            ApiError::TooManyDrawDistances => write!(
+                f,
+                "too many models with a draw distance (the server holds {MAX_MODEL_DRAW_DISTANCES})"
+            ),
+            ApiError::NoModelHours(model) => write!(
+                f,
+                "model {model} is not a timed object model of the game or a model of a running resource with hours"
+            ),
+            ApiError::InvalidModelHours(on, off) => write!(
+                f,
+                "hours {on}-{off} out of range (on 0..={MAX_MODEL_HOUR_ON}, off 0..={MAX_MODEL_HOUR_OFF}, not the same)"
+            ),
+            ApiError::TooManyModelHours => write!(
+                f,
+                "too many model hours (the server holds {MAX_MODEL_HOURS} over every model and resource)"
+            ),
+            ApiError::NoModelPhysics(model) => write!(
+                f,
+                "model {model} is not an object model of the game with physical properties"
+            ),
+            ApiError::InvalidModelPhysics(name, value) => {
+                let range = MODEL_PHYSICS_PROPERTIES
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, r)| r.clone())
+                    .unwrap_or(0.0..=0.0);
+                write!(f, "{name} {value} out of range ({}..={})", range.start(), range.end())
+            }
+            ApiError::FixedModelMass => write!(f, "a fixed model takes no mass"),
+            ApiError::NoSurface(surface) => write!(
+                f,
+                "surface {surface} is not a surface of the game (0..={})",
+                crate::surfaces::SURFACES.len() - 1
+            ),
+            ApiError::InvalidSurfaceProperties => write!(f, "surface properties out of range"),
+            ApiError::TooManySurfaceProperties => write!(
+                f,
+                "too many surface properties (the server holds {MAX_SURFACE_PROPERTIES} over every surface and resource)"
+            ),
+            ApiError::TooManyModelPhysics => write!(
+                f,
+                "too many model physical properties (the server holds {MAX_MODEL_PHYSICS} over every model and resource)"
+            ),
             ApiError::NoDamageMultiplier(w) => write!(
                 f,
                 "weapon {w} has no damage multiplier (melee 0..=15 and 46, fire 37, spray 41 and 42, explosion 51,                  Predator guns 52)"

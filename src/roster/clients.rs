@@ -115,10 +115,35 @@ pub(crate) struct Client {
     pub(super) shown_actors: HashMap<u32, HeldActor>,
     // The effects played for it.
     pub(super) shown_effects: HashSet<u32>,
+    // The sounds played for it.
+    pub(super) shown_sounds: HashSet<u32>,
+    // The revision of the textures it was last sent of each entity, while that set is not empty (ADR 0087).
+    pub(super) sent_textures: HashMap<super::entity_textures::EntityKey, u32>,
+    // The same of each entity's effects (ADR 0107).
+    pub(super) sent_effects: HashMap<super::entity_textures::EntityKey, u32>,
+    // The revision of the values it was last sent of each effect a script changed, by number, and the effect revision
+    // of its last pass, none when that pass was cut short (ADR 0107).
+    pub(super) sent_effect_values: HashMap<u16, u32>,
+    pub(super) effects_seen: Option<u32>,
+    // The revision of the snapshot it was last sent of each topic of each page screen and of the camera it was last
+    // given of each camera screen it has one of, by screen number (ADR 0108); and the screen revision and scope of
+    // its last pass, none when that pass was cut short.
+    pub(super) sent_screen_data: HashMap<u16, HashMap<String, u32>>,
+    pub(super) sent_screen_cameras: HashMap<u16, u32>,
+    pub(super) screens_seen: Option<(u32, crate::world_scope::WorldScope)>,
+    // The revision and the player generation (0 for an actor) of the animation replacements it was last sent of each
+    // player and actor, while that set is not empty (ADR 0088).
+    pub(super) sent_replacements: HashMap<super::entity_textures::EntityKey, (u32, u32)>,
+    // The replacements and textures of game models a script showed or hid for it (ADR 0081).
+    pub(super) look_choices: HashMap<super::looks::LookKey, bool>,
+    // The generation and the set of the last `ResourceLooks` it was sent of each run, by resource name.
+    pub(super) sent_looks: HashMap<String, (u32, super::looks::LookBits)>,
     pub(super) held_spawn_grant: Option<HeldSpawnGrant>,
     pub(super) hud: HudState,
     // The resource view on the screen: one at a time, a new one replaces it.
     pub(super) view: Option<OpenView>,
+    // What its last streaming reconcile read of it and whether that left work for a later pass.
+    pub(super) stream: ViewerStream,
 }
 
 impl Client {
@@ -139,7 +164,7 @@ impl Client {
             Flood::View => flood.view.allow(now),
             Flood::Auth => flood.auth.allow(now),
             Flood::PlayerFrame => flood.player_frames.allow(now),
-            Flood::RespawnResend => flood.respawn_resend.allow(now),
+            Flood::GrantResend => flood.grant_resend.allow(now),
         }
     }
 
@@ -172,8 +197,8 @@ impl Client {
 pub(super) struct HeldSpawnGrant {
     pub(super) pos: [f32; 3],
     pub(super) interior: i32,
-    // The last of those objects on the queue, once all of them are on it. Fixed then, so objects streamed later cannot put
-    // the grant off.
+    // The last of those objects and of the models' and surfaces' properties on the queue, once all of those objects are on
+    // it. Fixed then, so objects streamed or properties set later cannot put the grant off.
     pub(super) after_event: Option<u32>,
     pub(super) packet: Outbound,
 }
@@ -226,8 +251,8 @@ pub(crate) enum Flood {
     Auth,
     /// Position frames (`PlayerSync`), valid or not.
     PlayerFrame,
-    /// Repeats of a respawn request while its grant is in flight, each of which sends the grant again.
-    RespawnResend,
+    /// Repeats of a spawn or respawn request while its grant is in flight, each of which sends the grant again.
+    GrantResend,
 }
 
 // `PlayerSync`s a client sends a second at most: one per pass of its 16 ms send loop, so half a second holds 32.
@@ -235,8 +260,8 @@ const PLAYER_FRAMES: f32 = 64.0;
 
 // A grant in flight goes out again as often as the client repeats its request, once a second; the second repeat in the
 // burst takes a request that jitter brought early.
-const RESPAWN_RESENDS: f32 = 1.0;
-const RESPAWN_RESEND_BURST: f32 = 2.0;
+const GRANT_RESENDS: f32 = 1.0;
+const GRANT_RESEND_BURST: f32 = 2.0;
 
 // Siren switches a pilot makes a second, and at once, over all the vehicles it drives: a short horn press each, so a
 // driver tapping it stays well within.
@@ -274,11 +299,11 @@ pub(super) struct FloodGuard {
     pub(super) checkpoint: RateLimit,
     pub(super) colshape: RateLimit,
     pub(super) colshape_scan: RateLimit,
-    pub(super) vehicle_frames: HashMap<u32, RateLimit>,
+    pub(super) vehicle_frames: IdMap<u32, RateLimit>,
     pub(super) vehicle_frames_total: RateLimit,
     pub(super) siren: RateLimit,
     pub(super) player_frames: RateLimit,
-    pub(super) respawn_resend: RateLimit,
+    pub(super) grant_resend: RateLimit,
 }
 
 impl FloodGuard {
@@ -318,24 +343,37 @@ impl FloodGuard {
             // A check walks every colshape, and position frames come at up to `PLAYER_FRAMES` a second. Often enough that a
             // fast vehicle does not skip a zone; the tick covers what this leaves out.
             colshape_scan: RateLimit::new(40.0, 30.0, now),
-            vehicle_frames: HashMap::new(),
+            vehicle_frames: IdMap::default(),
             vehicle_frames_total: RateLimit::jittered(VEHICLE_FRAMES_PER_CONNECTION, now),
             siren: RateLimit::new(SIREN_SWITCH_BURST, SIREN_SWITCHES, now),
             player_frames: RateLimit::jittered(PLAYER_FRAMES, now),
-            respawn_resend: RateLimit::new(RESPAWN_RESEND_BURST, RESPAWN_RESENDS, now),
+            grant_resend: RateLimit::new(GRANT_RESEND_BURST, GRANT_RESENDS, now),
         }
     }
 }
 
 /// The connected clients by address, and the one lookup by player id every cross-player operation goes through.
-#[derive(Default)]
 pub(super) struct Clients {
     by_addr: HashMap<SocketAddr, Client>,
-    // Where each registered id lives. Exact because a client's `player.id` never changes while it is registered.
-    addr_of: HashMap<u32, SocketAddr>,
+    // Where each registered id lives, by id. Exact because a client's `player.id` never changes while it is registered.
+    addr_of: Box<[Option<SocketAddr>]>,
+}
+
+impl Default for Clients {
+    fn default() -> Self {
+        Self {
+            by_addr: HashMap::new(),
+            addr_of: vec![None; MAX_PLAYERS].into_boxed_slice(),
+        }
+    }
 }
 
 impl Clients {
+    /// The address of player `id`.
+    pub(super) fn addr_of(&self, id: u32) -> Option<SocketAddr> {
+        *self.addr_of.get(id as usize)?
+    }
+
     pub(super) fn by_id(&self, id: u32) -> Option<&Client> {
         self.entry_by_id(id).map(|(_, c)| c)
     }
@@ -345,13 +383,13 @@ impl Clients {
     }
 
     pub(super) fn entry_by_id(&self, id: u32) -> Option<(&SocketAddr, &Client)> {
-        let entry = self.by_addr.get_key_value(self.addr_of.get(&id)?)?;
+        let entry = self.by_addr.get_key_value(&self.addr_of(id)?)?;
         debug_assert_eq!(entry.1.player.id, id, "id index out of sync");
         Some(entry)
     }
 
     pub(super) fn entry_by_id_mut(&mut self, id: u32) -> Option<(&SocketAddr, &mut Client)> {
-        let addr = self.addr_of.get(&id)?;
+        let addr = self.addr_of.get(id as usize)?.as_ref()?;
         let c = self.by_addr.get_mut(addr)?;
         debug_assert_eq!(c.player.id, id, "id index out of sync");
         Some((addr, c))
@@ -372,21 +410,18 @@ impl Clients {
     /// Registers `client` at `addr`; its id must be free.
     pub(super) fn insert(&mut self, addr: SocketAddr, client: Client) -> Option<Client> {
         let id = client.player.id;
-        debug_assert!(
-            self.addr_of.get(&id).is_none_or(|a| *a == addr),
-            "id {id} already registered"
-        );
+        debug_assert!(self.addr_of(id).is_none_or(|a| a == addr), "id {id} already registered");
         let old = self.by_addr.insert(addr, client);
         if let Some(old) = &old {
-            self.addr_of.remove(&old.player.id);
+            self.addr_of[old.player.id as usize] = None;
         }
-        self.addr_of.insert(id, addr);
+        self.addr_of[id as usize] = Some(addr);
         old
     }
 
     pub(super) fn remove(&mut self, addr: &SocketAddr) -> Option<Client> {
         let c = self.by_addr.remove(addr)?;
-        self.addr_of.remove(&c.player.id);
+        self.addr_of[c.player.id as usize] = None;
         Some(c)
     }
 

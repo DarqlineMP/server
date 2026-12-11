@@ -124,6 +124,20 @@ pub(crate) fn hello_of(name: [u8; NAME_LEN]) -> crate::session::Hello {
     }
 }
 
+/// The hello of `name` on a test connection, proving the device key of `seed` for the server of `s`.
+pub(crate) fn hello_proving(s: &Session, name: [u8; NAME_LEN], seed: u8) -> crate::session::Hello {
+    use ed25519_dalek::{Signer, SigningKey};
+    let signer = SigningKey::from_bytes(&[seed; 32]);
+    let message = crate::protocol::credential_message(&s.identity().public_key(), &TEST_BINDING);
+    crate::session::Hello {
+        credential: crate::protocol::HelloCredential {
+            key: signer.verifying_key().to_bytes(),
+            proof: signer.sign(&message).to_bytes(),
+        },
+        ..hello_of(name)
+    }
+}
+
 /// A player through the handshake under `name`, still in PreSpawn; the departures before it were delivered.
 pub(crate) fn connect_as(s: &mut Session, a: SocketAddr, name: [u8; NAME_LEN]) -> Peer {
     deliver_departures(s);
@@ -167,13 +181,11 @@ pub(crate) fn test_frame() -> Frame {
         ducked: true,
         cam: [0.0, 0.6, 0.8],
         vel: [0.4, 0.5, 0.6],
-        shift: [0.7, 0.8],
         move_state: 7,
         on_ground: true,
         hp: 75.0,
         armor: 50.0,
         alive: true,
-        death_epoch: 0,
         weapon: 30,
         state: 0,
         clip: 24,

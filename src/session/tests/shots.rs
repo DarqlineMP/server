@@ -1203,6 +1203,8 @@ fn a_shot_starts_near_its_shooter_and_only_from_a_seat_that_fires_it() {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid vehicle")
         .0
@@ -1577,6 +1579,75 @@ fn a_vehicle_past_its_top_speed_or_teleported_flags_its_controller_and_is_held()
 }
 
 #[test]
+fn a_lowered_top_speed_bounds_a_vehicle_once_it_had_time_to_slow_down() {
+    let (mut s, _, _) = strict_pair(ORIGIN);
+    let vid = infernus_at(&mut s, ORIGIN);
+    s.api()
+        .put_player_in_vehicle(PlayerId(0), VehicleId(vid), 0)
+        .expect("driver");
+    let start = s.now();
+    let mut seq = 0;
+    // 60 m/s: within the Infernus's 240 km/h, three times past a 50 km/h profile.
+    let mut drive_for = |s: &mut Session, secs: u32| {
+        for _ in 0..secs * 10 {
+            seq += 1;
+            s.advance(Duration::from_millis(100));
+            let x = ORIGIN[0] + 60.0 * s.now().duration_since(start).as_secs_f32();
+            let mut st = driving_state([x, 100.0, 20.0]);
+            st.move_speed = [60.0 / 50.0, 0.0, 0.0];
+            vehicle_frame_seq(s, addr(1), vid, seq, st);
+        }
+    };
+    drive_for(&mut s, 2);
+    let mut slow = crate::sdk::HandlingProfile::default();
+    slow[crate::sdk::vehicle_handling_property("max_velocity").unwrap()] = Some(50.0);
+    s.api()
+        .set_model_handling(411, slow, crate::sdk::HandlingOwner(1))
+        .expect("profile");
+    drive_for(&mut s, 20);
+    // A change that does not lower the top speed again leaves the window where it was.
+    slow[crate::sdk::vehicle_handling_property("mass").unwrap()] = Some(1500.0);
+    s.api()
+        .set_model_handling(411, slow, crate::sdk::HandlingOwner(1))
+        .expect("profile");
+    drive_for(&mut s, 9);
+    assert!(
+        suspicions(&mut s).is_empty(),
+        "the top speed before holds while it slows down"
+    );
+    drive_for(&mut s, 3);
+    assert!(!suspicions(&mut s).is_empty(), "then the lowered one");
+}
+
+#[test]
+fn a_respawn_ends_the_slowdown_of_a_lowered_top_speed() {
+    let (mut s, _, _) = strict_pair(ORIGIN);
+    let vid = infernus_at(&mut s, ORIGIN);
+    let mut slow = crate::sdk::HandlingProfile::default();
+    slow[crate::sdk::vehicle_handling_property("max_velocity").unwrap()] = Some(50.0);
+    s.api()
+        .set_model_handling(411, slow, crate::sdk::HandlingOwner(1))
+        .expect("profile");
+    s.api().respawn_vehicle(VehicleId(vid)).expect("respawn");
+    s.api()
+        .put_player_in_vehicle(PlayerId(0), VehicleId(vid), 0)
+        .expect("driver");
+    let start = s.now();
+    for seq in 1..=30u32 {
+        s.advance(Duration::from_millis(100));
+        let x = ORIGIN[0] + 60.0 * s.now().duration_since(start).as_secs_f32();
+        let mut st = driving_state([x, 100.0, 20.0]);
+        st.move_speed = [60.0 / 50.0, 0.0, 0.0];
+        st.epoch = 1;
+        vehicle_frame_seq(&mut s, addr(1), vid, seq, st);
+    }
+    assert!(
+        !suspicions(&mut s).is_empty(),
+        "the new life starts at rest under the lowered top speed"
+    );
+}
+
+#[test]
 fn world_bounds_that_leave_a_driven_vehicle_outside_move_its_movement_check_to_the_edge() {
     let (mut s, _, _) = strict_pair(ORIGIN);
     let vid = infernus_at(&mut s, ORIGIN);
@@ -1627,6 +1698,8 @@ fn a_trailer_stays_with_its_tractor_whatever_its_frames_say() {
         heading: 0.0,
         colors: [0, 0],
         clockwise: false,
+        variant: None,
+        dirt: None,
     });
     let tractor = tractor.expect("tractor").0;
     let trailer = s.api().add_vehicle(crate::sdk::VehicleSpec {
@@ -1635,6 +1708,8 @@ fn a_trailer_stays_with_its_tractor_whatever_its_frames_say() {
         heading: 0.0,
         colors: [0, 0],
         clockwise: false,
+        variant: None,
+        dirt: None,
     });
     let trailer = trailer.expect("trailer").0;
     s.tick();
@@ -1919,6 +1994,8 @@ fn shots_on_a_vehicle_that_loses_no_health_flag_its_controller() {
         heading: 0.0,
         colors: [0, 0],
         clockwise: false,
+        variant: None,
+        dirt: None,
     });
     let rhino = rhino.expect("rhino").0;
     s.api().put_player_in_vehicle(PlayerId(0), rhino, 0).expect("driver");
@@ -3504,6 +3581,8 @@ fn only_its_driver_can_cost_an_rc_by_a_shot() {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("created")
         .0;

@@ -83,8 +83,7 @@ impl ServerApi<'_> {
         }
         self.voice
             .plane
-            .channels
-            .create(name, nearby, anyone_speaks)
+            .create_channel(name, nearby, anyone_speaks)
             .map(VoiceChannelId)
             .ok_or(ApiError::TooManyPrimitives)
     }
@@ -93,14 +92,13 @@ impl ServerApi<'_> {
     pub fn remove_voice_channel(&mut self, id: VoiceChannelId) -> Result<(), ApiError> {
         self.voice
             .plane
-            .channels
-            .remove(id.0)
+            .remove_channel(id.0)
             .map(|_| ())
             .ok_or(ApiError::VoiceChannelNotFound(id))
     }
 
     pub fn voice_channel(&self, id: VoiceChannelId) -> Option<VoiceChannelView> {
-        self.voice.plane.channels.get(id.0).map(|c| VoiceChannelView {
+        self.voice.plane.channel(id.0).map(|c| VoiceChannelView {
             name: c.name.clone(),
             nearby: c.nearby,
             anyone_speaks: c.anyone_speaks,
@@ -109,7 +107,7 @@ impl ServerApi<'_> {
 
     /// The members in the order they joined; None without such a channel.
     pub fn voice_channel_players(&self, id: VoiceChannelId) -> Option<Vec<PlayerId>> {
-        let channel = self.voice.plane.channels.get(id.0)?;
+        let channel = self.voice.plane.channel(id.0)?;
         Some(
             channel
                 .members
@@ -128,7 +126,7 @@ impl ServerApi<'_> {
             .roster
             .player_token(player.0)
             .ok_or(ApiError::PlayerNotFound(player))?;
-        match self.voice.plane.channels.join(id.0, (player.0, token)) {
+        match self.voice.plane.join_channel(id.0, (player.0, token)) {
             Ok(joined) => {
                 if joined {
                     self.roster
@@ -156,8 +154,7 @@ impl ServerApi<'_> {
         let left = self
             .voice
             .plane
-            .channels
-            .leave(id.0, (player.0, token))
+            .leave_channel(id.0, (player.0, token))
             .ok_or(ApiError::VoiceChannelNotFound(id))?;
         if left {
             self.roster

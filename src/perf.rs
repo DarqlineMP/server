@@ -1,5 +1,5 @@
-//! Performance counters of the server loop: step time, reliable lane delivery and depth, traffic, and a census of
-//! connections, entities and resources. A report covers the time since the previous report (the `perf` console command
+//! Performance counters of the server loop: step time, the resources' Lua time, reliable lane delivery and depth,
+//! traffic, and a census of connections, entities and resources. A report covers the time since the previous report (the `perf` console command
 //! or the periodic log line) and starts a new window. Recording is cheap and always on; only the periodic log line is
 //! optional.
 
@@ -15,8 +15,8 @@ const SUB: usize = 1 << SUB_BITS;
 const EXACT: u64 = 2 * SUB as u64;
 const BUCKETS: usize = EXACT as usize + (64 - (SUB_BITS as usize + 1)) * SUB;
 
-// Addresses whose sent traffic one window tracks: a handshake answer goes to any source address, so without a bound a
-// spoofed flood would grow the map until the next report.
+// Addresses whose sent traffic one window tracks: every connection that came and went in the window has one, so without
+// a bound a flood of short connections would grow the map until the next report.
 const MAX_TRACKED_PEERS: usize = 4096;
 
 /// A distribution of `u64` samples in fixed memory. Percentiles are reported as their bucket's upper bound, capped at the
@@ -64,6 +64,15 @@ impl Histogram {
         self.max = self.max.max(value);
     }
 
+    /// Adds the samples of `other`.
+    pub fn merge(&mut self, other: &Histogram) {
+        for (mine, theirs) in self.counts.iter_mut().zip(other.counts.iter()) {
+            *mine += theirs;
+        }
+        self.count += other.count;
+        self.max = self.max.max(other.max);
+    }
+
     pub fn count(&self) -> u64 {
         self.count
     }
@@ -101,6 +110,8 @@ pub enum StepKind {
     Tick,
     /// The 100 ms reliable tick: resends and deadlines.
     Reliable,
+    /// A voice pass: every 100 ms, and when the relay holds frames of a speaker without listeners.
+    Voice,
     /// Resource timers.
     Timer,
     /// Resource storage answers.
@@ -113,20 +124,24 @@ pub enum StepKind {
     Resource,
     /// A frame of the secure control channel.
     Control,
+    /// The frames waiting for their connections, sent every 10 ms (ADR 0112).
+    Frames,
 }
 
 impl StepKind {
-    pub const ALL: [StepKind; 10] = [
+    pub const ALL: [StepKind; 12] = [
         StepKind::Packet,
         StepKind::Query,
         StepKind::Tick,
         StepKind::Reliable,
+        StepKind::Voice,
         StepKind::Timer,
         StepKind::Storage,
         StepKind::Http,
         StepKind::Console,
         StepKind::Resource,
         StepKind::Control,
+        StepKind::Frames,
     ];
 
     pub fn name(self) -> &'static str {
@@ -135,12 +150,14 @@ impl StepKind {
             StepKind::Query => "query",
             StepKind::Tick => "tick",
             StepKind::Reliable => "reliable",
+            StepKind::Voice => "voice",
             StepKind::Timer => "timer",
             StepKind::Storage => "storage",
             StepKind::Http => "http",
             StepKind::Console => "console",
             StepKind::Resource => "resource",
             StepKind::Control => "control",
+            StepKind::Frames => "frames",
         }
     }
 
@@ -150,8 +167,8 @@ impl StepKind {
 }
 
 /// The reliable lanes of every connection over a window: delivery time (enqueue to ack, microseconds), queue depth (the
-/// peak of each connection per reliable tick), retransmission timeout (each connection's per reliable tick,
-/// microseconds) and resends.
+/// peak of each connection with unacked events per reliable tick), retransmission timeout (each such connection's per
+/// reliable tick, microseconds) and resends.
 #[derive(Clone, Default)]
 pub struct LaneStats {
     pub delivery_us: Histogram,
@@ -173,16 +190,18 @@ pub struct Census {
     pub labels: usize,
     pub blips: usize,
     pub markers: usize,
+    pub world_markers: usize,
     pub gang_zones: usize,
     pub building_removals: usize,
     pub sea_levels: usize,
+    pub world_gravities: usize,
     pub checkpoints: usize,
     pub colshapes: usize,
     pub teams: usize,
     pub resources: ResourceCensus,
 }
 
-/// Running resources, their active timers and the memory of their Lua states.
+/// Running resources, their active timers and the memory their Lua states hold, garbage not collected yet included.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct ResourceCensus {
     pub running: usize,
@@ -190,14 +209,57 @@ pub struct ResourceCensus {
     pub lua_bytes: usize,
 }
 
+/// The `perf memory` line: the live memory of the resources' Lua states and the full collection that measured it.
+pub fn memory_line(live_bytes: usize, gc: Duration) -> String {
+    format!(
+        "perf memory lua_live_kib={} lua_gc_ms={}",
+        live_bytes / 1024,
+        ms(micros(gc))
+    )
+}
+
+/// The resources' Lua time over a window. A call's time is its own: the exports it called count for their resources.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct LuaTimes {
+    /// The resources that ran Lua in the window, most time first.
+    pub resources: Vec<ResourceLuaTime>,
+    /// The window's slowest calls, slowest first.
+    pub slowest: Vec<LuaCall>,
+}
+
+/// One resource's calls over a window; a reloaded resource adds to the same entry.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct ResourceLuaTime {
+    pub resource: String,
+    pub calls: u64,
+    pub total: Duration,
+    pub max: Duration,
+    /// Calls longer than the slow call threshold (`[metrics] slow_lua_call_ms`).
+    pub slow: u64,
+}
+
+/// One call into a resource's Lua.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LuaCall {
+    pub took: Duration,
+    pub resource: String,
+    /// `load`, `event`, `command`, `console`, `timer`, `callback`, `task` or `export`.
+    pub kind: &'static str,
+    /// The event, command, export or console command, the kind of a callback, what a task waited for or the file a load
+    /// ran; empty for a timer.
+    pub name: String,
+    /// Where the function the call ran is defined, `file.lua:line`; None for a load or a function of the server.
+    pub at: Option<String>,
+}
+
 /// Counters the server loop feeds between two reports.
 pub struct PerfCounters {
     window_start: Instant,
     steps: [Histogram; StepKind::ALL.len()],
-    // Of each step: the time spent handing datagrams to the socket and their number.
+    // Of each step: the time spent handing datagrams to the senders and their number.
     step_sends: [Histogram; StepKind::ALL.len()],
     step_datagrams: [Histogram; StepKind::ALL.len()],
-    // Sent since the last `step`: what the step being timed has handed to the socket so far.
+    // Handed over since the last `step`: what the step being timed has handed to the senders so far.
     sending: Duration,
     datagrams: u64,
     in_packets: u64,
@@ -238,14 +300,15 @@ impl PerfCounters {
         self.step_datagrams[i].record(std::mem::take(&mut self.datagrams));
     }
 
-    /// A batch of `datagrams` handed to the socket in `took`, within the current step.
+    /// A batch of `datagrams` handed to the senders in `took`, one per recipient, within the current step.
     pub fn wrote(&mut self, datagrams: u64, took: Duration) {
         self.sending += took;
         self.datagrams += datagrams;
     }
 
-    pub fn received(&mut self, bytes: usize) {
-        self.in_packets += 1;
+    /// `packets` game packets of `bytes` in all, handled in one step.
+    pub fn received(&mut self, packets: u64, bytes: usize) {
+        self.in_packets += packets;
         self.in_bytes += bytes as u64;
     }
 
@@ -255,17 +318,24 @@ impl PerfCounters {
         self.out_bytes += bytes as u64;
     }
 
-    pub fn sent(&mut self, to: SocketAddr, bytes: usize) {
-        self.out_packets += 1;
-        self.out_bytes += bytes as u64;
+    /// Game packets that left for connections that are gone, `packets` of `bytes` in all: counted in the totals only.
+    pub fn sent_to_gone(&mut self, bytes: u64, packets: u64) {
+        self.out_packets += packets;
+        self.out_bytes += bytes;
+    }
+
+    /// Datagrams to `to` that left and carried `packets` game packets in `bytes`.
+    pub fn sent(&mut self, to: SocketAddr, bytes: u64, packets: u64) {
+        self.out_packets += packets;
+        self.out_bytes += bytes;
         let tracked = self.out_by_peer.len();
         let peer = match self.out_by_peer.get_mut(&to) {
             Some(peer) => peer,
             None if tracked < MAX_TRACKED_PEERS => self.out_by_peer.entry(to).or_default(),
             None => return,
         };
-        peer.bytes += bytes as u64;
-        peer.packets += 1;
+        peer.bytes += bytes;
+        peer.packets += packets;
     }
 
     /// Closes the window at `now` and starts the next one. The per-connection figures cover the addresses for which
@@ -274,6 +344,7 @@ impl PerfCounters {
         &mut self,
         now: Instant,
         lanes: LaneStats,
+        lua: LuaTimes,
         census: Census,
         connected: impl Fn(&SocketAddr) -> bool,
     ) -> PerfReport {
@@ -305,6 +376,7 @@ impl PerfCounters {
             out_peer_avg_packets: total.packets.checked_div(count).unwrap_or(0),
             out_peer_max_packets: peers.iter().map(|p| p.packets).max().unwrap_or(0),
             lanes,
+            lua,
             census,
         }
     }
@@ -327,6 +399,7 @@ pub struct PerfReport {
     pub out_peer_avg_packets: u64,
     pub out_peer_max_packets: u64,
     pub lanes: LaneStats,
+    pub lua: LuaTimes,
     pub census: Census,
 }
 
@@ -336,6 +409,20 @@ fn micros(d: Duration) -> u64 {
 
 fn ms(us: u64) -> String {
     format!("{:.3}", us as f64 / 1000.0)
+}
+
+// A text value of a report line: quoted when it would not read as one `key=value` field, `-` when empty.
+fn text(value: &str) -> String {
+    if value.is_empty() {
+        "-".to_string()
+    } else if value
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '='))
+    {
+        format!("{value:?}")
+    } else {
+        value.to_string()
+    }
 }
 
 impl PerfReport {
@@ -386,6 +473,26 @@ impl PerfReport {
                 datagrams.max()
             ));
         }
+        for r in &self.lua.resources {
+            lines.push(format!(
+                "perf lua resource={} calls={} total_ms={} max_ms={} slow={}",
+                text(&r.resource),
+                r.calls,
+                ms(micros(r.total)),
+                ms(micros(r.max)),
+                r.slow
+            ));
+        }
+        for call in &self.lua.slowest {
+            lines.push(format!(
+                "perf lua_call took_ms={} resource={} kind={} name={} at={}",
+                ms(micros(call.took)),
+                text(&call.resource),
+                call.kind,
+                text(&call.name),
+                text(call.at.as_deref().unwrap_or_default())
+            ));
+        }
         let l = &self.lanes;
         lines.push(format!(
             "perf reliable delivered={} delivery_p50_ms={} delivery_p99_ms={} delivery_max_ms={} depth_p99={} depth_max={} \
@@ -408,9 +515,11 @@ impl PerfReport {
             ("labels", c.labels),
             ("blips", c.blips),
             ("markers", c.markers),
+            ("world_markers", c.world_markers),
             ("gang_zones", c.gang_zones),
             ("building_removals", c.building_removals),
             ("sea_levels", c.sea_levels),
+            ("world_gravities", c.world_gravities),
             ("checkpoints", c.checkpoints),
             ("colshapes", c.colshapes),
             ("teams", c.teams),
@@ -485,18 +594,19 @@ mod tests {
         perf.wrote(3, Duration::from_micros(150));
         perf.wrote(1, Duration::from_micros(50));
         perf.step(StepKind::Packet, Duration::from_micros(600));
-        perf.received(100);
+        perf.received(1, 100);
         let stranger: SocketAddr = "127.0.0.1:1002".parse().unwrap();
-        perf.sent(a, 300);
-        perf.sent(a, 300);
-        perf.sent(b, 200);
-        perf.sent(stranger, 100);
+        perf.sent(a, 300, 1);
+        perf.sent(a, 300, 1);
+        perf.sent(b, 200, 1);
+        perf.sent(stranger, 100, 1);
         perf.answered_query(50);
         let connected = |addr: &SocketAddr| *addr == a || *addr == b;
 
         let report = perf.report(
             start + Duration::from_secs(2),
             LaneStats::default(),
+            LuaTimes::default(),
             Census::default(),
             connected,
         );
@@ -518,6 +628,7 @@ mod tests {
         let next = perf.report(
             start + Duration::from_secs(3),
             LaneStats::default(),
+            LuaTimes::default(),
             Census::default(),
             connected,
         );
@@ -527,11 +638,76 @@ mod tests {
     }
 
     #[test]
+    fn the_lua_lines_list_the_resources_and_the_slowest_calls() {
+        let start = Instant::now();
+        let mut perf = PerfCounters::new(start);
+        let lua = LuaTimes {
+            resources: vec![ResourceLuaTime {
+                resource: "race".into(),
+                calls: 12,
+                total: Duration::from_micros(45_500),
+                max: Duration::from_micros(40_250),
+                slow: 1,
+            }],
+            slowest: vec![
+                LuaCall {
+                    took: Duration::from_micros(40_250),
+                    resource: "race".into(),
+                    kind: "event",
+                    name: "player_spawn".into(),
+                    at: Some("race/server.lua:12".into()),
+                },
+                LuaCall {
+                    took: Duration::from_micros(1_000),
+                    resource: "race".into(),
+                    kind: "timer",
+                    name: String::new(),
+                    at: Some("race/my file.lua:3".into()),
+                },
+            ],
+        };
+        let census = Census {
+            resources: ResourceCensus {
+                lua_bytes: 4096,
+                ..ResourceCensus::default()
+            },
+            ..Census::default()
+        };
+        let lines = perf
+            .report(
+                start + Duration::from_secs(1),
+                LaneStats::default(),
+                lua,
+                census,
+                |_| false,
+            )
+            .lines();
+        let lua: Vec<&String> = lines.iter().filter(|l| l.starts_with("perf lua")).collect();
+        assert_eq!(
+            lua,
+            [
+                "perf lua resource=race calls=12 total_ms=45.500 max_ms=40.250 slow=1",
+                "perf lua_call took_ms=40.250 resource=race kind=event name=player_spawn at=race/server.lua:12",
+                "perf lua_call took_ms=1.000 resource=race kind=timer name=- at=\"race/my file.lua:3\"",
+            ]
+        );
+        assert!(lines[0].ends_with(" lua_kib=4"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn the_memory_line_gives_the_live_lua_memory_and_the_collection_time() {
+        assert_eq!(
+            memory_line(10 * 1024 + 1000, Duration::from_micros(2_500)),
+            "perf memory lua_live_kib=10 lua_gc_ms=2.500"
+        );
+    }
+
+    #[test]
     fn a_flood_of_addresses_stops_growing_the_per_address_map() {
         let start = Instant::now();
         let mut perf = PerfCounters::new(start);
         for port in 0..(MAX_TRACKED_PEERS as u16 + 10) {
-            perf.sent(SocketAddr::from(([10, 0, 0, 1], port)), 10);
+            perf.sent(SocketAddr::from(([10, 0, 0, 1], port)), 10, 1);
         }
         assert_eq!(perf.out_by_peer.len(), MAX_TRACKED_PEERS);
         assert_eq!(perf.out_packets, MAX_TRACKED_PEERS as u64 + 10);

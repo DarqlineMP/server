@@ -2,19 +2,24 @@
 //! for an edit that changes nothing, and the observers of a change.
 
 use super::super::*;
-use crate::test_support::{addr, nm_at};
+use crate::test_support::{TEST_BINDING, addr, nm_at};
 
 const INFERNUS: u16 = 411;
 
 fn roster_with_car() -> (Roster, u32, u32) {
     let mut r = Roster::new(Instant::now());
-    let player = r.register(addr(1), nm_at(addr(1))).expect("a free slot").0;
+    let player = r
+        .register(addr(1), nm_at(addr(1)), TEST_BINDING)
+        .expect("a free slot")
+        .0;
     let spec = VehicleSpec {
         model: INFERNUS,
         pos: [0.0, 0.0, 3.0],
         heading: 0.0,
         colors: [1, 1],
         clockwise: false,
+        variant: None,
+        dirt: None,
     };
     let (car, _) = r.add_vehicle(spec, WorldScope::default());
     r.keep_vehicle_streamed(player, car);
@@ -35,7 +40,8 @@ fn every_edit() -> Vec<VehicleEdit> {
         VehicleEdit::Param(VehicleParam::Engine, true),
         VehicleEdit::HasSiren(true),
         VehicleEdit::Handling(0, Some(1500.0)),
-        VehicleEdit::Tuning(TuningEdit::Dirt(Some(3))),
+        VehicleEdit::Tuning(TuningEdit::TaxiLight(true)),
+        VehicleEdit::Dirt(15),
         VehicleEdit::Train(TrainEdit::Direction(true)),
         VehicleEdit::Winch(None),
     ]
@@ -63,7 +69,9 @@ fn a_change_reaches_the_observer_once_and_a_repeat_sends_nothing() {
         VehicleEdit::Param(VehicleParam::Engine, true),
         VehicleEdit::HasSiren(true),
         VehicleEdit::Handling(0, Some(1500.0)),
-        VehicleEdit::Tuning(TuningEdit::Dirt(Some(3))),
+        VehicleEdit::Tuning(TuningEdit::Plate(Some(*b"DLMP 528"))),
+        // A new vehicle is never at the dirtiest level.
+        VehicleEdit::Dirt(15),
     ];
     for edit in edits {
         let sends = r.edit_vehicle(car, edit).expect("applied");

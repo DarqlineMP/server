@@ -64,6 +64,10 @@ fn sounds_and_audio_streams_go_to_the_player_alone() {
                 local ok2, err2 = p:play_sound(1057, 1e9, 0, 0)
                 assert(ok2 == nil and err2 ~= nil)
                 assert(not pcall(p.play_sound, p, 1057, 1, 2), "a position takes all three")
+                assert(p:play_sound(1130, p) == true)
+                local ok6, err6 = p:play_sound(1057, p)
+                assert(ok6 == nil and err6:find("entity"))
+                assert(not pcall(p.play_sound, p, 1130, p, 1, 2), "an entity takes no y or z")
 
                 assert(p:play_audio_stream("https://radio.example.com/live.mp3") == true)
                 assert(dlmp.play_audio_stream(p, "http://93.184.216.34:8000/a",
@@ -93,7 +97,13 @@ fn sounds_and_audio_streams_go_to_the_player_alone() {
     let audio: Vec<String> = sends
         .iter()
         .filter_map(|s| match &s.packet {
-            Outbound::PlaySound { sound, pos, .. } => Some(format!("sound {sound} {pos:?}")),
+            Outbound::PlaySound {
+                sound,
+                pos,
+                attach_kind,
+                attach_id,
+                ..
+            } => Some(format!("sound {sound} {pos:?} {attach_kind}:{attach_id}")),
             Outbound::AudioStreamPlay { volume, at, url, .. } => Some(format!(
                 "stream {} {volume} {at:?}",
                 crate::protocol::padded_text(&url[..]).expect("a url")
@@ -105,8 +115,9 @@ fn sounds_and_audio_streams_go_to_the_player_alone() {
     assert_eq!(
         audio,
         [
-            "sound 1057 None",
-            "sound 1130 Some([10.0, 20.0, 30.0])",
+            "sound 1057 None 0:0",
+            "sound 1130 Some([10.0, 20.0, 30.0]) 0:0",
+            "sound 1130 None 1:0",
             "stream https://radio.example.com/live.mp3 1 None",
             "stream http://93.184.216.34:8000/a 0.25 Some(([1.0, 2.0, 3.0], 50.0))",
             "stream https://radio.example.com/b 1 Some(([1.0, 2.0, 3.0], 120.0))",

@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn set_walking_style_validates_stores_and_targets_the_owner() {
-    // Walking style goes to the owner's lane, validated, and is stored (stamped into RemotePlayerSync).
+    // Walking style goes to the owner's lane, validated, and is stored (sent to the others in PlayerTraits).
     let mut s = session();
     connect(&mut s, addr(1)); // id 0, default gait
 

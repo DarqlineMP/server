@@ -5,12 +5,13 @@
 #   docker run -d -p 23277:23277/udp -p 23277:23277/tcp -v ./server:/srv/darqlinemp darqlinemp-server
 #
 # /srv/darqlinemp is the server folder and belongs on a volume: `resources/`, the optional `server.toml`, the key files,
-# `bans.toml` and the resource storage `data/`. The image writes nothing there, so an update leaves resources and data
-# as they are; without a `resources` folder the server refuses to start. Settings can also come from DARQLINEMP_*
-# environment variables (see server.toml). The server runs as uid 1000. `docker stop` is a clean shutdown.
+# `bans.toml`, the resource storage `data/` and the cache of compiled model images `cache/`. The image writes nothing
+# there, so an update leaves resources and data as they are; without a `resources` folder the server refuses to start.
+# Settings can also come from DARQLINEMP_* environment variables (see server.toml). The server runs as uid 1000.
+# `docker stop` is a clean shutdown.
 # The same image runs under Pterodactyl: see packaging/docker-entrypoint.sh.
 
-FROM rust:1-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS build
+FROM rust:1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS build
 ARG CARGO_ABOUT_VERSION=0.9.3
 WORKDIR /src
 COPY . .

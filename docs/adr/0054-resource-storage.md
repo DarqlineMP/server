@@ -1,9 +1,7 @@
 # Resource storage is asynchronous SQL in a namespace per resource, with migrations per backend
 
-Status: Accepted (2026-11-08); await variants for a task and the per-step answer limit since
-[ADR 0068](0068-lua-tasks.md); PostgreSQL as the second backend since [ADR 0069](0069-postgresql-storage.md), MySQL and
-MariaDB as the third since [ADR 0070](0070-mysql-mariadb-storage.md); clarified 2026-12-01: a migration's hash ignores
-line endings
+Status: Accepted (2026-11-08); revised 2026-12-01: await variants for a task, PostgreSQL, MySQL and MariaDB
+backends, and a migration's hash that ignores line endings.
 
 ## Context
 

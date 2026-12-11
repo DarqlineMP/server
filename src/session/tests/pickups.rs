@@ -485,6 +485,8 @@ fn vehicle_streams_with_player_movement_and_not_across_id_reuse() {
                 heading: 0.0,
                 colors: [1, 1],
                 clockwise: true,
+                variant: None,
+                dirt: None,
             },
             WorldScope::default(),
         )

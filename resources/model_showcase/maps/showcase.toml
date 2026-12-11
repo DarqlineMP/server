@@ -1,0 +1,261 @@
+version = 1
+
+# Where /showcase brings a player: south of the exhibits, looking north at them.
+[[point]]
+id = "entrance"
+kind = "entrance"
+pos = [1850.0, -2470.0, 13.55]
+heading = 0.0
+
+[[blip]]
+id = "showcase"
+name = "Model showcase"
+pos = [1850.0, -2440.0, 12.55]
+icon = 0
+color = 0xE07020
+
+# An object with a collision file: drive up the deck; the rails are drawn but do not collide.
+[[object]]
+id = "ramp"
+model = "model_showcase/ramp"
+pos = [1815.0, -2440.0, 12.55]
+rot = [0.0, 0.0, 0.0]
+
+[[label]]
+id = "ramp-label"
+text = "ramp: a collision file of its own"
+pos = [1815.0, -2446.0, 14.0]
+
+# An object with a broken look, pieces and a moving part, drawn from 600 m (server.lua sets the draw distance).
+[[object]]
+id = "windmill"
+model = "model_showcase/windmill"
+pos = [1850.0, -2415.0, 12.55]
+rot = [0.0, 0.0, 0.0]
+stream_distance = 600.0
+
+[[label]]
+id = "windmill-label"
+text = "windmill: /windmill breaks and restores it"
+pos = [1850.0, -2419.0, 14.0]
+
+# An object with hours: drawn from 20:00 to 06:00.
+[[object]]
+id = "lantern"
+model = "model_showcase/lantern"
+pos = [1836.0, -2445.0, 12.55]
+rot = [0.0, 0.0, 0.0]
+
+[[label]]
+id = "lantern-label"
+text = "lantern: drawn from 20:00 to 06:00"
+pos = [1836.0, -2446.0, 14.0]
+
+# Globes with levels of detail about 12, 30, 55 and 100 m west of the entrance, apart so that each shows: each draws
+# the level of its distance.
+[[object]]
+id = "globe-12"
+model = "model_showcase/globe"
+pos = [1838.0, -2474.0, 12.55]
+rot = [0.0, 0.0, 0.0]
+
+[[object]]
+id = "globe-30"
+model = "model_showcase/globe"
+pos = [1820.0, -2470.0, 12.55]
+rot = [0.0, 0.0, 0.0]
+
+[[object]]
+id = "globe-55"
+model = "model_showcase/globe"
+pos = [1795.0, -2464.0, 12.55]
+rot = [0.0, 0.0, 0.0]
+
+[[object]]
+id = "globe-100"
+model = "model_showcase/globe"
+pos = [1750.0, -2450.0, 12.55]
+rot = [0.0, 0.0, 0.0]
+
+[[label]]
+id = "globe-label"
+text = "globe: levels of detail from 20, 40 and 80 m, each in a color of its own"
+pos = [1838.0, -2477.0, 14.0]
+
+# Barrels of the game: every one of them, these and the map's, draws as the resource's drum.
+[[object]]
+id = "barrel-1"
+model = 1225
+pos = [1857.0, -2446.0, 12.55]
+rot = [0.0, 0.0, 0.0]
+
+[[object]]
+id = "barrel-2"
+model = 1225
+pos = [1858.0, -2445.4, 12.55]
+rot = [0.0, 0.0, 0.0]
+
+[[object]]
+id = "barrel-3"
+model = 1225
+pos = [1857.2, -2444.6, 12.55]
+rot = [0.0, 0.0, 0.0]
+
+[[label]]
+id = "barrel-label"
+text = "drum: replaces the game's barrel 1225"
+pos = [1857.5, -2446.0, 14.0]
+
+# Fire hydrants of the game: every one of them draws the resource's image in place of firehydrant_yell.
+[[object]]
+id = "hydrant-1"
+model = 1211
+pos = [1865.0, -2446.0, 13.05]
+rot = [0.0, 0.0, 0.0]
+
+[[object]]
+id = "hydrant-2"
+model = 1211
+pos = [1867.0, -2446.0, 13.05]
+rot = [0.0, 0.0, 0.0]
+
+[[label]]
+id = "hydrant-label"
+text = "hydrant: retextured game model 1211"
+pos = [1866.0, -2446.0, 14.0]
+
+# The resource's vehicle: one in its colors, one with its paintjob. server.lua creates them on these points.
+[[point]]
+id = "roadster-plain"
+kind = "roadster"
+pos = [1876.0, -2442.0, 13.3]
+heading = 180.0
+
+[point.attrs]
+color1 = "3"
+color2 = "1"
+
+[[point]]
+id = "roadster-paintjob"
+kind = "roadster"
+pos = [1880.0, -2442.0, 13.3]
+heading = 180.0
+
+[point.attrs]
+color1 = "1"
+color2 = "1"
+paintjob = "0"
+
+[[label]]
+id = "roadster-label"
+text = "roadster: a vehicle on base 451, plain and with its paintjob"
+pos = [1878.0, -2446.0, 14.0]
+
+# The resource's skin on two actors; the second wears a jacket of its own. server.lua creates them on these points.
+[[point]]
+id = "courier-own"
+kind = "courier"
+pos = [1888.0, -2443.0, 13.55]
+heading = 180.0
+
+[[point]]
+id = "courier-red"
+kind = "courier"
+pos = [1890.0, -2443.0, 13.55]
+heading = 180.0
+
+[point.attrs]
+jacket = "red_jacket"
+
+[[label]]
+id = "courier-label"
+text = "courier: a skin on base 22; the right one wears another jacket"
+pos = [1889.0, -2446.0, 14.0]
+
+# Surfaces of a glb collision: shoot through the fence at the wooden wall.
+[[object]]
+id = "target"
+model = "model_showcase/target"
+pos = [1900.0, -2440.0, 12.55]
+rot = [0.0, 0.0, 0.0]
+
+[[label]]
+id = "target-label"
+text = "target: bullets pass the fence, the wall throws wood chips"
+pos = [1900.0, -2446.0, 14.0]
+
+# Effects of game models east of the entrance: gun boxes whose planks move, blue cardboard boxes and see-through ones.
+# The last gun box takes the effects server.lua puts on it in place of its model's.
+[[object]]
+id = "belt-1"
+model = 1271
+pos = [1860.0, -2458.0, 13.05]
+rot = [0.0, 0.0, 0.0]
+
+[[object]]
+id = "belt-2"
+model = 1271
+pos = [1862.0, -2458.0, 13.05]
+rot = [0.0, 0.0, 0.0]
+
+[[label]]
+id = "belt-label"
+text = "belt: game model 1271 with a scrolling effect"
+pos = [1861.0, -2460.0, 14.0]
+
+[[object]]
+id = "boxes-blue"
+model = 1220
+pos = [1866.0, -2458.0, 13.05]
+rot = [0.0, 0.0, 0.0]
+
+[[label]]
+id = "boxes-blue-label"
+text = "boxes: 1220 tinted blue"
+pos = [1866.0, -2460.0, 14.0]
+
+[[object]]
+id = "boxes-ghost"
+model = 1221
+pos = [1870.0, -2458.0, 13.05]
+rot = [0.0, 0.0, 0.0]
+
+[[label]]
+id = "boxes-ghost-label"
+text = "boxes: 1221 see-through"
+pos = [1870.0, -2460.0, 14.0]
+
+[[object]]
+id = "effect-crate"
+model = 1271
+pos = [1875.0, -2458.0, 13.05]
+rot = [0.0, 0.0, 0.0]
+
+[[label]]
+id = "effect-crate-label"
+text = "crate: /crate puts an effect on this one box"
+pos = [1875.0, -2460.0, 14.0]
+
+# A sticker over a part of a game texture: on every Sprunk machine of the game, and on the van server.lua creates on the
+# point.
+[[object]]
+id = "sprunk"
+model = 955
+pos = [1880.0, -2458.0, 13.05]
+rot = [0.0, 0.0, 0.0]
+
+[[label]]
+id = "sprunk-label"
+text = "sprunk: game model 955 with a sticker over its front"
+pos = [1880.0, -2460.0, 14.0]
+
+[[point]]
+id = "sticker-van"
+kind = "van"
+pos = [1890.0, -2457.0, 13.6]
+heading = 90.0
+
+[[label]]
+id = "sticker-van-label"
+text = "van: a sticker over the adverts of this one van"
+pos = [1890.0, -2460.0, 14.0]

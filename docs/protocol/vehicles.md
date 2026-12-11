@@ -15,13 +15,13 @@ and relays them.
 [u32 event_id]          // position in the per-recipient Server → Client reliable stream
 [u32 vehicle_id]        // the server's vehicle id
 [u8  active]            // 1 = show (all fields apply), 0 = hide (only vehicle_id matters)
-[u16 model]             // vehicle model, 400..=611 (the server validates it before sending)
-[f32 x][f32 y][f32 z]   // world spawn position
+[u16 model]             // vehicle model, 400..=611, or a resource vehicle model (see below)
+[f32 x][f32 y][f32 z]   // world position: the spawn point, or the vehicle's origin with flags bit4
 [f32 heading]           // spawn heading, degrees
 [u8  color1][u8 color2] // primary / secondary color index, 0..=127
 [f32 health]            // vehicle health
 [u8  flags]             // bit0 = wrecked, bit1 = drowned (only with bit0); trains: bit2 = faces along the track
-                        // (clockwise), bit3 = derailed
+                        // (clockwise), bit3 = derailed; bit4 = moved
 [u8  epoch]             // the vehicle's generation (life)
 [VehicleDamageStatus damage] // 18 bytes, see VehicleDamage
 [u16 params]            // bit0 engine, bit1 lights, bit2 locked, bit3 magnet, bit4 small magnet, bit5..8 as in
@@ -35,11 +35,16 @@ and relays them.
 [u16 part]              // the moving part at relay_seq, as VehicleState.part; 0 on a hide
 [u16 siren_rev]         // revision of the last gamemode siren switch, as VehicleParams.siren_rev
 [u16 pose_rev]          // revision of the last gamemode transform, as VehicleTransform.pose_rev
+[u8  extra1][u8 extra2] // the extras it shows, 0..=5, 0xFF = none
+[u8  dirt]              // dirt level, 0 (clean) ..= 15
 ```
 
-Total: 79 bytes. **Authority:** the server owns a vehicle's existence, model, spawn position, heading, colors and world
-scope. The gamemode creates and destroys vehicles (`dlmp.create_vehicle` / `destroy_vehicle`); a resource is the
-cleanup owner of its vehicles, and stopping it removes them. The packet rides the same reliable stream as
+Total: 82 bytes. **Authority:** the server owns a vehicle's existence, model, spawn position, heading, colors, extras, dirt
+level and world scope. The gamemode creates and destroys vehicles (`dlmp.create_vehicle` / `destroy_vehicle`); a resource is the
+cleanup owner of its vehicles, and stopping it removes them. A `model` outside 400..=611 is a resource vehicle model
+announced in [ResourceModels (0xB4)](resources.md#resourcemodels-0xb4) before the show; the server applies every rule
+of its base to the vehicle, and a client that has not loaded the model shows the base instead
+([Vehicle model files](resources.md#vehicle-model-files)). The packet rides the same reliable stream as
 [`PickupSync`](world.md#pickupsync-0x12) (its own `event_id`, the shared
 [`ClientAck`](connection.md#clientack-0x0e)); a hide carries zeroed placeholder fields.
 
@@ -62,6 +67,31 @@ the vehicle is streamed to, after a `VehicleOccupancy` `exit` for everyone who s
 no room keeps the old life until a later pass shows the new one or hides it. A show also carries the
 damage: the vehicle appears dented, without parts flying off; a respawn clears the damage.
 
+**Model.** A show of the same `epoch` whose `model` differs from the recipient's copy is a model change
+([ADR 0105](../adr/0105-changing-the-model-of-an-object-or-a-vehicle.md)). Before the show, the server sends a
+`VehicleOccupancy` `exit` for every occupied seat the new model lacks. Once the new model is loaded and everyone those
+exits took out has left the old copy, the recipient replaces its copy in one frame at the copy's current position,
+rotation and speeds, and seats everyone still in it back in the same seat of the new one, without an exit or an entry. A model change raises `pose_rev`, so frames the
+old copy sent are dropped. The show is followed by [`VehicleTuning`](#vehicletuning-0x52) and
+[`VehicleHandling`](#vehiclehandling-0x53) even when the vehicle has neither, in place of those the recipient held for the
+old model. A recipient whose queue has no room keeps the old copy until a later pass shows the new one or hides it; that
+show is followed by both packets too.
+
+**Extras.** A vehicle model has up to six extras, alternative parts of its body (a van's signs and roof racks, a
+golf cart's bags): the frames `extra1` .. `extra6` of its mesh, numbered from 0 in that order. A vehicle shows at most
+two of them, and every copy shows the same two. The server picks them when the vehicle is created, as the game picks them
+for a model in dry weather, unless the gamemode gives them (`dlmp.create_vehicle`, `dlmp.set_vehicle_variant`); a
+respawn keeps them, and a model change picks them anew for the new model. The client decoder rejects an extra above 5
+other than 0xFF, and the recipient leaves out an extra its copy's model lacks. A show of the same `epoch` and `model`
+whose extras differ from the recipient's copy replaces the copy in place, as a model change does, and is followed by
+[`VehicleTuning`](#vehicletuning-0x52) and [`VehicleHandling`](#vehiclehandling-0x53) the same way.
+
+**Dirt.** Every copy of a vehicle shows the same dirt level. The server picks it when the vehicle is created, at random
+from 0 to 14 as the game does, unless the gamemode gives it (`dlmp.create_vehicle`); the gamemode changes it with
+[`VehicleDirt`](#vehicledirt-0xce). A respawn and a model change keep it. The recipient holds the level on its copy,
+on every car of a train: driving through dirt, water or rain, which changes the level in the game, does not change it.
+The client decoder rejects a level above 15.
+
 **Revisions.** `relay_seq` is the vehicle's serial (see [`RemoteVehicleFrame`](#remotevehicleframe-0x3b)) at which the
 show was assembled; a respawn does not reset it. The recipient raises the vehicle's mark to it: a `RemoteVehicleFrame`
 whose serial is not newer than the show (already cached or delayed in the network) is not applied over the shown state;
@@ -79,6 +109,11 @@ a frame newer than the show that arrived before it stays. A copy created from a 
   resets it. The recipient sets it on the copy once per show (later frames move the part) and the part's collision as
   soon as the copy can take it.
 - `params` carries the recipient's own lock and objective marker (see [`VehicleParams`](#vehicleparams-0x42)).
+- **Position.** Without `moved` (bit4) the vehicle has not moved since its spawn or respawn, and `x, y, z` is its spawn
+  point: the recipient puts the lowest point of the vehicle's collision at `z`, and a vehicle on wheels other than a
+  trailer then stands on the nearest ground within 5 m above or below that point. With `moved` (set once a frame of the
+  unfrozen vehicle or a [`VehicleTransform`](#vehicletransform-0x54) position has placed it), `x, y, z` is the vehicle's
+  origin and the recipient puts it there exactly. A train ignores the bit.
 - A show places the vehicle level at `heading`; any other rotation (on its roof, on a slope) and the pose of a frozen
   vehicle come in the [`VehicleTransform`](#vehicletransform-0x54) that follows.
 - A show of a vehicle with tuning (including a respawn's) is followed by [`VehicleTuning`](#vehicletuning-0x52), and of
@@ -192,56 +227,76 @@ Example: [`vehicle_occupancy.bin`](../fixtures/protocol/vehicle_occupancy.bin).
 [u8  packet_id = 0x3A]
 [u32 seq]              // the sender's monotonic vehicle frame counter (its own, not shared with PlayerSync)
 [u32 vehicle_id]
-[VehicleState state]   // 156 bytes, below
+[VehicleState state]   // 42 bytes and its blocks, below
+[u16 health_rev]       // ─┐ echoes: revision of the last gamemode health command the sender's copy took
+[u16 siren_rev]        //  │ revision of the last gamemode siren switch the sender's copy took
+[u16 pose_rev]         //  │ revision of the last gamemode transform the sender's copy took
+[u8  wheels]           // ─┘ wheels on the ground, bit i = wheel i in VehicleDamageStatus.wheels order: front-left,
+                       //    rear-left, front-right, rear-right; a bike's bit0 front, bit1 rear; bit7 known: the
+                       //    sender's physics found the wheels in the current epoch and pose_rev; bits 4..6 are 0
 ```
 
 Example: [`vehicle_frame.bin`](../fixtures/protocol/vehicle_frame.bin).
 
 #### VehicleState
 
+The core, then the blocks the mask names, in the order below. Numbers are [fixed point](README.md#fixed-point-fields).
+The sender writes a block while a field of it is not at its default: 0, and 1 for `nitro`. A missing block reads as its
+defaults.
+
 ```
-[f32 pos[3]]           // world position
-[f32 rot[4]]           // rotation, unit quaternion x, y, z, w (axes: x right, y forward, z up)
-[f32 move_speed[3]]    // velocity, game units per physics step
-[f32 turn_speed[3]]    // angular velocity, radians per physics step
-[f32 raw_steer]        // steering input -1..1
-[f32 steer]            // steering angle of the wheels, radians
-[f32 gas]              // -1..1, negative = reverse
-[f32 brake]            // 0..1
+[i24 pos[3]]           // world position, 1/1024 m
+[i16 rot[4]]           // rotation, unit quaternion x, y, z, w (axes: x right, y forward, z up), 1/32768
+[i16 move_speed[3]]    // velocity, game units per physics step, 1/4096
+[i16 turn_speed[3]]    // angular velocity, radians per physics step, 1/16384
+[i8  raw_steer]        // steering input -1..=1 (-128 = -1.008), 1/127
+[i16 steer]            // steering angle of the wheels, radians, 1/16384
+[i8  gas]              // -1..=1 (-128 = -1.008), negative = reverse, 1/127
+[u8  brake]            // 0..1, 1/255
 [u8  flags]            // bit0 handbrake, bit1 horn, bit2 siren, bit3 bicycle hop took off, bit4 water cannon of a
-                       // Firetruck / SWAT sprays, bit5 train derailed, bit6 police Maverick (497) searchlight on
+                       // Firetruck / SWAT sprays, bit5 train derailed, bit6 police Maverick (497) searchlight on;
+                       // bit7 held (RemoteVehicleFrame only)
 [f32 health]           // vehicle health at the sender
 [u8  epoch]            // the vehicle generation the state belongs to
-[u8  doors[6]]         // how far each door is open: bonnet, boot, LF, RF, LR, RR; 0 closed ..= 255 open
-[f32 lean]             // bike rider's lean: -1 forward ..= 1 back; 0 for other vehicles
-[f32 lean_angle]       // bike's sideways tilt, radians; 0 for other vehicles
-[f32 pedal]            // bicycle rider's pedalling effort: above 5 sprints, 0 coasts; 0 for other vehicles
-[f32 hop]              // bicycle bunny hop charge: 0 none ..= 25 full crouch; 0 for other vehicles
-[f32 yaw]              // helicopter / plane flight controls, -1..1: yaw,
-[f32 pitch]            //   pitch,
-[f32 roll]             //   roll,
-[f32 throttle]         //   throttle; 0 for other vehicles
-[f32 rotor]            // helicopter rotor / plane propeller speed; 0 for other vehicles
-[u16 part]             // moving part: Hydra 520 thrust nozzle 0 forward ..= 5000 down; tow truck 525 and tractor 531
-                       // boom 0 raised ..= 20000 lowered; Dumper 406 bed, Packer 443 ramp, Dozer 486 blade,
-                       // Forklift 530 forks, Andromada 592 cargo door 0 at rest ..= 2500; 0 for other vehicles
-[u8  gear]             // plane landing gear: 0 down ..= 255 up; 0 for other vehicles
-[u16 health_rev]       // revision of the last gamemode health command the sender's copy took
-[f32 turret_yaw]       // Rhino / Firetruck / SWAT turret: yaw relative to the vehicle, radians, -π..π (0 forward)
-[f32 turret_pitch]     //   and pitch, radians, |·| ≤ π/2; 0 for other vehicles
-[f32 rail]             // train on rails: the locomotive's distance along the track, meters from the track start
-[f32 rail_speed]       //   speed along the track, units per physics step, + = distance grows
-[u8  track]            //   track 0..=3; 0 for other vehicles
-[f32 rope]             // helicopter winch rope, how far it is wound in: 0.01 lowered ..= 0.84 raised; 0 without a winch
-[u16 siren_rev]        // revision of the last gamemode siren switch the sender's copy took
-[f32 nitro]            // nitro level: 1 ready, -1..0 burning, 0..1 refilling; 1 without nitro
-[u16 hydraulics]       // hydraulics: 0 off, 20..=59 on, 60 posed, 500..=504 raised; 0 without hydraulics
-[i16 hydraulic_lr]     // hydraulics pose axes -128..=128: left-right,
+[u16 blocks]           // bit i: block i follows; bits 10..15 are 0
+                       // 0 doors:
+[u8  doors[6]]         //   how far each door is open: bonnet, boot, LF, RF, LR, RR; 0 closed ..= 255 open
+                       // 1 bike:
+[i16 lean]             //   bike or quad rider's lean: -1 forward ..= 1 back, 1/32768
+[i16 lean_angle]       //   bike's sideways tilt, radians, 1/16384
+                       // 2 pedal:
+[u16 pedal]            //   bicycle rider's pedalling effort: above 5 sprints, 0 coasts, 1/256
+[u16 hop]              //   bicycle bunny hop charge: 0 none ..= 25 full crouch, 1/256
+                       // 3 flight:
+[i16 yaw]              //   helicopter / plane flight controls, -1..1, 1/16384: yaw,
+[i16 pitch]            //   pitch,
+[i16 roll]             //   roll,
+[i16 throttle]         //   throttle
+[u16 rotor]            //   helicopter rotor / plane propeller speed, 1/32768
+[u8  gear]             //   plane landing gear: 0 down ..= 255 up
+                       // 4 part:
+[u16 part]             //   moving part: Hydra 520 thrust nozzle 0 forward ..= 5000 down; tow truck 525 and tractor 531
+                       //   boom 0 raised ..= 20000 lowered; Dumper 406 bed, Packer 443 ramp, Dozer 486 blade,
+                       //   Forklift 530 forks, Andromada 592 cargo door 0 at rest ..= 2500
+                       // 5 turret:
+[i16 turret_yaw]       //   Rhino / Firetruck / SWAT turret: yaw relative to the vehicle, radians, -π..π (0 forward),
+[i16 turret_pitch]     //   and pitch, radians, |·| ≤ π/2; 1/8192
+                       // 6 train:
+[f32 rail]             //   train on rails: the locomotive's distance along the track, meters from the track start
+[i16 rail_speed]       //   speed along the track, units per physics step, + = distance grows, 1/4096
+[u8  track]            //   track 0..=3
+                       // 7 rope:
+[u16 rope]             //   helicopter winch rope, how far it is wound in: 0.01 lowered ..= 0.84 raised, 1/65536
+                       // 8 nitro:
+[i16 nitro]            //   nitro level: 1 ready, -1..0 burning, 0..1 refilling, 1/32768; 1 without nitro
+                       // 9 hydraulics:
+[u16 hydraulics]       //   hydraulics: 0 off, 20..=59 on, 60 posed, 500..=504 raised
+[i16 hydraulic_lr]     //   hydraulics pose axes -128..=128: left-right,
 [i16 hydraulic_ud]     //   front-back; 0 while the pose control is off
-[u16 pose_rev]         // revision of the last gamemode transform the sender's copy took
 ```
 
-Total: 165 bytes (`VehicleState` is 156). **The vehicle's state from its driver or syncer.** Unreliable, like
+Total: 58 bytes for a car (`VehicleState` 42, the echoes 7), up to 106 with every block. **The vehicle's state from
+its driver or syncer.** Unreliable, like
 [`PlayerSync`](player.md#playersync-0x03). The driver sends it at a fixed rate (~30 Hz) while it sits at the wheel of a
 server-owned vehicle. The syncer of a vehicle without a driver sends its frames every ~100 ms while it moves, its health
 changes or a door moves, for another ~300 ms after that, and right after it is made the syncer.
@@ -285,16 +340,34 @@ changes or a door moves, for another ~300 ms after that, and right after it is m
 | `nitro` | \|·\| ≤ 1.01 |
 | `hydraulics` | 0..=60 or 500..=504 |
 | `hydraulic_lr`, `hydraulic_ud` | \|·\| ≤ 128 |
+| `wheels` | bits 4..6 clear |
 
-NaN/Inf in any float fails the decode. The client clamps these fields into their bounds before sending and before
-applying another client's frame. A rejected frame is dropped silently.
+A non-finite `health` or `rail`, or a `blocks` bit past bit9, fails the decode. The bounds apply to the decoded
+[fixed-point](README.md#fixed-point-fields) values: a bound between two steps (`steer`, `lean_angle`, `turret_pitch`)
+holds at the step nearest it, and the length of `move_speed` and `turn_speed` may exceed its bound by half a step per
+component, so a value within its bound still passes after rounding. The client clamps these fields into their bounds
+before sending and before applying another client's frame. A rejected frame is dropped silently.
 
 **What an accepted frame changes.** It updates the vehicle's server position, rotation and velocities, which drive
 streaming, a show to a new recipient and Lua `vehicle:position()` / `heading()` / `rotation()` / `velocity()` /
 `turn_velocity()`. A frozen vehicle's frame does not change them: the relay carries the frozen position and rotation and
-zero velocities. A frame only lowers the vehicle's health (`vehicle:health()`), only while the vehicle is not wrecked,
+zero velocities. A frozen vehicle that has not moved has no origin on the server yet, so its relay sets `flags` bit7
+(held) instead, with the driving inputs zeroed (`raw_steer`, `steer`, `gas`, `brake`, the handbrake and hop bits, `lean`,
+`lean_angle`, `pedal`, `hop` and the flight controls); see [`RemoteVehicleFrame`](#remotevehicleframe-0x3b). A frame only lowers the vehicle's health (`vehicle:health()`), only while the vehicle is not wrecked,
 and only if its `health_rev` equals the server's current revision: a frame sent before a gamemode command does not undo
 it, and a frame cannot repair the vehicle.
+
+**Wheels on the ground.** A wheel is on the ground when the sender's physics found it touching something in its last
+step (a helicopter's skids and a plane's landing gear count as wheels). The server keeps `wheels` of a vehicle that has
+wheels (not a boat or a train), with bits past its wheel count cleared, only if it took the frame's position and
+velocity as they came: a frame of a frozen vehicle, or one the world bounds, the movement check or a towing or lifting
+link moved, leaves no reading, and neither does a frame without the known bit: the sender's copy took it before its
+physics found the wheels in the vehicle's current life and pose, so they may be those of the pose before a gamemode
+transform. The source of a reading is the sender's connection, its role (pilot: seat 0, not paused; or syncer, the RC
+driver among them), the `epoch` and the `pose_rev`. A reading holds for 0.5 s and only while its source is the vehicle's
+current one: a new driver or syncer, a paused driver, a respawn and a gamemode transform end it at once, and a source
+that controls the vehicle again starts anew. A late frame of the old driver is not accepted while another player
+controls the vehicle. Lua reads it as `vehicle:wheels_on_ground()`. The relay does not carry `wheels`.
 
 **Field rules.** The server rewrites fields before the relay:
 
@@ -325,7 +398,7 @@ show carries the same). The pilot's bit counts only if the frame's `siren_rev` e
 sent before the command does not undo it, whatever it shows. A pilot switches the siren at most 4 times a second across
 all its vehicles (2 at once); a switch past that is taken by the next frame once the limit allows. The command is a
 switch, not a ban: a copy that took it switches the siren on its own afterward; the ban is
-`dlmp.set_vehicle_has_siren(false)`. The relay carries the server's `siren_rev`.
+`dlmp.set_vehicle_has_siren(false)`.
 
 **Nitro and hydraulics.** They belong to a vehicle with that tuning part ([`VehicleTuning`](#vehicletuning-0x52)); for
 any other vehicle the server sets `nitro` to 1 and zeroes the hydraulics. Only a live pilot (seat 0, not paused) of a
@@ -351,13 +424,18 @@ synced vehicles every 100 ms, however many it syncs, the longest-waiting first.
 [u32 source_token]     // its generation (the recipient ignores a different generation of the id)
 [u32 seq]              // the vehicle's relay serial: +1 for every frame the server accepts, cyclic
 [u32 vehicle_id]
-[VehicleState state]   // as in VehicleFrame; health, health_rev, siren_rev, nitro, hydraulics and pose_rev are the server's
-[u32 relation_rev]     // see Damage groups and relations
-[u8  teammate]
+[VehicleState state]   // as in VehicleFrame; health, nitro and hydraulics are the server's
 ```
 
-Total: 178 bytes. The relay of an accepted `VehicleFrame` to everyone the vehicle is streamed to, except the sender.
-`relation_rev` / `teammate`: see [Damage groups and relations](combat.md#damage-groups-and-relations). `seq` is not the
+Total: 59 bytes for a car, up to 107 with every block; no echoes. The relay of an accepted `VehicleFrame` to everyone
+the vehicle is streamed to, except the sender;
+a recipient farther than 100 m from the vehicle gets at most one every 200 ms ([Player
+streaming](player.md#player-streaming)).
+**Held (`flags` bit7).** The vehicle is frozen and has not moved: `pos` is its spawn point and the velocities are zero.
+The recipient applies neither the position, the rotation, the velocities nor a bike's `lean_angle`, so its copy stays
+where it placed the vehicle, also while the [`VehicleTransform`](#vehicletransform-0x54) that freezes it is still on its
+way; the rest of the frame applies as usual.
+`seq` is not the
 sender's seq but the vehicle's serial on the server: it grows with every accepted frame, whoever controls the vehicle,
 so it gives one order across a change of controller (the senders' counters are unrelated). The recipient keeps the last
 frame per vehicle and drops a frame that is not newer by serial number arithmetic (newer if ahead by less than 2^31); a
@@ -365,14 +443,14 @@ frame of a different `epoch` than its copy is not applied. A frame is applied as
 
 - **A vehicle driven by this sender's remote player on the recipient:** the velocities once per new frame, then the
   position and rotation converge smoothly to the received ones, and the driver's steering, gas, brake and handbrake drive
-  the vehicle instead of local input. A driver silent for more than ~0.5 s stops driving the vehicle. This covers cars,
+  the vehicle instead of local input. A driver silent for more than ~0.75 s stops driving the vehicle. This covers cars,
   motorbikes and bicycles (a bike also takes the rider's lean, and the copy's tilt is set to the received one; a bicycle
   takes the rider's pedalling, sprint and hop: the rider's pose, crouch and jump follow `pedal` / `hop`, the motion follows
   the frames); quad bikes (with the rider's `lean` like a bike, the tilt built from the steering), boats, helicopters and
   planes (the pilot's flight controls instead of local input; the copy's rotor / propeller, landing gear and nozzle are
   set to the received values). The recipient's local keys do not act on this vehicle.
 - **A vehicle without a driver that the recipient does not sync itself:** the same velocities and smooth convergence,
-  without driving inputs. A frame older than ~0.5 s is not applied; the vehicle's own physics keeps running between
+  without driving inputs. A frame older than ~0.75 s is not applied; the vehicle's own physics keeps running between
   frames.
 - **Health:** a vehicle the recipient does not control (neither drives nor syncs) keeps the `health` of the last frame
   for as long as needed while it is not wrecked: smoke and fire look the same for everyone, and local hits do not
@@ -955,13 +1033,12 @@ Example: [`vehicle_control.bin`](../fixtures/protocol/vehicle_control.bin).
 [u16 components[17]]    // the part of each kind (index = kind, 0..16), 0 = none; part id 1000..=1193
 [u8  paintjob]          // 0..=7, 0xFF = plain colors
 [u8  plate[8]]          // A-Z, 0-9, space; all 0 = the game's plate (random on each copy)
-[u8  dirt]              // 0..=15, 0xFF = not set
 [u8  flags]             // bit0 taxi light
 [u8  nitro]             // nitro charges left, 0..=100; 0 without nitro
 ```
 
-Total: 55 bytes. **Vehicle tuning; authority: the server.** The gamemode sets it (`dlmp.add_vehicle_component`,
-`remove_vehicle_component`, `set_vehicle_paintjob`, `set_vehicle_plate`, `set_vehicle_dirt`, `set_vehicle_taxi_light`,
+Total: 54 bytes. **Vehicle tuning; authority: the server.** The gamemode sets it (`dlmp.add_vehicle_component`,
+`remove_vehicle_component`, `set_vehicle_paintjob`, `set_vehicle_plate`, `set_vehicle_taxi_light`,
 `set_vehicle_nitro_charges`); the client only applies it. Nitro charges: a part is installed full (1008: 5, 1009: 2,
 1010: 10, and full again when installed again), a respawn refills them, removal zeroes them; the pilot's burning spends
 them ([`VehicleFrame`](#vehicleframe-0x3a)). The packet is the whole state; the server sends it, critical, to everyone
@@ -973,16 +1050,20 @@ Part kinds, as the game numbers them: 0 hood, 1 vents, 2 spoiler, 3 side skirts,
 16 misc. The server refuses a part the model does not take by the game's data (`carmods`): the model's class is car,
 monster truck or quad bike; the part is in the model's own list (or is the pair of one); wheels, nitro, hydraulics and
 stereo fit every such model. A paintjob must be below the model's paintjob count; the taxi light only fits 420 and 438.
+A resource vehicle model takes its base's parts where it has the frames they go on: the tuning point of the part's kind
+(both `ug_bonnet_left` and `ug_bonnet_right` for vents, both `ug_wing_left` and `ug_wing_right` for side skirts) or the
+frame it replaces (`exhaust_ok`, `bump_front`, `bump_rear`); nitro, hydraulics, the stereo, wheels and misc parts need
+none. Its paintjob count is its own ([Vehicle model files](resources.md#vehicle-model-files)).
 The client decoder rejects a packet with a part id out of range, a paintjob ≥ 8 (other than 0xFF), a plate character
-outside the set or a partly set plate, dirt > 15 (other than 0xFF), an unknown flag, or more than 100 charges.
+outside the set or a partly set plate, an unknown flag, or more than 100 charges.
 
 The recipient brings every copy of the vehicle to the packet, including one created later (after streaming or a
 respawn), and a vehicle without tuning to the empty state: parts missing from the packet are removed (including the
 hydraulics the game gives lowriders on its own when it creates them). A part is loaded before it is installed; a part
 that does not fit the model by the client's data or sits in the wrong kind is skipped. The nitro charges are set right
 after the parts, once per packet: between packets the driver's copy spends them itself, as the game does. The paintjob,
-plate, dirt and taxi light are set after the parts; a removed plate becomes a new random one. The dirt then changes on
-each copy with driving, as in the game. Hiding a vehicle forgets its tuning (the next show sends it again).
+plate and taxi light are set after the parts; a removed plate becomes a new random one. A copy keeps its colors
+under a paintjob and shows them again when the paintjob is removed. Hiding a vehicle forgets its tuning (the next show sends it again).
 
 Example: [`vehicle_tuning.bin`](../fixtures/protocol/vehicle_tuning.bin).
 
@@ -992,35 +1073,50 @@ Example: [`vehicle_tuning.bin`](../fixtures/protocol/vehicle_tuning.bin).
 [u8  packet_id = 0x53]
 [u32 event_id]          // position in the per-recipient Server → Client reliable stream
 [u32 vehicle_id]
-[u32 mask]              // bit i = property i is set by the gamemode; bits 21..31 are 0
-[f32 values[21]]        // the value of a set property (HANDLING.CFG units), 0 for one not set
+[u32 mask]              // bit i = property i is set by the gamemode; bits 28..31 are 0
+[f32 values[28]]        // the value of a set property (HANDLING.CFG units), 0 for one not set
 ```
 
-Total: 97 bytes. **Vehicle handling; authority: the server.** The gamemode sets it (`dlmp.set_vehicle_handling`); the
-client only applies it. The packet is the whole state; the server sends it, critical, to everyone the vehicle is streamed
-to on a change, and after every `VehicleSync` show (including a respawn's) of a vehicle with at least one property set.
-A respawn keeps the handling.
+Total: 125 bytes. **Vehicle handling; authority: the server.** The gamemode sets it on the vehicle
+(`dlmp.set_vehicle_handling`) and on its model (`dlmp.set_model_handling`); the server merges the two, the vehicle's
+properties over its model's profile, and sends the result, so a property counts as set when either sets it. The client
+only applies it. The packet is the whole state; the server sends it, critical, to everyone the vehicle is streamed
+to on a change (a model profile changes every vehicle of the model that it reaches), and after every `VehicleSync` show
+(including a respawn's) of a vehicle with at least one property set. A respawn keeps the handling.
 
 | i | Property | Range | i | Property | Range |
 |---|---|---|---|---|---|
-| 0 | `mass`, kg | 1..=100000 | 11 | `abs` | 0 or 1 |
-| 1 | `turn_mass` | 1..=10000000 | 12 | `steering_lock`, degrees | 0..=360 |
-| 2 | `drag_coeff` | 0..=200 | 13 | `suspension_force_level` | 0..=100 |
-| 3–5 | `center_of_mass_x` / `_y` / `_z`, m | −10..=10 | 14 | `suspension_damping` | 0..=100 |
-| 6 | `traction_multiplier` | −100..=100 | 15 | `suspension_high_speed_damping` | 0..=600 |
-| 7 | `traction_loss` | 0..=100 | 16 | `collision_damage_multiplier` | 0..=10 |
-| 8 | `traction_bias` | 0..=1 | 17 | `max_velocity`, km/h | 0.1..=1000 |
-| 9 | `brake_deceleration` | 0..=1000 | 18 | `engine_acceleration` | 0..=1000 |
-| 10 | `brake_bias` | 0..=1 | 19 | `engine_inertia` | 0.01..=1000 |
-| | | | 20 | `number_of_gears` | 1..=5, integer |
+| 0 | `mass`, kg | 1..=100000 | 14 | `suspension_damping` | 0..=100 |
+| 1 | `turn_mass` | 1..=10000000 | 15 | `suspension_high_speed_damping` | 0..=600 |
+| 2 | `drag_coeff` | 0..=200 | 16 | `collision_damage_multiplier` | 0..=10 |
+| 3–5 | `center_of_mass_x` / `_y` / `_z`, m | −10..=10 | 17 | `max_velocity`, km/h | 0.1..=1000 |
+| 6 | `traction_multiplier` | −100..=100 | 18 | `engine_acceleration` | 0..=1000 |
+| 7 | `traction_loss` | 0..=100 | 19 | `engine_inertia` | 0.01..=1000 |
+| 8 | `traction_bias` | 0..=1 | 20 | `number_of_gears` | 1..=5, integer |
+| 9 | `brake_deceleration` | 0..=1000 | 21 | `drive_type`: 0 front, 1 rear, 2 all wheels | 0..=2, integer |
+| 10 | `brake_bias` | 0..=1 | 22 | `suspension_upper_limit`, m | −1..=1 |
+| 11 | `abs` | 0 or 1 | 23 | `suspension_lower_limit`, m | −1..=1 |
+| 12 | `steering_lock`, degrees | 0..=360 | 24 | `suspension_front_rear_bias` | 0..=1 |
+| 13 | `suspension_force_level` | 0..=100 | 25 | `suspension_anti_dive_multiplier` | 0..=10 |
+| | | | 26 | `steer_rear_wheels` | 0 or 1 |
+| | | | 27 | `handbrake_rear_wheel_steer` | 0 or 1 |
 
-The client decoder rejects a packet with a property bit ≥ 21, a set property's value out of range (or NaN), a fractional
-ABS or gear count, or a non-zero value of a property that is not set. The drive type, suspension height and model flags
-are not settable by the gamemode.
+**Suspension.** With a suspension limit set (bit 22 or 23), the upper limit is at least 0.01 above the lower one and the
+suspension force is at least 0.01, counting the model's value for a property not set; the server refuses a change that
+would break this.
+
+The client decoder rejects a packet with a property bit ≥ 28, a set property's value out of range (or NaN), a fractional
+ABS, gear count, drive type or flag, a non-zero value of a property that is not set, both limits set less than 0.01
+apart, or the suspension force set below 0.01 together with a limit. Model flags and the other handling flags are not
+settable by the gamemode.
 
 The recipient applies the set properties on top of the model's values from `HANDLING.CFG` to every copy of the vehicle,
 including one created later (after streaming or a respawn); a vehicle without set properties drives with the model's
-values. Hiding a vehicle forgets its handling.
+values. Properties 21..=27 act on cars only (automobiles, including taxis, vans and trucks); the other vehicles keep
+their model's values there. A change of a car's suspension limits moves the wheels of that copy only, not of other
+vehicles of its model; a car with hydraulics recomputes its hydraulic poses from the new limits. A recipient that finds
+the suspension broken with the model's values (a limit sent alone) keeps the vehicle's previous handling. Hiding a
+vehicle forgets its handling.
 
 Example: [`vehicle_handling.bin`](../fixtures/protocol/vehicle_handling.bin).
 
@@ -1033,8 +1129,8 @@ Example: [`vehicle_handling.bin`](../fixtures/protocol/vehicle_handling.bin).
 [u8  epoch]             // the vehicle generation
 [u32 relay_seq]         // the vehicle's relay serial at the time of the command (see RemoteVehicleFrame)
 [u16 pose_rev]          // the new transform revision
-[u8  flags]             // bit0 position, bit1 rotation, bit2 velocity, bit3 angular velocity; bit4 frozen
-                        // (only with bit0 and bit1); bits 5..7 are 0
+[u8  flags]             // bit0 position, bit1 rotation, bit2 velocity, bit3 angular velocity; bit4 frozen;
+                        // bits 5..7 are 0
 [f32 pos[3]]            // world position
 [f32 rot[4]]            // unit quaternion x, y, z, w, as VehicleState.rot
 [f32 move_speed[3]]     // velocity, game units per physics step
@@ -1055,8 +1151,23 @@ packet as soon as it appears.
 
 **Freezing (bit4).** Every copy holds the vehicle at the received `pos` / `rot` with zero velocities every frame and
 before every physics step: neither the driver nor a push moves it. The server keeps its own pose in the frames of a
-frozen vehicle (see [`VehicleFrame`](#vehicleframe-0x3a)). A freezing packet always carries the server's position and
-rotation; unfreezing is a packet without bit4 and fields. A gamemode position or rotation also moves a frozen vehicle
+frozen vehicle (see [`VehicleFrame`](#vehicleframe-0x3a)). A freezing packet carries the server's position and rotation
+once the vehicle has moved (the `moved` bit of [`VehicleSync`](#vehiclesync-0x36)); before that, only a rotation the
+gamemode set.
+
+**A vehicle that has not moved.** Until a frame of the unfrozen vehicle or a gamemode position places it, the server
+holds a spawn point, not the vehicle's origin, and a level rotation at its heading, not the tilt of the ground under
+each copy. So no packet for the vehicle carries bit0, and only a rotation the gamemode set (`set_vehicle_rotation`, a
+pose committed in the [editor](editor.md)) carries bit1, including a freeze and the editor's restored pose. A copy that
+is not held keeps its position and rotation; a copy that the packet freezes is held where and as it stands on its
+wheels, or at the packet's rotation with bit1; a copy already held stays at its hold and drops a pose proposed on it in
+the editor. A copy that does not stand yet (just created, the ground under it not loaded yet, or coming down onto its
+wheels) falls straight down until it stands, then is held there: without bit1 it turns freely as it lands, so it comes
+to stand on its wheels on a slope, and is held at the rotation it stands at; with bit1 it is held at that rotation as it
+falls. A vehicle without wheels is held where it is. A frame of a frozen vehicle does not count as a move, and its relay carries no pose
+(held, see [`RemoteVehicleFrame`](#remotevehicleframe-0x3b)).
+
+Unfreezing is a packet without bit4 and fields. A gamemode position or rotation also moves a frozen vehicle
 (a packet with bit4); velocities are not set on it. A respawn keeps the freeze; a `VehicleSync` show of a frozen vehicle
 (including a respawn's) is followed, critical, by this packet with the current revision, and likewise with the rotation
 bit when the server's rotation of the vehicle is not level at its heading (a show does not restore velocities). A frozen
@@ -1067,8 +1178,7 @@ vehicle is never taken by a hitch ([`VehicleTow`](#vehicletow-0x49), `dlmp.attac
 ≤ 25 rad/s (on the wire per step, divided by 50), all finite; the vehicle is not a train and not a wreck. A new
 position, rotation or freeze first releases the vehicle from any hitch and winch (both ends, `VehicleTrailer` /
 `VehicleLift`); a new position carries the occupants along (their server position is the vehicle's until their next
-frame), and streaming follows it in the same response. The client decoder rejects an unknown bit, a freeze without
-position and rotation, NaN/Inf, a set field outside the vehicle frame bounds (position inside the world,
+frame), and streaming follows it in the same response. The client decoder rejects an unknown bit, NaN/Inf, a set field outside the vehicle frame bounds (position inside the world,
 |rotation norm − 1| ≤ 0.1, velocity ≤ 5, angular velocity ≤ 1 per step), and a non-zero field that is not set.
 
 Example: [`vehicle_transform.bin`](../fixtures/protocol/vehicle_transform.bin).
@@ -1089,3 +1199,19 @@ change. Every recipient repaints its copy and reapplies the paintjob, if there i
 client decoder rejects a color above 127.
 
 Example: [`vehicle_colors.bin`](../fixtures/protocol/vehicle_colors.bin).
+
+### VehicleDirt (0xCE)
+
+```
+[u8  packet_id = 0xCE]
+[u32 event_id]          // position in the per-recipient Server → Client reliable stream
+[u32 vehicle_id]
+[u8  dirt]              // dirt level, 0 (clean) ..= 15
+```
+
+Total: 10 bytes. **The gamemode set a vehicle's dirt level** (`dlmp.set_vehicle_dirt`). The server sends it to everyone
+the vehicle is streamed to; only for a vehicle that is not wrecked, and not without a change. Every recipient holds the
+new level on its copy, as it holds the level of the show ([`VehicleSync`](#vehiclesync-0x36)). The client decoder rejects
+a level above 15.
+
+Example: [`vehicle_dirt.bin`](../fixtures/protocol/vehicle_dirt.bin).

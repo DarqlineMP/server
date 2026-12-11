@@ -445,7 +445,7 @@ fn every_destroy_drops_the_owner_record_also_for_an_entity_already_gone() {
                     { dlmp.destroy_vehicle, assert(dlmp.create_vehicle({ model = 411, x = 5, y = 0, z = 3 })) },
                     { dlmp.destroy_label, assert(dlmp.create_label({ text = "shop", x = 0, y = 0, z = 0 })) },
                     { dlmp.destroy_blip, assert(dlmp.create_blip({ x = 1, y = 2, z = 3, icon = 7 })) },
-                    { dlmp.destroy_marker, assert(dlmp.create_marker({ x = 1, y = 2, z = 3, icon = "flag" })) },
+                    { dlmp.destroy_objective_marker, assert(dlmp.create_objective_marker({ x = 1, y = 2, z = 3, icon = "flag" })) },
                     {
                         dlmp.destroy_gang_zone,
                         assert(dlmp.create_gang_zone({ min_x = 1, min_y = 2, max_x = 3, max_y = 4 })),
@@ -455,6 +455,7 @@ fn every_destroy_drops_the_owner_record_also_for_an_entity_already_gone() {
                         assert(dlmp.remove_buildings({ model = 17697, x = 2494.3, y = -1696.2, z = 17.1, radius = 2 })),
                     },
                     { dlmp.reset_sea_level, assert(dlmp.set_sea_level({ level = 10 })) },
+                    { dlmp.reset_world_gravity, assert(dlmp.set_world_gravity({ gravity = 0.004 })) },
                     { dlmp.destroy_checkpoint, assert(dlmp.create_checkpoint({ player = p, x = 1, y = 2, z = 3 })) },
                     {
                         dlmp.destroy_colshape,
@@ -492,13 +493,13 @@ fn every_destroy_drops_the_owner_record_also_for_an_entity_already_gone() {
     };
 
     assert!(eval(&mut h, "return make()"));
-    assert_eq!(h.host.registries.borrow().owned.of(id).len(), 14);
+    assert_eq!(h.host.registries.borrow().owned.of(id).len(), 15);
     assert!(eval(&mut h, "return destroy_all(false)"));
     assert!(h.host.registries.borrow().owned.of(id).is_empty());
 
     assert!(eval(&mut h, "return make()"));
     let entities = h.host.registries.borrow().owned.of(id);
-    assert_eq!(entities.len(), 14);
+    assert_eq!(entities.len(), 15);
     {
         let mut api = h.session.api();
         for entity in entities {

@@ -203,6 +203,11 @@ function Player:walking_style() end
 ---@return integer|nil style, string|nil err
 function Player:fighting_style() end
 
+---What the player character wears, as a table of body slot to item name; empty slots are left out. The outfit is kept
+---while the player wears another skin.
+---@return table<string, string>|nil clothes, string|nil err
+function Player:clothes() end
+
 ---The player's team (`set_team`), or nil with no error when it has none.
 ---@return Team|nil team, string|nil err
 function Player:team() end
@@ -271,7 +276,8 @@ function Player:is_on_fire() end
 ---@return SpecialAction|nil action, string|nil err
 function Player:special_action() end
 
----The gravity of the player's body (`set_gravity`), in game units; 0.008 is the game's default.
+---The gravity that pulls the player's body, in game units: its own (`set_gravity`), otherwise the gravity of its world
+---(`dlmp.set_world_gravity`); 0.008 is the game's default.
 ---@return number|nil gravity, string|nil err
 function Player:gravity() end
 
@@ -376,6 +382,8 @@ function Player:spawn(args) end
 ---@return boolean|nil ok, string|nil err
 function Player:set_respawn(args) end
 
+---Dresses the player in skin `model`: a skin of the game, or a ped model of a running resource from `dlmp.get_model`.
+---`variant` (1..65535) picks the look of the game skins that vary; a resource ped model has no variations.
 ---@param model integer
 ---@param variant integer
 ---@return boolean|nil ok, string|nil err
@@ -492,6 +500,107 @@ function Player:set_walking_style(style) end
 ---@param style integer 4 normal, 5 boxing, 6 kung fu, 7 knee-head, 15 grab-kick, 16 elbow
 ---@return boolean|nil ok, string|nil err
 function Player:set_fighting_style(style) end
+
+---Puts a clothing item on the player character in its body slot, replacing what the slot held. The player shows it while
+---its skin is 0, and keeps it across respawns and skin changes. An item of the game is named as the clothing catalog
+---names it, such as `"tshirtwhite"`; an item a running resource declares is `"<resource>.<item>"`.
+---@param item string
+---@return boolean|nil ok, string|nil err
+function Player:wear_clothes(item) end
+
+---Gives a body slot its default: `vest`, `player_face`, `jeansdenim` and `sneakerbincblk` for `torso`, `hair`, `legs`
+---and `shoes`, nothing for the others.
+---@param slot string `torso`, `hair`, `legs`, `shoes`, `tattoo_left_upper_arm`, `tattoo_left_lower_arm`, `tattoo_right_upper_arm`, `tattoo_right_lower_arm`, `tattoo_back`, `tattoo_left_chest`, `tattoo_right_chest`, `tattoo_stomach`, `tattoo_lower_back`, `necklace`, `watch`, `glasses` or `hat`
+---@return boolean|nil ok, string|nil err
+function Player:remove_clothes(slot) end
+
+---Gives this player alone an image or a screen in place of a texture of its skin, seen by every player, until it is
+---taken off with nil, the skin changes, the player leaves or the image's resource stops. `texture` is the game's texture
+---name without `T_` and `_BC`, as `[textures]` in resource.toml names it (`"bfori_clothes"` also covers its variants), or
+---a pattern of names where `*` stands for any run of characters and `?` for one (`"*_clothes"`); of the names and
+---patterns that cover a surface, the exact name wins, then the base of a variant, then the pattern that sorts first. On
+---a skin of a resource it is the name of a material of the model's glb (1..63 bytes). `image` is one of `[images]` or
+---`[screens]` of the calling resource, or `"<resource>.<name>"` of a running resource. The texture of the player wins
+---over a texture of its skin's model. A player holds up to 16 textures. Fails for a texture name that is not one, a
+---material the resource skin lacks, an unknown image or screen, `"paintjob"` and a 17th texture. Nil takes a texture off by the name it was given, even
+---when a reload of the skin's model took that material away.
+---@param texture string
+---@param image string|nil
+---@return boolean|nil ok, string|nil err
+function Player:set_texture(texture, image) end
+
+---The textures `Player:set_texture` gave the player for its skin now, as a table of texture to `"<resource>.<image>"`.
+---@return table<string, string>|nil textures, string|nil err
+function Player:textures() end
+
+---Draws effect `effect` (one of `[effects]` of the calling resource, or `"<resource>.<effect>"` of a running resource)
+---over the surfaces of this player that draw `texture`, which names a texture or a material as `Player:set_texture`
+---does, in place of an effect of its skin's model there; nil takes it off. Every player the player is shown to draws it
+---over the player's images. A player holds up to 16 effects; a skin change takes them off. Fails for a texture name that
+---is not one, a material the resource skin lacks, `"paintjob"`, an unknown effect, a scrolling effect and a 17th effect.
+---@param texture string
+---@param effect string|nil
+---@return boolean|nil ok, string|nil err
+function Player:set_effect(texture, effect) end
+
+---The effects `Player:set_effect` gave the player for its skin now, as a table of texture to `"<resource>.<effect>"`.
+---@return table<string, string>|nil effects, string|nil err
+function Player:effects() end
+
+---Shows this player the replacement of game model `model` that a running resource declares (`replaces` in
+---resource.toml), or hides it from this player alone, who then sees the game's model. Without a call the player sees it
+---as its `players` field says: every player for `"all"`, nobody for `"chosen"`. The choice lasts until the player leaves
+---or the replacing resource stops, and any resource may make it. A player who does not see a replacement does not
+---load it, though its files download with the resource. Fails when no running resource replaces `model`.
+---@param model integer A game model number, as `replaces` names it.
+---@param shown boolean
+---@return boolean|nil ok, string|nil err
+function Player:show_replacement(model, shown) end
+
+---Whether this player sees the replacement of game model `model`. Fails when no running resource replaces it.
+---@param model integer
+---@return boolean|nil shown, string|nil err
+function Player:is_replacement_shown(model) end
+
+---Shows this player the texture `texture` of game model `model` that a running resource declares under `[textures]`,
+---with its effect under `[effects]`, or hides them from this player alone, who then sees the game's texture. It works
+---as `Player:show_replacement` does for replacements. Fails when no running resource retextures `texture` of `model` or
+---puts an effect on it.
+---@param model integer|nil A game model number, as `[textures]` names it; nil for a texture or an effect of no model.
+---@param texture string The texture's name or pattern, as `[textures]` names it.
+---@param shown boolean
+---@return boolean|nil ok, string|nil err
+function Player:show_retexture(model, texture, shown) end
+
+---Whether this player sees the texture `texture` of game model `model`, nil for one of no model. Fails when no running
+---resource retextures it or puts an effect on it.
+---@param model integer|nil
+---@param texture string
+---@return boolean|nil shown, string|nil err
+function Player:is_retexture_shown(model, texture) end
+
+---Makes this player alone play clip `with`, `"<resource>.<block>/<clip>"` of `[animations]` of a running resource,
+---wherever the game plays its clip `name` of block `lib` for the player: idle, walk, run, fight and weapon clips the game
+---picks by itself. Every player sees it. A clip played with `apply_animation` is not replaced. The replacement lasts until
+---it is restored, the player leaves or the resource of `with` stops; a skin change keeps it. A player holds up to 24
+---replacements; a later call for the same clip of the game replaces the earlier one. Fails for a clip of the game named
+---outside the form of block and clip names, an unknown `with` and a 25th replacement.
+---@param lib string The game's block, such as `"ped"`.
+---@param name string The game's clip, such as `"walk_civi"`.
+---@param with string
+---@return boolean|nil ok, string|nil err
+function Player:replace_animation(lib, name, with) end
+
+---Gives the player the game's clip `name` of block `lib` back, or every clip it replaced when called with no arguments.
+---@param lib? string
+---@param name? string
+---@return boolean|nil ok, string|nil err
+function Player:restore_animation(lib, name) end
+
+---The clips of the game `Player:replace_animation` replaced for the player, as a table of `"<lib>/<name>"` to
+---`"<resource>.<block>/<clip>"`.
+---@return table<string, string>|nil replaced, string|nil err
+function Player:replaced_animations() end
 
 ---Hides the player from other players or shows it again. Others receive no data about a hidden player: it leaves their
 ---stream and their spectating of it ends, though a resource's own blip or label on it remains. The player still sees
@@ -639,9 +748,10 @@ function Player:set_special_action(action) end
 ---@return boolean|nil ok, string|nil err
 function Player:set_velocity(x, y, z) end
 
----Sets the gravity of the player's body in game units, -0.1..0.1: 0.008 (or nil) is the game's default; lower values
----make it jump higher and fall slower, 0 makes it float, and below 0 pulls it up. Affects only its body: vehicles and
----other players keep the game's gravity. Everyone sees it fall the same way. Kept through death and respawn.
+---Sets the gravity of the player's body in game units, -0.1..0.1 (0.008 is the game's default); lower values make it
+---jump higher and fall slower, 0 makes it float, and below 0 pulls it up. With nil the body falls with the gravity of
+---whichever world it is in (`dlmp.set_world_gravity`), which is the default. Affects only its body: its vehicle and other
+---players keep their world's gravity. Everyone sees it fall the same way. Kept through death and respawn.
 ---@param gravity number|nil
 ---@return boolean|nil ok, string|nil err
 function Player:set_gravity(gravity) end
@@ -675,8 +785,11 @@ function Player:clear_world_bounds() end
 ---Plays a game sound on the player's client; nobody else hears it. With a position, a world sound comes from that
 ---point; without one it plays at full volume wherever the player is. Interface sounds and music tracks ignore the
 ---position. A music track plays until its stop sound or until the player disconnects. The sound catalog lists the ids.
+---In place of the position, a player, vehicle, object or actor makes a world sound move with that entity and stop
+---when it is removed; the client plays nothing while the entity is out of its stream. Interface sounds and music
+---tracks cannot follow an entity.
 ---@param sound integer
----@param x? number
+---@param x? number|Player|Vehicle|Object|Actor
 ---@param y? number
 ---@param z? number
 ---@return boolean|nil ok, string|nil err
@@ -825,6 +938,14 @@ local SeaLevel = {}
 ---@return integer id
 function SeaLevel:id() end
 
+---A gravity of a world scope, owned by the resource that set it (the gravity goes back when that resource stops).
+---`dlmp.reset_world_gravity` destroys it.
+---@class WorldGravity
+local WorldGravity = {}
+
+---@return integer id
+function WorldGravity:id() end
+
 ---A checkpoint for one player, owned by the resource that created it (removed when that resource stops or the player
 ---leaves). Raises `checkpoint_enter` and `checkpoint_leave`. Reads on a removed checkpoint return `nil, err`.
 ---@class Checkpoint
@@ -839,6 +960,45 @@ function Checkpoint:is_inside() end
 
 ---@return Player|nil player, string|nil err
 function Checkpoint:player() end
+
+---A marker drawn in the world: a cylinder, an arrow, a ring or a corona, owned by the resource that created it (removed
+---when that resource stops or, for a marker of one player, when that player leaves). Raises `world_marker_enter` and
+---`world_marker_leave`. Reads and writes on a removed marker return `nil, err`.
+---@class WorldMarker
+local WorldMarker = {}
+
+---@return integer id
+function WorldMarker:id() end
+
+---@return WorldMarkerKind|nil kind, string|nil err
+function WorldMarker:kind() end
+
+---The players inside, as its events have told.
+---@return Player[]|nil players, string|nil err
+function WorldMarker:players() end
+
+---Players already inside or now inside get their events at once.
+---@param x number
+---@param y number
+---@param z number
+---@return boolean|nil ok, string|nil err
+function WorldMarker:set_position(x, y, z) end
+
+---@param size number Above 0, at most 100.
+---@return boolean|nil ok, string|nil err
+function WorldMarker:set_size(size) end
+
+---@param color integer 0xRRGGBB
+---@param alpha? integer 0..255; keeps the current one when omitted.
+---@return boolean|nil ok, string|nil err
+function WorldMarker:set_color(color, alpha) end
+
+---The point a ring faces.
+---@param x number
+---@param y number
+---@param z number
+---@return boolean|nil ok, string|nil err
+function WorldMarker:set_target(x, y, z) end
 
 ---A page from this resource's client files, shown on one player's client: it displays what the resource sends and
 ---offers the actions the resource declared. The resource decides everything; the page has no access to the game or the
@@ -1011,6 +1171,16 @@ function Object:id() end
 ---@return integer|nil model, string|nil err
 function Object:model() end
 
+---Gives the object another model on every client: an object model of the game or of a running resource, as
+---`dlmp.create_object` takes it. The object keeps its id, position, rotation, movement, parent, the objects attached to
+---it and its scale. A broken object comes back whole, and every material slot shows the new model's own look, since slot
+---numbers belong to a model. Fails for a model that cannot take the object's scale; set the scale to 1 first. Fails for
+---the satchel's model (363) on an object attached to another object. Setting the current model succeeds and sends
+---nothing.
+---@param model integer
+---@return boolean|nil ok, string|nil err
+function Object:set_model(model) end
+
 ---Returns the current position, including during a movement; while attached, returns the offset from the parent.
 ---@return number|nil x_or_nil, number|string|nil y_or_err, number|nil z
 function Object:position() end
@@ -1029,11 +1199,26 @@ function Object:is_broken() end
 ---shots, explosions and vehicles leave it intact, and the gamemode decides, for example from `hit_object` of
 ---`player_weapon_fire`. Breaking never causes an explosion; for a barrel's blast, call `dlmp.create_explosion`. A
 ---broken object stays in the world without collision: shots pass through it, it can still move and carry objects, and
----players who arrive later see it broken. Fails for a model the game never breaks and for an object on a bone. Setting
----the current state succeeds and sends nothing.
+---players who arrive later see it broken. An object of a resource model draws its broken look instead of the game's
+---debris and throws its pieces in front of the players who see it break. Fails for a model the game never breaks, a
+---resource model without a broken look or pieces, and an object on a bone. Setting the current state succeeds and
+---sends nothing.
 ---@param on boolean
 ---@return boolean|nil ok, string|nil err
 function Object:set_broken(on) end
+
+---Returns whether the object's collision is on, as `Object:set_collision` or `collision` of `dlmp.create_object` set it.
+---@return boolean|nil on, string|nil err
+function Object:has_collision() end
+
+---Turns the object's collision on or off on every client. Without collision, players, vehicles and shots pass through
+---the object, a player cannot stand on it, and an object moved into a player with `Object:set_position` or
+---`Object:move` passes through them instead of pushing them away; the server counts no `hit_object` on it. A broken
+---object, an object on a bone and an object of a weapon model have no collision whatever this says. Players who arrive
+---later see the current state. Setting the current state succeeds and sends nothing.
+---@param on boolean
+---@return boolean|nil ok, string|nil err
+function Object:set_collision(on) end
 
 ---@return number|nil scale, string|nil err
 function Object:scale() end
@@ -1075,6 +1260,38 @@ function Object:material(slot) end
 ---@return boolean|nil ok, string|nil err
 function Object:set_material(slot, look) end
 
+---Gives this object alone an image or a screen in place of a texture of its model, seen by every player, until it is
+---taken off with nil, the model changes, the object is destroyed or the image's resource stops. `texture` is the game's
+---texture name without `T_` and `_BC`, as `[textures]` in resource.toml names it, or a pattern of names as
+---`Player:set_texture` takes; on a model of a resource it is the name of a material of the model's glb (1..63 bytes). `image` is one of `[images]` or `[screens]` of the calling
+---resource, or `"<resource>.<name>"` of a running resource. A screen shows its page; a player's client draws up to four
+---pages at once, those nearest to the player, and the others keep their last frame. The texture of the object wins over
+---a texture of its model. An object holds up to 16 textures. Fails for a texture name that is not one, a material the
+---resource model lacks, an unknown image or screen, `"paintjob"` and a 17th texture. Nil takes a texture off by the name
+---it was given.
+---@param texture string
+---@param image string|nil
+---@return boolean|nil ok, string|nil err
+function Object:set_texture(texture, image) end
+
+---The textures `Object:set_texture` gave the object for its model now, as a table of texture to `"<resource>.<name>"`.
+---@return table<string, string>|nil textures, string|nil err
+function Object:textures() end
+
+---Draws effect `effect` (one of `[effects]` of the calling resource, or `"<resource>.<effect>"` of a running resource)
+---over the surfaces of this object that draw `texture`, which names a texture or a material as `Object:set_texture`
+---does, in place of an effect of its model there; nil takes it off. A scrolling effect goes on an object only. An object
+---holds up to 16 effects; a model change takes them off. Fails for a texture name that is not one, a material the
+---resource model lacks, `"paintjob"`, an unknown effect and a 17th effect.
+---@param texture string
+---@param effect string|nil
+---@return boolean|nil ok, string|nil err
+function Object:set_effect(texture, effect) end
+
+---The effects `Object:set_effect` gave the object for its model now, as a table of texture to `"<resource>.<effect>"`.
+---@return table<string, string>|nil effects, string|nil err
+function Object:effects() end
+
 ---Moves the object instantly and ends any movement without raising `object_move_end`. While attached, sets the offset
 ---from the parent.
 ---@param x number
@@ -1108,7 +1325,9 @@ function Object:stop() end
 
 ---Attaches the object to a player (at the body's root; `attach_bone` attaches to a bone), a vehicle or an object, and
 ---the object takes the parent's scope. It stays attached through death and respawn; removing the parent removes the
----object. Ends any movement. Fails for a chain deeper than 8 levels, an attachment to itself, or a parent on a bone.
+---object. Ends any movement. Fails for a chain deeper than 8 levels, an attachment to itself, a parent on a bone, or an
+---object of the satchel's model (363) on another object: clients drop the satchel from an object without collision, as
+---the game drops a stuck satchel charge.
 ---@param parent Player|Vehicle|Object
 ---@param x? number Offset; defaults to 0, up to 1000 on each axis.
 ---@param y? number
@@ -1170,11 +1389,44 @@ local Vehicle = {}
 ---@return integer id
 function Vehicle:id() end
 
+---Gives this vehicle alone an image or a screen in place of a texture of its model, seen by every player, until it is
+---taken off with nil, the vehicle is destroyed or the image's resource stops. `"paintjob"` is a livery: the image covers
+---the body as a paintjob does, under the vehicle's colors, and stands in for its paintjob while set. Any other `texture`
+---is the game's texture name without `T_` and `_BC` (`"sabre92interior128"`) or a pattern of names as
+---`Player:set_texture` takes (`"*glass*"`), or on a model of a resource the name of a
+---material of its glb (1..63 bytes; the texture stays on that material through a reload of the model, and nil takes it
+---off by that name even when the reload took the material away). `image` is one of `[images]` or `[screens]` of the
+---calling resource, or `"<resource>.<name>"` of a running resource. The texture of the vehicle wins over a texture of its
+---model. A vehicle holds up to 16 textures. Fails for a texture name that is not one, a material the resource model
+---lacks, an unknown image or screen and a 17th texture.
+---@param texture string
+---@param image string|nil
+---@return boolean|nil ok, string|nil err
+function Vehicle:set_texture(texture, image) end
+
+---The textures `Vehicle:set_texture` gave the vehicle, as a table of texture to `"<resource>.<image>"`.
+---@return table<string, string>|nil textures, string|nil err
+function Vehicle:textures() end
+
+---Draws effect `effect` over the surfaces of this vehicle that draw `texture`, as `Player:set_effect` does for a player,
+---in place of an effect of its model there; nil takes it off. A vehicle holds up to 16 effects. Fails for a texture name
+---that is not one, a material the resource model lacks, `"paintjob"`, an unknown effect, a scrolling effect and a 17th
+---effect.
+---@param texture string
+---@param effect string|nil
+---@return boolean|nil ok, string|nil err
+function Vehicle:set_effect(texture, effect) end
+
+---The effects `Vehicle:set_effect` gave the vehicle, as a table of texture to `"<resource>.<effect>"`.
+---@return table<string, string>|nil effects, string|nil err
+function Vehicle:effects() end
+
 ---@return integer|nil model, string|nil err
 function Vehicle:model() end
 
 ---Current position, as reported by the driver or, for a driverless vehicle that is pushed or rolling, as nearby players
----see it.
+---see it. Once the vehicle has moved, this is its origin; until then, and after a respawn, it is the spawn point given to
+---`dlmp.create_vehicle`.
 ---@return number|nil x, number|string|nil y, number|nil z
 function Vehicle:position() end
 
@@ -1183,7 +1435,8 @@ function Vehicle:position() end
 function Vehicle:heading() end
 
 ---Rotation in degrees, in the form `dlmp.set_vehicle_rotation` accepts: pitch (nose up, -90 .. 90), roll (right side
----down) and heading. Updated like the position.
+---down) and heading. Updated like the position: until the vehicle has moved, it is level at its heading, or the rotation
+---last set by `dlmp.set_vehicle_rotation`, whatever the slope the vehicle stands on.
 ---@return number|nil pitch, number|string|nil roll, number|nil heading
 function Vehicle:rotation() end
 
@@ -1209,6 +1462,10 @@ function Vehicle:occupant_count() end
 
 ---@return integer|nil color1, integer|string|nil color2
 function Vehicle:colors() end
+
+---The extras it shows, numbered from 1 (`dlmp.set_vehicle_variant`); an empty list when it shows none.
+---@return integer[]|nil extras, string|nil err
+function Vehicle:variant() end
 
 ---The player in `seat` (0 = driver); nil for an empty seat.
 ---@param seat integer
@@ -1265,7 +1522,7 @@ function Vehicle:paintjob() end
 ---@return string|nil plate, string|nil err
 function Vehicle:plate() end
 
----The dirt level last set with `dlmp.set_vehicle_dirt`, or `nil` if it was never set.
+---Its dirt level, 0 (clean) .. 15: the one it was created with or the last `dlmp.set_vehicle_dirt`.
 ---@return integer|nil level, string|nil err
 function Vehicle:dirt() end
 
@@ -1273,9 +1530,10 @@ function Vehicle:dirt() end
 ---@return boolean|nil on, string|nil err
 function Vehicle:taxi_light() end
 
----Its handling: every property `dlmp.set_vehicle_handling` sets, keyed by name (HANDLING.CFG units), with the
----gamemode's value where set and the model's default otherwise. `abs` is a boolean, `number_of_gears` an integer.
----@return table<string, number|boolean>|nil handling, string|nil err
+---Its handling: every property `dlmp.set_vehicle_handling` sets, keyed by name (HANDLING.CFG units): the value set on the
+---vehicle, else its model's profile (`dlmp.set_model_handling`), else the game's. `abs`, `steer_rear_wheels` and
+---`handbrake_rear_wheel_steer` are booleans, `number_of_gears` an integer, `drive_type` `"fwd"`, `"rwd"` or `"awd"`.
+---@return table<string, number|boolean|string>|nil handling, string|nil err
 function Vehicle:handling() end
 
 ---The nitro charges left (0 without nitro): a nitro component comes with 2, 5 or 10, the driver uses one at a time, and
@@ -1340,6 +1598,18 @@ function Vehicle:is_derailed() end
 ---@return VehicleDamageStatus|nil status, string|nil err
 function Vehicle:damage_status() end
 
+---Which wheels are on the ground, as last reported by the player driving it (or syncing it without a driver): four
+---entries for a car and any other four-wheeled vehicle (front-left, rear-left, front-right, rear-right; a helicopter's
+---skids and a plane's landing gear count as wheels), two for a bike (front, rear). Nil without an error when there is
+---no report from the last half second or the vehicle has no wheels (a boat, a train). With a driver at the wheel who is
+---not paused, the reports are that driver's; otherwise they come from the player syncing the vehicle. A report counts
+---only while its sender still controls the vehicle in the same way: a new driver or syncer, a paused driver,
+---`dlmp.respawn_vehicle` and every gamemode transform (position, rotation, velocity, freeze) discard it, a report taken
+---before the vehicle's physics ran in its new life or pose does not count, and a frozen vehicle reports none. A driver reports about 30 times a second;
+---a vehicle without a driver reports only while it moves.
+---@return boolean[]|nil wheels, string|nil err
+function Vehicle:wheels_on_ground() end
+
 ---A loaded map: the elements it placed, looked up by their document ids, and its points as data.
 ---@class Map
 local Map = {}
@@ -1393,7 +1663,7 @@ function Map:blips() end
 
 ---The marker with document id `id`; nil if unknown or already unloaded.
 ---@param id string
----@return Marker|nil marker
+---@return ObjectiveMarker|nil marker
 function Map:marker(id) end
 
 ---The map's markers as `{ id, marker, attrs }`.
@@ -1570,6 +1840,33 @@ function Effect:position() end
 ---@return integer|nil ms, string|nil err
 function Effect:remaining_ms() end
 
+---An audio stream placed in the world, at a point or on a player, vehicle, object or actor. It is removed when the
+---entity it is on goes away, when the only player who hears it leaves, and when its creating resource stops. Reads
+---return `nil, err` once it is gone.
+---@class Sound
+local Sound = {}
+
+---@return integer id
+function Sound:id() end
+
+---@return string|nil url, string|nil err
+function Sound:url() end
+
+---@return number|nil volume, string|nil err
+function Sound:volume() end
+
+---How far from its position it is heard, in meters.
+---@return number|nil distance, string|nil err
+function Sound:distance() end
+
+---Where it plays, or its offset from the entity it is on.
+---@return number|nil x_or_nil, number|string|nil y_or_err, number|nil z
+function Sound:position() end
+
+---The entity it is on; nil for a sound at a point.
+---@return Player|Vehicle|Object|Actor|nil entity, string|nil err
+function Sound:attached_to() end
+
 ---A character placed in the world by the server. It stands where the server puts it or sits in a vehicle, plays the
 ---animation the server sets, holds and aims a weapon without firing and takes no damage. It is removed when its creating
 ---resource stops. Reads and actions return `nil, err` once it is gone.
@@ -1627,6 +1924,61 @@ function Actor:weapon() end
 ---@return boolean|nil ok, string|nil err
 function Actor:set_weapon(weapon) end
 
+---What the actor wears while its model is 0, as `Player:clothes` gives it.
+---@return table<string, string>|nil clothes, string|nil err
+function Actor:clothes() end
+
+---Puts a clothing item on the actor, as `Player:wear_clothes` does.
+---@param item string
+---@return boolean|nil ok, string|nil err
+function Actor:wear_clothes(item) end
+
+---Gives a body slot of the actor its default, as `Player:remove_clothes` does.
+---@param slot string
+---@return boolean|nil ok, string|nil err
+function Actor:remove_clothes(slot) end
+
+---Gives this actor alone an image in place of a texture of its model, as `Player:set_texture` does for a player; a model
+---change takes the actor's textures off.
+---@param texture string
+---@param image string|nil
+---@return boolean|nil ok, string|nil err
+function Actor:set_texture(texture, image) end
+
+---The textures `Actor:set_texture` gave the actor for its model now, as `Player:textures` gives them.
+---@return table<string, string>|nil textures, string|nil err
+function Actor:textures() end
+
+---Draws effect `effect` over the surfaces of this actor that draw `texture`, as `Player:set_effect` does for a player; a
+---model change takes the actor's effects off.
+---@param texture string
+---@param effect string|nil
+---@return boolean|nil ok, string|nil err
+function Actor:set_effect(texture, effect) end
+
+---The effects `Actor:set_effect` gave the actor for its model now, as `Player:effects` gives them.
+---@return table<string, string>|nil effects, string|nil err
+function Actor:effects() end
+
+---Makes this actor alone play clip `with` in place of the game's clip `name` of block `lib`, as
+---`Player:replace_animation` does for a player; it lasts until it is restored, the actor is removed or the resource of
+---`with` stops.
+---@param lib string
+---@param name string
+---@param with string
+---@return boolean|nil ok, string|nil err
+function Actor:replace_animation(lib, name, with) end
+
+---Gives the actor the game's clip back, or every clip it replaced, as `Player:restore_animation` does.
+---@param lib? string
+---@param name? string
+---@return boolean|nil ok, string|nil err
+function Actor:restore_animation(lib, name) end
+
+---The clips of the game the actor plays a resource's clip in place of, as `Player:replaced_animations` gives them.
+---@return table<string, string>|nil replaced, string|nil err
+function Actor:replaced_animations() end
+
 ---Aims the actor's weapon at a player, whom it follows as they move, or at a point. Aiming at a player ends when that
 ---player leaves. An actor in a vehicle does not aim until it is out again.
 ---@overload fun(self: Actor, x: number, y: number, z: number): boolean|nil, string|nil
@@ -1659,27 +2011,27 @@ function Actor:remove_from_vehicle() end
 ---@return Vehicle|nil vehicle, integer|string|nil seat_or_err
 function Actor:vehicle() end
 
----An on-screen marker made by `dlmp.create_marker`.
----@class Marker
-local Marker = {}
+---An on-screen marker made by `dlmp.create_objective_marker`.
+---@class ObjectiveMarker
+local ObjectiveMarker = {}
 
 ---@return integer
-function Marker:id() end
+function ObjectiveMarker:id() end
 
 ---@param text string
 ---@return boolean|nil ok, string|nil err
-function Marker:set_text(text) end
+function ObjectiveMarker:set_text(text) end
 
 ---@param color integer|nil 0xRRGGBB; `nil` uses the theme's accent color.
 ---@return boolean|nil ok, string|nil err
-function Marker:set_color(color) end
+function ObjectiveMarker:set_color(color) end
 
 ---Fails for an attached marker, which follows its entity.
 ---@param x number
 ---@param y number
 ---@param z number
 ---@return boolean|nil ok, string|nil err
-function Marker:set_position(x, y, z) end
+function ObjectiveMarker:set_position(x, y, z) end
 
 ---------------------------------------------------------------------------
 -- The dlmp namespace
@@ -1721,9 +2073,10 @@ function require(name) end
 ---@return table<string, fun(...):...> exports
 function dlmp.import(resource) end
 
----The model number that object model `model` of this resource, or of the running resource `resource`, holds: the
----models a resource declares under `[models]` in `resource.toml`. The number is valid while that resource runs and can
----differ on its next start, so store the name, not the number.
+---The model number that model `model` of this resource, or of the running resource `resource`, holds: the models a
+---resource declares under `[models]` in `resource.toml`, objects for `dlmp.create_object`, vehicles for
+---`dlmp.create_vehicle` and skins for `Player:set_skin` and actors. The number is valid while that resource runs and can differ on its next start, so store the
+---name, not the number.
 ---@param model string
 ---@param resource? string
 ---@return integer|nil
@@ -1735,6 +2088,138 @@ function dlmp.get_model(model, resource) end
 ---@return string|nil model
 ---@return string|nil resource
 function dlmp.get_model_name(number) end
+
+---The names of the textures model `model` draws, as `[textures]` in resource.toml and `set_texture` of vehicles, players,
+---actors and objects take them. For a game model a resource may retexture (an object or weapon model `dlmp.create_object`
+---takes, a vehicle model or a skin other than 0) they are the game's texture names without `T_` and `_BC`, sorted, a
+---base name standing for its `_var<N>` variants; a model whose mesh holds no named texture gives an empty list. For
+---the number of a model of a running resource they are the names of its glb's materials in their order, unnamed ones
+---left out. Nil for any other number. `"paintjob"`, the livery of a vehicle, is not listed.
+---@param model integer
+---@return string[]|nil textures
+function dlmp.model_textures(model) end
+
+---The width and height in pixels of texture `texture` of game model `model`, as the textures catalog lists them. The
+---`rect` of an effect's `overlay` is in shares of the texture's width and height, so on `cj_sprunk_dirty` of model 955
+---(512 x 1024) a square image takes a width share twice its height share. `texture` is a name
+---`dlmp.model_textures(model)` returns, not a pattern or a variant's `_var<N>` name. Two textures of the game may share
+---a name at different sizes; this is the size of the one the model draws. Nil for a texture the model does not draw
+---and for a model of a resource, whose images are the resource's own files.
+---@param model integer
+---@param texture string
+---@return integer|nil width
+---@return integer|nil height
+function dlmp.model_texture_size(model, texture) end
+
+---Reads the models of the running resource `resource` from its folder again and puts the ones whose files changed in
+---place, without a restart: model numbers stay, and the objects, vehicles, players and actors of those models change
+---their look where they stand. The server reads and compiles the files off its loop, so the call returns at once and
+---`callback` gets the result later: `callback(changed)` with the names of the models that changed (an empty list when
+---none did), or `callback(nil, err)` when the reload failed and the running models stayed. It fails when a model's file
+---breaks a limit, a model is added or removed, or a model's base, `replaces`, `players`, whether it can break, or a
+---vehicle model's paintjobs or frames change; those take a restart of the resource. Any resource may call it.
+---@param resource string
+---@param callback? fun(changed: string[]|nil, err: string|nil)
+---@return boolean|nil ok, string|nil err Fails while the models of `resource` are being read already.
+function dlmp.reload_models(resource, callback) end
+
+---Sets how far from the camera every player draws the objects of model `model`, and the game's own buildings of that
+---number, in meters (1..750). `model` is an object model of the game, as `dlmp.create_object` takes it, or the number
+---of an object model of a running resource from `dlmp.get_model`; vehicle, ped and weapon models are refused. A model
+---has at most one draw distance: another resource's call fails, and the error names the resource that set it. The
+---distance ends when this resource stops, and for a resource model when the resource that declares the model stops.
+---The game's buildings draw no further than the detailed map around the camera whatever the distance. Changes only
+---the look: collision and streaming stay as they are. At most 1024 models have a draw distance at a time.
+---@param model integer
+---@param meters number
+---@return boolean|nil ok, string|nil err
+function dlmp.set_model_draw_distance(model, meters) end
+
+---Gives model `model` the game's own draw distance back. Nothing to do when no resource set one; fails when another
+---resource set it.
+---@param model integer
+---@return boolean|nil ok, string|nil err
+function dlmp.reset_model_draw_distance(model) end
+
+---Sets the hours of the day every player draws the objects of model `model` between: from hour `on` (0..23) up to hour
+---`off` (0..24, not `on`), through midnight when `off` is smaller; `0, 24` draws them all day. `model` is a timed object
+---model of the game (lit windows, neon signs, night lamps) or the number of a running resource's object model that
+---declares `hours`, from `dlmp.get_model`; any other model is refused. The game's map buildings of the number do not
+---follow the hours. The call replaces this resource's own hours for the model, and the hours set last by any resource
+---apply; `dlmp.reset_model_hours` or this resource's stop brings back the hours set before, or the model's own. An object
+---keeps its collision all day. At most 1024 values exist at a time over every model and resource.
+---@param model integer
+---@param on integer
+---@param off integer
+---@return boolean|nil ok, string|nil err
+function dlmp.set_model_hours(model, on, off) end
+
+---Takes back the hours this resource set for model `model`: the hours set before apply again, or the model's own.
+---Nothing to do when this resource set none.
+---@param model integer
+---@return boolean|nil ok, string|nil err
+function dlmp.reset_model_hours(model) end
+
+---Physical properties of a game object model, each optional: a property left out keeps the game's value.
+---@class ModelPhysics
+---@field mass number? Mass in kilograms, 1 .. 90000.
+---@field turn_mass number? How hard the object is to turn, 0.001 .. 1000000.
+---@field air_resistance number? The share of its speed the object keeps against the air at each step, 0 .. 1.
+---@field elasticity number? How much the object bounces, 0 .. 1.
+---@field submerged number? The percentage of the object under water when it floats, 1 .. 1000; above 100 it sinks.
+---@field uproot_limit number? How hard a hit must be to tear a post-like object (a street lamp, a traffic light) off its base, 0 .. 100000.
+---@field damage_multiplier number? How much damage a collision does to the object, 0 .. 100; 0 for none.
+---@field fixed boolean? `true` keeps the object where it stands whatever hits it; such a model takes no `mass`.
+
+---Gives game object model `model` the physical `properties` for every player: how the objects of the game's map that the
+---game moves (lamp posts, fences, crates, barrels) move, fall and take damage. The objects already in the world and the
+---ones created later take them; each player's game moves the map's objects on its own, as before. `model` is an object
+---model of the game with physical properties; any other model, including a resource's model, is refused. The objects a
+---server places stay fixed and protected whatever the model's properties. A model the game keeps in place has a mass and
+---turn mass of 99999 and moves once it gets a `mass` (and turns once it gets a `turn_mass`). The call replaces this
+---resource's own properties for the model, and the properties set last by any resource apply, whole: values of several
+---resources do not merge. `dlmp.reset_model_physics` or this resource's stop brings back the properties set before, or
+---the game's. An unknown property, a value of the wrong type or out of range, or `fixed` with a `mass` fails the call
+---and changes nothing. At most 1024 values exist at a time over every model and resource.
+---@param model integer
+---@param properties ModelPhysics
+---@return boolean|nil ok, string|nil err
+function dlmp.set_model_physics(model, properties) end
+
+---Takes back the physical properties this resource set for model `model`: the properties set before apply again, or the
+---game's. Nothing to do when this resource set none.
+---@param model integer
+---@return boolean|nil ok, string|nil err
+function dlmp.reset_model_physics(model) end
+
+---Properties of a game surface, each optional: a property left out keeps the game's value.
+---@class SurfaceProperties
+---@field adhesion "rubber"|"hard"|"road"|"loose"|"sand"|"wet"? How the surface slides against other surfaces, tyres included.
+---@field wet_grip number? How much the grip of tyres changes in full rain, -1 .. 1 in steps of 0.01: -0.25 takes a quarter of it away.
+---@field skidmarks "normal"|"mud"|"sand"? The marks tyres leave on it.
+---@field bullet_effect "none"|"sparks"|"sand"|"wood"|"dust"? What a bullet throws up where it hits; with `none` it leaves no hole or debris either.
+---@field shoot_through boolean? Bullets pass through it.
+---@field see_through boolean? The camera passes through it.
+---@field steep_slope boolean? Characters cannot jump up it.
+---@field climbable boolean? Characters can climb onto it.
+
+---Gives game surface `surface` (a name of the catalog of surfaces, such as `"tarmac"` or `"wood_solid"`) the
+---`properties` for every player: every collision of the surface takes them, the map's, the server's objects' and the
+---resource models'. The players who join later get them before they enter the world. The call replaces this resource's
+---own properties for the surface, and the properties set last by any resource apply, whole: values of several resources
+---do not merge. `dlmp.reset_surface` or this resource's stop brings back the properties set before, or the game's. An
+---unknown surface or property, a value of the wrong type or out of range fails the call and changes nothing. At most
+---1024 values exist at a time over every surface and resource.
+---@param surface string
+---@param properties SurfaceProperties
+---@return boolean|nil ok, string|nil err
+function dlmp.set_surface(surface, properties) end
+
+---Takes back the properties this resource set for surface `surface`: the properties set before apply again, or the
+---game's. Nothing to do when this resource set none.
+---@param surface string
+---@return boolean|nil ok, string|nil err
+function dlmp.reset_surface(surface) end
 
 -- --- Storage ---
 
@@ -1913,6 +2398,7 @@ function DlmpHttp.request_await(request) end
 --- `player_projectile_create(player, weapon)`,
 --- `player_damage(victim, attacker, weapon, body_part, amount)`,
 --- `pickup_interact(player, pickup, info)`, `checkpoint_enter(player, checkpoint)`, `checkpoint_leave(player, checkpoint)`,
+--- `world_marker_enter(player, marker)`, `world_marker_leave(player, marker)`,
 --- `colshape_enter(colshape, player, vehicle)`, `colshape_leave(colshape, player, vehicle)` (one of the two is set),
 --- `player_chat(player, text)`, `player_action(player, name, pressed)`,
 --- `player_enter_vehicle(player, vehicle, seat, jacked)`, `player_exit_vehicle(player, vehicle, seat, jacker)`,
@@ -1961,8 +2447,8 @@ function DlmpHttp.request_await(request) end
 ---spectator's world, or it left the server or was destroyed (`target` nil). By then the camera is back with the player;
 ---a handler may spectate someone else. Observe-only.
 ---`player_stream_in` / `player_stream_out` fire when the server starts or stops showing `player` to `for_player`: they
----share a world and are within stream distance (a seated player follows its vehicle; a spectated player is always
----shown). This is the server's decision; the client may create the player a moment later. A disconnect raises only
+---share a world, are within stream distance and `player` is among the 50 nearest to `for_player` (a seated player
+---follows its vehicle; a spectated player is always shown). This is the server's decision; the client may create the player a moment later. A disconnect raises only
 ---`player_disconnect`. In one callback, world changes and entities created or destroyed are streamed together, before
 ---the next other action or after the callback returns: an entity created and destroyed in between reaches no client.
 ---A world change still hides the player from its observers at once.
@@ -1997,10 +2483,10 @@ function DlmpHttp.request_await(request) end
 ---`[auth] timeout_seconds` is rejected.
 ---`player_auth_disconnect` reaches only the auth resource when a waiting connection ends without its decision, so the
 ---resource can drop what it keeps for it. `reason` is `"quit"` (the client left), `"timeout"` (the client went silent),
----`"auth_timeout"` (`[auth] timeout_seconds` passed), `"kicked"` (a ban of its address) or `"error"` (the
----`player_auth` handler raised an error, so the server refused the connection). `pending:id()` still
----returns the id; the connection is gone, so the id may already belong to a new connection's `player_auth`, which comes
----later. An accept, a reject by the resource and the resource's own stop do not raise it.
+---`"auth_timeout"` (`[auth] timeout_seconds` passed), `"kicked"` (a ban of its address), `"error"` (the
+---`player_auth` handler raised an error, so the server refused the connection) or `"replaced"` (a new connection that
+---proved the same device credential took its name). `pending:id()` still returns the id; the connection is gone, so
+---the id may already belong to a new connection's `player_auth`, which comes later. An accept, a reject by the resource and the resource's own stop do not raise it.
 ---`auth_request` reaches only the auth resource: a page of that resource asked for something over the secure control
 ---channel (see `AuthRequest`). Before the login decision `request:pending()` names the connection, after it
 ---`request:player()`. A handler that raises an error fails the request on the page as `unavailable`.
@@ -2470,8 +2956,8 @@ function dlmp.set_voice_distance(player, distance) end
 function dlmp.default_walking_style_for_skin(skin) end
 
 ---@class AnimationArgs
----@field lib string
----@field name string
+---@field lib string A block of the game's animations, such as `"ped"`, or `"<resource>.<block>"` for a block of `[animations]` of a running resource.
+---@field name string The clip in that block.
 ---@field delta? number
 ---@field time_ms? integer
 ---@field looped? boolean
@@ -2592,7 +3078,7 @@ function dlmp.clear_world_bounds(player) end
 ---Same as `Player:play_sound`.
 ---@param player Player
 ---@param sound integer
----@param x? number
+---@param x? number|Player|Vehicle|Object|Actor
 ---@param y? number
 ---@param z? number
 ---@return boolean|nil ok, string|nil err
@@ -2706,10 +3192,12 @@ function dlmp.driveby_interval(weapon) end
 ---(integer, per hit), `range` 1 .. 350 (m), `accuracy` 0.01 .. 100, `clip` 1 .. 1000 (integer), `fire_loop_start` /
 ---`fire_loop_end` 0 .. 5 and `fire_time` 0 .. 2 (seconds: the fire animation's loop and the moment the shot is fired;
 ---the loop sets the fire rate), the same three for crouched fire (`crouch_fire_loop_start`, `crouch_fire_loop_end`,
----`crouch_fire_time`), and `move_speed` 0 .. 2 (walking speed while aiming; 1 is the game's default for most weapons,
----about 2 m/s). Flags take a boolean: `move_and_aim` (keeps the weapon raised while walking and aiming),
----`move_and_fire` (allows firing while walking), `heavy` (disables sprinting and jumping; can be set only at "std",
----the tier the game reads, and applies to every tier). A loop must start before it ends, checked against the values
+---`crouch_fire_time`), `move_speed` 0 .. 2 (walking speed while aiming; 1 is the game's default for most weapons,
+---about 2 m/s), and `anim_breakout_time` 0 .. 5 (seconds into the fire animation after which a player who moves off
+---without aiming or firing lowers the weapon and runs; until then, the player walks with it raised). Flags take a
+---boolean: `move_and_aim` (keeps the weapon raised while walking and aiming), `move_and_fire` (allows firing while
+---walking), `heavy` (disables sprinting and jumping; can be set only at "std", the tier the game reads, and applies to
+---every tier). A loop must start before it ends, checked against the values
 ---currently in force, so set a later end before a later start. The server validates shots against the new range and
 ---fire rate. The setting is server-wide and persists after the resource stops.
 ---@param weapon integer
@@ -2983,6 +3471,27 @@ function dlmp.set_sea_level(spec) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.reset_sea_level(sea_level) end
 
+---@class WorldGravitySpec
+---@field gravity number In game units, -0.1 to 0.1; 0.008 is the game's own. Lower values make things fall slower and
+---jumps go farther, 0 makes them float, and below 0 pulls them up.
+---@field virtual_world? integer
+---@field interior? integer
+
+---Sets the gravity of the spec's world: every vehicle, loose object and actor there falls with it, and so does every
+---player body without a gravity of its own (`Player:set_gravity`). Everyone in the world sees the same motion, whoever
+---drives or syncs a vehicle. Vehicles go no faster than 250 m/s and stop climbing just below 4000 m. The latest gravity
+---set for a world is its gravity; a resource holds one per world, so its new call for the same world gives that one a
+---new value and returns the same handle. Resetting a gravity gives the world the gravity set before it, or the
+---game's own. At most 256 exist.
+---@param spec WorldGravitySpec
+---@return WorldGravity|nil world_gravity, string|nil err
+function dlmp.set_world_gravity(spec) end
+
+---Destroys a world gravity: its world gets the gravity set before it, or the game's own.
+---@param world_gravity WorldGravity
+---@return boolean|nil ok, string|nil err
+function dlmp.reset_world_gravity(world_gravity) end
+
 ---@class CheckpointSpec
 ---@field player Player The player the checkpoint is for; a player can have up to 16 at once.
 ---@field x number
@@ -3008,6 +3517,39 @@ function dlmp.create_checkpoint(spec) end
 ---@param checkpoint Checkpoint
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_checkpoint(checkpoint) end
+
+---@alias WorldMarkerKind "cylinder"|"arrow"|"ring"|"corona"
+
+---A cylinder stands on the ground or the water below its position; an arrow is a cone pointing down that sits on a
+---surface within 1.5 m below its position; a ring faces its target; a corona is a glow. A player is inside a cylinder
+---within `size` of its axis and up to `size` above its position, inside the rest within `size` of the position. Each
+---player sees the 12 nearest cylinders, arrows and rings and the 32 nearest coronas of its world; the game draws the
+---first three kinds in 32 slots shared with the player's checkpoints, so a marker past them is not drawn.
+---@class WorldMarkerSpec
+---@field x number
+---@field y number
+---@field z number
+---@field kind? WorldMarkerKind Defaults to "cylinder".
+---@field size? number Above 0, at most 100; default 1.
+---@field color? integer 0xRRGGBB, default 0xFFC000.
+---@field alpha? integer 0..255; default 85 for a cylinder, 255 for the rest.
+---@field target_x? number The point a ring faces; defaults to its own position, which faces the ring east.
+---@field target_y? number
+---@field target_z? number
+---@field player? Player Shows the marker to this player only; only this player raises its events.
+---@field virtual_world? integer
+---@field interior? integer
+
+---Creates a world marker owned by this resource. A player who is already inside gets `world_marker_enter`. Death, a
+---change of world and walking out raise `world_marker_leave`; destroying the marker and the player leaving the server
+---raise nothing.
+---@param spec WorldMarkerSpec
+---@return WorldMarker|nil marker, string|nil err
+function dlmp.create_world_marker(spec) end
+
+---@param marker WorldMarker
+---@return boolean|nil ok, string|nil err
+function dlmp.destroy_world_marker(marker) end
 
 ---Every size must be above 0 and at most 12000; the position, or both corners of a box, must lie within the world.
 ---Points on the surface count as inside.
@@ -3055,9 +3597,11 @@ function dlmp.destroy_colshape(colshape) end
 ---@field ry? number
 ---@field rz? number
 ---@field scale? number Times the model's size, as `Object:set_scale`; default 1.
+---@field collision? boolean False creates it without collision, as `Object:set_collision`; default true.
 ---@field stream_distance? number Maximum distance from a player's view at which it is shown; default 300, up to 1500.
 ---Each player sees the nearest 12000.
----@field attach_to? Player|Vehicle|Object The object inherits the parent's scope.
+---@field attach_to? Player|Vehicle|Object The object inherits the parent's scope. An object of the satchel's model
+---(363) cannot hang on another object, as `Object:attach` says.
 ---@field bone? PedBone Attaches to this bone of an `attach_to` player, as `Object:attach_bone`; rejected for any other
 ---parent.
 ---@field player? Player Shows it only to this player.
@@ -3076,7 +3620,7 @@ function dlmp.create_object(spec) end
 function dlmp.destroy_object(object) end
 
 ---@class ActorSpec
----@field model integer A player skin, as `Player:set_skin` takes.
+---@field model integer A player skin or a resource ped model, as `Player:set_skin` takes.
 ---@field variant? integer Skin variant (default 1).
 ---@field x number
 ---@field y number
@@ -3122,13 +3666,40 @@ function dlmp.create_effect(spec) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_effect(effect) end
 
+---@class SoundSpec
+---@field url string `http://` or `https://` with a DNS name or a public IPv4 address, at most 255 characters; the client
+---plays MP3, AAC, WAV, FLAC and WMA.
+---@field x? number Required without `attach_to`, within the world: |x|, |y| <= 6650, -200 <= z <= 4000. With it, the
+---offset from that entity's origin, default 0 and at most 50 on each axis, which turns with the entity.
+---@field y? number
+---@field z? number
+---@field attach_to? Player|Vehicle|Object|Actor The sound follows it and is in its virtual world and interior.
+---@field volume? number 0..1, default 1
+---@field distance? number How far it is heard, in meters: above 0, at most 500, default 50.
+---@field player? Player The only player who hears it.
+---@field virtual_world? integer
+---@field interior? integer
+
+---Places an audio stream in the world. Players in its virtual world and interior hear it within its `distance` (of the
+---entity when attached, and only while that entity is streamed to them); each player hears the nearest 4. A player who
+---comes into earshot starts the stream from where its host is now. The client asks its player before it first connects
+---to a host, and the player can turn streams off, so a created sound is not always heard. The server holds up to 1024
+---sounds, and an entity up to 4.
+---@param spec SoundSpec
+---@return Sound|nil sound, string|nil err
+function dlmp.create_sound(spec) end
+
+---@param sound Sound
+---@return boolean|nil ok, string|nil err
+function dlmp.destroy_sound(sound) end
+
 ---@alias UiIcon "pin"|"target"|"flag"|"star"|"skull"|"person"|"car"|"house"|"money"|"heart"|"shield"|"food"|"water"|"energy"|"fuel"|"warning"|"lock"|"unlock"
 
 ---An on-screen marker: an icon, a text and the distance, drawn over the world at any distance; when it is off screen,
 ---an arrow at the screen edge points toward it. It is placed at a coordinate or on `attach_player` or
 ---`attach_vehicle`; an attached marker follows the entity, takes its scope and is removed when the entity leaves or is
 ---removed. `player` shows it to that player only. A player does not see a marker attached to itself.
----@class MarkerSpec
+---@class ObjectiveMarkerSpec
 ---@field x number|nil Required unless attached.
 ---@field y number|nil
 ---@field z number|nil
@@ -3141,13 +3712,13 @@ function dlmp.destroy_effect(effect) end
 ---@field virtual_world integer|nil
 ---@field interior integer|nil
 
----@param spec MarkerSpec
----@return Marker|nil marker, string|nil err
-function dlmp.create_marker(spec) end
+---@param spec ObjectiveMarkerSpec
+---@return ObjectiveMarker|nil marker, string|nil err
+function dlmp.create_objective_marker(spec) end
 
----@param marker Marker
+---@param marker ObjectiveMarker
 ---@return boolean|nil ok, string|nil err
-function dlmp.destroy_marker(marker) end
+function dlmp.destroy_objective_marker(marker) end
 
 -- --- Maps and editing ---
 
@@ -3170,8 +3741,10 @@ function dlmp.read_map(name, opts) end
 ---other sections are kept as is. An object, a vehicle or a pickup with `spawn = false` waits for `Map:spawn`; an object
 ---that is attached or carries others cannot wait. An object's
 ---`model` is a game model number or `"resource/model"`, a model a resource ships, which `load_map` finds among the
----running resources and which keeps its size. An object takes `scale` (0.1..10, as `Object:set_scale`) and
----`materials`, a list of `{ slot, color?, model?, model_slot? }` that `Object:set_material` takes, each slot once; past the world's 64 source models the document is refused. An
+---running resources and which keeps its size. An object takes `scale` (0.1..10, as `Object:set_scale`),
+---`collision = false` (as `Object:set_collision`; on by default) and `materials`, a list of
+---`{ slot, color?, model?, model_slot? }` that `Object:set_material` takes, each slot once; past the world's 64 source
+---models the document is refused. An object of the satchel's model (363) cannot hang on another object. An
 ---`effect` entry plays its `preset` (an `EffectName`) at `pos` with `interior` until the map is unloaded, as
 ---`dlmp.create_effect` makes it for this resource; past the resource's 1024 effects the load is refused.
 ---@param opts { autosave: boolean|nil }|nil
@@ -3541,6 +4114,65 @@ function dlmp.hide_offer(player) end
 ---@return View|nil view, string|nil err
 function dlmp.open_view(player, spec, callbacks) end
 
+---Sends `data` as the latest snapshot of `topic` for screen `screen` of this resource (`[screens]` in resource.toml). Every
+---player's client hands it to the screen's page, as `view:send` hands a snapshot to a view; a player who joins later gets
+---the latest snapshot of each topic, and a snapshot that has not reached a player yet is replaced by a newer one of its
+---topic. Snapshots last until the resource stops. `data` is encoded as JSON like a view's snapshot, up to 16 KiB; a
+---topic is 1..31 bytes of `[a-z0-9_]`. Fails for a screen the resource does not declare, a camera screen, a bad topic
+---and a ninth topic of a screen. A snapshot that does not fit or cannot be encoded raises an error.
+---@param screen string
+---@param topic string
+---@param data any
+---@return boolean|nil ok, string|nil err
+function dlmp.send_screen(screen, topic, data) end
+
+---@class EffectGlow
+---@field color? number[] Red, green and blue of 0..1 the surface emits times its own color.
+---@field strength? number 0..100.
+
+---@class EffectProperties
+---@field tint? number[] `{r, g, b, a}`: red, green and blue of 0..10, alpha of 0..1.
+---@field glow? EffectGlow Its color or its strength alone changes that one.
+---@field opacity? number 0..1.
+---@field scroll? number[] `{u, v}`: texture widths and heights a second, -100..100.
+---@field uv_scale? number 0.01..100.
+---@field uv_offset? number[] `{u, v}`: shares of the texture's width and height, -100..100.
+
+---Changes the properties `properties` names of effect `effect` (one of `[effects]` of this resource, or
+---`"<resource>.<effect>"` of a running resource) for every player: each value it names moves from where it is to the
+---new one over `duration_ms` (0 by default, at most 600000), except `scroll`, which changes at once; a value it does not
+---name keeps a change under way. The values last until the next change or the stop of the resource; a player who joins
+---later draws what the others draw. Fails for an unknown effect, a property the effect does not declare, a value out of
+---its range and a longer duration; an unknown key, `overlay` (the declaration fixes an effect's overlay) or a list of
+---another length raises an error.
+---@param effect string
+---@param properties EffectProperties
+---@param duration_ms? integer
+---@return boolean|nil ok, string|nil err
+function dlmp.set_effect(effect, properties, duration_ms) end
+
+---@class ScreenCameraSpec
+---@field x number
+---@field y number
+---@field z number
+---@field look_x number The point the camera looks at, at least 0.01 m from its position.
+---@field look_y number
+---@field look_z number
+---@field fov? number Horizontal field of view in degrees, 1..170; defaults to 70.
+---@field virtual_world? integer Defaults to 0.
+---@field interior? integer 0..255; defaults to 0.
+
+---Places the camera of camera screen `screen` of this resource (`camera = true` in `[screens]`), until it is placed again
+---or the resource stops. Only players in its virtual world and interior get it: their clients render it on the surfaces
+---that show the screen, the two nearest cameras at once; elsewhere those surfaces show their own look. Placing it where
+---it stands sends nothing. Fails for a screen the resource does not declare, a page screen, a coordinate past 100 000 m,
+---a look point within 0.01 m, a `fov` outside 1..170 and an interior outside 0..255; a missing coordinate raises an
+---error.
+---@param screen string
+---@param camera ScreenCameraSpec
+---@return boolean|nil ok, string|nil err
+function dlmp.set_screen_camera(screen, camera) end
+
 -- --- HUD and theme ---
 -- The target is a player or `dlmp.root`, and the last write wins. A write to the root overwrites the widget for
 -- everyone and also applies to players who join later; a write to a player lasts until the next write to the root, and
@@ -3710,6 +4342,7 @@ function dlmp.game_hud_visible(target, component) end
 ---@field show_nametags boolean|nil
 ---@field show_corner_label boolean|nil The label in the bottom right corner: the server's name and the player's nick.
 ---@field show_player_list boolean|nil
+---@field show_player_list_ping boolean|nil Whether the player list shows each player's ping, the round trip `Player:ping` returns, updated once a second. Defaults to true.
 ---@field show_announcement boolean|nil
 ---@field show_countdown boolean|nil
 ---@field show_status boolean|nil
@@ -3838,14 +4471,16 @@ function dlmp.hide_action_prompt(player, action) end
 -- --- Vehicles ---
 
 ---@class VehicleSpec The position must lie within the world (|x|, |y| <= 6650, -200 <= z <= 4000).
----@field model integer Vehicle model id (400..611). A train engine spawns a whole train on the track nearest to x, y, z: 537 (freight, three flatcars), 538 (passenger, three coaches), 449 (a tram); carriages (569, 570, 590) cannot be spawned on their own.
+---@field model integer Vehicle model id (400..611), or a resource vehicle model from `dlmp.get_model`, which plays as its base. A train engine spawns a whole train on the track nearest to x, y, z: 537 (freight, three flatcars), 538 (passenger, three coaches), 449 (a tram); carriages (569, 570, 590) cannot be spawned on their own.
 ---@field x number
 ---@field y number
----@field z number
+---@field z number Height of the bottom of the vehicle's collision, usually the ground level. A vehicle on wheels other than a trailer then stands on the nearest ground within 5 units above or below; a trailer or a boat falls from there.
 ---@field heading? number Degrees (default 0); a train faces along its track instead.
 ---@field clockwise? boolean Whether a train faces along its track (true, the default) or against it.
 ---@field color1? integer Primary color index, 0 .. 127 (default 0).
 ---@field color2? integer Secondary color index, 0 .. 127 (default 0).
+---@field variant? integer[] The extras it shows, as `dlmp.set_vehicle_variant` takes them. Without it the server picks them at random by the model's rules, as the game does.
+---@field dirt? integer Its dirt level, 0 (clean) .. 15. Without it the server picks one at random from 0 .. 14, as the game does.
 ---@field virtual_world? integer
 ---@field interior? integer
 
@@ -3976,8 +4611,8 @@ function dlmp.vehicle_jacking() end
 ---@return boolean|nil ok, string|nil err
 function dlmp.respawn_vehicle(vehicle) end
 
----Moves a vehicle and its occupants for everyone and stops it there (a frozen vehicle is held there). A vehicle on a
----tow link or a winch is released first. The position must be within the world (|x|, |y| <= 6650, -200 <= z <= 4000).
+---Moves a vehicle's origin and its occupants to x, y, z for everyone and stops it there (a frozen vehicle is held there).
+---A vehicle on a tow link or a winch is released first. The position must be within the world (|x|, |y| <= 6650, -200 <= z <= 4000).
 ---Not for trains or wrecks.
 ---@param vehicle Vehicle
 ---@param x number
@@ -4016,14 +4651,29 @@ function dlmp.set_vehicle_velocity(vehicle, x, y, z) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.set_vehicle_turn_velocity(vehicle, x, y, z) end
 
----Freezes a vehicle for everyone at its server-side position, or unfreezes it. A frozen vehicle cannot be driven or
----pushed; `dlmp.set_vehicle_position` and `dlmp.set_vehicle_rotation` still move it. Freezing releases its tow links
+---Freezes a vehicle for everyone at its server-side position and rotation, or unfreezes it. A vehicle that has not moved
+---since its spawn or respawn is held where and as it stands on its wheels, tilted on a slope, unless
+---`dlmp.set_vehicle_rotation` has set its rotation. A frozen vehicle cannot be driven or pushed; `dlmp.set_vehicle_position` and `dlmp.set_vehicle_rotation` still move it. Freezing releases its tow links
 ---and winch, and a frozen vehicle cannot be hitched or picked up by a winch. A respawn keeps the frozen state. Not for
 ---trains or wrecks.
 ---@param vehicle Vehicle
 ---@param frozen boolean
 ---@return boolean|nil ok, string|nil err
 function dlmp.set_vehicle_frozen(vehicle, frozen) end
+
+---Gives a vehicle another model on every client: a vehicle model of the game or a resource vehicle model, as
+---`dlmp.create_vehicle` takes it. The vehicle keeps its id, position, rotation, speeds, health, colors, number plate,
+---dirt, its own handling properties and the occupants of the seats the new model has; each client replaces its copy in
+---place without an exit or an entry. Occupants of other seats get out and tow, winch and remote links the new model
+---cannot keep end, without events. Parts the new model does not take come off, the paintjob is removed and the extras
+---are picked at random among the new model's; the siren and the handling profile become the new model's; visible
+---damage is kept only for a model of the same kind (car, bike, boat, and so on). Fails for a wreck, for a train and for
+---a train model, and when the vehicle's own handling properties would not hold on the new model. Setting the current
+---model succeeds and sends nothing.
+---@param vehicle Vehicle
+---@param model integer
+---@return boolean|nil ok, string|nil err
+function dlmp.set_vehicle_model(vehicle, model) end
 
 ---Paints a vehicle for everyone with two color indices (0 .. 127, as in `dlmp.create_vehicle`); a paintjob still covers
 ---them. A respawn keeps the colors. Not for wrecks.
@@ -4032,6 +4682,16 @@ function dlmp.set_vehicle_frozen(vehicle, frozen) end
 ---@param color2 integer
 ---@return boolean|nil ok, string|nil err
 function dlmp.set_vehicle_colors(vehicle, color1, color2) end
+
+---Shows other extras on a vehicle for everyone. Extras are alternative parts of a model's body, such as a van's signs or
+---a golf cart's bags, numbered from 1 to `dlmp.vehicle_extras(model)`; a vehicle shows at most two different ones, and
+---`{}` shows none. Each client replaces its copy in place, without an exit or an entry, as for `dlmp.set_vehicle_model`.
+---The extras it shows, in either order, change nothing. A respawn keeps the extras; a model change picks the new model's
+---at random. Not for wrecks.
+---@param vehicle Vehicle
+---@param extras integer[]
+---@return boolean|nil ok, string|nil err
+function dlmp.set_vehicle_variant(vehicle, extras) end
 
 ---Sets a vehicle's health for everyone (1000 = full; below 250 it catches fire and explodes). Not for wrecks.
 ---@param vehicle Vehicle
@@ -4116,7 +4776,8 @@ function dlmp.set_vehicle_has_siren(vehicle, has) end
 ---Installs a part on the vehicle, replacing the installed part of the same type (a new spoiler replaces the old one);
 ---paired parts (side skirts, some bumpers) include their other side. Only parts the model accepts according to the
 ---game's own data (`dlmp.vehicle_compatible_components`): cars, monster trucks and quads accept the parts on their own
----list, and all of them accept wheels, nitro, hydraulics and the stereo. A respawn keeps the parts. Not for wrecks.
+---list, and all of them accept wheels, nitro, hydraulics and the stereo. A resource vehicle model accepts the parts of
+---its base it has the tuning point or frame for. A respawn keeps the parts. Not for wrecks.
 ---@param vehicle Vehicle
 ---@param component integer part model id, 1000..1193
 ---@return boolean|nil ok, string|nil err
@@ -4136,12 +4797,19 @@ function dlmp.remove_vehicle_component(vehicle, component) end
 ---@return integer|nil slot
 function dlmp.vehicle_component_slot(component) end
 
----Returns every part a vehicle model accepts (empty if the model accepts none).
+---Returns every part a vehicle model accepts (empty if the model accepts none). A resource vehicle model accepts the
+---parts of its base it has the tuning point or frame for.
 ---@param model integer
 ---@return integer[] components
 function dlmp.vehicle_compatible_components(model) end
 
----Returns the number of paintjobs a vehicle model has (0 for most models).
+---Returns the number of extras a vehicle model has (0 .. 6; 0 for most models), the parts `dlmp.set_vehicle_variant`
+---shows. A resource vehicle model has its own: its frames `extra1` .. `extra6`.
+---@param model integer
+---@return integer count
+function dlmp.vehicle_extras(model) end
+
+---Returns the number of paintjobs a vehicle model has (0 for most models); a resource vehicle model has its own.
 ---@param model integer
 ---@return integer count
 function dlmp.vehicle_paintjobs(model) end
@@ -4161,26 +4829,70 @@ function dlmp.set_vehicle_paintjob(vehicle, paintjob) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.set_vehicle_plate(vehicle, text) end
 
----Sets the vehicle's dirt level on every copy, 0 (clean) .. 15; afterwards it changes as each copy drives (dirt roads,
----rain), as in the game. `nil` stops overriding it. Not for wrecks.
+---Sets the vehicle's dirt level, 0 (clean) .. 15. Every copy keeps this level: driving through dirt, water or rain does
+---not change it. A respawn and a model change keep it. Not for wrecks.
 ---@param vehicle Vehicle
----@param level integer|nil
+---@param level integer
 ---@return boolean|nil ok, string|nil err
 function dlmp.set_vehicle_dirt(vehicle, level) end
 
 ---Sets one handling property of the vehicle on every copy (in HANDLING.CFG units), or reverts it to the model's value
----(`nil`). A respawn keeps it. Not for wrecks. Properties and ranges: `mass` 1 .. 100000 (kg),
+---(`nil`): the model's profile (`dlmp.set_model_handling`) where it sets the property, the game's otherwise. A property
+---set on the vehicle takes precedence over the model's profile. A respawn keeps it. Not for wrecks. Properties and ranges: `mass` 1 .. 100000 (kg),
 ---`turn_mass` 1 .. 10000000, `drag_coeff` 0 .. 200, `center_of_mass_x` / `_y` / `_z` -10 .. 10 (m),
 ---`traction_multiplier` -100 .. 100, `traction_loss` 0 .. 100, `traction_bias` 0 .. 1, `brake_deceleration` 0 .. 1000,
 ---`brake_bias` 0 .. 1, `abs` (boolean), `steering_lock` 0 .. 360 (degrees), `suspension_force_level` 0 .. 100,
 ---`suspension_damping` 0 .. 100, `suspension_high_speed_damping` 0 .. 600, `collision_damage_multiplier` 0 .. 10,
 ---`max_velocity` 0.1 .. 1000 (km/h), `engine_acceleration` 0 .. 1000, `engine_inertia` 0.01 .. 1000,
----`number_of_gears` 1 .. 5 (integer). The drive type, suspension height and model flags cannot be set.
+---`number_of_gears` 1 .. 5 (integer), `drive_type` (`"fwd"`, `"rwd"` or `"awd"`: the wheels the engine drives),
+---`suspension_upper_limit` / `suspension_lower_limit` -1 .. 1 (m: how far the wheel rises above and drops below its rest
+---position; together they set the ride height and wheel travel), `suspension_front_rear_bias` 0 .. 1 (the share of the
+---spring force on the front axle), `suspension_anti_dive_multiplier` 0 .. 10 (how much the body resists pitching under
+---braking and acceleration), `steer_rear_wheels` (boolean: the rear wheels steer opposite to the front ones),
+---`handbrake_rear_wheel_steer` (boolean: with the handbrake on, the rear wheels steer instead of locking). The last seven
+---act on cars only; changing them leaves other vehicles of the model as they are. With a suspension limit set, the upper
+---limit must stay at least 0.01 above the lower one and `suspension_force_level` at least 0.01, counting the model's
+---value for a property not set. The rule also holds over every profile the model may fall back to: the game's values and
+---each profile a running resource set for the model. A call that breaks it fails and changes nothing. Model flags and
+---the other handling flags cannot be set.
+---
+---With a profile instead of a property, sets every handling property of the vehicle at once: the properties in the table
+---take its values, the rest go back to the model's (`nil` resets all of them). The whole profile is checked first; an
+---unknown property, a value of the wrong type or out of range, or a broken suspension fails the call and changes nothing.
 ---@param vehicle Vehicle
----@param property string
----@param value number|boolean|nil
+---@param property string|VehicleHandlingProfile|nil
+---@param value? number|boolean|string|nil
 ---@return boolean|nil ok, string|nil err
 function dlmp.set_vehicle_handling(vehicle, property, value) end
+
+---Handling properties keyed by name, with values as `dlmp.set_vehicle_handling` takes them, for example
+---`{ traction_multiplier = 0.7, drive_type = "rwd", steering_lock = 60 }`.
+---@alias VehicleHandlingProfile table<string, number|boolean|string>
+
+---Gives every vehicle of game model `model` (400 .. 611) the handling `profile`: the existing vehicles and the ones
+---created later, on every copy, after a respawn and for players who join later. Properties not in the profile keep the
+---game's values, and a property set on a vehicle (`dlmp.set_vehicle_handling`) takes precedence over the profile. The
+---call replaces this resource's earlier profile for the model. Several resources may set a profile for the same model:
+---the latest one set applies. `dlmp.reset_model_handling` or the resource's stop takes it away, and the profile set
+---before it applies again, or the game's values. The whole profile is checked first: an unknown property, a value of the
+---wrong type or out of range, or a suspension that breaks the rule of `dlmp.set_vehicle_handling` on the model or on any
+---of its vehicles with their own properties fails the call and changes nothing. At most 1024 profiles exist at once.
+---@param model integer
+---@param profile VehicleHandlingProfile
+---@return boolean|nil ok, string|nil err
+function dlmp.set_model_handling(model, profile) end
+
+---Takes away the profile this resource set for model `model`: the profile set before it applies again, or the game's
+---values. Nothing to do when this resource set none.
+---@param model integer
+---@return boolean|nil ok, string|nil err
+function dlmp.reset_model_handling(model) end
+
+---The handling of game model `model` as a vehicle of it gets it with nothing set on the vehicle: its latest profile over
+---the game's values, keyed as `Vehicle:handling()`.
+---@param model integer
+---@return table<string, number|boolean|string>|nil handling, string|nil err
+function dlmp.model_handling(model) end
 
 ---Sets the remaining nitro charges of a vehicle with nitro, 0 .. 100. Installing a nitro part again refills them, and
 ---so does a respawn. Not for wrecks.

@@ -79,5 +79,7 @@ fn vehicle_at(pos: [f32; 3]) -> VehicleSpec {
         heading: 90.0,
         colors: [3, 126],
         clockwise: true,
+        variant: None,
+        dirt: None,
     }
 }

@@ -33,12 +33,14 @@ function rewriteLinks(md: MarkdownRenderer) {
         const href = token.attrGet('href') ?? ''
         if (!href || /^[a-z][a-z0-9+.-]*:|^[#/]/i.test(href)) continue
         const [target, hash] = href.split(/(?=#)/)
-        if (/(^|\/)README\.md$/.test(target)) {
+        const file = path.resolve(path.dirname(source), target)
+        // Markdown outside docs/, such as a resource's README.md, is no page: it links to the repository below.
+        const page = !path.relative(DOCS_DIR, file).startsWith('..')
+        if (page && /(^|\/)README\.md$/.test(target)) {
           token.attrSet('href', target.replace(/README\.md$/, 'index.md') + (hash ?? ''))
           continue
         }
-        if (target.endsWith('.md')) continue
-        const file = path.resolve(path.dirname(source), target)
+        if (page && target.endsWith('.md')) continue
         if (!existsSync(file)) throw new Error(`${source}: broken link ${href}`)
         if (hash && path.relative(file, STUB_PATH) === '') {
           const url = api.get(decodeURIComponent(hash.slice(1)))
@@ -82,6 +84,16 @@ function strictSnippets(md: MarkdownRenderer) {
     return fence(tokens, idx, options, env, self)
   }
 }
+
+// The id of a heading as GitHub gives it, so `#replacing-the-games-models` and `#givehealth-0x17--givearmor-0x18` work
+// both there and on the site: punctuation other than `-` and `_` is dropped and every space becomes `-`. VitePress's own
+// rule turns punctuation into `-` and merges repeated ones.
+export const headingId = (title: string) =>
+  title
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, '')
+    .replace(/ /g, '-')
 
 export function markdownRules(md: MarkdownRenderer) {
   rewriteLinks(md)

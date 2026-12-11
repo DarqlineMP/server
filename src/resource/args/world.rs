@@ -66,6 +66,63 @@ pub(crate) fn parse_material_look(t: &Table) -> mlua::Result<MaterialLook> {
     })
 }
 
+/// `{tint?, glow?, opacity?, scroll?, uv_scale?, uv_offset?}` of `dlmp.set_effect` (ADR 0107): `tint` `{r, g, b, a}`,
+/// `glow` `{color = {r, g, b}?, strength?}`, `scroll` and `uv_offset` `{u, v}`. Another key, `overlay` (the declaration
+/// fixes it) or a list of another length is a Lua error; value ranges stay with `ServerApi`.
+pub(crate) fn parse_effect_patch(t: &Table) -> mlua::Result<crate::sdk::EffectPatch> {
+    fn list<const N: usize>(t: &Table, key: &str) -> mlua::Result<Option<[f32; N]>> {
+        let Some(values) = t.get::<Option<Vec<f32>>>(key)? else {
+            return Ok(None);
+        };
+        values
+            .try_into()
+            .map(Some)
+            .map_err(|_| mlua::Error::RuntimeError(format!("{key} takes a list of {N} numbers")))
+    }
+    for pair in t.pairs::<mlua::Value, mlua::Value>() {
+        let (key, _) = pair?;
+        if key.as_str().is_some_and(|k| *k == *"overlay") {
+            return Err(mlua::Error::RuntimeError(
+                "an effect's overlay is fixed by its declaration: set_effect does not change it".into(),
+            ));
+        }
+        let known = key.as_str().is_some_and(|k| {
+            crate::protocol::EFFECT_PROPERTY_NAMES
+                .iter()
+                .any(|&(_, name)| *k == *name)
+        });
+        if !known {
+            return Err(mlua::Error::RuntimeError(format!(
+                "unknown effect property {key:?}: tint, glow, opacity, scroll, uv_scale or uv_offset"
+            )));
+        }
+    }
+    let mut patch = crate::sdk::EffectPatch {
+        tint: list::<4>(t, "tint")?,
+        opacity: t.get::<Option<f32>>("opacity")?,
+        scroll: list::<2>(t, "scroll")?,
+        uv_scale: t.get::<Option<f32>>("uv_scale")?,
+        uv_offset: list::<2>(t, "uv_offset")?,
+        ..Default::default()
+    };
+    if let Some(glow) = t.get::<Option<Table>>("glow")? {
+        for pair in glow.pairs::<mlua::Value, mlua::Value>() {
+            let (key, _) = pair?;
+            if !key.as_str().is_some_and(|k| *k == *"color" || *k == *"strength") {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "unknown glow field {key:?}: color or strength"
+                )));
+            }
+        }
+        patch.glow = list::<3>(&glow, "color")?;
+        patch.glow_strength = glow.get::<Option<f32>>("strength")?;
+        if patch.glow.is_none() && patch.glow_strength.is_none() {
+            return Err(mlua::Error::RuntimeError("glow takes color, strength or both".into()));
+        }
+    }
+    Ok(patch)
+}
+
 /// `{model, variant = 1, x, y, z, heading = 0, on_ground = false, virtual_world?, interior?}`; `heading` is in degrees.
 pub(crate) fn parse_actor(t: &Table) -> mlua::Result<ActorParams> {
     Ok(ActorParams {
@@ -107,8 +164,8 @@ pub(crate) fn parse_effect(t: &Table) -> mlua::Result<Result<EffectParams, Strin
     }))
 }
 
-/// `{model, x, y, z, rx = 0, ry = 0, rz = 0, scale = 1, stream_distance = 300, attach_to?, bone?, player?, virtual_world?,
-/// interior?}`;
+/// `{model, x, y, z, rx = 0, ry = 0, rz = 0, scale = 1, collision = true, stream_distance = 300, attach_to?, bone?, player?,
+/// virtual_world?, interior?}`;
 /// `x, y, z` and the rotation are relative (position default 0) to `attach_to`, a player, vehicle or object, or to the
 /// `bone` of an `attach_to` player; `player` is the only viewer. A bone that cannot be is the inner `Err`, a refusal.
 pub(crate) fn parse_object(t: &Table) -> mlua::Result<Result<ObjectParams, String>> {
@@ -146,5 +203,6 @@ pub(crate) fn parse_object(t: &Table) -> mlua::Result<Result<ObjectParams, Strin
         viewer: opt_player(t, "player")?,
         scope: parse_scope(t)?,
         scale: opt::<f32>(t, "scale", 1.0)?,
+        collision: opt::<bool>(t, "collision", true)?,
     }))
 }

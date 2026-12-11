@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use crate::event::EditEntity;
 use crate::sdk::{
     ActorId, ApiError, BlipId, BuildingRemovalId, CheckpointId, ColshapeId, GangZoneId, LabelId, MarkerId, ObjectId,
-    PickupId, SeaLevelId, ServerApi, TeamId, VehicleId, VoiceChannelId,
+    PickupId, SeaLevelId, ServerApi, SoundId, TeamId, VehicleId, VoiceChannelId, WorldGravityId, WorldMarkerId,
 };
 use crate::session::Send;
 
@@ -60,10 +60,13 @@ owned_kinds! {
     GangZone(GangZoneId) => remove_gang_zone,
     BuildingRemoval(BuildingRemovalId) => remove_building_removal,
     SeaLevel(SeaLevelId) => reset_sea_level,
+    WorldGravity(WorldGravityId) => reset_world_gravity,
     Checkpoint(CheckpointId) => remove_checkpoint,
+    WorldMarker(WorldMarkerId) => remove_world_marker,
     Colshape(ColshapeId) => remove_colshape,
     Object(ObjectId) => remove_object,
     Actor(ActorId) => remove_actor,
+    Sound(SoundId) => remove_sound,
     Team(TeamId) => remove_team,
     VoiceChannel(VoiceChannelId) => remove_voice_channel,
 }

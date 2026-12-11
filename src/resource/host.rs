@@ -1,7 +1,11 @@
 //! The life of the resources: start and stop, the cleanup of what a stopped resource owned, timers, storage replies
 //! and the counts the operator and the tests read.
 
+use std::time::Duration;
+
 use super::*;
+use crate::client_files::{ClientFileStore, game_models_named};
+use crate::resource_models::images::{ImageCompiler, ImageFile, ImageKind};
 
 impl ResourceHost {
     pub fn new() -> ResourceHost {
@@ -13,7 +17,33 @@ impl ResourceHost {
             client_store: ClientFileStore::default(),
             next_generation: 1,
             auth_resource: None,
+            image_cache: None,
+            lua_clock: LuaClock::default(),
             storage: None,
+        }
+    }
+
+    /// Logs a call into a resource's Lua whose own time is longer than `after` (`[metrics] slow_lua_call_ms`); None
+    /// logs none.
+    pub fn set_slow_lua_call(&mut self, after: Option<Duration>) {
+        self.lua_clock.set_slow_after(after);
+    }
+
+    /// The resources' Lua time since the previous call (`perf`).
+    pub fn take_lua_times(&self) -> crate::perf::LuaTimes {
+        self.lua_clock.take()
+    }
+
+    /// Keeps compiled model images in `dir` between starts (ADR 0074). Set once, before the resources start.
+    pub fn set_image_cache(&mut self, dir: PathBuf) {
+        self.image_cache = Some(dir);
+    }
+
+    /// What `prepare` needs of this host.
+    pub fn prepare_options(&self) -> PrepareOptions {
+        PrepareOptions {
+            storage_backend: self.storage_backend(),
+            image_cache: self.image_cache.clone(),
         }
     }
 
@@ -40,7 +70,9 @@ impl ResourceHost {
                 continue;
             };
             set_context(&entry.lua, None, None);
-            let guard = entry.watchdog.arm();
+            let guard = entry
+                .watchdog
+                .arm(Call::new(CallKind::Callback, "password", &call.callback));
             let result = match done {
                 crate::secrets::Done::Hashed { hash, .. } => call.callback.call::<()>(hash),
                 crate::secrets::Done::Verified { matches, .. } => call.callback.call::<()>(matches),
@@ -102,7 +134,7 @@ impl ResourceHost {
     /// Starts a resource from disk. Fail-closed: a manifest, load or `resource_start` error rolls back every registration
     /// and returns the error.
     pub fn start_resource_from_dir(&mut self, dir: &Path) -> Result<ResourceId, ResourceError> {
-        let prepared = Self::prepare(dir, self.storage_backend())?;
+        let prepared = Self::prepare(dir, &self.prepare_options())?;
         self.start_prepared(prepared)
     }
 
@@ -118,7 +150,8 @@ impl ResourceHost {
 
     /// Reads, checks and compiles the resource in `dir` without the host, so it may run off the loop: a resource with
     /// many models takes seconds here. Every file error fails here, before anything of the resource runs.
-    pub fn prepare(dir: &Path, storage_backend: Option<&'static str>) -> Result<Prepared, ResourceError> {
+    pub fn prepare(dir: &Path, options: &PrepareOptions) -> Result<Prepared, ResourceError> {
+        let storage_backend = options.storage_backend;
         let manifest = manifest::load(dir)?;
         let mut scripts = Vec::new();
         let read = |file: &str| {
@@ -129,17 +162,7 @@ impl ResourceHost {
         for script in &manifest.server.scripts {
             scripts.push((script.clone(), read(script)?));
         }
-        // Read and hashed before anything runs: the files announced are the files served.
-        let models = compile_models(dir, &manifest.models)?;
-        let client = if manifest.client.files.is_empty() && models.is_empty() {
-            None
-        } else {
-            // The generation is given at the start: see `start_prepared`.
-            Some(
-                ClientResource::load(dir, &manifest.name, 0, &manifest.client.files, models)
-                    .map_err(ResourceError::Manifest)?,
-            )
-        };
+        let client = compile_client(dir, &manifest, options)?;
         let storage = match &manifest.storage {
             None => None,
             Some(section) => {
@@ -281,7 +304,8 @@ impl ResourceHost {
             Lua::new_with(libs, LuaOptions::default()).map_err(|e| ResourceError::Script(format!("vm init: {e}")))?;
         lua.set_memory_limit(dispatch::memory_limit())
             .map_err(|e| ResourceError::Script(format!("vm init: {e}")))?;
-        let watchdog = Watchdog::new();
+        lua.gc_inc(dispatch::VM_GC_PAUSE, 0, 0);
+        let watchdog = Watchdog::metered(self.lua_clock.meter(name));
         bindings::install(
             &lua,
             bindings::InstallCtx {
@@ -303,7 +327,7 @@ impl ResourceHost {
         {
             let _no_api = dispatch::suspend(&self.dispatch);
             for (chunk, code) in &scripts {
-                let guard = watchdog.arm();
+                let guard = watchdog.arm(Call::load(chunk));
                 let result = lua.load(code.as_str()).set_name(format!("{name}/{chunk}")).exec();
                 drop(guard);
                 if let Err(e) = result {
@@ -360,12 +384,21 @@ impl ResourceHost {
                 .client_resources
                 .push((id, name.to_string()));
             let added = dispatch::access(&self.dispatch, |api, sends| {
-                api.add_client_resource(client).map(|v| sends.extend(v))
+                if let Some((number, model, other, other_model)) = api.replaced_already(&client) {
+                    return Err(format!(
+                        "model '{model}' of '{}' replaces game model {number}, which model '{other_model}' of the \
+                         running resource '{other}' replaces",
+                        client.name
+                    ));
+                }
+                if let Some(conflict) = api.retexture_conflict(&client) {
+                    return Err(conflict);
+                }
+                api.add_client_resource(client)
+                    .map(|v| sends.extend(v))
+                    .map_err(|e| e.to_string())
             });
-            if let Err(e) = added
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.map_err(|e| e.to_string()))
-            {
+            if let Err(e) = added.map_err(|e| e.to_string()).and_then(|r| r) {
                 self.client_store
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
@@ -494,7 +527,7 @@ impl ResourceHost {
             return Err(ResourceError::UnknownResource);
         }
         let dir = self.resource_dir(id).ok_or(ResourceError::NotReloadable)?;
-        let prepared = Self::prepare(&dir, self.storage_backend())?;
+        let prepared = Self::prepare(&dir, &self.prepare_options())?;
         self.reload_prepared(id, prepared)
     }
 
@@ -505,6 +538,104 @@ impl ResourceHost {
         }
         self.stop_resource(id)?;
         self.start_prepared(prepared)
+    }
+
+    /// Reads `resource.toml` in `dir`, compiles its models again and puts them into a copy of the running client files
+    /// of the resource in `store` (`ClientResource::with_reloaded_models`), all without the host (ADR 0074), so it may
+    /// run off the loop. A file error, or models that differ in what a running start keeps, fails here, before anything
+    /// of the running resource changes.
+    pub fn prepare_models(
+        dir: &Path,
+        options: &PrepareOptions,
+        store: &ClientFileStore,
+    ) -> Result<PreparedModels, ResourceError> {
+        let (name, models, image_files) = Self::compile_models_in(dir, options)?;
+        let base = store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&name)
+            .cloned()
+            .filter(|r| !r.models.is_empty())
+            .ok_or_else(|| ResourceError::Manifest(format!("resource '{name}' runs without models")))?;
+        let (reloaded, changed) = base
+            .with_reloaded_models(models, image_files)
+            .map_err(ResourceError::Manifest)?;
+        Ok(PreparedModels {
+            name,
+            base,
+            reloaded,
+            changed,
+        })
+    }
+
+    /// The name `resource.toml` in `dir` declares, its models compiled and the image files they name.
+    pub(crate) fn compile_models_in(
+        dir: &Path,
+        options: &PrepareOptions,
+    ) -> Result<(String, Vec<crate::resource_models::DeclaredModel>, Vec<ImageFile>), ResourceError> {
+        let manifest = manifest::load(dir)?;
+        let mut compiler = ImageCompiler::new(options.image_cache.clone());
+        let models = compile_models(dir, &manifest.models, &mut compiler)?;
+        Ok((manifest.name, models, compiler.into_files()))
+    }
+
+    /// Checks what clients get of the resource in `dir` as its start would: the manifest, every model, texture,
+    /// clothing item, image and animation, and the limits of its client files. Scripts and storage are not read.
+    pub(crate) fn check_client(dir: &Path, options: &PrepareOptions) -> Result<(), ResourceError> {
+        compile_client(dir, &manifest::load(dir)?, options).map(|_| ())
+    }
+
+    /// Puts the models `prepared` compiled in place of those of the running resource `name` (ADR 0074): the start, its
+    /// model numbers and everything made of them stay, and clients change the look of what stands. Returns the names of
+    /// the models whose file or material names changed; with none, nothing changes. Fails, and the running models stay,
+    /// when the resource does not run or its client files are no longer the ones the models were read against. Needs
+    /// `with_api`.
+    pub fn reload_models_prepared(
+        &mut self,
+        name: &str,
+        prepared: PreparedModels,
+    ) -> Result<Vec<String>, ResourceError> {
+        if !self.resources.iter().any(|r| r.name == name && r.running) {
+            return Err(ResourceError::UnknownResource);
+        }
+        if prepared.name != name {
+            return Err(ResourceError::Manifest(format!(
+                "the folder of '{name}' now declares the resource '{}'",
+                prepared.name
+            )));
+        }
+        let PreparedModels {
+            base,
+            reloaded,
+            changed,
+            ..
+        } = prepared;
+        let current = self
+            .client_store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .is_some_and(|r| Arc::ptr_eq(r, &base));
+        if !current {
+            return Err(ResourceError::Manifest(format!(
+                "the client files of '{name}' changed while its models were read"
+            )));
+        }
+        if changed.is_empty() {
+            return Ok(changed);
+        }
+        let reloaded = Arc::new(reloaded);
+        dispatch::access(&self.dispatch, |api, sends| {
+            api.reload_client_resource(reloaded.clone()).map(|v| sends.extend(v))
+        })
+        .map_err(|_| ResourceError::NoDispatchContext)?
+        .map_err(|e| ResourceError::Manifest(e.to_string()))?;
+        self.client_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string(), reloaded);
+        info!("resource '{name}': models reloaded: {}", changed.join(", "));
+        Ok(changed)
     }
 
     /// Orders a startup batch topologically by `dependencies`; a dependency outside the batch or a cycle fails the boot.
@@ -589,6 +720,11 @@ impl ResourceHost {
         let platform_keys = self.registries.borrow().owned_platform_keys_of(id);
         let offers = self.registries.borrow().offers_of(id);
         let voice_distances = self.registries.borrow().voice_distance_writers.contains(&id);
+        let draw_distances = self.registries.borrow().draw_distance_writers.contains(&id);
+        let handling = self.registries.borrow().handling_writers.contains(&id);
+        let hours = self.registries.borrow().hours_writers.contains(&id);
+        let physics = self.registries.borrow().physics_writers.contains(&id);
+        let surfaces = self.registries.borrow().surface_writers.contains(&id);
         let dialogs = self.registries.borrow().dialogs_of(id);
         let passive_tables = self.registries.borrow().passive_tables_of(id);
         let menus = self.registries.borrow().menus_of(id);
@@ -610,6 +746,11 @@ impl ResourceHost {
             && platform_keys.is_empty()
             && offers.is_empty()
             && !voice_distances
+            && !draw_distances
+            && !handling
+            && !hours
+            && !physics
+            && !surfaces
             && dialogs.is_empty()
             && passive_tables.is_empty()
             && menus.is_empty()
@@ -652,6 +793,21 @@ impl ResourceHost {
             if voice_distances {
                 api.reset_voice_distances(crate::voice::DistanceOwner(id.0));
             }
+            if draw_distances && let Some(entry) = self.entry_of(id) {
+                sends.extend(api.reset_model_draw_distances_of(&entry.name));
+            }
+            if handling {
+                sends.extend(api.reset_model_handlings_of(crate::sdk::HandlingOwner(id.0)));
+            }
+            if hours {
+                sends.extend(api.reset_model_hours_of(crate::sdk::HoursOwner(id.0)));
+            }
+            if physics {
+                sends.extend(api.reset_model_physics_of(crate::sdk::PhysicsOwner(id.0)));
+            }
+            if surfaces {
+                sends.extend(api.reset_surface_properties_of(crate::sdk::SurfaceOwner(id.0)));
+            }
             for &(player, dialog) in &dialogs {
                 sends.extend(api.hide_dialog_if_open(player, dialog));
             }
@@ -684,6 +840,11 @@ impl ResourceHost {
                 + actions.len()
                 + platform_keys.len()
                 + usize::from(voice_distances)
+                + usize::from(draw_distances)
+                + usize::from(handling)
+                + usize::from(hours)
+                + usize::from(physics)
+                + usize::from(surfaces)
                 + dialogs.len()
                 + passive_tables.len()
                 + menus.len()
@@ -741,7 +902,7 @@ impl ResourceHost {
             }
             let Some(entry) = self.entry_of(rid) else { continue };
             set_context(&entry.lua, None, None);
-            let guard = entry.watchdog.arm();
+            let guard = entry.watchdog.arm(Call::new(CallKind::Timer, "", &func));
             let result = func.call::<()>(MultiValue::from_vec(args));
             drop(guard);
             if let Err(e) = result {
@@ -825,7 +986,7 @@ impl ResourceHost {
         answer: A,
         args: fn(&Lua, A) -> mlua::Result<MultiValue>,
         unanswered: impl FnOnce(A),
-        kind: &str,
+        kind: &'static str,
     ) {
         if let Some(task) = tasks::take_waiting(&self.registries, ticket)
             && let Some(entry) = self.entry_of(task.resource)
@@ -841,7 +1002,7 @@ impl ResourceHost {
             if tasks::may_resume(&owner, &task) {
                 set_context(&entry.lua, None, None);
                 let answer = args(&entry.lua, answer);
-                tasks::resume(&entry.lua, &owner, task, answer);
+                tasks::resume(&entry.lua, &owner, task, answer, kind);
                 if let Some(entry) = self.entry_of(owner.resource) {
                     clear_context(&entry.lua);
                 }
@@ -854,7 +1015,7 @@ impl ResourceHost {
         };
         let Some(entry) = self.entry_of(resource) else { return };
         set_context(&entry.lua, None, None);
-        let guard = entry.watchdog.arm();
+        let guard = entry.watchdog.arm(Call::new(CallKind::Callback, kind, &callback));
         let result = args(&entry.lua, answer).and_then(|args| callback.call::<()>(args));
         drop(guard);
         if let Some(entry) = self.entry_of(resource) {
@@ -863,6 +1024,40 @@ impl ResourceHost {
             }
             clear_context(&entry.lua);
         }
+    }
+
+    /// The `dlmp.reload_models` calls the server loop has not begun, as (ticket, resource to read); from now on they wait
+    /// for their end.
+    pub fn take_model_reloads(&mut self) -> Vec<(u64, String)> {
+        let mut reg = self.registries.borrow_mut();
+        reg.model_reloads
+            .iter_mut()
+            .filter(|c| !c.begun)
+            .map(|c| {
+                c.begun = true;
+                (c.ticket, c.target.clone())
+            })
+            .collect()
+    }
+
+    /// Hands the end of a model reload to the callback of the `dlmp.reload_models` call with `ticket`: the names of the
+    /// models whose file changed, or why none did. A stopped caller hears nothing.
+    pub fn deliver_model_reload(&mut self, ticket: u64, result: Result<Vec<String>, String>) {
+        let call = {
+            let mut reg = self.registries.borrow_mut();
+            let at = reg.model_reloads.iter().position(|c| c.ticket == ticket);
+            at.map(|i| reg.model_reloads.remove(i))
+        };
+        let Some(call) = call else { return };
+        self.answer(
+            call.resource,
+            ticket,
+            call.callback,
+            result,
+            bindings::model_reload_args,
+            |_| {},
+            "model reload",
+        );
     }
 
     /// Storage requests still waiting for their answer, with the writes a stopped resource left behind.
@@ -938,15 +1133,28 @@ impl ResourceHost {
         self.registries.borrow().owned.ids_of::<VehicleId>(id).len()
     }
 
-    /// Running resources, their active timers and the live memory of their Lua states (`perf`). Each state is collected in
-    /// full first: garbage the incremental collector has not reached yet would hide whether memory leaks.
+    /// Running resources, their active timers and the memory their Lua states hold (`perf`); no collection runs, so
+    /// garbage not collected yet is counted.
     pub fn census(&self) -> crate::perf::ResourceCensus {
         let running: Vec<&ResourceEntry> = self.resources.iter().filter(|r| r.running).collect();
         crate::perf::ResourceCensus {
             running: running.len(),
             timers: running.iter().map(|r| self.timer_count(r.id)).sum(),
-            lua_bytes: running.iter().map(|r| live_lua_bytes(&r.lua)).sum(),
+            lua_bytes: running.iter().map(|r| r.lua.used_memory()).sum(),
         }
+    }
+
+    /// The live memory of the running resources' Lua states and how long the full collection that measured it paused
+    /// the caller (`perf memory`): garbage the incremental collector has not reached yet would hide whether memory leaks.
+    pub fn live_lua(&self) -> (usize, Duration) {
+        let collecting = Instant::now();
+        let bytes = self
+            .resources
+            .iter()
+            .filter(|r| r.running)
+            .map(|r| live_lua_bytes(&r.lua))
+            .sum();
+        (bytes, collecting.elapsed())
     }
 
     /// Active (not yet exhausted/cancelled) timers owned by the resource.
@@ -988,14 +1196,311 @@ fn live_lua_bytes(lua: &Lua) -> usize {
     lua.used_memory()
 }
 
-/// Reads and compiles the resource's models (ADR 0074): a model whose base is not a plain object model the game keeps
-/// whole, or whose files break a limit, refuses the start.
+/// Reads, checks and compiles what clients get of the resource in `dir`; None when it gives them nothing. The files are
+/// read and hashed before anything runs: the files announced are the files served.
+fn compile_client(
+    dir: &Path,
+    manifest: &manifest::Manifest,
+    options: &PrepareOptions,
+) -> Result<Option<ClientResource>, ResourceError> {
+    let mut compiler = ImageCompiler::new(options.image_cache.clone());
+    let models = compile_models(dir, &manifest.models, &mut compiler)?;
+    let textures = compile_textures(dir, &manifest.textures, &manifest.models, &mut compiler)?;
+    let clothes = compile_clothes(dir, &manifest.clothes, &mut compiler)?;
+    let images = compile_images(dir, &manifest.images, &mut compiler)?;
+    let animations = compile_animations(dir, &manifest.animations)?;
+    let effects = compile_effects(&manifest.effects, &manifest.models)?;
+    let image_files = compiler.into_files();
+    let screens: Vec<crate::client_files::ClientScreen> = manifest
+        .screens
+        .iter()
+        .map(|(name, s)| crate::client_files::ClientScreen {
+            name: name.clone(),
+            page: s.page.clone(),
+            width: s.width,
+            height: s.height,
+        })
+        .collect();
+    if manifest.client.files.is_empty()
+        && models.is_empty()
+        && textures.is_empty()
+        && clothes.is_empty()
+        && images.is_empty()
+        && animations.is_empty()
+        && screens.is_empty()
+        && effects.is_empty()
+    {
+        return Ok(None);
+    }
+    // The generation is given at the start: see `start_prepared`.
+    ClientResource::load(
+        dir,
+        &manifest.name,
+        0,
+        &manifest.client.files,
+        crate::client_files::DeclaredParts {
+            models,
+            textures,
+            clothes,
+            images,
+            animations,
+            image_files,
+            screens,
+            effects,
+        },
+    )
+    .map(Some)
+    .map_err(ResourceError::Manifest)
+}
+
+/// Reads and checks the textures of the game's models the resource retextures (ADR 0082): a texture of a number that is
+/// no object, weapon, vehicle or skin of the game, a pair of a number and a texture another texture of the resource
+/// declares, a number a model of the resource replaces (ADR 0081), or an image that breaks a limit refuses the start. The
+/// images go to `compiler`; a texture that shows a screen (ADR 0108) has none.
+fn compile_textures(
+    dir: &Path,
+    textures: &std::collections::BTreeMap<String, super::manifest::TextureSection>,
+    models: &std::collections::BTreeMap<String, super::manifest::ModelSection>,
+    compiler: &mut ImageCompiler,
+) -> Result<Vec<crate::resource_models::DeclaredTexture>, ResourceError> {
+    use crate::object_models::is_placeable_model;
+    use crate::protocol::MAX_CLIENT_FILE_SIZE;
+    use crate::resource_models::{DeclaredTexture, TextureDraws};
+    use crate::sdk::is_retexturable_skin;
+    use crate::vehicle_models::is_vehicle_model;
+    let mut out: Vec<DeclaredTexture> = Vec::with_capacity(textures.len());
+    for (name, texture) in textures {
+        // 0: every model of the game (ADR 0107), which no texture of one model is.
+        let number = texture.model.unwrap_or(0);
+        if let Some(number) = texture.model
+            && !is_placeable_model(number)
+            && !is_vehicle_model(number)
+            && !is_retexturable_skin(number)
+        {
+            return Err(ResourceError::Manifest(format!(
+                "texture '{name}': {number} is no object, weapon, vehicle or skin model of the game"
+            )));
+        }
+        if let Some(other) = out.iter().find(|t| t.model == number && t.texture == texture.texture) {
+            return Err(ResourceError::Manifest(format!(
+                "textures '{}' and '{name}' both retexture '{}' of {}",
+                other.name,
+                texture.texture,
+                game_models_named(number)
+            )));
+        }
+        if let Some((model, _)) = models
+            .iter()
+            .find(|(_, m)| texture.model.is_some() && m.replaces == Some(number))
+        {
+            return Err(ResourceError::Manifest(format!(
+                "texture '{name}': model '{model}' replaces game model {number}, which then draws none of its textures"
+            )));
+        }
+        let draws = match (&texture.image, &texture.screen) {
+            (Some(image), _) => {
+                let failed =
+                    |e: &dyn std::fmt::Display| ResourceError::Manifest(format!("texture '{name}': '{image}': {e}"));
+                let path = files::file(dir, image).map_err(|e| failed(&e))?;
+                // Before the read: a file over the limit is not held in memory first.
+                if std::fs::metadata(&path).map_err(|e| failed(&e))?.len() > u64::from(MAX_CLIENT_FILE_SIZE) {
+                    return Err(failed(&format!("over {MAX_CLIENT_FILE_SIZE} bytes")));
+                }
+                let bytes = std::fs::read(&path).map_err(|e| failed(&e))?;
+                TextureDraws::Image(
+                    compiler
+                        .compile_encoded(&bytes, ImageKind::Color, "the image")
+                        .map_err(|e| failed(&e))?,
+                )
+            }
+            // The manifest gives a texture an image or a declared screen.
+            (None, screen) => TextureDraws::Screen(screen.clone().unwrap_or_default()),
+        };
+        out.push(DeclaredTexture {
+            name: name.clone(),
+            model: number,
+            texture: texture.texture.clone(),
+            draws,
+            chosen: texture.players == super::manifest::Players::Chosen,
+        });
+    }
+    Ok(out)
+}
+
+/// Checks the resource's effects (ADR 0107) against the game's models: an effect on a number that is no object, weapon,
+/// vehicle or skin of the game, a scrolling effect on a vehicle or a skin (no static mesh), a pair of a number and a
+/// texture another effect of the resource declares, or a number a model of the resource replaces (ADR 0081) refuses the
+/// start.
+fn compile_effects(
+    effects: &std::collections::BTreeMap<String, super::manifest::EffectSection>,
+    models: &std::collections::BTreeMap<String, super::manifest::ModelSection>,
+) -> Result<Vec<crate::client_files::ClientEffect>, ResourceError> {
+    use crate::object_models::is_placeable_model;
+    use crate::protocol::EFFECT_SCROLL;
+    use crate::sdk::is_retexturable_skin;
+    use crate::vehicle_models::is_vehicle_model;
+    let mut out: Vec<crate::client_files::ClientEffect> = Vec::with_capacity(effects.len());
+    for (name, effect) in effects {
+        let (properties, values) = effect.properties();
+        // The manifest gives a model only with a texture; 0 for every model of the game (ADR 0107).
+        let target = effect
+            .texture
+            .clone()
+            .map(|texture| (effect.model.unwrap_or(0), texture));
+        if let Some((number, texture)) = &target {
+            let number = *number;
+            let skinned = effect.model.is_some() && (is_vehicle_model(number) || is_retexturable_skin(number));
+            if effect.model.is_some() && !is_placeable_model(number) && !skinned {
+                return Err(ResourceError::Manifest(format!(
+                    "effect '{name}': {number} is no object, weapon, vehicle or skin model of the game"
+                )));
+            }
+            if skinned && properties & EFFECT_SCROLL != 0 {
+                return Err(ResourceError::Manifest(format!(
+                    "effect '{name}': scroll draws only on objects, weapons and the map, not on vehicle or skin model \
+                     {number}"
+                )));
+            }
+            if let Some(other) = out
+                .iter()
+                .find(|e| e.target.as_ref() == Some(&(number, texture.clone())))
+            {
+                return Err(ResourceError::Manifest(format!(
+                    "effects '{}' and '{name}' both draw on '{texture}' of {}",
+                    other.name,
+                    game_models_named(number)
+                )));
+            }
+            if let Some((model, _)) = models
+                .iter()
+                .find(|(_, m)| effect.model.is_some() && m.replaces == Some(number))
+            {
+                return Err(ResourceError::Manifest(format!(
+                    "effect '{name}': model '{model}' replaces game model {number}, which then draws none of its \
+                     textures"
+                )));
+            }
+        }
+        out.push(crate::client_files::ClientEffect {
+            name: name.clone(),
+            properties,
+            values,
+            target,
+            chosen: effect.players == Some(super::manifest::Players::Chosen),
+            overlay: effect.overlay.as_ref().map(|o| crate::client_files::ClientOverlay {
+                image: o.image.clone(),
+                rect: o.rect(),
+                tint: o.tint(),
+            }),
+        });
+    }
+    Ok(out)
+}
+
+/// Reads and checks the resource's images of entity textures (ADR 0087): an image that breaks a limit of a texture's
+/// image refuses the start. The images go to `compiler`.
+fn compile_images(
+    dir: &Path,
+    images: &std::collections::BTreeMap<String, super::manifest::ImageSection>,
+    compiler: &mut ImageCompiler,
+) -> Result<Vec<crate::resource_models::DeclaredImage>, ResourceError> {
+    use crate::protocol::MAX_CLIENT_FILE_SIZE;
+    use crate::resource_models::DeclaredImage;
+    let mut out = Vec::with_capacity(images.len());
+    for (name, image) in images {
+        let failed =
+            |e: &dyn std::fmt::Display| ResourceError::Manifest(format!("image '{name}': '{}': {e}", image.file));
+        let path = files::file(dir, &image.file).map_err(|e| failed(&e))?;
+        // Before the read: a file over the limit is not held in memory first.
+        if std::fs::metadata(&path).map_err(|e| failed(&e))?.len() > u64::from(MAX_CLIENT_FILE_SIZE) {
+            return Err(failed(&format!("over {MAX_CLIENT_FILE_SIZE} bytes")));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| failed(&e))?;
+        let image = compiler
+            .compile_encoded(&bytes, ImageKind::Color, "the image")
+            .map_err(|e| failed(&e))?;
+        out.push(DeclaredImage {
+            name: name.clone(),
+            image,
+        });
+    }
+    Ok(out)
+}
+
+/// Reads and checks the resource's animation blocks (ADR 0088): a block that breaks a rule refuses the start.
+fn compile_animations(
+    dir: &Path,
+    blocks: &std::collections::BTreeMap<String, super::manifest::AnimationSection>,
+) -> Result<Vec<crate::resource_animations::DeclaredBlock>, ResourceError> {
+    use crate::protocol::MAX_CLIENT_FILE_SIZE;
+    use crate::resource_animations::{DeclaredBlock, check_block};
+    let mut out = Vec::with_capacity(blocks.len());
+    for (name, block) in blocks {
+        let failed = |e: &dyn std::fmt::Display| {
+            ResourceError::Manifest(format!("animation block '{name}': '{}': {e}", block.file))
+        };
+        let path = files::file(dir, &block.file).map_err(|e| failed(&e))?;
+        // Before the read: a file over the limit is not held in memory first.
+        if std::fs::metadata(&path).map_err(|e| failed(&e))?.len() > u64::from(MAX_CLIENT_FILE_SIZE) {
+            return Err(failed(&format!("over {MAX_CLIENT_FILE_SIZE} bytes")));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| failed(&e))?;
+        let clips = check_block(&bytes).map_err(|e| failed(&e))?;
+        out.push(DeclaredBlock {
+            name: name.clone(),
+            bytes,
+            clips,
+        });
+    }
+    Ok(out)
+}
+
+/// Reads and compiles the resource's clothing items (ADR 0086) as ped model files (ADR 0080): a mesh that breaks a rule of
+/// a ped model refuses the start. The images go to `compiler`.
+fn compile_clothes(
+    dir: &Path,
+    clothes: &std::collections::BTreeMap<String, super::manifest::ClothingSection>,
+    compiler: &mut ImageCompiler,
+) -> Result<Vec<crate::resource_models::DeclaredClothing>, ResourceError> {
+    use crate::resource_models::{DeclaredClothing, MAX_MESH_FILE, ped};
+    let mut out = Vec::with_capacity(clothes.len());
+    for (name, item) in clothes {
+        let failed = |e: &dyn std::fmt::Display| {
+            ResourceError::Manifest(format!("clothing item '{name}': '{}': {e}", item.mesh))
+        };
+        let path = files::file(dir, &item.mesh).map_err(|e| failed(&e))?;
+        // Before the read: a file over the limit is not held in memory first.
+        if std::fs::metadata(&path).map_err(|e| failed(&e))?.len() > MAX_MESH_FILE as u64 {
+            return Err(failed(&format!("over {MAX_MESH_FILE} bytes")));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| failed(&e))?;
+        let compiled = ped::compile(&bytes, compiler, ped::PedUse::ClothingItem, None)
+            .map_err(|e| ResourceError::Manifest(format!("clothing item '{name}': {e}")))?;
+        out.push(DeclaredClothing {
+            name: name.clone(),
+            slot: crate::clothing::slot_number(&item.slot).expect("checked by the manifest"),
+            mesh: compiled.bytes,
+            images: compiled.images,
+        });
+    }
+    Ok(out)
+}
+
+/// Reads and compiles the resource's models (ADR 0074): an object model whose base is not a plain object model the game
+/// keeps whole, a vehicle model (ADR 0079) whose base is not a car, a ped model (ADR 0080) whose base is not a plain ped
+/// skin or that names a collision file, a model other than a vehicle model that lists paintjobs, surfaces (ADR 0110) of a
+/// model that is no object model or has a collision file, or that name a material or surface that does not exist, a
+/// model whose files break a limit, or a replacement (ADR 0081) of a number of another kind or one another model of the resource replaces,
+/// refuses the start. The images go to `compiler`.
 fn compile_models(
     dir: &Path,
     models: &std::collections::BTreeMap<String, super::manifest::ModelSection>,
-) -> Result<Vec<(String, u16, crate::resource_models::CompiledModel)>, ResourceError> {
-    use crate::object_models::{is_object_model, model_breakable, model_scalable};
-    use crate::resource_models::{MAX_COLLISION_FILE, MAX_MESH_FILE, compile};
+    compiler: &mut ImageCompiler,
+) -> Result<Vec<crate::resource_models::DeclaredModel>, ResourceError> {
+    use crate::object_models::{is_object_model, is_placeable_model, model_breakable, model_scalable};
+    use crate::resource_models::{DeclaredModel, MAX_COLLISION_FILE, MAX_MESH_FILE, compile, ped, vehicle};
+    use crate::sdk::is_ped_base;
+    use crate::vehicle_models::{base_parts, is_vehicle_base, is_vehicle_model, vehicle_kind};
     let read = |name: &str, file: &str, limit: usize| -> Result<Vec<u8>, ResourceError> {
         let failed = |e: &dyn std::fmt::Display| ResourceError::Manifest(format!("model '{name}': '{file}': {e}"));
         let path = files::file(dir, file).map_err(|e| failed(&e))?;
@@ -1005,11 +1510,107 @@ fn compile_models(
         }
         std::fs::read(&path).map_err(|e| failed(&e))
     };
-    let mut out = Vec::with_capacity(models.len());
+    let mut out: Vec<DeclaredModel> = Vec::with_capacity(models.len());
     for (name, model) in models {
+        let is_vehicle = is_vehicle_model(model.base);
+        let is_ped = model.base <= crate::protocol::MAX_PED_BASE;
+        if let Some(replaces) = model.replaces {
+            // A vehicle or a ped plays as its base, so it can only stand for it.
+            let fits = if is_vehicle || is_ped {
+                replaces == model.base
+            } else {
+                is_placeable_model(replaces)
+            };
+            if !fits {
+                return Err(ResourceError::Manifest(format!(
+                    "model '{name}': replaces {replaces}, which {}",
+                    if is_vehicle || is_ped {
+                        "is not its base: a vehicle or ped model replaces only its base"
+                    } else {
+                        "is no object or weapon model of the game"
+                    }
+                )));
+            }
+            if let Some(other) = out.iter().find(|m| m.replaces == Some(replaces)) {
+                return Err(ResourceError::Manifest(format!(
+                    "models '{}' and '{name}' both replace {replaces}",
+                    other.name
+                )));
+            }
+        }
+        if model.players.is_some() && model.replaces.is_none() {
+            return Err(ResourceError::Manifest(format!(
+                "model '{name}': players is only for a model that replaces a game model"
+            )));
+        }
+        if is_ped && !is_ped_base(model.base) {
+            return Err(ResourceError::Manifest(format!(
+                "model '{name}': base {} must be a plain ped skin of the game: not the player character (0), a story                  character or a dressed skin",
+                model.base
+            )));
+        }
+        if !is_vehicle && !model.paintjobs.is_empty() {
+            return Err(ResourceError::Manifest(format!(
+                "model '{name}': only a vehicle model has paintjobs"
+            )));
+        }
+        if model.paintjobs.len() > vehicle::MAX_PAINTJOBS {
+            return Err(ResourceError::Manifest(format!(
+                "model '{name}': a vehicle model has up to {} paintjobs",
+                vehicle::MAX_PAINTJOBS
+            )));
+        }
+        if let Some([on, off]) = model.hours {
+            if is_vehicle || is_ped {
+                return Err(ResourceError::Manifest(format!(
+                    "model '{name}': only an object model has hours of the day"
+                )));
+            }
+            if on > 23 || off > 23 || on == off {
+                return Err(ResourceError::Manifest(format!(
+                    "model '{name}': hours [{on}, {off}] must be two different whole hours from 0 to 23"
+                )));
+            }
+        }
+        if model.surfaces.is_some() && (is_vehicle || is_ped) {
+            return Err(ResourceError::Manifest(format!(
+                "model '{name}': only an object model has surfaces; a vehicle or ped model collides as its base"
+            )));
+        }
+        if model.surfaces.is_some() && model.collision.is_some() {
+            return Err(ResourceError::Manifest(format!(
+                "model '{name}': surfaces are for a collision from the glb; the collision file names its own"
+            )));
+        }
+        let surfaces = model
+            .surfaces
+            .iter()
+            .flatten()
+            .map(|(material, surface)| match crate::surfaces::surface(surface) {
+                Some(number) => Ok((material.clone(), number)),
+                None => Err(ResourceError::Manifest(format!(
+                    "model '{name}': surface '{surface}' of material '{material}' is no surface of the game"
+                ))),
+            })
+            .collect::<Result<std::collections::BTreeMap<String, u8>, _>>()?;
+        if is_ped && model.collision.is_some() {
+            return Err(ResourceError::Manifest(format!(
+                "model '{name}': a ped model has no collision file; it collides as its base"
+            )));
+        }
+        // A train carriage comes with its engine, so a model of one only replaces it.
+        if is_vehicle && !is_vehicle_base(model.base) && model.replaces != Some(model.base) {
+            return Err(ResourceError::Manifest(format!(
+                "model '{name}': base {} must be a vehicle the server spawns, or a train carriage the model replaces",
+                model.base
+            )));
+        }
         // Clients copy a plain object model only: one without a damaged look or a time of day, which is what keeps a
         // model at its own size.
-        if !is_object_model(model.base) || model_breakable(model.base) || !model_scalable(model.base) {
+        if !is_vehicle
+            && !is_ped
+            && (!is_object_model(model.base) || model_breakable(model.base) || !model_scalable(model.base))
+        {
             return Err(ResourceError::Manifest(format!(
                 "model '{name}': base {} must be a plain object model the game does not break, without a damaged look \
                  or a time of day",
@@ -1021,9 +1622,49 @@ fn compile_models(
             Some(file) => Some(read(name, file, MAX_COLLISION_FILE)?),
             None => None,
         };
-        let compiled = compile(&mesh, collision.as_deref())
-            .map_err(|e| ResourceError::Manifest(format!("model '{name}': {e}")))?;
-        out.push((name.clone(), model.base, compiled));
+        let paintjobs = model
+            .paintjobs
+            .iter()
+            .map(|file| read(name, file, vehicle::MAX_PAINTJOB_FILE))
+            .collect::<Result<Vec<_>, _>>()?;
+        let paintjobs: Vec<&[u8]> = paintjobs.iter().map(Vec::as_slice).collect();
+        let compiled = if is_ped {
+            ped::compile(&mesh, compiler, ped::PedUse::Skin, model.lod_distances.as_deref())
+        } else if let Some(kind) = vehicle_kind(model.base).filter(|_| is_vehicle) {
+            vehicle::compile(
+                &mesh,
+                collision.as_deref(),
+                &paintjobs,
+                kind,
+                base_parts(model.base),
+                model.lod_distances.as_deref(),
+                compiler,
+            )
+        } else {
+            compile(
+                &mesh,
+                collision.as_deref(),
+                model.hours,
+                &surfaces,
+                model.lod_distances.as_deref(),
+                compiler,
+            )
+        }
+        .map_err(|e| ResourceError::Manifest(format!("model '{name}': {e}")))?;
+        // A replacement draws the game's entities, which neither break nor keep hours nor move parts of the model.
+        if model.replaces.is_some() && (compiled.breakable || compiled.timed_or_moving) {
+            return Err(ResourceError::Manifest(format!(
+                "model '{name}': a model that replaces a game model has no broken look, pieces, hours of the day or \
+                 moving parts"
+            )));
+        }
+        out.push(DeclaredModel {
+            name: name.clone(),
+            base: model.base,
+            replaces: model.replaces,
+            chosen: model.players == Some(super::manifest::Players::Chosen),
+            compiled,
+        });
     }
     Ok(out)
 }

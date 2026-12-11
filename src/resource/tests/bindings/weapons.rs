@@ -141,6 +141,9 @@ fn weapon_properties_and_allowed_weapons_from_lua() {
                 probe("heavy " .. tostring(ok) .. " " .. tostring(err ~= nil))
                 probe("number flag " .. tostring(pcall(dlmp.set_weapon_property, 24, nil, "heavy", 1)))
                 probe("move_speed " .. dlmp.weapon_property(24, "pro", "move_speed"))
+                probe("set " .. tostring(dlmp.set_weapon_property(24, nil, "anim_breakout_time", 0.25)))
+                probe("anim_breakout_time " .. dlmp.weapon_property(24, nil, "anim_breakout_time"))
+                probe("boolean breakout " .. tostring(pcall(dlmp.set_weapon_property, 24, nil, "anim_breakout_time", true)))
                 probe("allowed " .. tostring(dlmp.is_weapon_allowed(38)))
                 probe("ban " .. tostring(dlmp.set_weapon_allowed(38, false)))
                 probe("allowed " .. tostring(dlmp.is_weapon_allowed(38)))
@@ -167,6 +170,9 @@ fn weapon_properties_and_allowed_weapons_from_lua() {
             "heavy nil true",
             "number flag false",
             "move_speed 1.5",
+            "set true",
+            "anim_breakout_time 0.25",
+            "boolean breakout false",
             "allowed true",
             "ban true",
             "allowed false",

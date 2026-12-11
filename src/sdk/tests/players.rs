@@ -646,7 +646,7 @@ fn set_skin_validates_model_and_targets_the_owner() {
         }
     );
     // The new appearance is now the server-stored state, so the player's view reports it (others read it from
-    // the next RemotePlayerSync, which serializes the stored skin+variant).
+    // the next PlayerTraits, which carry the stored skin+variant).
     let v = s.api().player(PlayerId(0)).expect("player exists");
     assert_eq!((v.skin, v.variant), (9, 12345));
 

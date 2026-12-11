@@ -14,9 +14,9 @@ use crate::protocol::{
     CAMERA_FIXED, CAMERA_OWN, CAMERA_SPECTATE, CAMERA_SPECTATE_VEHICLE, CHAT_LEN, DEFAULT_DEATH_POSE,
     DEFAULT_FIGHTING_STYLE, DEFAULT_GRAVITY, DIALOG_INPUT, DIALOG_LIST, DIALOG_NO_ITEM, DamageReportBody, Frame,
     Inbound, JET_STRAFE_MAX, KEY_FIRE, MAX_EXTINGUISH_RADIUS, MAX_FIRE_SIZE, MAX_SPECIAL_ACTION, MAX_VITAL_SET,
-    MENU_INPUT_HOVER, MIN_FIRE_SIZE, NO_AIM_TARGET, NO_PLAYER, PLAYER_COLOR_DEFAULT, Ray, SPECIAL_ACTION_DANCE1,
-    SPECIAL_ACTION_DANCE3, SPECIAL_ACTION_HANDS_UP, SPECIAL_ACTION_JETPACK, SPECIAL_ACTION_NONE, SPECIAL_ACTION_PHONE,
-    ShotHit, ShotRewind, VehicleDamageStatus, VehicleState, WEAPON_EXPLOSION,
+    MENU_INPUT_HOVER, MIN_FIRE_SIZE, NO_AIM_TARGET, NO_PLAYER, PLAYER_COLOR_DEFAULT, PlayerTraits, Ray,
+    SPECIAL_ACTION_DANCE1, SPECIAL_ACTION_DANCE3, SPECIAL_ACTION_HANDS_UP, SPECIAL_ACTION_JETPACK, SPECIAL_ACTION_NONE,
+    SPECIAL_ACTION_PHONE, ShotHit, ShotRewind, VehicleDamageStatus, VehicleState, WEAPON_EXPLOSION,
 };
 use crate::reliable::RELIABLE_RTO_MIN;
 use crate::roster::gen_of;
@@ -36,13 +36,21 @@ use crate::world_scope::WorldScope;
 use std::time::{Duration, Instant};
 
 mod actors;
+mod animations;
 mod bundles;
+mod clothing;
 mod colshape_crossings;
 mod damage;
+mod dirt;
+mod draw_distances;
 mod effects;
+mod entity_textures;
 mod frame;
 mod handshake_protection;
 mod lifecycle;
+mod model_changes;
+mod model_hours;
+mod model_physics;
 mod physics;
 mod pickups;
 mod player;
@@ -51,12 +59,16 @@ mod projectiles;
 mod rc;
 mod resource_models;
 mod shots;
+mod sounds;
 mod streaming;
+mod surface_properties;
 mod towing;
+mod variants;
 mod vehicles;
 mod views;
 mod voice;
 mod waypoint;
+mod wheel_contact;
 mod world_elements;
 
 // Kills `a`'s player via the reliable DeathReport — the SOLE death-commit path (ADR 0017), as the connection's first
@@ -351,6 +363,8 @@ fn armed_vehicle(s: &mut Session, model: u16) -> u32 {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid vehicle")
         .0
@@ -407,6 +421,25 @@ fn relayed_frame(sends: &[Send]) -> Frame {
 }
 
 // Puts the players in one new team.
+// The traits of player `subject` the last `PlayerTraits` among `sends` gives `viewer`.
+fn traits_to(sends: &[Send], viewer: SocketAddr, subject: u32) -> Option<PlayerTraits> {
+    sends
+        .iter()
+        .rev()
+        .filter(|sd| sd.to.contains(&viewer))
+        .find_map(|sd| match sd.packet {
+            Outbound::PlayerTraits { id, traits, .. } if id == subject => Some(traits),
+            _ => None,
+        })
+}
+
+// A frame of `from`, then the tick that tells its viewers what changed.
+fn sync_and_tick(s: &mut Session, from: SocketAddr, seq: u32, frame: Frame) -> Vec<Send> {
+    let mut sends = s.handle(Inbound::PlayerSync { seq, frame }, from);
+    sends.extend(s.tick());
+    sends
+}
+
 fn one_team(s: &mut Session, ids: &[u32], friendly_fire: bool) -> crate::sdk::TeamId {
     let team = s.api().add_team("red", 0xFF0000, friendly_fire).expect("team");
     for &id in ids {
@@ -516,6 +549,8 @@ fn infernus_at(s: &mut Session, pos: [f32; 3]) -> u32 {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid vehicle")
         .0
@@ -613,6 +648,7 @@ fn driving_state(pos: [f32; 3]) -> VehicleState {
         hydraulics: 0,
         hydraulic_axes: [0, 0],
         pose_rev: 0,
+        wheels: 0,
     }
 }
 
@@ -694,6 +730,8 @@ fn vehicle_of(s: &mut Session, model: u16, pos: [f32; 3]) -> u32 {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid vehicle")
         .0
@@ -734,6 +772,8 @@ fn vehicle_kill_pair(s: &mut Session, weapon: u32) -> (u64, u64, u32) {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid vehicle")
         .0
@@ -807,6 +847,8 @@ fn ram_pair(s: &mut Session, victim_pos: [f32; 3], car_pos: [f32; 3], seat: Opti
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid vehicle")
         .0
@@ -833,6 +875,8 @@ fn aircraft_pair(s: &mut Session, model: u16, seat: u8) -> u64 {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid vehicle")
         .0
@@ -952,6 +996,8 @@ fn add_rc(s: &mut Session, model: u16) -> u32 {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid vehicle")
         .0

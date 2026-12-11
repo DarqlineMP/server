@@ -160,6 +160,7 @@ impl Roster {
         c.player.note_physics_acks(|event| c.reliable.acked(event), now);
         c.player.note_warp_ack(|event| c.reliable.acked(event), now);
         c.shown_elements.note_sea_acks(|event| c.reliable.acked(event), now);
+        c.shown_elements.note_gravity_acks(|event| c.reliable.acked(event), now);
         c.player.vitals.note_acks(|event| c.reliable.acked(event), now);
         c.player
             .multiplier_delivery

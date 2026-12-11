@@ -30,6 +30,7 @@ struct SourceObject {
     every_world: bool,
     stream_distance: Option<f64>,
     scale: f64,
+    collision: bool,
     name: Option<String>,
 }
 
@@ -273,6 +274,9 @@ fn object_entry(o: &SourceObject, n: usize, every_interior: i64, report: &mut Re
                 o.line,
             );
         }
+    }
+    if !o.collision {
+        entry.insert("collision".into(), false.into());
     }
     Some(entry)
 }

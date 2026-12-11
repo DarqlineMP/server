@@ -30,6 +30,307 @@ pub const MIN_SEA_LEVEL: f32 = -100.0;
 /// The highest sea level a resource may set, m: the game keeps the water of interiors, above 950, apart from the sea.
 pub const MAX_SEA_LEVEL: f32 = 900.0;
 
+/// The shortest draw distance a resource may give a model, m.
+pub const MIN_MODEL_DRAW_DISTANCE: f32 = 1.0;
+
+/// The longest draw distance a resource may give a model, m.
+pub const MAX_MODEL_DRAW_DISTANCE: f32 = 750.0;
+
+/// `ModelDrawDistances` distance of a model that draws as far as the game's own value says.
+pub const GAME_DRAW_DISTANCE: f32 = 0.0;
+
+/// Models with a draw distance at a time: their `ModelDrawDistances` parts fit the reliable lane of a newcomer.
+pub const MAX_MODEL_DRAW_DISTANCES: usize = 1024;
+
+/// One `ModelDrawDistances` entry: the model and its distance.
+pub const MODEL_DRAW_DISTANCE_ENTRY_LEN: usize = 2 + 4;
+
+pub const MODEL_DRAW_DISTANCES_PER_PACKET: usize = 128;
+
+pub const MODEL_DRAW_DISTANCES_BODY_LEN: usize = MODEL_DRAW_DISTANCES_PER_PACKET * MODEL_DRAW_DISTANCE_ENTRY_LEN;
+
+/// The last hour of the day a timed model may come on at.
+pub const MAX_MODEL_HOUR_ON: u8 = 23;
+
+/// The last hour of the day a timed model may go off at: 24 is the end of the day.
+pub const MAX_MODEL_HOUR_OFF: u8 = 24;
+
+/// `ModelHours` hours, both of them, of a model that keeps its own.
+pub const GAME_MODEL_HOURS: u8 = 0xFF;
+
+/// Hours a resource set at a time, over every model and resource: the `ModelHours` parts of the models they cover fit
+/// the reliable lane of a newcomer.
+pub const MAX_MODEL_HOURS: usize = 1024;
+
+/// One `ModelHours` entry: the model and its hours on and off.
+pub const MODEL_HOURS_ENTRY_LEN: usize = 2 + 1 + 1;
+
+pub const MODEL_HOURS_PER_PACKET: usize = 128;
+
+pub const MODEL_HOURS_BODY_LEN: usize = MODEL_HOURS_PER_PACKET * MODEL_HOURS_ENTRY_LEN;
+
+/// The physical properties of a game object model a resource may set (ADR 0109), in their wire order, each with its
+/// range: mass (kg), turn mass, air resistance (the share of speed kept each step), elasticity, submerged (the percentage
+/// under water when it floats), uproot limit, damage multiplier.
+pub const MODEL_PHYSICS_PROPERTIES: [(&str, std::ops::RangeInclusive<f32>); MODEL_PHYSICS_VALUES] = [
+    ("mass", 1.0..=90_000.0),
+    ("turn_mass", 0.001..=1_000_000.0),
+    ("air_resistance", 0.0..=1.0),
+    ("elasticity", 0.0..=1.0),
+    ("submerged", 1.0..=1000.0),
+    ("uproot_limit", 0.0..=100_000.0),
+    ("damage_multiplier", 0.0..=100.0),
+];
+
+/// The numeric properties of `ModelPhysics`; the index of `mass` among them is `MODEL_PHYSICS_MASS`.
+pub const MODEL_PHYSICS_VALUES: usize = 7;
+
+pub const MODEL_PHYSICS_MASS: usize = 0;
+
+/// The `ModelPhysics` bit of `fixed` among the bits of the values set.
+pub const MODEL_PHYSICS_FIXED: u8 = 0x80;
+
+/// Physical properties resources set at a time, over every model and resource: the `ModelPhysics` parts of the models
+/// they cover fit the reliable lane of a newcomer.
+pub const MAX_MODEL_PHYSICS: usize = 1024;
+
+/// One `ModelPhysics` entry: the model, the bits of the properties set and a value for each.
+pub const MODEL_PHYSICS_ENTRY_LEN: usize = 2 + 1 + MODEL_PHYSICS_VALUES * 4;
+
+pub const MODEL_PHYSICS_PER_PACKET: usize = 32;
+
+pub const MODEL_PHYSICS_BODY_LEN: usize = MODEL_PHYSICS_PER_PACKET * MODEL_PHYSICS_ENTRY_LEN;
+
+/// Physical properties a resource gives a game object model (ADR 0109). A property left out keeps the game's value; the
+/// default keeps every one.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ModelPhysics {
+    /// The values of `MODEL_PHYSICS_PROPERTIES`, in its order.
+    pub values: [Option<f32>; MODEL_PHYSICS_VALUES],
+    /// The objects stay where they stand whatever hits them; such a model takes no mass.
+    pub fixed: bool,
+}
+
+impl ModelPhysics {
+    /// The first property out of its range, by name with its value.
+    pub fn out_of_range(&self) -> Option<(&'static str, f32)> {
+        self.values
+            .iter()
+            .zip(MODEL_PHYSICS_PROPERTIES.iter())
+            .find_map(|(value, (name, range))| value.filter(|v| !range.contains(v)).map(|v| (*name, v)))
+    }
+
+    /// Whether the model is fixed and has a mass too, which a fixed model does not take.
+    pub fn fixed_with_mass(&self) -> bool {
+        self.fixed && self.values[MODEL_PHYSICS_MASS].is_some()
+    }
+
+    fn bits(&self) -> u8 {
+        let set = self
+            .values
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_some())
+            .fold(0u8, |bits, (i, _)| bits | 1 << i);
+        if self.fixed { set | MODEL_PHYSICS_FIXED } else { set }
+    }
+}
+
+/// The largest change of a surface's tyre grip in full rain, in hundredths either way.
+pub const MAX_SURFACE_WET_GRIP: i8 = 100;
+
+/// `adhesion` of `SurfaceProperties`, by index: how the surface slides against others, tyres included.
+pub const SURFACE_ADHESIONS: [&str; 6] = ["rubber", "hard", "road", "loose", "sand", "wet"];
+
+/// `skidmarks` of `SurfaceProperties`, by index: the marks tyres leave.
+pub const SURFACE_SKIDMARKS: [&str; 3] = ["normal", "mud", "sand"];
+
+/// `bullet_effect` of `SurfaceProperties`, by index: what a bullet throws up where it hits; `none` leaves no hole or
+/// debris either.
+pub const SURFACE_BULLET_EFFECTS: [&str; 5] = ["none", "sparks", "sand", "wood", "dust"];
+
+/// The switches of `SurfaceProperties`, in their order there and in the `SurfaceProperties` bits after the four values.
+pub const SURFACE_SWITCHES: [&str; SURFACE_SWITCH_COUNT] = ["shoot_through", "see_through", "steep_slope", "climbable"];
+
+pub const SURFACE_SWITCH_COUNT: usize = 4;
+
+// The bits of `SurfaceProperties.set`: the four values, then the switches.
+const SURFACE_SET_WET_GRIP: u8 = 1 << 0;
+const SURFACE_SET_ADHESION: u8 = 1 << 1;
+const SURFACE_SET_SKIDMARKS: u8 = 1 << 2;
+const SURFACE_SET_BULLET_EFFECT: u8 = 1 << 3;
+const SURFACE_SET_FIRST_SWITCH: usize = 4;
+
+/// Surface properties resources set at a time, over every surface and resource.
+pub const MAX_SURFACE_PROPERTIES: usize = 1024;
+
+/// One `SurfaceProperties` entry: the surface, the bits of the properties set, wet grip, adhesion, skidmarks, bullet
+/// effect and the switches.
+pub const SURFACE_PROPERTIES_ENTRY_LEN: usize = 1 + 1 + 5;
+
+/// Entries of a `SurfaceProperties` part: every surface of the game fits three.
+pub const SURFACE_PROPERTIES_PER_PACKET: usize = 64;
+
+pub const SURFACE_PROPERTIES_BODY_LEN: usize = SURFACE_PROPERTIES_PER_PACKET * SURFACE_PROPERTIES_ENTRY_LEN;
+
+/// Properties a resource gives a game surface (ADR 0110), in the units of the wire. A property left out keeps the game's
+/// value; the default keeps every one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SurfaceProperties {
+    /// How much the tyre grip changes in full rain, in hundredths: within `MAX_SURFACE_WET_GRIP` either way.
+    pub wet_grip: Option<i8>,
+    /// An index of `SURFACE_ADHESIONS`.
+    pub adhesion: Option<u8>,
+    /// An index of `SURFACE_SKIDMARKS`.
+    pub skidmarks: Option<u8>,
+    /// An index of `SURFACE_BULLET_EFFECTS`.
+    pub bullet_effect: Option<u8>,
+    /// The values of `SURFACE_SWITCHES`, in its order.
+    pub switches: [Option<bool>; SURFACE_SWITCH_COUNT],
+}
+
+impl SurfaceProperties {
+    /// Whether every value set is one the game takes.
+    pub fn in_range(&self) -> bool {
+        self.wet_grip
+            .is_none_or(|g| g.unsigned_abs() <= MAX_SURFACE_WET_GRIP.unsigned_abs())
+            && self.adhesion.is_none_or(|a| usize::from(a) < SURFACE_ADHESIONS.len())
+            && self.skidmarks.is_none_or(|s| usize::from(s) < SURFACE_SKIDMARKS.len())
+            && self
+                .bullet_effect
+                .is_none_or(|b| usize::from(b) < SURFACE_BULLET_EFFECTS.len())
+    }
+
+    fn set_bits(&self) -> u8 {
+        let values = [
+            (self.wet_grip.is_some(), SURFACE_SET_WET_GRIP),
+            (self.adhesion.is_some(), SURFACE_SET_ADHESION),
+            (self.skidmarks.is_some(), SURFACE_SET_SKIDMARKS),
+            (self.bullet_effect.is_some(), SURFACE_SET_BULLET_EFFECT),
+        ];
+        let set = values
+            .iter()
+            .filter(|(set, _)| *set)
+            .fold(0, |bits, (_, bit)| bits | bit);
+        self.switches
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_some())
+            .fold(set, |bits, (i, _)| bits | 1 << (SURFACE_SET_FIRST_SWITCH + i))
+    }
+
+    // One entry after its surface byte, or None when it is not one the server writes: a value out of range, a value or
+    // a switch of a property left out that is not zero, a bit past the switches.
+    fn read(e: &[u8]) -> Option<SurfaceProperties> {
+        let set = e[0];
+        let switches_byte = e[5];
+        if switches_byte >> SURFACE_SWITCH_COUNT != 0 {
+            return None;
+        }
+        let mut switches = [None; SURFACE_SWITCH_COUNT];
+        for (i, switch) in switches.iter_mut().enumerate() {
+            let on = switches_byte & 1 << i != 0;
+            if set & 1 << (SURFACE_SET_FIRST_SWITCH + i) != 0 {
+                *switch = Some(on);
+            } else if on {
+                return None;
+            }
+        }
+        let bytes = [
+            (SURFACE_SET_WET_GRIP, e[1]),
+            (SURFACE_SET_ADHESION, e[2]),
+            (SURFACE_SET_SKIDMARKS, e[3]),
+            (SURFACE_SET_BULLET_EFFECT, e[4]),
+        ];
+        if bytes.iter().any(|&(bit, byte)| set & bit == 0 && byte != 0) {
+            return None;
+        }
+        let value = |bit: u8, byte: u8| (set & bit != 0).then_some(byte);
+        let properties = SurfaceProperties {
+            wet_grip: value(SURFACE_SET_WET_GRIP, e[1]).map(|b| b as i8),
+            adhesion: value(SURFACE_SET_ADHESION, e[2]),
+            skidmarks: value(SURFACE_SET_SKIDMARKS, e[3]),
+            bullet_effect: value(SURFACE_SET_BULLET_EFFECT, e[4]),
+            switches,
+        };
+        properties.in_range().then_some(properties)
+    }
+}
+
+/// Writes one `SurfaceProperties` entry; the default `properties` give the surface the game's back.
+pub fn put_surface_properties_entry(out: &mut Vec<u8>, surface: u8, properties: &SurfaceProperties) {
+    out.push(surface);
+    out.push(properties.set_bits());
+    out.push(properties.wet_grip.unwrap_or(0) as u8);
+    out.push(properties.adhesion.unwrap_or(0));
+    out.push(properties.skidmarks.unwrap_or(0));
+    out.push(properties.bullet_effect.unwrap_or(0));
+    let switches = properties
+        .switches
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| **s == Some(true))
+        .fold(0u8, |bits, (i, _)| bits | 1 << i);
+    out.push(switches);
+}
+
+/// The entries of a `SurfaceProperties` body the decoder accepted, as (surface, properties).
+pub fn surface_properties_entries(
+    count: u8,
+    entries: &[u8; SURFACE_PROPERTIES_BODY_LEN],
+) -> Vec<(u8, SurfaceProperties)> {
+    entries[..usize::from(count) * SURFACE_PROPERTIES_ENTRY_LEN]
+        .chunks(SURFACE_PROPERTIES_ENTRY_LEN)
+        .filter_map(|e| SurfaceProperties::read(&e[1..]).map(|p| (e[0], p)))
+        .collect()
+}
+
+/// `EntityTextures.kind`.
+pub const ENTITY_VEHICLE: u8 = 0;
+
+pub const ENTITY_PLAYER: u8 = 1;
+
+pub const ENTITY_ACTOR: u8 = 2;
+
+pub const ENTITY_OBJECT: u8 = 3;
+
+/// Textures one vehicle, player, actor or object holds at most (ADR 0087).
+pub const MAX_ENTITY_TEXTURES: usize = 16;
+
+/// Effects one vehicle, player, actor or object holds at most (ADR 0107).
+pub const MAX_ENTITY_EFFECTS: usize = 16;
+
+/// `EntityTextures` entry target: a texture of a game model by its name.
+pub const TEXTURE_TARGET_NAME: u8 = 0;
+
+/// A material of a resource model, by its name.
+pub const TEXTURE_TARGET_MATERIAL: u8 = 1;
+
+/// The livery of a vehicle's body.
+pub const TEXTURE_TARGET_PAINTJOB: u8 = 2;
+
+/// Material slots a resource model has at most.
+pub const MAX_MODEL_MATERIALS: u8 = 8;
+
+/// One `EntityTextures` entry: the image number, the target, a reserved byte and the texture or material name.
+pub const ENTITY_TEXTURE_ENTRY_LEN: usize = 4 + TEXTURE_NAME_LEN;
+
+pub const ENTITY_TEXTURES_BODY_LEN: usize = MAX_ENTITY_TEXTURES * ENTITY_TEXTURE_ENTRY_LEN;
+
+/// Clips of the game one player or actor plays a resource's clip in place of at most (ADR 0088).
+pub const MAX_ANIMATION_REPLACEMENTS: usize = 24;
+
+/// Bytes of a game animation block name, NUL-padded: the game keeps block names in 16 bytes.
+pub const GAME_ANIM_BLOCK_LEN: usize = 16;
+
+/// Bytes of a clip name, NUL-padded: an IFP file keeps clip names in 24 bytes.
+pub const GAME_ANIM_CLIP_LEN: usize = 24;
+
+/// One `AnimationReplacements` entry: the game's block and clip, the block number and the clip's index in that block.
+pub const ANIMATION_REPLACEMENT_ENTRY_LEN: usize = GAME_ANIM_BLOCK_LEN + GAME_ANIM_CLIP_LEN + 4;
+
+pub const ANIMATION_REPLACEMENTS_BODY_LEN: usize = MAX_ANIMATION_REPLACEMENTS * ANIMATION_REPLACEMENT_ENTRY_LEN;
+
 const PKT_PICKUP_SYNC: u8 = 0x12;
 
 const PKT_PICKUP_TOUCH: u8 = 0x13;
@@ -51,6 +352,22 @@ const PKT_BUILDING_REMOVAL: u8 = 0xAB;
 const PKT_WATER_LEVEL: u8 = 0xAC;
 const PKT_WATER_APPLIED: u8 = 0xAD;
 
+const PKT_WORLD_GRAVITY: u8 = 0xBD;
+
+const PKT_MODEL_DRAW_DISTANCES: u8 = 0xB6;
+
+const PKT_MODEL_HOURS: u8 = 0xC2;
+
+const PKT_MODEL_PHYSICS: u8 = 0xC8;
+
+const PKT_SURFACE_PROPERTIES: u8 = 0xC9;
+
+const PKT_ENTITY_TEXTURES: u8 = 0xB9;
+
+const PKT_ENTITY_EFFECTS: u8 = 0xCD;
+
+const PKT_ANIMATION_REPLACEMENTS: u8 = 0xBC;
+
 const PKT_PLAYER_WAYPOINT: u8 = 0x9D;
 
 const PKT_SET_WAYPOINT: u8 = 0x9E;
@@ -66,6 +383,8 @@ const PKT_CHECKPOINT: u8 = 0x67;
 const PKT_BLIP: u8 = 0x68;
 
 const PKT_GANG_ZONE: u8 = 0x71;
+
+const PKT_WORLD_MARKER: u8 = 0xBF;
 
 /// Highest weather id: the weather type runs 0..=22 and the client indexes its timecycle table by it, so a higher id
 /// would read out of bounds. Rejected before relay.
@@ -104,6 +423,9 @@ pub const ATTACH_PLAYER: u8 = 1;
 /// An object may also follow an object.
 pub const ATTACH_OBJECT: u8 = 3;
 
+/// A sound may also follow an actor.
+pub const ATTACH_ACTOR: u8 = 4;
+
 /// `ObjectState` bounds: an offset from the parent, a rotation in degrees and a movement's time.
 pub const MAX_OBJECT_OFFSET: f32 = 1000.0;
 
@@ -113,6 +435,10 @@ pub const MAX_OBJECT_MOVE_MS: u32 = 3_600_000;
 
 /// `ObjectState.bone`: 0 is the player's root, 1..=MAX_OBJECT_BONE a body bone.
 pub const MAX_OBJECT_BONE: u8 = 17;
+
+/// The satchel charge's model. The game drops a satchel stuck to an object without collision, and a client drops an
+/// object of this model from a parent object the same way: one hangs on no object.
+pub const SATCHEL_OBJECT_MODEL: u16 = 363;
 
 /// `ObjectState.scale` bounds, times the model's size.
 pub const MIN_OBJECT_SCALE: f32 = 0.1;
@@ -181,6 +507,20 @@ pub const CHECKPOINT_AIR: u8 = 3;
 
 pub const CHECKPOINT_AIR_FINISH: u8 = 4;
 
+/// `WorldMarker.kind`: a cylinder standing on the ground or the water.
+pub const WORLD_MARKER_CYLINDER: u8 = 0;
+
+/// `WorldMarker.kind`: a cone pointing down, set on a surface within 1.5 m below it.
+pub const WORLD_MARKER_ARROW: u8 = 1;
+
+/// `WorldMarker.kind`: a ring facing its target.
+pub const WORLD_MARKER_RING: u8 = 2;
+
+/// `WorldMarker.kind`: a glow.
+pub const WORLD_MARKER_CORONA: u8 = 3;
+
+pub const MAX_WORLD_MARKER_SIZE: f32 = 100.0;
+
 /// Highest radar icon; 0 is the plain colored dot.
 pub const MAX_BLIP_SPRITE: u8 = 63;
 
@@ -213,6 +553,16 @@ pub fn checkpoint_ok(kind: u8, pos: [f32; 3], next: [f32; 3], radius: f32, color
         && pos.iter().chain(next.iter()).all(|v| v.is_finite())
         && radius > 0.0
         && radius <= MAX_CHECKPOINT_RADIUS
+        && color <= UI_COLOR_MAX
+}
+
+/// Whether a world marker's fields are drawable.
+pub fn world_marker_ok(kind: u8, pos: [f32; 3], size: f32, color: u32, target: [f32; 3]) -> bool {
+    kind <= WORLD_MARKER_CORONA
+        && pos.iter().chain(target.iter()).all(|v| v.is_finite())
+        && pos_in_world(pos)
+        && size > 0.0
+        && size <= MAX_WORLD_MARKER_SIZE
         && color <= UI_COLOR_MAX
 }
 
@@ -273,6 +623,227 @@ pub fn building_removal_ok(model: i32, pos: [f32; 3], radius: f32) -> bool {
 /// Whether a sea level is one a resource may set.
 pub fn sea_level_ok(level: f32) -> bool {
     level.is_finite() && (MIN_SEA_LEVEL..=MAX_SEA_LEVEL).contains(&level)
+}
+
+/// Whether hours are ones a resource may give a timed model: on 0..=23, off 0..=24, not the same.
+pub fn model_hours_ok(on: u8, off: u8) -> bool {
+    on <= MAX_MODEL_HOUR_ON && off <= MAX_MODEL_HOUR_OFF && on != off
+}
+
+/// Whether a draw distance is one a resource may give a model.
+pub fn model_draw_distance_ok(meters: f32) -> bool {
+    meters.is_finite() && (MIN_MODEL_DRAW_DISTANCE..=MAX_MODEL_DRAW_DISTANCE).contains(&meters)
+}
+
+/// Writes one `EntityTextures` entry: `name` for `TEXTURE_TARGET_NAME` and `TEXTURE_TARGET_MATERIAL`, empty otherwise.
+pub fn put_entity_texture_entry(out: &mut Vec<u8>, image: u16, target: u8, name: &str) {
+    out.extend_from_slice(&image.to_le_bytes());
+    out.push(target);
+    out.push(0);
+    let mut field = [0u8; TEXTURE_NAME_LEN];
+    field[..name.len()].copy_from_slice(name.as_bytes());
+    out.extend_from_slice(&field);
+}
+
+// An entity of `kind` and `count` entries, each with an image number and a target that names what it needs (a texture
+// name, a material name or nothing), no target twice, and nothing after the last.
+fn entity_textures_ok(kind: u8, count: u8, entries: &[u8; ENTITY_TEXTURES_BODY_LEN]) -> bool {
+    let count = usize::from(count);
+    if kind > ENTITY_OBJECT || count > MAX_ENTITY_TEXTURES {
+        return false;
+    }
+    let (used, tail) = entries.split_at(count * ENTITY_TEXTURE_ENTRY_LEN);
+    let entry_ok = |e: &[u8]| {
+        let name: &[u8; TEXTURE_NAME_LEN] = e[4..].try_into().expect("entry length");
+        let blank = name.iter().all(|&b| b == 0);
+        resource_image_number_ok(u16::from_le_bytes([e[0], e[1]]))
+            && match e[2] {
+                TEXTURE_TARGET_NAME => e[3] == 0 && padded_text(name).is_some_and(texture_pattern_str_ok),
+                TEXTURE_TARGET_MATERIAL => e[3] == 0 && padded_text(name).is_some_and(material_name_str_ok),
+                TEXTURE_TARGET_PAINTJOB => kind == ENTITY_VEHICLE && e[3] == 0 && blank,
+                _ => false,
+            }
+    };
+    let targets: Vec<&[u8]> = used.chunks(ENTITY_TEXTURE_ENTRY_LEN).map(|e| &e[2..]).collect();
+    tail.iter().all(|&b| b == 0)
+        && used.chunks(ENTITY_TEXTURE_ENTRY_LEN).all(entry_ok)
+        && targets.iter().enumerate().all(|(i, t)| !targets[..i].contains(t))
+}
+
+// An entity of `kind` and `count` effects, each with an effect number and a texture name or a material name, no target
+// twice, and nothing after the last.
+fn entity_effects_ok(kind: u8, count: u8, entries: &[u8; ENTITY_TEXTURES_BODY_LEN]) -> bool {
+    let count = usize::from(count);
+    if kind > ENTITY_OBJECT || count > MAX_ENTITY_EFFECTS {
+        return false;
+    }
+    let (used, tail) = entries.split_at(count * ENTITY_TEXTURE_ENTRY_LEN);
+    let entry_ok = |e: &[u8]| {
+        let name: &[u8; TEXTURE_NAME_LEN] = e[4..].try_into().expect("entry length");
+        u16::from_le_bytes([e[0], e[1]]) != 0
+            && e[3] == 0
+            && match e[2] {
+                TEXTURE_TARGET_NAME => padded_text(name).is_some_and(texture_pattern_str_ok),
+                TEXTURE_TARGET_MATERIAL => padded_text(name).is_some_and(material_name_str_ok),
+                _ => false,
+            }
+    };
+    let targets: Vec<&[u8]> = used.chunks(ENTITY_TEXTURE_ENTRY_LEN).map(|e| &e[2..]).collect();
+    tail.iter().all(|&b| b == 0)
+        && used.chunks(ENTITY_TEXTURE_ENTRY_LEN).all(entry_ok)
+        && targets.iter().enumerate().all(|(i, t)| !targets[..i].contains(t))
+}
+
+/// A block name of the game's animations as a replacement names it: printable ASCII without spaces or a dot (a dot names a
+/// resource's block), 1..15 bytes.
+pub fn game_anim_block_str_ok(name: &str) -> bool {
+    (1..GAME_ANIM_BLOCK_LEN).contains(&name.len()) && name.bytes().all(|b| (0x21..=0x7E).contains(&b) && b != b'.')
+}
+
+/// A clip name: printable ASCII without spaces, 1..23 bytes.
+pub fn game_anim_clip_str_ok(name: &str) -> bool {
+    (1..GAME_ANIM_CLIP_LEN).contains(&name.len()) && name.bytes().all(|b| (0x21..=0x7E).contains(&b))
+}
+
+/// Writes one `AnimationReplacements` entry; the names are checked by the caller.
+pub fn put_animation_replacement_entry(out: &mut Vec<u8>, lib: &str, name: &str, block: u16, clip: u16) {
+    let mut lib_field = [0u8; GAME_ANIM_BLOCK_LEN];
+    lib_field[..lib.len()].copy_from_slice(lib.as_bytes());
+    let mut name_field = [0u8; GAME_ANIM_CLIP_LEN];
+    name_field[..name.len()].copy_from_slice(name.as_bytes());
+    out.extend_from_slice(&lib_field);
+    out.extend_from_slice(&name_field);
+    out.extend_from_slice(&block.to_le_bytes());
+    out.extend_from_slice(&clip.to_le_bytes());
+}
+
+// A player or an actor and `count` entries, each with a game block and clip, a block number and a clip index, no game
+// clip twice (letter case ignored), and nothing after the last.
+fn animation_replacements_ok(kind: u8, count: u8, entries: &[u8; ANIMATION_REPLACEMENTS_BODY_LEN]) -> bool {
+    let count = usize::from(count);
+    if !matches!(kind, ENTITY_PLAYER | ENTITY_ACTOR) || count > MAX_ANIMATION_REPLACEMENTS {
+        return false;
+    }
+    let (used, tail) = entries.split_at(count * ANIMATION_REPLACEMENT_ENTRY_LEN);
+    let mut clips: Vec<(String, String)> = Vec::with_capacity(count);
+    for e in used.chunks(ANIMATION_REPLACEMENT_ENTRY_LEN) {
+        let (lib, rest) = e.split_at(GAME_ANIM_BLOCK_LEN);
+        let (name, numbers) = rest.split_at(GAME_ANIM_CLIP_LEN);
+        let (Some(lib), Some(name)) = (
+            padded_text(lib).filter(|l| game_anim_block_str_ok(l)),
+            padded_text(name).filter(|n| game_anim_clip_str_ok(n)),
+        ) else {
+            return false;
+        };
+        let block = u16::from_le_bytes([numbers[0], numbers[1]]);
+        let clip = u16::from_le_bytes([numbers[2], numbers[3]]);
+        let key = (lib.to_ascii_lowercase(), name.to_ascii_lowercase());
+        if block == 0 || usize::from(clip) >= MAX_ANIMATION_BLOCK_CLIPS || clips.contains(&key) {
+            return false;
+        }
+        clips.push(key);
+    }
+    tail.iter().all(|&b| b == 0)
+}
+
+/// Writes one `ModelDrawDistances` entry; `meters` is `GAME_DRAW_DISTANCE` for the game's own.
+pub fn put_model_draw_distance_entry(out: &mut Vec<u8>, model: u16, meters: f32) {
+    out.extend_from_slice(&model.to_le_bytes());
+    out.extend_from_slice(&meters.to_le_bytes());
+}
+
+// `count` entries, each of a model of the game's table with the game's distance or one a resource may set, and nothing
+// after the last.
+fn model_draw_distances_ok(count: u8, entries: &[u8; MODEL_DRAW_DISTANCES_BODY_LEN]) -> bool {
+    let count = usize::from(count);
+    if !(1..=MODEL_DRAW_DISTANCES_PER_PACKET).contains(&count) {
+        return false;
+    }
+    let (used, tail) = entries.split_at(count * MODEL_DRAW_DISTANCE_ENTRY_LEN);
+    tail.iter().all(|&b| b == 0)
+        && used.chunks(MODEL_DRAW_DISTANCE_ENTRY_LEN).all(|e| {
+            let model = i32::from(u16::from_le_bytes([e[0], e[1]]));
+            let meters = f32::from_le_bytes([e[2], e[3], e[4], e[5]]);
+            (1..=MAX_BUILDING_MODEL).contains(&model)
+                && (meters.to_bits() == GAME_DRAW_DISTANCE.to_bits() || model_draw_distance_ok(meters))
+        })
+}
+
+/// Writes one `ModelHours` entry; `on` and `off` are both `GAME_MODEL_HOURS` for the model's own.
+pub fn put_model_hours_entry(out: &mut Vec<u8>, model: u16, on: u8, off: u8) {
+    out.extend_from_slice(&model.to_le_bytes());
+    out.push(on);
+    out.push(off);
+}
+
+// `count` entries, each of a model of the game's table with its own hours or hours a resource may set, and nothing
+// after the last.
+fn model_hours_entries_ok(count: u8, entries: &[u8; MODEL_HOURS_BODY_LEN]) -> bool {
+    let count = usize::from(count);
+    if !(1..=MODEL_HOURS_PER_PACKET).contains(&count) {
+        return false;
+    }
+    let (used, tail) = entries.split_at(count * MODEL_HOURS_ENTRY_LEN);
+    tail.iter().all(|&b| b == 0)
+        && used.chunks(MODEL_HOURS_ENTRY_LEN).all(|e| {
+            let model = i32::from(u16::from_le_bytes([e[0], e[1]]));
+            let (on, off) = (e[2], e[3]);
+            (1..=MAX_BUILDING_MODEL).contains(&model)
+                && ((on, off) == (GAME_MODEL_HOURS, GAME_MODEL_HOURS) || model_hours_ok(on, off))
+        })
+}
+
+/// Writes one `ModelPhysics` entry; the default `physics` gives the model the game's properties back.
+pub fn put_model_physics_entry(out: &mut Vec<u8>, model: u16, physics: &ModelPhysics) {
+    out.extend_from_slice(&model.to_le_bytes());
+    out.push(physics.bits());
+    for value in physics.values {
+        out.extend_from_slice(&value.unwrap_or(0.0).to_le_bytes());
+    }
+}
+
+// `count` entries, each of a model of the game's table with properties a resource may set, zero for a property left
+// out, and nothing after the last.
+fn model_physics_entries_ok(count: u8, entries: &[u8; MODEL_PHYSICS_BODY_LEN]) -> bool {
+    let count = usize::from(count);
+    if !(1..=MODEL_PHYSICS_PER_PACKET).contains(&count) {
+        return false;
+    }
+    let (used, tail) = entries.split_at(count * MODEL_PHYSICS_ENTRY_LEN);
+    tail.iter().all(|&b| b == 0)
+        && used.chunks(MODEL_PHYSICS_ENTRY_LEN).all(|e| {
+            let model = i32::from(u16::from_le_bytes([e[0], e[1]]));
+            let bits = e[2];
+            let mut physics = ModelPhysics {
+                fixed: bits & MODEL_PHYSICS_FIXED != 0,
+                ..ModelPhysics::default()
+            };
+            let mut zero_unset = true;
+            for (i, raw) in e[3..].chunks(4).enumerate() {
+                let value = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                if bits & 1 << i != 0 {
+                    physics.values[i] = Some(value);
+                } else {
+                    zero_unset &= value.to_bits() == 0;
+                }
+            }
+            (1..=MAX_BUILDING_MODEL).contains(&model)
+                && zero_unset
+                && physics.out_of_range().is_none()
+                && !physics.fixed_with_mass()
+        })
+}
+
+// `count` entries, each of a surface of the game with properties it takes, and nothing after the last.
+fn surface_properties_entries_ok(count: u8, entries: &[u8; SURFACE_PROPERTIES_BODY_LEN]) -> bool {
+    let used = usize::from(count);
+    (1..=SURFACE_PROPERTIES_PER_PACKET).contains(&used)
+        && entries[used * SURFACE_PROPERTIES_ENTRY_LEN..].iter().all(|&b| b == 0)
+        && surface_properties_entries(count, entries)
+            .iter()
+            .filter(|(surface, _)| crate::surfaces::surface_ok(*surface))
+            .count()
+            == used
 }
 
 pub fn object_rotation_ok(rot: [f32; 3]) -> bool {
@@ -491,6 +1062,29 @@ impl Outbound {
                 b.put(color);
                 b.finish()
             }
+            Outbound::WorldMarker {
+                event_id,
+                marker_id,
+                active,
+                kind,
+                pos,
+                size,
+                color,
+                alpha,
+                target,
+            } => {
+                let mut b = Writer::new(PKT_WORLD_MARKER);
+                b.put(event_id);
+                b.put(marker_id);
+                b.u8(u8::from(active));
+                b.u8(kind);
+                b.vec3(&pos);
+                b.put(size);
+                b.put(color);
+                b.u8(alpha);
+                b.vec3(&target);
+                b.finish()
+            }
             Outbound::Blip {
                 event_id,
                 blip_id,
@@ -585,6 +1179,107 @@ impl Outbound {
                 b.put(sea.unwrap_or(0.0));
                 b.finish()
             }
+            Outbound::WorldGravity { event_id, gravity } => {
+                let mut b = Writer::new(PKT_WORLD_GRAVITY);
+                b.put(event_id);
+                b.put(gravity);
+                b.finish()
+            }
+            Outbound::EntityTextures {
+                event_id,
+                kind,
+                id,
+                player_token,
+                count,
+                ref entries,
+            } => {
+                let mut b = Writer::new(PKT_ENTITY_TEXTURES);
+                b.put(event_id);
+                b.u8(kind);
+                b.put(id);
+                b.put(player_token);
+                b.u8(count);
+                b.bytes(&entries[..]);
+                b.finish()
+            }
+            Outbound::EntityEffects {
+                event_id,
+                kind,
+                id,
+                player_token,
+                count,
+                ref entries,
+            } => {
+                let mut b = Writer::new(PKT_ENTITY_EFFECTS);
+                b.put(event_id);
+                b.u8(kind);
+                b.put(id);
+                b.put(player_token);
+                b.u8(count);
+                b.bytes(&entries[..]);
+                b.finish()
+            }
+            Outbound::AnimationReplacements {
+                event_id,
+                kind,
+                id,
+                player_token,
+                count,
+                ref entries,
+            } => {
+                let mut b = Writer::new(PKT_ANIMATION_REPLACEMENTS);
+                b.put(event_id);
+                b.u8(kind);
+                b.put(id);
+                b.put(player_token);
+                b.u8(count);
+                b.bytes(&entries[..]);
+                b.finish()
+            }
+            Outbound::ModelDrawDistances {
+                event_id,
+                count,
+                ref entries,
+            } => {
+                let mut b = Writer::new(PKT_MODEL_DRAW_DISTANCES);
+                b.put(event_id);
+                b.u8(count);
+                b.bytes(&entries[..]);
+                b.finish()
+            }
+            Outbound::ModelHours {
+                event_id,
+                count,
+                ref entries,
+            } => {
+                let mut b = Writer::new(PKT_MODEL_HOURS);
+                b.put(event_id);
+                b.u8(count);
+                b.bytes(&entries[..]);
+                b.finish()
+            }
+            Outbound::ModelPhysics {
+                event_id,
+                count,
+                ref entries,
+            } => {
+                let mut b = Writer::new(PKT_MODEL_PHYSICS);
+                b.put(event_id);
+                b.u8(count);
+                b.bytes(&entries[..]);
+                b.finish()
+            }
+            Outbound::SurfaceProperties {
+                event_id,
+                count,
+                ref entries,
+            } => {
+                let mut b = Writer::new(PKT_SURFACE_PROPERTIES);
+                b.put(event_id);
+                b.u8(count);
+                b.bytes(&entries[..]);
+                b.finish()
+            }
             Outbound::ObjectState {
                 event_id,
                 object_id,
@@ -601,6 +1296,7 @@ impl Outbound {
                 rev,
                 bone,
                 broken,
+                collision,
                 scale,
                 pose_rev,
                 ref materials,
@@ -623,6 +1319,7 @@ impl Outbound {
                 b.put(rev);
                 b.u8(bone);
                 b.u8(u8::from(broken));
+                b.u8(u8::from(collision));
                 b.put(scale);
                 b.put(pose_rev);
                 b.u8(materials.len() as u8);
@@ -662,6 +1359,7 @@ impl Outbound {
                 vehicle_id,
                 seat,
                 on_ground,
+                clothes,
             } => {
                 let mut b = Writer::new(PKT_ACTOR_STATE);
                 b.put(event_id);
@@ -691,6 +1389,9 @@ impl Outbound {
                 b.put(vehicle_id);
                 b.u8(seat);
                 b.u8(u8::from(on_ground));
+                for item in clothes {
+                    b.put(item);
+                }
                 b.finish()
             }
             Outbound::EffectState {
@@ -842,6 +1543,33 @@ impl Outbound {
                 };
                 r.finish(packet)
             }
+            PKT_WORLD_MARKER => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let marker_id = r.u32()?;
+                let active = r.flag()?;
+                let kind = r.u8()?;
+                let pos = r.vec3()?;
+                let size = r.f32()?;
+                let color = r.u32()?;
+                let alpha = r.u8()?;
+                let target = r.vec3()?;
+                if active && !world_marker_ok(kind, pos, size, color, target) {
+                    return None;
+                }
+                let packet = Outbound::WorldMarker {
+                    event_id,
+                    marker_id,
+                    active,
+                    kind,
+                    pos,
+                    size,
+                    color,
+                    alpha,
+                    target,
+                };
+                r.finish(packet)
+            }
             PKT_BLIP => {
                 let mut r = Reader::new(payload);
                 let event_id = r.u32()?;
@@ -885,6 +1613,7 @@ impl Outbound {
                 let rev = r.u32()?;
                 let bone = r.u8()?;
                 let broken = r.flag()?;
+                let collision = r.flag()?;
                 let scale = r.f32()?;
                 let pose_rev = r.u32()?;
                 let count = usize::from(r.u8()?);
@@ -913,6 +1642,7 @@ impl Outbound {
                 }
                 if active
                     && (attach_kind > ATTACH_OBJECT
+                        || (attach_kind == ATTACH_OBJECT && model == SATCHEL_OBJECT_MODEL)
                         || bone > MAX_OBJECT_BONE
                         || !object_scale_ok(scale)
                         || (bone != 0 && attach_kind != ATTACH_PLAYER)
@@ -939,6 +1669,7 @@ impl Outbound {
                     rev,
                     bone,
                     broken,
+                    collision,
                     scale,
                     pose_rev,
                     materials,
@@ -962,6 +1693,10 @@ impl Outbound {
                 let (aim_player, aim_player_token, vehicle_id) = (r.u32()?, r.u32()?, r.u32()?);
                 let seat = r.u8()?;
                 let on_ground = r.flag()?;
+                let mut clothes = [0u16; CLOTHING_SLOTS];
+                for item in &mut clothes {
+                    *item = r.u16()?;
+                }
                 let animated = lib[0] != 0;
                 if active
                     && (variant == 0
@@ -972,7 +1707,8 @@ impl Outbound {
                         || (weapon != 0 && !is_actor_weapon(weapon))
                         || aim > ACTOR_AIM_PLAYER
                         || aim_pos.iter().any(|v| !v.is_finite())
-                        || (vehicle_id == 0 && seat != 0))
+                        || (vehicle_id == 0 && seat != 0)
+                        || !outfit_ok(&clothes))
                 {
                     return None;
                 }
@@ -1000,6 +1736,7 @@ impl Outbound {
                     vehicle_id,
                     seat,
                     on_ground,
+                    clothes,
                 })
             }
             PKT_EFFECT_STATE => {
@@ -1108,6 +1845,128 @@ impl Outbound {
                 r.finish(Outbound::WaterLevel {
                     event_id,
                     sea: set.then_some(level),
+                })
+            }
+            PKT_WORLD_GRAVITY => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let gravity = r.f32().filter(|&g| gravity_ok(g))?;
+                r.finish(Outbound::WorldGravity { event_id, gravity })
+            }
+            PKT_ENTITY_TEXTURES => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let kind = r.u8()?;
+                let id = r.u32()?;
+                let player_token = r.u32()?;
+                let count = r.u8()?;
+                let entries: [u8; ENTITY_TEXTURES_BODY_LEN] = r.array()?;
+                if !entity_textures_ok(kind, count, &entries) || (kind != ENTITY_PLAYER && player_token != 0) {
+                    return None;
+                }
+                r.finish(Outbound::EntityTextures {
+                    event_id,
+                    kind,
+                    id,
+                    player_token,
+                    count,
+                    entries: Box::new(entries),
+                })
+            }
+            PKT_ENTITY_EFFECTS => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let kind = r.u8()?;
+                let id = r.u32()?;
+                let player_token = r.u32()?;
+                let count = r.u8()?;
+                let entries: [u8; ENTITY_TEXTURES_BODY_LEN] = r.array()?;
+                if !entity_effects_ok(kind, count, &entries) || (kind != ENTITY_PLAYER && player_token != 0) {
+                    return None;
+                }
+                r.finish(Outbound::EntityEffects {
+                    event_id,
+                    kind,
+                    id,
+                    player_token,
+                    count,
+                    entries: Box::new(entries),
+                })
+            }
+            PKT_ANIMATION_REPLACEMENTS => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let kind = r.u8()?;
+                let id = r.u32()?;
+                let player_token = r.u32()?;
+                let count = r.u8()?;
+                let entries: [u8; ANIMATION_REPLACEMENTS_BODY_LEN] = r.array()?;
+                if !animation_replacements_ok(kind, count, &entries) || (kind != ENTITY_PLAYER && player_token != 0) {
+                    return None;
+                }
+                r.finish(Outbound::AnimationReplacements {
+                    event_id,
+                    kind,
+                    id,
+                    player_token,
+                    count,
+                    entries: Box::new(entries),
+                })
+            }
+            PKT_MODEL_DRAW_DISTANCES => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let count = r.u8()?;
+                let entries: [u8; MODEL_DRAW_DISTANCES_BODY_LEN] = r.array()?;
+                if !model_draw_distances_ok(count, &entries) {
+                    return None;
+                }
+                r.finish(Outbound::ModelDrawDistances {
+                    event_id,
+                    count,
+                    entries: Box::new(entries),
+                })
+            }
+            PKT_MODEL_HOURS => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let count = r.u8()?;
+                let entries: [u8; MODEL_HOURS_BODY_LEN] = r.array()?;
+                if !model_hours_entries_ok(count, &entries) {
+                    return None;
+                }
+                r.finish(Outbound::ModelHours {
+                    event_id,
+                    count,
+                    entries: Box::new(entries),
+                })
+            }
+            PKT_MODEL_PHYSICS => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let count = r.u8()?;
+                let entries: [u8; MODEL_PHYSICS_BODY_LEN] = r.array()?;
+                if !model_physics_entries_ok(count, &entries) {
+                    return None;
+                }
+                r.finish(Outbound::ModelPhysics {
+                    event_id,
+                    count,
+                    entries: Box::new(entries),
+                })
+            }
+            PKT_SURFACE_PROPERTIES => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let count = r.u8()?;
+                let entries: [u8; SURFACE_PROPERTIES_BODY_LEN] = r.array()?;
+                if !surface_properties_entries_ok(count, &entries) {
+                    return None;
+                }
+                r.finish(Outbound::SurfaceProperties {
+                    event_id,
+                    count,
+                    entries: Box::new(entries),
                 })
             }
             PKT_SET_TIME => {

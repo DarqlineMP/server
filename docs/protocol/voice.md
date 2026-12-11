@@ -4,7 +4,7 @@ Voice chat travels inside the player's [game connection](connection.md#transport
 and two packets of the [reliable event lane](README.md#reliable-event-lane) tell the player whether it may transmit and
 which channels it is in. The server relays each frame to the players who may hear it; it does not decode, mix or store
 audio. The reasons for its shape are in [ADR 0051](../adr/0051-server-relayed-voice-chat.md) and
-[ADR 0067](../adr/0067-voice-on-the-game-connection.md). Every multi-byte value is little-endian.
+[ADR 0051](../adr/0051-server-relayed-voice-chat.md). Every multi-byte value is little-endian.
 
 ## The connection
 
@@ -130,9 +130,15 @@ frames, not game packets: a frame past the relay's queue is dropped, and so is a
 that would leave the game packets less than half of the server's send buffer. For 0.1 s after the server's socket
 refused any datagram, no copy is sent. A listener's audio skips instead of running late.
 
+The server picks a speaker's listeners when its transmission starts. Until it has, the first frames of the transmission
+wait at the server, up to 0.32 s of them: the oldest is dropped past that, and so is a frame that waited longer.
+Then they are relayed in order, and the frames after them as they come. A transmission that follows a pause of 0.3 s or
+more starts anew in this sense.
+
 ## Who may speak and who hears
 
-The server decides both, ten times a second, from the game state it holds:
+The server decides both from the game state it holds, when a player starts transmitting and then ten times a second
+while it transmits:
 
 - A player **may transmit** while it is alive in the world, on foot or in a vehicle, and the game mode has not muted it
   (`may_transmit`). A dead player, a player that has not spawned yet and a spectating player transmit nothing: their
@@ -159,9 +165,9 @@ A resource may also put players into **channels**. A frame into a channel:
 A change of membership, the removal of a channel and the end of a game connection take effect at the next routing
 pass. A membership belongs to a game connection: a new connection that gets the same `player_id` is in no channel.
 
-A player **is speaking** from the first of its frames the server relays until 0.3 seconds pass without one. Resources
-read it with `Player:is_speaking()` and follow it with the `player_voice(player, speaking)` event. Frames the server
-drops, such as those of a muted or dead player, do not count.
+A player **is speaking** from the first of its frames the server accepts until 0.3 seconds pass without one, whether or
+not anyone hears them. Resources read it with `Player:is_speaking()` and follow it with the `player_voice(player,
+speaking)` event. Frames the server drops, such as those of a muted or dead player, do not count.
 
 Positions are the ones the server already holds from the game protocol. Voice carries no position; a client places a
 voice at the position it shows the speaker at.

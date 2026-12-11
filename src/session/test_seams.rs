@@ -21,7 +21,7 @@ impl Session {
 
     /// Gives `addr` a slot without a handshake: `(id, skin, variant, token)` as a `ClientHello` would; None when full.
     pub(crate) fn register(&mut self, addr: SocketAddr, name: [u8; NAME_LEN]) -> Option<(u32, u32, u16, u32)> {
-        self.roster.register(addr, name)
+        self.roster.register(addr, name, crate::test_support::TEST_BINDING)
     }
 
     /// Whether `addr` holds a slot, as a player or waiting for the auth resource.
@@ -112,6 +112,11 @@ impl Session {
     /// The weapon revision the player at `addr` was last told.
     pub(crate) fn player_weapon_rev_for_test(&self, addr: &SocketAddr) -> u16 {
         self.roster.player_weapon_rev_for_test(addr)
+    }
+
+    /// How many other players' outfits the server keeps as sent to the client at `addr`.
+    pub(crate) fn held_outfits_for_test(&self, addr: &SocketAddr) -> usize {
+        self.roster.held_outfits_for_test(addr)
     }
 
     /// How many physics sets to the player at `addr` wait for its client's ack.

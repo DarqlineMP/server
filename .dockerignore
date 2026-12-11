@@ -10,6 +10,7 @@ server_identity.*.new
 server_secrets.key
 server_secrets.key.tmp
 data/
+cache/
 resources/*/maps/.autosave/
 Dockerfile
 .dockerignore

@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use mlua::{AnyUserData, IntoLua, IntoLuaMulti, Lua, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value};
 
-use crate::protocol::{DEFAULT_AUDIO_STREAM_DISTANCE, DEFAULT_GRAVITY, NO_PLAYER};
+use crate::protocol::{DEFAULT_AUDIO_STREAM_DISTANCE, NO_PLAYER};
 use crate::resource::actions;
 use crate::resource::args;
 use crate::resource::dispatch::{self, SharedDispatch};
 use crate::resource::elements::{ElementId, LuaElement};
+use crate::roster::EntityKey;
 use crate::sdk::{CameraView, ChatRecipients, PLAYER_KEY_NAMES, PlayerId, PlayerView, SpectateTarget, TeamId};
 
 use super::vehicles::{LuaVehicle, vehicle_arg};
@@ -225,6 +226,32 @@ impl UserData for LuaPlayer {
                 Err(e) => actions::fail(lua, &e.to_string()),
             }
         });
+        methods.add_method("show_replacement", |lua, this, (model, shown): (u32, bool)| {
+            actions::act_deferred(lua, &this.ctx, |api| api.show_replacement(this.id(), model, shown))
+        });
+        methods.add_method("is_replacement_shown", |lua, this, model: u32| {
+            match dispatch::read(&this.ctx, |api| api.replacement_shown(this.id(), model))? {
+                Ok(shown) => Ok((Value::Boolean(shown), Value::Nil)),
+                Err(e) => actions::fail(lua, &e.to_string()),
+            }
+        });
+        methods.add_method(
+            "show_retexture",
+            |lua, this, (model, texture, shown): (Option<u32>, String, bool)| {
+                actions::act_deferred(lua, &this.ctx, |api| {
+                    api.show_retexture(this.id(), model, &texture, shown)
+                })
+            },
+        );
+        methods.add_method(
+            "is_retexture_shown",
+            |lua, this, (model, texture): (Option<u32>, String)| match dispatch::read(&this.ctx, |api| {
+                api.retexture_shown(this.id(), model, &texture)
+            })? {
+                Ok(shown) => Ok((Value::Boolean(shown), Value::Nil)),
+                Err(e) => actions::fail(lua, &e.to_string()),
+            },
+        );
         methods.add_method("nametag_text", |lua, this, ()| {
             actions::read_view(lua, &this.ctx, this.id(), |v| {
                 (v.nametag_text[0] != 0).then(|| args::str_field(&v.nametag_text))
@@ -640,6 +667,69 @@ impl UserData for LuaPlayer {
         methods.add_method("set_fighting_style", |lua, this, style: u8| {
             actions::act(lua, &this.ctx, |api| api.set_fighting_style(this.id(), style))
         });
+        methods.add_method("wear_clothes", |lua, this, item: String| {
+            actions::act(lua, &this.ctx, |api| api.wear_clothes(this.id(), &item))
+        });
+        methods.add_method("remove_clothes", |lua, this, slot: String| {
+            actions::act(lua, &this.ctx, |api| api.remove_clothes(this.id(), &slot))
+        });
+        methods.add_method(
+            "set_texture",
+            |lua, this, (texture, image): (String, Option<String>)| {
+                super::set_entity_texture(lua, &this.ctx, EntityKey::Player(this.id().0), texture, image)
+            },
+        );
+        methods.add_method("replace_animation", |lua, this, args: (String, String, String)| {
+            super::replace_animation(lua, &this.ctx, EntityKey::Player(this.id().0), args)
+        });
+        methods.add_method(
+            "restore_animation",
+            |lua, this, args: (Option<String>, Option<String>)| {
+                super::restore_animation(lua, &this.ctx, EntityKey::Player(this.id().0), args)
+            },
+        );
+        methods.add_method("replaced_animations", |lua, this, ()| {
+            super::replaced_animations(
+                lua,
+                &this.ctx,
+                EntityKey::Player(this.id().0),
+                &format!("player {}", this.id().0),
+            )
+        });
+        methods.add_method("textures", |lua, this, ()| {
+            super::entity_textures(
+                lua,
+                &this.ctx,
+                EntityKey::Player(this.id().0),
+                &format!("player {}", this.id().0),
+            )
+        });
+        methods.add_method(
+            "set_effect",
+            |lua, this, (texture, effect): (String, Option<String>)| {
+                super::set_entity_effect(lua, &this.ctx, EntityKey::Player(this.id().0), texture, effect)
+            },
+        );
+        methods.add_method("effects", |lua, this, ()| {
+            super::entity_effects(
+                lua,
+                &this.ctx,
+                EntityKey::Player(this.id().0),
+                &format!("player {}", this.id().0),
+            )
+        });
+        methods.add_method("clothes", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.clothes(this.id()))? {
+                Some(items) => {
+                    let t = lua.create_table()?;
+                    for (slot, item) in items {
+                        t.set(slot, item)?;
+                    }
+                    Ok((Value::Table(t), Value::Nil))
+                }
+                None => actions::fail(lua, &format!("player {} not found", this.id().0)),
+            }
+        });
         methods.add_method("set_headless", |lua, this, headless: bool| {
             actions::act(lua, &this.ctx, |api| api.set_headless(this.id(), headless))
         });
@@ -726,18 +816,16 @@ impl UserData for LuaPlayer {
             actions::act(lua, &this.ctx, |api| api.set_player_velocity(this.id(), [x, y, z]))
         });
         methods.add_method("set_gravity", |lua, this, gravity: Option<f32>| {
-            actions::act(lua, &this.ctx, |api| {
-                api.set_gravity(this.id(), gravity.unwrap_or(DEFAULT_GRAVITY))
-            })
+            actions::act(lua, &this.ctx, |api| api.set_gravity(this.id(), gravity))
         });
         methods.add_method("set_drunk_level", |lua, this, level: u8| {
             actions::act(lua, &this.ctx, |api| api.set_drunk_level(this.id(), level))
         });
         methods.add_method(
             "play_sound",
-            |lua, this, (sound, x, y, z): (u16, Option<f32>, Option<f32>, Option<f32>)| {
-                let pos = args::parse_sound_pos(x, y, z)?;
-                actions::act(lua, &this.ctx, |api| api.play_sound(this.id(), sound, pos))
+            |lua, this, (sound, at, y, z): (u16, Value, Option<f32>, Option<f32>)| {
+                let place = args::parse_sound_place(at, y, z)?;
+                actions::act(lua, &this.ctx, |api| api.play_sound(this.id(), sound, place))
             },
         );
         methods.add_method(

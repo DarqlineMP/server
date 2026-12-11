@@ -1,14 +1,16 @@
-//! Arguments of labels, blips, markers, gang zones, checkpoints and colshapes.
+//! Arguments of labels, blips, objective markers, world markers, gang zones, checkpoints and colshapes.
 
 use mlua::{AnyUserData, Lua, Table};
 
 use crate::protocol::{
     CHECKPOINT_AIR, CHECKPOINT_AIR_FINISH, CHECKPOINT_NORMAL, CHECKPOINT_RACE, CHECKPOINT_RACE_FINISH,
+    WORLD_MARKER_ARROW, WORLD_MARKER_CORONA, WORLD_MARKER_CYLINDER, WORLD_MARKER_RING,
 };
 use crate::resource::handles::vehicle_arg;
 use crate::sdk::{
     Attach, BlipParams, BuildingRemovalParams, CheckpointParams, ColshapeForm, DEFAULT_GANG_ZONE_ALPHA,
-    DEFAULT_LABEL_DRAW_DISTANCE, GangZoneParams, LabelParams, MarkerParams, SeaLevelParams, WorldScope,
+    DEFAULT_LABEL_DRAW_DISTANCE, GangZoneParams, LabelParams, MarkerParams, SeaLevelParams, WorldGravityParams,
+    WorldMarkerParams, WorldScope,
 };
 
 use super::{icon_by_name, opt, opt_player, parse_pos, parse_scope, req};
@@ -39,6 +41,14 @@ pub(crate) fn parse_building_removal(t: &Table) -> mlua::Result<BuildingRemovalP
 pub(crate) fn parse_sea_level(t: &Table) -> mlua::Result<SeaLevelParams> {
     Ok(SeaLevelParams {
         level: req(t, "level")?,
+        scope: parse_scope(t)?,
+    })
+}
+
+/// `{gravity, virtual_world?, interior?}`.
+pub(crate) fn parse_world_gravity(t: &Table) -> mlua::Result<WorldGravityParams> {
+    Ok(WorldGravityParams {
+        gravity: req(t, "gravity")?,
         scope: parse_scope(t)?,
     })
 }
@@ -165,6 +175,59 @@ pub(crate) fn parse_marker(t: &Table) -> mlua::Result<MarkerParams> {
         text: opt::<String>(t, "text", String::new())?,
         pos: parse_pos(t, attach)?,
         attach,
+        viewer: opt_player(t, "player")?,
+        scope: parse_scope(t)?,
+    })
+}
+
+/// The game's own mission marker: a cylinder this see-through.
+const DEFAULT_CYLINDER_ALPHA: u8 = 85;
+
+/// A world marker kind by its Lua name.
+pub(crate) fn world_marker_kind(name: &str) -> mlua::Result<u8> {
+    match name {
+        "cylinder" => Ok(WORLD_MARKER_CYLINDER),
+        "arrow" => Ok(WORLD_MARKER_ARROW),
+        "ring" => Ok(WORLD_MARKER_RING),
+        "corona" => Ok(WORLD_MARKER_CORONA),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "unknown world marker kind '{other}' (cylinder/arrow/ring/corona)"
+        ))),
+    }
+}
+
+/// The Lua name of a world marker kind.
+pub(crate) fn world_marker_kind_name(kind: u8) -> &'static str {
+    match kind {
+        WORLD_MARKER_ARROW => "arrow",
+        WORLD_MARKER_RING => "ring",
+        WORLD_MARKER_CORONA => "corona",
+        _ => "cylinder",
+    }
+}
+
+/// `{x, y, z, kind = "cylinder"|"arrow"|"ring"|"corona", size = 1, color = 0xFFC000, alpha?, target_x?, target_y?,
+/// target_z?, player?, virtual_world?, interior?}`; a cylinder's alpha defaults to 85, the rest to 255; a ring faces its
+/// target, east without one.
+pub(crate) fn parse_world_marker(t: &Table) -> mlua::Result<WorldMarkerParams> {
+    let kind = world_marker_kind(&opt::<String>(t, "kind", "cylinder".into())?)?;
+    let pos = [req::<f32>(t, "x")?, req::<f32>(t, "y")?, req::<f32>(t, "z")?];
+    let default_alpha = if kind == WORLD_MARKER_CYLINDER {
+        DEFAULT_CYLINDER_ALPHA
+    } else {
+        u8::MAX
+    };
+    Ok(WorldMarkerParams {
+        kind,
+        pos,
+        size: opt::<f32>(t, "size", 1.0)?,
+        color: opt::<u32>(t, "color", 0xFF_C000)?,
+        alpha: opt::<u8>(t, "alpha", default_alpha)?,
+        target: [
+            opt::<f32>(t, "target_x", pos[0])?,
+            opt::<f32>(t, "target_y", pos[1])?,
+            opt::<f32>(t, "target_z", pos[2])?,
+        ],
         viewer: opt_player(t, "player")?,
         scope: parse_scope(t)?,
     })

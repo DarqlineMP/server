@@ -1,8 +1,9 @@
 # DarqlineMP Protocol
 
 DarqlineMP runs over an encrypted UDP connection on the game's UDP port ([Connection](connection.md#transport)): after
-its handshake, `ClientHello` and `ServerHello` travel in hello frames and every other packet is one datagram. Every multi-byte value is little-endian,
-and every packet starts with `packet_id: u8`. The current wire revision is **`PROTOCOL_VERSION = 186`** (`u16`). The
+its handshake, `ClientHello` and `ServerHello` travel in hello frames and every other packet is one datagram, except the
+frames the server relays, which share datagrams ([Packets](connection.md#session-datagrams)). Every multi-byte value is little-endian,
+and every packet starts with `packet_id: u8`. The current wire revision is **`PROTOCOL_VERSION = 240`** (`u16`). The
 server compares it only during the [handshake](connection.md#handshake), by strict equality: a `ClientHello` with any
 other revision gets no `ServerHello`. The revision is unrelated to the release versions of the client and the server;
 those are not sent on the wire and do not decide compatibility. The connection authenticates and encrypts every packet
@@ -19,8 +20,8 @@ examples.
 ## Pages
 
 - [Connection](connection.md): handshake, server query, player IDs, disconnect, acks and keepalive, authentication.
-- [Player](player.md): the player's own state and its relay, streaming, spawn and death, and the server-applied player
-  state.
+- [Player](player.md): the player's own state and its relay, streaming, spawn and death, the server-applied player
+  state, and sounds.
 - [Combat](combat.md): shots, projectiles, damage, health and armor, weapons, explosions and fire.
 - [Vehicles](vehicles.md): vehicle state relay, seats, damage, attachments, trains and the server-applied vehicle
   state.
@@ -216,6 +217,32 @@ examples.
 | 0xB2 | [StudioAnswer](editor.md#studioanswer-0xb2) | Server → Client | [Map editing](editor.md) |
 | 0xB3 | [StudioAction](editor.md#studioaction-0xb3) | Client → Server | [Map editing](editor.md) |
 | 0xB4 | [ResourceModels](resources.md#resourcemodels-0xb4) | Server → Client | [Resource files and views](resources.md) |
+| 0xB5 | [ResourceTextures](resources.md#resourcetextures-0xb5) | Server → Client | [Resource files and views](resources.md) |
+| 0xB6 | [ModelDrawDistances](world.md#modeldrawdistances-0xb6) | Server → Client | [World](world.md) |
+| 0xB7 | [PlayerClothes](player.md#playerclothes-0xb7) | Server → Client | [Player](player.md) |
+| 0xB8 | [ResourceClothes](resources.md#resourceclothes-0xb8) | Server → Client | [Resource files and views](resources.md) |
+| 0xB9 | [EntityTextures](world.md#entitytextures-0xb9) | Server → Client | [World](world.md) |
+| 0xBA | [ResourceImages](resources.md#resourceimages-0xba) | Server → Client | [Resource files and views](resources.md) |
+| 0xBB | [ResourceAnimations](resources.md#resourceanimations-0xbb) | Server → Client | [Resource files and views](resources.md) |
+| 0xBC | [AnimationReplacements](world.md#animationreplacements-0xbc) | Server → Client | [World](world.md) |
+| 0xBD | [WorldGravity](world.md#worldgravity-0xbd) | Server → Client | [World](world.md) |
+| 0xBE | [PlayerListPing](ui.md#playerlistping-0xbe) | Server → Client | [Chat, HUD and dialogs](ui.md) |
+| 0xBF | [WorldMarker](world.md#worldmarker-0xbf) | Server → Client | [World](world.md) |
+| 0xC0 | [SoundState](player.md#soundstate-0xc0) | Server → Client | [Player](player.md) |
+| 0xC1 | [ResourceLooks](resources.md#resourcelooks-0xc1) | Server → Client | [Resource files and views](resources.md) |
+| 0xC2 | [ModelHours](world.md#modelhours-0xc2) | Server → Client | [World](world.md) |
+| 0xC3 | [ResourceScreens](resources.md#resourcescreens-0xc3) | Server → Client | [Resource files and views](resources.md) |
+| 0xC4 | [ScreenData](resources.md#screendata-0xc4) | Server → Client | [Resource files and views](resources.md) |
+| 0xC5 | [JoinQueued](connection.md#joinqueued-0xc5) | Server → Client | [Connection](connection.md) |
+| 0xC6 | [PlayerListShown](ui.md#playerlistshown-0xc6) | Client → Server | [Chat, HUD and dialogs](ui.md) |
+| 0xC7 | [PlayerTraits](player.md#playertraits-0xc7) | Server → Client | [Player](player.md) |
+| 0xC8 | [ModelPhysics](world.md#modelphysics-0xc8) | Server → Client | [World](world.md) |
+| 0xC9 | [SurfaceProperties](world.md#surfaceproperties-0xc9) | Server → Client | [World](world.md) |
+| 0xCA | [ScreenCamera](resources.md#screencamera-0xca) | Server → Client | [Resource files and views](resources.md) |
+| 0xCB | [ResourceEffects](resources.md#resourceeffects-0xcb) | Server → Client | [Resource files and views](resources.md) |
+| 0xCC | [EffectValues](resources.md#effectvalues-0xcc) | Server → Client | [Resource files and views](resources.md) |
+| 0xCD | [EntityEffects](world.md#entityeffects-0xcd) | Server → Client | [World](world.md) |
+| 0xCE | [VehicleDirt](vehicles.md#vehicledirt-0xce) | Server → Client | [Vehicles](vehicles.md) |
 | 0xFF | [Server query](connection.md#server-query) | Both directions | [Connection](connection.md) |
 
 `0xFF` is outside the revision: the server query keeps its own frozen format, so a launcher of any revision can read it.
@@ -242,12 +269,12 @@ the Server → Client stream, [`ServerAck`](connection.md#serverack-0x0f) the Cl
   more. An ack removes every pending event with `event_id <= ack`. There is no per-event give-up; a dead peer is
   removed by the [disconnect](connection.md#disconnect) rules.
 - **RTO.** The client uses a fixed 250 ms. The server follows each connection's round trip
-  ([ADR 0058](../adr/0058-adaptive-reliable-rto.md)): the smoothed round trip plus four times its variation, kept
+  ([ADR 0007](../adr/0007-reliable-event-lane.md)): the smoothed round trip plus four times its variation, kept
   between 250 ms and 2 s, and 250 ms before the first sample. Keepalive answers and acks of events sent only once are
   its samples. While nothing has come from the client since an event's last send, each resend of it by the timeout
-  doubles the wait before the next one, up to 2 s ([ADR 0060](../adr/0060-backoff-for-a-silent-peer.md)).
+  doubles the wait before the next one, up to 2 s ([ADR 0007](../adr/0007-reliable-event-lane.md)).
 - **Loss from the acks.** The server also resends without waiting for the RTO
-  ([ADR 0059](../adr/0059-reliable-loss-from-acks.md)): two acks in a row that leave the oldest pending event in place
+  ([ADR 0007](../adr/0007-reliable-event-lane.md)): two acks in a row that leave the oldest pending event in place
   mark it lost, at most once per round trip; and an ack that covers a resent event marks lost every later event sent
   before that resend, since the receiver dropped them behind the gap.
 - **Resend timing on the server.** The server checks for due resends every 100 ms: an event marked lost goes out at
@@ -264,7 +291,7 @@ the Server → Client stream, [`ServerAck`](connection.md#serverack-0x0f) the Cl
 ## Reliable bundle
 
 The reliable packets the server sends one client within one step share an `event_id` while they fit in one datagram:
-they form a bundle, which is acked and resent as a whole ([ADR 0057](../adr/0057-reliable-bundles.md)). A bundle of one
+they form a bundle, which is acked and resent as a whole ([ADR 0007](../adr/0007-reliable-event-lane.md)). A bundle of one
 packet is sent as that packet. A bundle of two or more travels as one `ReliableBundle`, Server → Client:
 
 ```
@@ -318,6 +345,31 @@ generation is adopted, and the next owner's larger token replaces it.
 [`PlayerStreamOut`](player.md#playerstreamout-0x45) removes a remote player from view but keeps its generation; the
 `last_seq` it carries stops stragglers from showing the player again, and a newer frame shows it again.
 
+## Fixed-point fields
+
+The frames carry most numbers as a whole number of steps: the sender rounds `value × scale` to the nearest integer,
+halves away from zero, and saturates it to the field's width; NaN is sent as 0. The receiver takes `steps / scale`.
+Every scale but the driving inputs' is a power of two, so a decoded value is exact and encodes back to the same bytes.
+
+| Kind | Field | Scale (steps per unit) | Range |
+|---|---|---|---|
+| position | `i24` per axis | 1024 per meter | ±8192 m |
+| velocity | `i16` | 4096 per unit per physics step | ±8 |
+| unit vector, quaternion, lean | `i16` | 32768 | -1..<1 |
+| nitro level | `i16` | 32768; a negative value is at least 1 step below 0 | -1..<1 |
+| angle, turn speed, flight control | `i16` | 16384 per radian (per 1 of a control) | ±2 |
+| jetpack and turret angle, jetpack strafe | `i16` | 8192 per radian (per 1 of strafe) | ±4 |
+| health, armor | `u16` | 64 per point; a positive value is at least 1 step | 0..1024 |
+| steering and gas input | `i8` | 127 | -1..=1; -128 steps are -1.008 |
+| brake input | `u8` | 255 | 0..=1 |
+| bicycle pedalling and hop | `u16` | 256 | 0..256 |
+| rotor speed | `u16` | 32768 | 0..2 |
+| winch rope | `u16` | 65536 | 0..1 |
+
+A **heading** (`turn`) is `u16` in 1/65536 of a full turn (360 degrees or 2π radians), wrapped instead of saturated; the
+receiver reads it as `i16`, so it decodes to -180..<180 degrees or -π..<π. The sender wraps first, so a heading of
+180 degrees arrives as -180.
+
 ## Strict decoding
 
 Both sides decode strictly: a malformed packet is dropped whole, never partially applied.
@@ -325,11 +377,11 @@ Both sides decode strictly: a malformed packet is dropped whole, never partially
 - **Exact length.** A packet must be exactly as long as its layout: a fixed-size packet exactly its size, a packet with a
   variable part exactly the length its count and length fields give. A short packet or one with trailing bytes is
   dropped.
-- **Finite floats.** A `Frame` ([`PlayerSync`](player.md#playersync-0x03),
-  [`RemotePlayerSync`](player.md#remoteplayersync-0x04)) with any non-finite `f32` (NaN or infinity), `yaw` outside
-  `-180..=180` or `cam_yaw` outside `-π..=π` is dropped, and so is a `VehicleState` ([`VehicleFrame`](vehicles.md#vehicleframe-0x3a),
-  [`RemoteVehicleFrame`](vehicles.md#remotevehicleframe-0x3b)). Other packets state their float checks in their own
-  sections.
+- **Frames.** A frame ([`PlayerSync`](player.md#playersync-0x03), [`RemotePlayerSync`](player.md#remoteplayersync-0x04),
+  [`VehicleFrame`](vehicles.md#vehicleframe-0x3a), [`RemoteVehicleFrame`](vehicles.md#remotevehicleframe-0x3b)) is as
+  long as its flags and block mask make it; a flag or mask bit outside the defined ones, or a non-finite `f32` field
+  (a vehicle's `health` and `rail`), drops it. Its other fields are [fixed point](#fixed-point-fields) and cannot be
+  NaN or infinite. Other packets state their float checks in their own sections.
 - **Booleans.** A boolean field is one byte, `0` or `1`; any other value drops the packet.
 - **Server values.** A client drops a server packet whose values are outside the bounds the server holds them to, so a
   hostile or broken server cannot hand its game a value the game was never given: positions within the world (|x|, |y|
@@ -344,7 +396,7 @@ Both sides decode strictly: a malformed packet is dropped whole, never partially
   RC vehicle are not applied.
 - **Server state limits.** A client keeps no more of each kind than an honest server shows it, and drops a packet that
   would show one more: a player id at `MAX_PLAYERS` or above; past 1000 vehicles, 620 pickups, 12000 objects, 100 actors,
-  256 3D text labels, 100 blips, 32 objective markers and 16 checkpoints at once. A voice frame in a channel comes only
+  256 3D text labels, 100 blips, 32 objective markers, 16 checkpoints and 44 world markers at once. A voice frame in a channel comes only
   from a player id and only in one of the channels of the last
   [`VoiceChannels`](voice.md#voicechannels-0xaa). A relayed vehicle frame counts only for a vehicle shown: one that
   comes before its vehicle's show is dropped, and the show carries the state. The client builds what it is shown a few

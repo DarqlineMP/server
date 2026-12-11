@@ -35,6 +35,7 @@ Every event has a source element; the source decides which handlers hear it.
 | the pickup | `pickup_interact` |
 | the vehicle | `vehicle_*` events; `trailer_attach`, `trailer_detach` at the trailer; `winch_attach`, `winch_detach` at the lifted vehicle |
 | the checkpoint | `checkpoint_enter`, `checkpoint_leave` |
+| the world marker | `world_marker_enter`, `world_marker_leave` |
 | the colshape | `colshape_enter`, `colshape_leave` |
 | the voice channel | `voice_channel_join`, `voice_channel_leave` |
 | the object | `object_move_end` |

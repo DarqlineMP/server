@@ -36,6 +36,30 @@ pub(crate) struct ServerDeath {
     pub(crate) set_health: Option<Send>,
 }
 
+// Counts a frame of `c` that waited out its report, then commits its counted death if the deadline has passed.
+fn commit_due_death(addr: SocketAddr, c: &mut Client, now: Instant) -> Option<ServerDeath> {
+    let wait = c.death_wait();
+    c.player.settle_vitals(wait, now);
+    let doom = c.player.doom.filter(|d| now >= d.deadline)?;
+    let set_health = send_set_vital(c, Vital::Health, 0.0, true, now);
+    let Some(Outbound::SetHealth { event_id, .. }) = set_health else {
+        // The lane overflowed: the link is torn down, and the departure commits the death.
+        warn!(from = %addr, "reliable lane overflowed - SetHealth(0) of a server-committed death not queued");
+        return None;
+    };
+    if !c.player.commit_death(now) {
+        return None;
+    }
+    c.player.death_fence = Some(event_id);
+    Some(ServerDeath {
+        addr,
+        player_id: c.player.id,
+        player_token: c.conn.token,
+        pose: doom.pose,
+        set_health: set_health.map(|packet| Send::one(addr, packet)),
+    })
+}
+
 /// Internal grant delivery primitive (ADR 0013/0014/0019), not a public type: `give_weapon` / `add_health` / `add_armor`
 /// build it for `grant_to`. Vitals are ADDED and clamped to `max` client-side (no server live HP). Validated by the
 /// facade.
@@ -102,6 +126,11 @@ impl Roster {
         sends.extend(self.send_ui_theme(id));
         // Before any view the gamemode opens on connect: a view needs its run's manifest first.
         sends.extend(self.send_client_resources(id));
+        // After the models they name, before any object of them is shown.
+        sends.extend(self.send_model_draw_distances(id));
+        sends.extend(self.send_model_hours(id));
+        sends.extend(self.send_model_physics(id));
+        sends.extend(self.send_surface_properties(id));
         sends.extend(self.send_hud_snapshot(id));
         sends.extend(self.send_input_actions(id));
         // Stream what is visible from the spawn the newcomer materializes at (seeded as its position), so a pickup
@@ -526,30 +555,26 @@ impl Roster {
     }
 
     /// Counts the frames that waited out their reports, then commits the deaths the server counted whose victims sent no
-    /// `DeathReport` in time: each gets `SetHealth(0)` and is dead for the server from here.
+    /// `DeathReport` in time: each gets `SetHealth(0)` and is dead for the server from here. Looks only at the players on
+    /// the death watch whose moment has come.
     pub(crate) fn commit_due_deaths(&mut self, now: Instant) -> Vec<ServerDeath> {
         let mut out = Vec::new();
-        for (&addr, c) in self.clients.iter_mut() {
-            let wait = c.death_wait();
-            c.player.settle_vitals(wait, now);
-            let Some(doom) = c.player.doom.filter(|d| now >= d.deadline) else {
-                continue;
-            };
-            let set_health = send_set_vital(c, Vital::Health, 0.0, true, now);
-            let Some(Outbound::SetHealth { event_id, .. }) = set_health else {
-                // The lane overflowed: the link is torn down, and the departure commits the death.
-                warn!(from = %addr, "reliable lane overflowed - SetHealth(0) of a server-committed death not queued");
-                continue;
-            };
-            if c.player.commit_death(now) {
-                c.player.death_fence = Some(event_id);
-                out.push(ServerDeath {
-                    addr,
-                    player_id: c.player.id,
-                    player_token: c.conn.token,
-                    pose: doom.pose,
-                    set_health: set_health.map(|packet| Send::one(addr, packet)),
-                });
+        let mut due = Vec::new();
+        while let Some(id) = self.deaths.pop_due(now) {
+            due.push(id);
+        }
+        due.sort_unstable();
+        due.dedup();
+        for &id in &due {
+            if let Some((&addr, c)) = self.clients.entry_by_id_mut(id) {
+                out.extend(commit_due_death(addr, c, now));
+            }
+        }
+        // After the pass: a death still due (its lane overflowed) is looked at again on the next tick, not in this loop.
+        for id in due {
+            if let Some(c) = self.clients.by_id_mut(id) {
+                c.player.death_watched = None;
+                c.player.watch_death();
             }
         }
         out
@@ -638,7 +663,7 @@ impl Roster {
         true
     }
 
-    /// Sets the appearance and sends `SetSkin`; the stored state (carried to others by `RemotePlayerSync`) is committed only
+    /// Sets the appearance and sends `SetSkin`; the stored state (carried to others by `PlayerTraits`) is committed only
     /// after the packet is queued. Model validated by the facade (catalog, variant != 0).
     pub(crate) fn set_skin(&mut self, id: u32, model: u32, variant: u16) -> Result<Send, ReliableSendError> {
         let now = self.now;
@@ -655,14 +680,48 @@ impl Roster {
             })
             .ok_or(ReliableSendError::QueueFull)?;
         // Commit the stored appearance only once the owner's SetSkin is queued: on QueueFull above we returned without
-        // mutating, so remotes (RemotePlayerSync) keep showing the old look in lockstep with the owner not changing.
+        // mutating, so remotes keep showing the old look in lockstep with the owner not changing.
+        let changed = c.player.skin != model;
         c.player.skin = model;
         c.player.variant = variant;
+        c.player.traits_dirty = true;
+        if changed {
+            self.drop_entity_surfaces(EntityKey::Player(id));
+        }
         Ok(Send::one(addr, pkt))
     }
 
-    /// `SetWalkingStyle` with store-after-enqueue (others read the stored value from `RemotePlayerSync`). Style validated
-    /// by the facade.
+    /// `set_skin` on the critical lane edge: the base of a resource ped model whose run goes (ADR 0080). The number is
+    /// freed right after, so the change must reach the client and the players it is shown to even over a full queue.
+    /// Empty when the player is gone; a client whose queue is past its hard cap gets nothing (the session then ends the
+    /// connection).
+    pub(crate) fn set_skin_critical(&mut self, id: u32, model: u32, variant: u16) -> Vec<Send> {
+        let now = self.now;
+        let Some((&addr, c)) = self.clients.entry_by_id_mut(id) else {
+            return Vec::new();
+        };
+        let changed = c.player.skin != model;
+        c.player.skin = model;
+        c.player.variant = variant;
+        let mut out: Vec<Send> = c
+            .reliable
+            .enqueue_critical(now, |event_id| Outbound::SetSkin {
+                event_id,
+                model,
+                variant,
+            })
+            .map(|pkt| Send::one(addr, pkt))
+            .into_iter()
+            .collect();
+        if changed {
+            self.drop_entity_surfaces(EntityKey::Player(id));
+        }
+        out.extend(self.send_traits_to_viewers_critical(id));
+        out
+    }
+
+    /// `SetWalkingStyle` with store-after-enqueue (others get the stored value in `PlayerTraits`). Style validated by the
+    /// facade.
     pub(crate) fn set_walking_style(&mut self, id: u32, style: u8) -> Result<Send, ReliableSendError> {
         let now = self.now;
         let (&addr, c) = self
@@ -674,11 +733,12 @@ impl Roster {
             .enqueue(now, |event_id| Outbound::SetWalkingStyle { event_id, style })
             .ok_or(ReliableSendError::QueueFull)?;
         c.player.walk_style = style;
+        c.player.traits_dirty = true;
         Ok(Send::one(addr, pkt))
     }
 
-    /// `SetFightingStyle` with store-after-enqueue (others read the stored value from `RemotePlayerSync`). Style
-    /// validated by the facade.
+    /// `SetFightingStyle` with store-after-enqueue (others get the stored value in `PlayerTraits`). Style validated by
+    /// the facade.
     pub(crate) fn set_fighting_style(&mut self, id: u32, style: u8) -> Result<Send, ReliableSendError> {
         let now = self.now;
         let (&addr, c) = self
@@ -690,6 +750,7 @@ impl Roster {
             .enqueue(now, |event_id| Outbound::SetFightingStyle { event_id, style })
             .ok_or(ReliableSendError::QueueFull)?;
         c.player.fight_style = style;
+        c.player.traits_dirty = true;
         Ok(Send::one(addr, pkt))
     }
 
@@ -725,7 +786,7 @@ impl Roster {
         Ok(out)
     }
 
-    /// `SetHeadless` with store-after-enqueue (others read the stored value from `RemotePlayerSync`).
+    /// `SetHeadless` with store-after-enqueue (others get the stored value in `PlayerTraits`).
     pub(crate) fn set_headless(&mut self, id: u32, headless: bool) -> Result<Send, ReliableSendError> {
         let now = self.now;
         let (&addr, c) = self
@@ -737,6 +798,7 @@ impl Roster {
             .enqueue(now, |event_id| Outbound::SetHeadless { event_id, headless })
             .ok_or(ReliableSendError::QueueFull)?;
         c.player.headless = headless;
+        c.player.traits_dirty = true;
         Ok(Send::one(addr, pkt))
     }
 
@@ -1024,6 +1086,8 @@ impl Roster {
         c.player.team = team;
         if c.player.damage_group != group {
             c.player.damage_group = group;
+            c.player.traits_dirty = true;
+            c.player.regrouped = true;
             self.damage_rev = self.damage_rev.wrapping_add(1);
         }
         true
@@ -1040,6 +1104,8 @@ impl Roster {
             };
             if member && c.player.damage_group != group {
                 c.player.damage_group = group;
+                c.player.traits_dirty = true;
+                c.player.regrouped = true;
                 changed = true;
             }
         }
@@ -1057,14 +1123,13 @@ impl Roster {
         self.damage_rev = rev;
     }
 
-    // A server effect has no frame of its creator ahead of it to carry a team change just made, so it stamps its own.
+    // A server effect is not ordered after the `PlayerTraits` of a team change just made, so it stamps its own.
     pub(super) fn creator_damage_group(&self, creator: Option<(u32, u32)>) -> u32 {
         creator.map_or(NO_DAMAGE_GROUP, |(id, _)| self.damage_group_of(id))
     }
 
-    /// The recipients of a relay by the sender's relation to them, each with what to stamp. A team change sends nothing of
-    /// its own, whatever the team's size: the sender's frames carry it within a heartbeat, and a packet stamped so cannot
-    /// overtake the change.
+    /// The recipients of a relay by the sender's relation to them, each with what to stamp. A shot or a projectile is
+    /// judged by its own stamp: an unreliable packet may overtake the `PlayerTraits` of a team change.
     pub(crate) fn split_by_relation(
         &self,
         sender_id: u32,
@@ -1101,6 +1166,7 @@ impl Roster {
             })
         {
             c.player.headless = false;
+            c.player.traits_dirty = true;
             out.push(Send::one(addr, pkt));
         }
         c.player.studio = None;
@@ -1249,30 +1315,20 @@ impl Roster {
         Ok(Send::one(addr, pkt))
     }
 
-    /// `SetGravity` to the owner, store-after-enqueue; the movement check and others go by it once its frames echo it as
-    /// applied. No packet for no change.
-    pub(crate) fn set_gravity(&mut self, id: u32, gravity: f32) -> Result<Option<Send>, ReliableSendError> {
+    /// Sets the body's own gravity, None for the world gravity its client was sent, store-after-enqueue: the
+    /// `SetGravity` of the gravity it makes the body's goes out first, if that changes.
+    pub(crate) fn set_own_gravity(&mut self, id: u32, own: Option<f32>) -> Result<Option<Send>, ReliableSendError> {
         let now = self.now;
         let (&addr, c) = self
             .clients
             .entry_by_id_mut(id)
             .ok_or(ReliableSendError::PlayerNotFound)?;
-        if c.player.gravity == gravity {
-            return Ok(None);
-        }
-        let rev = c.player.next_physics_rev().ok_or(ReliableSendError::QueueFull)?;
-        let mut event = 0;
-        let pkt = c
-            .reliable
-            .enqueue(now, |event_id| {
-                event = event_id;
-                Outbound::SetGravity { event_id, gravity, rev }
-            })
-            .ok_or(ReliableSendError::QueueFull)?;
-        c.player.gravity = gravity;
-        c.player
-            .queue_physics(rev, event, PhysicsCommand::Gravity(gravity), now);
-        Ok(Some(Send::one(addr, pkt)))
+        let gravity = own
+            .or_else(|| c.shown_elements.world_gravity())
+            .unwrap_or(DEFAULT_GRAVITY);
+        let send = send_body_gravity(addr, c, gravity, now)?;
+        c.player.own_gravity = own;
+        Ok(send)
     }
 
     /// `SetDrunkLevel` to the owner, store-after-enqueue. No packet for no change.
@@ -1341,7 +1397,8 @@ impl Roster {
         c.player.world_bounds = bounds;
         c.player.rebase_in_world_bounds(now);
         // And the vehicle it drives: its client moves that to the edge.
-        if let Some(v) = self.vehicles.iter_mut().find(|v| v.occupants[0] == Some(id)) {
+        let driven = self.vehicles.seat_of(id).filter(|&(_, seat)| seat == 0);
+        if let Some(v) = driven.and_then(|(vehicle, _)| self.vehicles.get_mut(vehicle)) {
             let held = within_bounds(v.pos, bounds);
             if held != v.pos {
                 v.mover.place(held, now);
@@ -1577,4 +1634,30 @@ impl Roster {
             None => Err(ReliableSendError::QueueFull),
         }
     }
+}
+
+/// `SetGravity` of `gravity` to the owner, store-after-enqueue; the movement check and others go by it once its frames
+/// echo it as applied. No packet for no change.
+pub(super) fn send_body_gravity(
+    addr: SocketAddr,
+    c: &mut Client,
+    gravity: f32,
+    now: Instant,
+) -> Result<Option<Send>, ReliableSendError> {
+    if c.player.gravity == gravity {
+        return Ok(None);
+    }
+    let rev = c.player.next_physics_rev().ok_or(ReliableSendError::QueueFull)?;
+    let mut event = 0;
+    let pkt = c
+        .reliable
+        .enqueue(now, |event_id| {
+            event = event_id;
+            Outbound::SetGravity { event_id, gravity, rev }
+        })
+        .ok_or(ReliableSendError::QueueFull)?;
+    c.player.gravity = gravity;
+    c.player
+        .queue_physics(rev, event, PhysicsCommand::Gravity(gravity), now);
+    Ok(Some(Send::one(addr, pkt)))
 }

@@ -1,10 +1,10 @@
 //! The id index of the client registry: every lookup by id follows registration, removal and id reuse.
 
 use super::super::*;
-use crate::test_support::{addr, nm_at};
+use crate::test_support::{TEST_BINDING, addr, nm_at};
 
 fn register(r: &mut Roster, a: SocketAddr) -> u32 {
-    r.register(a, nm_at(a)).expect("a free slot").0
+    r.register(a, nm_at(a), TEST_BINDING).expect("a free slot").0
 }
 
 #[test]

@@ -43,10 +43,11 @@ server_folder "$windows" "$windows_bin"
 (cd "$stage" && zip -qr "$out/$windows.zip" "$windows")
 
 # The starter resources apart from the server, so that an update of one leaves the other alone: tar.gz for Linux and
-# the Pterodactyl installer, which has no unzip; zip for Windows.
+# the Pterodactyl installer, which has no unzip; zip for Windows. `gangwars` is still in development and stays out.
 resources=darqlinemp-resources-$version
-tar --owner=0 --group=0 --exclude='resources/*/maps/.autosave' -czf "$out/$resources.tar.gz" resources
-zip -qr "$out/$resources.zip" resources -x 'resources/*/maps/.autosave/*'
+tar --owner=0 --group=0 --exclude='resources/*/maps/.autosave' --exclude='resources/gangwars' \
+    -czf "$out/$resources.tar.gz" resources
+zip -qr "$out/$resources.zip" resources -x 'resources/*/maps/.autosave/*' 'resources/gangwars/*'
 
 (cd "$out" && sha256sum -- *.tar.gz *.zip > SHA256SUMS)
 echo "archives in $out:"

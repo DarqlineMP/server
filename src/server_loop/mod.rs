@@ -1,7 +1,12 @@
-//! The server loop: one step per input (a game connection's hello, datagram or close, a timer, a tick, a storage,
+//! The server loop: one step per input (a game connection's hello, packet or close, a timer, a tick, a storage,
 //! secrets or HTTP answer, a control channel input, a console line). Every step opens with its time ([ADR 0046](../../docs/adr/0046-server-step-time.md)),
-//! hands what it sent to the wire, counts itself for `perf` and then hands the voice relay its routes and the control
-//! channel what it decided. The binary binds the sockets and starts the loop.
+//! hands what it sent to the game port's senders, which seal and send it off the loop
+//! ([ADR 0112](../../docs/adr/0112-overload-sheds-frames-not-players.md)), counts itself for `perf` and then hands the
+//! voice relay its routes and the control channel what it decided. Frames wait for the next flush, every `FRAME_FLUSH`,
+//! which packs those of one connection together ([ADR 0112](../../docs/adr/0112-overload-sheds-frames-not-players.md)). The loop
+//! measures how busy it and the busiest sender are and paces by it what it can put off: joins wait in line, and each
+//! viewer gets fewer frames ([ADR 0112](../../docs/adr/0112-overload-sheds-frames-not-players.md)). The binary binds the
+//! sockets and starts the loop.
 
 mod console;
 #[cfg(test)]
@@ -26,9 +31,11 @@ use crate::perf::{PerfCounters, StepKind};
 use crate::protocol::Inbound;
 use crate::query::{self, QueryInfo};
 use crate::resource::ResourceHost;
+use crate::roster::TickPart;
 use crate::session::{CloseCode, Hello, Send, Session, datagrams};
-use crate::transport::VoiceStats;
 use crate::transport::{Hub as GameHub, Input as GameInput};
+use crate::transport::{SendStats, VoiceStats};
+use crate::voice::plane::Refresh;
 
 pub use crate::console::version_text;
 
@@ -80,6 +87,7 @@ pub struct Inputs<C> {
 pub struct ServerLoop {
     game: GameHub,
     perf: PerfCounters,
+    load: Load,
     session: Session,
     resources: ResourceHost,
     config: ServerConfig,
@@ -88,6 +96,8 @@ pub struct ServerLoop {
     control: ControlHub,
     suppressed_warnings: SuppressedCounter,
     start: Instant,
+    /// The part of the tick that runs next, below `TICK_PARTS`.
+    tick_part: u32,
     /// Set by a step that asks the server to stop, with the reason.
     shutdown: Option<String>,
     /// Resources whose folders are being read for a `resource start` or `reload`, by name.
@@ -114,6 +124,7 @@ impl ServerLoop {
             loaded_rx,
             game: parts.game,
             perf: PerfCounters::new(Instant::now()),
+            load: Load::new(Instant::now()),
             session: parts.session,
             resources: parts.resources,
             config: parts.config,
@@ -122,6 +133,7 @@ impl ServerLoop {
             control: parts.control,
             suppressed_warnings: parts.suppressed_warnings,
             start: parts.start,
+            tick_part: 0,
             shutdown: None,
         }
     }
@@ -150,10 +162,18 @@ impl ServerLoop {
 
     /// Runs the loop until a stop signal or a `shutdown` line, then stops every resource and closes the channels.
     pub async fn run<C: AsyncBufRead + Unpin>(mut self, mut inputs: Inputs<C>) {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        // The tick runs in parts (ADR 0035); its first sends every connection a keepalive and every open player list its
+        // pings. Each part counts its interval from the end of the step before, so a stalled or slow step never sends them
+        // twice within a second.
+        let mut tick = tokio::time::interval(Duration::from_secs(1) / TICK_PARTS);
         // Reliable event-lane resend tick (ADR 0007). The interval is only the wakeup granularity; each pending event is
         // resent strictly once its age reaches the RTO.
         let mut reliable_tick = tokio::time::interval(Duration::from_millis(100));
+        // Rung by the voice relay when it holds frames of a speaker without listeners.
+        let voice_asks = self.game.voice_asks();
+        let mut frame_flush = tokio::time::interval(FRAME_FLUSH);
+        // After a stalled loop, one flush takes what waited.
+        frame_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut console_open = true;
         let mut requests_open = inputs.requests.is_some();
         // The periodic `perf` report; the first one covers a whole interval.
@@ -179,11 +199,17 @@ impl ServerLoop {
                 Some(done) = inputs.http.recv() => self.http(done, &mut inputs.http),
                 input = game.recv() => match input {
                     Some(input) => self.game_input(input),
-                    // The socket's reader is gone: the server can serve nobody, so it stops instead of idling.
-                    None => self.shutdown = Some("the game socket's reader stopped".to_string()),
+                    // The socket's reader or a sender is gone: the server cannot serve everyone, so it stops
+                    // instead of idling.
+                    None => self.shutdown = Some("a thread of the game socket stopped".to_string()),
                 },
-                _ = tick.tick() => self.tick(),
+                _ = tick.tick() => {
+                    self.tick();
+                    tick.reset();
+                }
                 _ = reliable_tick.tick() => self.reliable_tick(),
+                _ = frame_flush.tick() => self.flush_frames(),
+                _ = voice_asks.notified() => self.voice(Refresh::New),
                 Some(input) = control.recv() => self.control_input(input),
                 request = async {
                     match inputs.requests.as_mut() {
@@ -229,10 +255,13 @@ impl ServerLoop {
         let started = Instant::now();
         self.session.set_now(started);
         let (kind, result) = f(self);
+        // A model reload a script asked for in the step, refused at once, answers the script within the step.
+        self.begin_model_reloads();
         if let Some(kind) = kind {
             self.perf.step(kind, started.elapsed());
         }
         self.after_step();
+        self.load.busy(started.elapsed());
         result
     }
 
@@ -284,15 +313,14 @@ impl ServerLoop {
 
     fn game_input(&mut self, input: GameInput) {
         match input {
-            GameInput::Query {
-                from,
-                nonce,
-                len,
-                queued: _,
-            } => self.query(&nonce, len, from),
+            GameInput::Query { from, nonce, len } => self.query(&nonce, len, from),
             GameInput::Hello { from, binding, bytes } => self.hello(&bytes, binding, from),
-            // The connection's share of the queue comes back once the datagram is handled.
-            GameInput::Datagram { from, bytes, .. } => self.datagram(&bytes, from),
+            GameInput::Packet {
+                from,
+                packet,
+                len,
+                repeats,
+            } => self.packet(packet, len, repeats, from),
             GameInput::Closed { from } => {
                 self.step(StepKind::Packet, |s| {
                     let sends = s.session.closed(from);
@@ -309,7 +337,7 @@ impl ServerLoop {
     // A query reads no game state the step time moves and changes none, so it opens no step: counted, nothing more.
     // A query the listener checked and charged to its limits (`transport::Reader::query`).
     fn query(&mut self, nonce: &[u8; crate::protocol::NONCE_LEN], len: usize, from: SocketAddr) {
-        self.perf.received(len);
+        self.perf.received(1, len);
         let started = Instant::now();
         let answer = self.query_answer(nonce);
         if self.game.answer_query(from, &answer) {
@@ -319,7 +347,7 @@ impl ServerLoop {
     }
 
     fn hello(&mut self, buf: &[u8], binding: [u8; crate::protocol::BINDING_LEN], from: SocketAddr) {
-        self.perf.received(buf.len());
+        self.perf.received(1, buf.len());
         if !self.game.awaits_answer(from) {
             return;
         }
@@ -341,16 +369,18 @@ impl ServerLoop {
         });
     }
 
-    fn datagram(&mut self, buf: &[u8], from: SocketAddr) {
-        self.perf.received(buf.len());
+    // A packet and the `repeats` of it that came right after (acknowledgements merged in the inbox), as one step.
+    fn packet(&mut self, packet: Inbound, len: usize, repeats: u32, from: SocketAddr) {
+        self.perf.received(1 + u64::from(repeats), len);
         self.step(StepKind::Packet, |s| {
-            let Some(packet) = Inbound::decode(buf) else {
-                warn!(%from, "dropped malformed packet");
-                return;
-            };
             let sends = event_dispatch::before_packet(&mut s.session, &mut s.resources);
             s.deliver(&sends);
-            let sends = s.session.handle(packet, from);
+            let mut sends = Vec::new();
+            // Repeats past what fast retransmit counts tell the lane nothing more, so a flood of one acknowledgement
+            // costs the step no more than a few.
+            for _ in 0..=repeats.min(crate::reliable::FAST_RESEND_DUP_ACKS) {
+                sends.extend(s.session.handle(packet, from));
+            }
             s.deliver(&sends);
             // The packet's events reach the Lua resource host before the next packet.
             let sends = event_dispatch::after_packet(&mut s.session, &mut s.resources);
@@ -359,6 +389,22 @@ impl ServerLoop {
     }
 
     fn tick(&mut self) {
+        let part = TickPart {
+            index: self.tick_part,
+            count: TICK_PARTS,
+        };
+        self.tick_part = (self.tick_part + 1) % TICK_PARTS;
+        if part.index != 0 {
+            self.step(StepKind::Tick, |s| {
+                let sends = s.session.stream_part(part);
+                s.deliver(&sends);
+                let sends = event_dispatch::lifecycle(&mut s.session, &mut s.resources);
+                s.deliver(&sends);
+            });
+            return;
+        }
+        let waiting = self.game.waiting();
+        self.session.note_inbound_waiting(waiting);
         self.step(StepKind::Tick, |s| {
             let now = s.session.now();
             s.session.set_wall_clock(now, wall_unix_now());
@@ -366,7 +412,7 @@ impl ServerLoop {
             if suppressed > 0 {
                 warn!(suppressed, "peer warnings over the log limit dropped");
             }
-            let mut sends = s.session.tick();
+            let mut sends = s.session.tick_with(part);
             sends.extend(s.session.keepalive());
             s.deliver(&sends);
             let sends = event_dispatch::lifecycle(&mut s.session, &mut s.resources); // a timeout prune emits a disconnect
@@ -375,13 +421,29 @@ impl ServerLoop {
     }
 
     fn reliable_tick(&mut self) {
+        self.load.send_busy(self.game.take_send_busy());
+        let pace = self.load.sample(Instant::now());
+        self.session.set_frame_share(pace.frame_share);
+        self.game.admit_joins(pace.joins);
         self.step(StepKind::Reliable, |s| {
             let mut sends = s.session.reliable_tick();
             sends.extend(event_dispatch::offer_deadlines(&mut s.session, &mut s.resources));
             sends.extend(event_dispatch::death_deadlines(&mut s.session, &mut s.resources));
             s.deliver(&sends);
+        });
+        self.voice(Refresh::All);
+    }
+
+    // A voice pass: every speaker's listeners on the reliable tick, as the players moved; only those of the speakers
+    // whose frames the relay holds when it asks (ADR 0051).
+    fn voice(&mut self, refresh: Refresh) {
+        self.step(StepKind::Voice, |s| {
             s.session.voice_talking(s.game.take_voice_talking());
-            let sends = s.session.voice_pass();
+            s.session.voice_waiting(s.game.take_voice_waiting());
+            let sends = match refresh {
+                Refresh::All => s.session.voice_pass(),
+                Refresh::New => s.session.voice_new_speakers(),
+            };
             s.deliver(&sends);
         });
     }
@@ -446,9 +508,6 @@ impl ServerLoop {
         for (to, code) in self.session.take_closing() {
             self.game.close(to, code);
         }
-        if let Some(routes) = self.session.take_voice_routes() {
-            self.game.publish_voice(routes);
-        }
         loop {
             let pending = self.control.deliver(self.session.take_control_output());
             if pending.is_empty() {
@@ -467,6 +526,8 @@ impl ServerLoop {
                 self.perf.step(StepKind::Console, started.elapsed());
             }
         }
+        // After the operators' commands, which may mute a player.
+        self.game.publish_voice(self.session.take_voice_routes());
     }
 
     // Each resource gets its `resource_stop` and queues its last writes; dropping the host waits for every storage queue.
@@ -474,6 +535,7 @@ impl ServerLoop {
         self.session.set_now(Instant::now());
         let sends = event_dispatch::shutdown(&mut self.session, &mut self.resources);
         self.deliver(&sends);
+        self.game.flush_frames();
         self.session.stop_control();
         self.control.deliver(self.session.take_control_output());
         self.control.drain(Duration::from_millis(500)).await;
@@ -482,19 +544,27 @@ impl ServerLoop {
         info!("server stopped");
     }
 
-    // Hands `sends` to their game connections (`session::datagrams`). Every hand-off ends the open reliable bundles first,
-    // so an event enqueued after it cannot join a bundle that already left.
+    // Hands `sends` to the senders of their game connections (`session::datagrams`); the frames wait for the next flush.
+    // Every hand-off ends the open reliable bundles first, so an event enqueued after it cannot join a bundle that
+    // already left.
     fn deliver(&mut self, sends: &[Send]) {
         self.session.seal_reliable();
         let datagrams = datagrams(sends);
         let started = Instant::now();
-        let perf = &mut self.perf;
-        let mut count = 0u64;
-        self.game.deliver(&datagrams, |to, len| {
-            perf.sent(to, len);
-            count += 1;
-        });
-        perf.wrote(count, started.elapsed());
+        let count = self.game.deliver(datagrams);
+        self.perf.wrote(count, started.elapsed());
+    }
+
+    // The frames since the last flush, and those the senders hold from the last one, as a step of their own: they leave
+    // after everything handed over before them (ADR 0112).
+    fn flush_frames(&mut self) {
+        let started = Instant::now();
+        let Some(count) = self.game.flush_frames() else {
+            return;
+        };
+        self.perf.wrote(count, started.elapsed());
+        self.perf.step(StepKind::Frames, started.elapsed());
+        self.load.busy(started.elapsed());
     }
 
     fn query_answer(&mut self, nonce: &[u8; crate::protocol::NONCE_LEN]) -> Vec<u8> {
@@ -517,17 +587,31 @@ impl ServerLoop {
         let mut census = self.session.census();
         census.resources = self.resources.census();
         let lanes = self.session.take_lane_stats();
+        let lua = self.resources.take_lua_times();
+        // The game packets that left, as the senders counted them for each connection.
+        let wire = self.game.take_wire();
+        for (addr, peer) in &wire.out_by_peer {
+            if peer.packets > 0 {
+                self.perf.sent(*addr, peer.packet_bytes, peer.packets);
+            }
+        }
+        self.perf
+            .sent_to_gone(wire.out_gone.packet_bytes, wire.out_gone.packets);
         let session = &self.session;
         let report = self
             .perf
-            .report(Instant::now(), lanes, census, |addr| session.is_connection(addr));
+            .report(Instant::now(), lanes, lua, census, |addr| session.is_connection(addr));
         let mut lines = report.lines();
         lines.push(wire_line(
-            &self.game.take_wire(),
+            &wire,
             self.game.take_dropped(),
+            self.game.take_shed(),
+            self.game.take_in_dropped(),
             report.window,
             |addr| session.is_connection(addr),
         ));
+        lines.push(send_line(&self.game.take_send_stats(), report.window));
+        lines.push(self.load.line());
         if self.config.voice_enabled {
             lines.push(voice_line(
                 &self.game.take_voice_stats(),
@@ -540,35 +624,179 @@ impl ServerLoop {
 }
 
 // The game port's line of the performance report: what it put on the wire and took from it, the encryption's overhead,
-// handshakes and closes included, and the game packets that did not leave.
+// handshakes and closes included, the datagrams of frames per connection, the game packets that did not leave, the
+// frames shed for a full send buffer and the game packets the inbox dropped for a full share.
 fn wire_line(
     wire: &crate::transport::Wire,
     dropped: u64,
+    shed: u64,
+    in_dropped: u64,
     window: Duration,
     connected: impl Fn(&SocketAddr) -> bool,
 ) -> String {
     let secs = window.as_secs_f64().max(0.001);
     let rate = |n: u64| (n as f64 / secs).round() as u64;
-    let peers: Vec<(u64, u64)> = wire
+    let peers: Vec<&crate::transport::PeerWire> = wire
         .out_by_peer
         .iter()
-        .filter(|(addr, _, _)| connected(addr))
-        .map(|&(_, bytes, datagrams)| (bytes, datagrams))
+        .filter(|(addr, _)| connected(addr))
+        .map(|(_, peer)| peer)
         .collect();
     let count = peers.len().max(1) as u64;
-    let (bytes, datagrams) = peers.iter().fold((0, 0), |sum, p| (sum.0 + p.0, sum.1 + p.1));
-    let max_bytes = peers.iter().map(|p| p.0).max().unwrap_or(0);
+    let sum = |of: fn(&crate::transport::PeerWire) -> u64| peers.iter().map(|p| of(p)).sum::<u64>();
+    let max = |of: fn(&crate::transport::PeerWire) -> u64| peers.iter().map(|p| of(p)).max().unwrap_or(0);
     format!(
         "perf wire in_bps={} in_pps={} out_bps={} out_pps={} out_peer_avg_bps={} out_peer_max_bps={} \
-         out_peer_avg_pps={} dropped={}",
+         out_peer_avg_pps={} out_peer_avg_frame_pps={} out_peer_max_frame_pps={} dropped={} shed={} in_dropped={}",
         rate(wire.in_bytes),
         rate(wire.in_datagrams),
         rate(wire.out_bytes),
         rate(wire.out_datagrams),
-        rate(bytes / count),
-        rate(max_bytes),
-        rate(datagrams / count),
-        dropped
+        rate(sum(|p| p.bytes) / count),
+        rate(max(|p| p.bytes)),
+        rate(sum(|p| p.datagrams) / count),
+        rate(sum(|p| p.frame_datagrams) / count),
+        rate(max(|p| p.frame_datagrams)),
+        dropped,
+        shed,
+        in_dropped
+    )
+}
+
+/// The parts of a second's tick: each streams the viewers of its own part (ADR 0035).
+const TICK_PARTS: u32 = 10;
+/// How often the frames waiting go out, one datagram of them to a connection.
+const FRAME_FLUSH: Duration = Duration::from_millis(10);
+/// The load above which the loop sheds frames, and the share of a frame each viewer gets at most.
+const LOAD_HIGH: f32 = 0.85;
+/// The load below which the loop takes on more frames again, as it would be with one viewer's share more if all its
+/// work were frames: low enough that taking them back does not cross `LOAD_HIGH`.
+const LOAD_TAKE_BACK: f32 = 0.75;
+/// The load under which joins come in at full pace.
+const LOAD_IDLE: f32 = 0.5;
+/// Each viewer gets at least one in this many of a subject's frames.
+const FRAME_SHARE_MAX: u32 = 16;
+/// Joins let in per reliable tick (100 ms) on an idle loop; at `LOAD_HIGH` one per tick, and with the frames already
+/// shed to the most, one per `JOIN_SLOW_TICKS`.
+const JOINS_PER_TICK: usize = 10;
+const JOIN_SLOW_TICKS: u32 = 5;
+/// The shortest interval the load is measured over.
+const LOAD_SAMPLE_MIN: Duration = Duration::from_millis(50);
+/// How soon after a change of the frame share the loop sheds more, and takes frames back.
+const SHED_AFTER: Duration = Duration::from_millis(300);
+const TAKE_BACK_AFTER: Duration = Duration::from_secs(2);
+
+/// What the loop lets through until the next reliable tick.
+struct Pace {
+    joins: usize,
+    frame_share: u32,
+}
+
+/// How busy the server is: the share of the wall time the loop's steps took, or the busiest sender's jobs if more, smoothed
+/// over about half a second.
+struct Load {
+    since: Instant,
+    busy: Duration,
+    send_busy: Duration,
+    smoothed: f32,
+    frame_share: u32,
+    changed: Instant,
+    ticks: u32,
+    // The highest frame share and load since the last report line.
+    peak_share: u32,
+    peak_load: f32,
+}
+
+impl Load {
+    fn new(now: Instant) -> Load {
+        Load {
+            since: now,
+            busy: Duration::ZERO,
+            send_busy: Duration::ZERO,
+            smoothed: 0.0,
+            frame_share: 1,
+            changed: now,
+            ticks: 0,
+            peak_share: 1,
+            peak_load: 0.0,
+        }
+    }
+
+    fn busy(&mut self, took: Duration) {
+        self.busy += took;
+    }
+
+    // The busiest sender's time since the last call.
+    fn send_busy(&mut self, took: Duration) {
+        self.send_busy += took;
+    }
+
+    // Closes the interval since the last call and paces the next one by it. Ticks that come in a burst after a stall
+    // add their time to the next sample instead of each standing for a whole interval.
+    fn sample(&mut self, now: Instant) -> Pace {
+        let wall = now.saturating_duration_since(self.since);
+        if wall >= LOAD_SAMPLE_MIN {
+            let busy = self.busy.max(self.send_busy);
+            let share = (busy.as_secs_f32() / wall.as_secs_f32()).min(1.0);
+            self.smoothed = 0.7 * self.smoothed + 0.3 * share;
+            self.since = now;
+            self.busy = Duration::ZERO;
+            self.send_busy = Duration::ZERO;
+        }
+        self.ticks = self.ticks.wrapping_add(1);
+        let load = self.smoothed;
+        let since_change = now.saturating_duration_since(self.changed);
+        if load > LOAD_HIGH && self.frame_share < FRAME_SHARE_MAX && since_change >= SHED_AFTER {
+            self.frame_share += 1;
+            self.changed = now;
+        } else if self.frame_share > 1
+            && since_change >= TAKE_BACK_AFTER
+            && load * self.frame_share as f32 / (self.frame_share - 1) as f32 <= LOAD_TAKE_BACK
+        {
+            self.frame_share -= 1;
+            self.changed = now;
+        }
+        self.peak_share = self.peak_share.max(self.frame_share);
+        self.peak_load = self.peak_load.max(load);
+        let joins = if load <= LOAD_IDLE {
+            JOINS_PER_TICK
+        } else if load < LOAD_HIGH {
+            let room = (LOAD_HIGH - load) / (LOAD_HIGH - LOAD_IDLE);
+            ((JOINS_PER_TICK as f32 * room).round() as usize).max(1)
+        } else if self.frame_share < FRAME_SHARE_MAX {
+            1
+        } else {
+            usize::from(self.ticks.is_multiple_of(JOIN_SLOW_TICKS))
+        };
+        Pace {
+            joins,
+            frame_share: self.frame_share,
+        }
+    }
+
+    // The report's line: the load and frame share now and their highest since the last line.
+    fn line(&mut self) -> String {
+        let line = format!(
+            "perf load busy={:.2} busy_max={:.2} frame_share={} frame_share_max={}",
+            self.smoothed, self.peak_load, self.frame_share, self.peak_share
+        );
+        self.peak_share = self.frame_share;
+        self.peak_load = self.smoothed;
+        line
+    }
+}
+
+// The senders' line of the performance report: how many there are, the share of the window the busiest one spent on
+// the loop's datagrams, and how long a hand-off of the loop waited until its datagrams left.
+fn send_line(stats: &SendStats, window: Duration) -> String {
+    let ms = |us: u64| format!("{:.3}", us as f64 / 1000.0);
+    format!(
+        "perf send senders={} busy_max={:.2} lag_p50_ms={} lag_p99_ms={} lag_max_ms={}",
+        stats.senders,
+        stats.busy_max.as_secs_f64() / window.as_secs_f64().max(0.001),
+        ms(stats.lag.percentile(50.0)),
+        ms(stats.lag.percentile(99.0)),
+        ms(stats.lag.max())
     )
 }
 

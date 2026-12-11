@@ -11,7 +11,7 @@ fn a_voice_channel_membership_ends_with_its_game_connection_on_a_server_without_
     s.closed(addr(1));
     join(&mut s, addr(2)); // id 0 reused
     s.voice_pass();
-    let members = &s.voice.plane.channels.get(channel.0).expect("there").members;
+    let members = &s.voice.plane.channel(channel.0).expect("there").members;
     assert!(members.is_empty(), "the slot went with the connection: {members:?}");
     assert_eq!(s.api().voice_channel_players(channel), Some(vec![]));
 }
@@ -254,11 +254,14 @@ fn server_owns_life_state_no_self_respawn() {
     let mut s = session();
     join(&mut s, addr(1)); // id 0, alive
     join(&mut s, addr(2)); // a recipient so the relay is non-empty
-    // A client cannot fabricate a respawn over PlayerSync: a bumped death_epoch (no death/grant) is stamped
-    // back to the server's authoritative (alive=true, epoch=0).
-    let mut fab = test_frame();
-    fab.death_epoch = 5;
-    let sends = s.handle(Inbound::PlayerSync { seq: 1, frame: fab }, addr(1));
+    // The relay carries the server's life state, not the frame's.
+    let sends = s.handle(
+        Inbound::PlayerSync {
+            seq: 1,
+            frame: test_frame(),
+        },
+        addr(1),
+    );
     match sends.as_slice() {
         [
             Send {
@@ -266,7 +269,6 @@ fn server_owns_life_state_no_self_respawn() {
                 ..
             },
         ] => {
-            assert_eq!(frame.death_epoch, 0); // fabricated epoch stripped
             assert!(frame.alive);
         }
         _ => panic!("expected one RemotePlayerSync"),
@@ -282,12 +284,10 @@ fn server_owns_life_state_no_self_respawn() {
         },
         addr(1),
     );
-    let mut self_revive = test_frame();
-    self_revive.death_epoch = 9; // also tries to bump the generation
     let sends = s.handle(
         Inbound::PlayerSync {
             seq: 3,
-            frame: self_revive,
+            frame: test_frame(),
         },
         addr(1),
     );
@@ -299,7 +299,6 @@ fn server_owns_life_state_no_self_respawn() {
             },
         ] => {
             assert!(!frame.alive); // ungated revival rejected -> still dead
-            assert_eq!(frame.death_epoch, 0); // no new life generation without a grant
         }
         _ => panic!("expected one RemotePlayerSync"),
     }
@@ -315,7 +314,7 @@ fn respawning_window_holds_dead_generation_until_confirmed() {
     s.advance(MIN_RESPAWN_TIME);
     // Grant: server moves to a new generation (epoch 1) but marks `respawning` until the client confirms.
     // The requester gets RespawnPlayer; the OTHER client gets the symmetric PlayerSpawned lifecycle edge
-    // (ADR 0017) at the same spawn point — its puppet recreates off that, not the relayed death_epoch.
+    // (ADR 0017) at the same spawn point — its puppet recreates off that.
     let grant = s.handle(Inbound::RespawnRequest, addr(1));
     let respawn_to = grant
         .iter()
@@ -327,11 +326,10 @@ fn respawning_window_holds_dead_generation_until_confirmed() {
         .find(|s| matches!(s.packet, Outbound::PlayerSpawned { .. }))
         .expect("other client gets PlayerSpawned");
     assert_eq!(spawned_to.to, vec![addr(2)]);
-    // A still-in-flight corpse frame (alive=false) must relay the PRIOR dead generation (epoch 0), NOT the
-    // granted new epoch — otherwise the remote recreates the puppet early on the corpse's pos/hp.
+    // A still-in-flight corpse frame (alive=false) must relay the dead life, NOT the granted new one — otherwise the
+    // remote recreates the puppet early on the corpse's pos/hp.
     let mut corpse = test_frame();
     corpse.alive = false;
-    corpse.death_epoch = 7; // client cannot fabricate the generation either
     let sends = s.handle(Inbound::PlayerSync { seq: 2, frame: corpse }, addr(1));
     match sends.as_slice() {
         [
@@ -341,7 +339,6 @@ fn respawning_window_holds_dead_generation_until_confirmed() {
             },
         ] => {
             assert!(!frame.alive); // still dead until confirmed
-            assert_eq!(frame.death_epoch, 0); // prior generation, not the granted new one
         }
         _ => panic!("expected one RemotePlayerSync"),
     }
@@ -360,8 +357,7 @@ fn respawning_window_holds_dead_generation_until_confirmed() {
                 ..
             },
         ] => {
-            assert!(frame.alive);
-            assert_eq!(frame.death_epoch, 1); // new life generation committed on confirmation
+            assert!(frame.alive); // the new life committed on confirmation
         }
         _ => panic!("expected one RemotePlayerSync"),
     }
@@ -981,6 +977,8 @@ fn streaming_cost_at_full_server() {
                 heading: 0.0,
                 colors: [0, 0],
                 clockwise: true,
+                variant: None,
+                dirt: None,
             })
             .expect("vehicle");
             api.add_pickup(PickupSpec {

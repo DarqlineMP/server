@@ -43,6 +43,10 @@ const ENV_VOICE_ENABLED: &str = "DARQLINEMP_VOICE_ENABLED";
 const ENV_VOICE_DISTANCE: &str = "DARQLINEMP_VOICE_DISTANCE";
 const ENV_METRICS_INTERVAL: &str = "DARQLINEMP_METRICS_LOG_INTERVAL_SECONDS";
 const METRICS_INTERVAL_MAX: u32 = 3600;
+const ENV_SLOW_LUA_CALL: &str = "DARQLINEMP_METRICS_SLOW_LUA_CALL_MS";
+const DEFAULT_SLOW_LUA_CALL_MS: u32 = 50;
+// The time limit of a call: a slower one is stopped, with an error of its own.
+const SLOW_LUA_CALL_MAX_MS: u32 = 1000;
 /// Operators the config may name.
 pub const MAX_OPERATORS: usize = 16;
 
@@ -93,6 +97,8 @@ pub struct ServerConfig {
     pub voice_distance: u16,
     /// Seconds between the performance report lines in the log; 0 writes none.
     pub metrics_log_interval_seconds: u32,
+    /// Milliseconds of its own time past which a call into a resource's Lua is logged; 0 logs none.
+    pub metrics_slow_lua_call_ms: u32,
     /// Where resource storage lives; a relative `ca_file` is relative to the server's folder.
     pub storage: StorageBackend,
 }
@@ -129,6 +135,7 @@ impl Default for ServerConfig {
             voice_enabled: true,
             voice_distance: DEFAULT_VOICE_DISTANCE,
             metrics_log_interval_seconds: 0,
+            metrics_slow_lua_call_ms: DEFAULT_SLOW_LUA_CALL_MS,
             storage: StorageBackend::Sqlite,
         }
     }
@@ -190,6 +197,7 @@ struct OperatorTable {
 #[serde(deny_unknown_fields)]
 struct MetricsTable {
     log_interval_seconds: Option<u32>,
+    slow_lua_call_ms: Option<u32>,
 }
 
 #[derive(Deserialize, Default)]
@@ -366,6 +374,10 @@ fn apply_file(config: &mut ServerConfig, text: &str) -> Result<storage::StorageT
         config.metrics_log_interval_seconds =
             check_metrics_interval(seconds).map_err(|e| format!("metrics.log_interval_seconds: {e}"))?;
     }
+    if let Some(ms) = file.metrics.slow_lua_call_ms {
+        config.metrics_slow_lua_call_ms =
+            check_slow_lua_call(ms).map_err(|e| format!("metrics.slow_lua_call_ms: {e}"))?;
+    }
     Ok(file.storage)
 }
 
@@ -491,6 +503,10 @@ fn apply_env(config: &mut ServerConfig, env: &dyn Fn(&str) -> Result<Option<Stri
         config.metrics_log_interval_seconds =
             check_metrics_interval(seconds).map_err(|e| format!("{ENV_METRICS_INTERVAL}: {e}"))?;
     }
+    if let Some(value) = env(ENV_SLOW_LUA_CALL)? {
+        let ms = parse(&value).map_err(|e| format!("{ENV_SLOW_LUA_CALL}: {e}"))?;
+        config.metrics_slow_lua_call_ms = check_slow_lua_call(ms).map_err(|e| format!("{ENV_SLOW_LUA_CALL}: {e}"))?;
+    }
     Ok(())
 }
 
@@ -579,6 +595,13 @@ fn check_metrics_interval(seconds: u32) -> Result<u32, String> {
         return Err(format!("must be 0..{METRICS_INTERVAL_MAX}, got {seconds}"));
     }
     Ok(seconds)
+}
+
+fn check_slow_lua_call(ms: u32) -> Result<u32, String> {
+    if ms > SLOW_LUA_CALL_MAX_MS {
+        return Err(format!("must be 0..{SLOW_LUA_CALL_MAX_MS}, got {ms}"));
+    }
+    Ok(ms)
 }
 
 fn check_startup(names: Vec<String>) -> Result<Vec<String>, String> {
@@ -833,6 +856,7 @@ sslmode = \"x\"
                 voice_enabled: true,
                 voice_distance: 25,
                 metrics_log_interval_seconds: 0,
+                metrics_slow_lua_call_ms: DEFAULT_SLOW_LUA_CALL_MS,
                 storage: StorageBackend::Sqlite,
             }
         );
@@ -947,6 +971,33 @@ sslmode = \"x\"
             .is_err()
         );
         assert!(with("", &[(ENV_CONNECTION_ATTEMPTS_PER_MINUTE, "-1")], Overrides::default()).is_err());
+    }
+
+    #[test]
+    fn the_slow_lua_call_threshold_defaults_to_50_ms_and_stops_at_the_time_limit() {
+        assert_eq!(from_file("").map(|c| c.metrics_slow_lua_call_ms), Ok(50));
+        assert_eq!(
+            from_file(
+                "[metrics]
+slow_lua_call_ms = 0
+"
+            )
+            .map(|c| c.metrics_slow_lua_call_ms),
+            Ok(0)
+        );
+        assert_eq!(
+            with("", &[(ENV_SLOW_LUA_CALL, "20")], Overrides::default()).map(|c| c.metrics_slow_lua_call_ms),
+            Ok(20)
+        );
+        assert!(
+            from_file(
+                "[metrics]
+slow_lua_call_ms = 1001
+"
+            )
+            .is_err()
+        );
+        assert!(with("", &[(ENV_SLOW_LUA_CALL, "x")], Overrides::default()).is_err());
     }
 
     #[test]

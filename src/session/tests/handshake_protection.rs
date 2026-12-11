@@ -1,9 +1,10 @@
 use super::*;
+use crate::event::{PendingDisconnect, PendingEnd};
 use crate::protocol::{ConnectRefusal, HelloCredential, KEEPALIVE_NO_RTT};
-use crate::reliable::{RELIABLE_RESEND_BUDGET, RELIABLE_STALL_LIMIT};
+use crate::reliable::{RELIABLE_RESEND_BUDGET, RELIABLE_STALL_LIMIT, WAITING_STALL_LIMIT};
 use crate::roster::MAX_CONNECTIONS_PER_IP;
 use crate::session::{CloseCode, Hello};
-use crate::test_support::{TEST_BINDING, hello_of};
+use crate::test_support::{TEST_BINDING, connect, hello_of, hello_proving};
 
 // Addresses outside loopback: loopback is exempt from the limits per IP.
 fn public(last: u8, port: u16) -> SocketAddr {
@@ -92,9 +93,10 @@ fn keepalive_to(sends: &[Send], to: SocketAddr) -> (u32, u16) {
     let mut found = sends
         .iter()
         .filter(|send| send.to == vec![to])
-        .map(|send| match send.packet.clone() {
-            Outbound::ServerKeepalive { nonce, rtt_ms } => (nonce, rtt_ms),
-            other => panic!("expected a keepalive, got {other:?}"),
+        .filter_map(|send| match send.packet {
+            Outbound::ServerKeepalive { nonce, rtt_ms } => Some((nonce, rtt_ms)),
+            Outbound::PlayerListPing { .. } => None,
+            ref other => panic!("expected a keepalive, got {other:?}"),
         });
     let keepalive = found.next().expect("a keepalive to the address");
     assert!(found.next().is_none(), "one keepalive per connection");
@@ -109,18 +111,24 @@ fn ping(s: &mut Session, id: u32) -> Option<u32> {
 fn keepalive_reaches_every_connection_and_stops_at_removal() {
     let mut s = session();
     assert!(s.keepalive().is_empty(), "nobody to tell");
+    let keepalives = |sends: &[Send]| {
+        sends
+            .iter()
+            .filter(|snd| matches!(snd.packet, Outbound::ServerKeepalive { .. }))
+            .count()
+    };
 
     let (a, b) = (addr(1), addr(2));
     raw_hello(&mut s, a, "neo");
     raw_hello(&mut s, b, "trinity"); // both still in PreSpawn: no event would reach them
     let sends = s.keepalive();
-    assert_eq!(sends.len(), 2);
+    assert_eq!(keepalives(&sends), 2);
     assert_eq!(keepalive_to(&sends, a).1, KEEPALIVE_NO_RTT, "nothing measured yet");
     keepalive_to(&sends, b);
 
     s.api().kick(PlayerId(0), "bye").expect("known");
     let sends = s.keepalive();
-    assert_eq!(sends.len(), 1);
+    assert_eq!(keepalives(&sends), 1);
     keepalive_to(&sends, b);
 
     s.advance(Duration::from_secs(30));
@@ -484,6 +492,81 @@ fn a_lane_stuck_past_the_limit_disconnects_even_while_packets_keep_coming() {
 }
 
 #[test]
+fn a_lane_whose_packets_wait_for_the_loop_is_not_stuck_until_they_are_handled() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    queue_events(&mut s, 0, 1);
+    drain!(s, Lifecycle);
+    s.advance(RELIABLE_STALL_LIMIT + Duration::from_secs(1));
+    // Its acknowledgement may wait in the server's own inbox, and so may the packets that keep it live.
+    s.note_inbound_waiting([addr(1)].into_iter().collect());
+    s.tick();
+    assert_eq!(
+        s.api().players().len(),
+        1,
+        "the server's backlog is no stuck lane and no silence"
+    );
+    // Handled, they moved nothing: the lane is stuck.
+    s.handle(
+        Inbound::PlayerSync {
+            seq: 1,
+            frame: test_frame(),
+        },
+        addr(1),
+    );
+    s.tick();
+    assert!(s.api().players().is_empty());
+    assert_eq!(
+        drain!(s, Lifecycle),
+        vec![ServerEvent::PlayerDisconnected {
+            id: PlayerId(0),
+            reason: DisconnectReason::Overflow,
+        }]
+    );
+}
+
+#[test]
+fn a_connection_in_pre_auth_whose_packets_wait_for_the_loop_is_not_quiet() {
+    let mut s = session();
+    s.set_auth(Some(Duration::from_secs(120)));
+    connect(&mut s, addr(1));
+    let waiting = drain!(s, Auth);
+    s.advance(Duration::from_secs(30));
+    s.note_inbound_waiting([addr(1)].into_iter().collect());
+    s.tick();
+    assert_eq!(
+        s.occupied_slots(),
+        1,
+        "its keepalive answers may wait in the server's inbox"
+    );
+    assert!(drain!(s, AuthDisconnect).is_empty());
+    // Handled, nothing of it came since: it is quiet.
+    s.tick();
+    assert_eq!(s.occupied_slots(), 0);
+    assert_eq!(
+        drain!(s, AuthDisconnect),
+        vec![PendingDisconnect {
+            id: waiting[0].id,
+            token: waiting[0].token,
+            reason: PendingEnd::Timeout,
+        }]
+    );
+}
+
+#[test]
+fn packets_kept_waiting_do_not_hold_off_a_stuck_lane_for_ever() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    queue_events(&mut s, 0, 1);
+    drain!(s, Lifecycle);
+    s.advance(WAITING_STALL_LIMIT + Duration::from_secs(1));
+    // The server's backlog is one pass over the connections; a queue that never empties is the client's doing.
+    s.note_inbound_waiting([addr(1)].into_iter().collect());
+    s.tick();
+    assert!(s.api().players().is_empty());
+}
+
+#[test]
 fn an_acked_lane_is_not_stuck() {
     let mut s = session();
     join(&mut s, addr(1));
@@ -562,6 +645,176 @@ fn a_credential_counts_only_for_the_connection_it_signed() {
         Some(ConnectRefusal::InvalidCredential)
     );
     assert_eq!(s.api().players().len(), 1);
+}
+
+// --- a rejoin of the same device (ADR 0111) ------------------------------------------------------
+
+fn keyed() -> Session {
+    let mut s = session();
+    s.set_identity(crate::identity::Identity::from_seed([0x42; 32]));
+    s
+}
+
+// A hello through the server loop's steps: the gate, the takeover, the departures it left taken, then the answer.
+// Returns what the takeover sent, the departures and the answer.
+fn rejoin(s: &mut Session, hello: &Hello, from: SocketAddr) -> (Vec<Send>, Vec<ServerEvent>, Vec<Send>) {
+    match s.hello_gate(hello, from) {
+        HelloGate::Gamemode(_) => {}
+        HelloGate::Refuse(refusal) => return (vec![], vec![], vec![*refusal]),
+        HelloGate::Close(code) => panic!("closed with {code:?}"),
+    }
+    let takeover = s.take_over(hello, from);
+    let departures = drain!(s, Lifecycle);
+    (takeover, departures, s.client_hello(hello, from))
+}
+
+// The (player_id, player_token) an answer admitted.
+fn admitted(answer: &[Send]) -> (u32, u32) {
+    match answer.first().map(|s| &s.packet) {
+        Some(&Outbound::ServerHello { id, player_token, .. }) => (id, player_token),
+        other => panic!("expected ServerHello, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_rejoin_proving_the_same_device_credential_replaces_the_lingering_session() {
+    let mut s = keyed();
+    let (old, new, watcher) = (addr(1), addr(2), addr(3));
+    let first = hello_proving(&s, name_field("neo"), 0x33);
+    let (id, player_token) = admitted(&rejoin(&mut s, &first, old).2);
+    connect(&mut s, watcher);
+    drain!(s, Lifecycle);
+    s.take_closing();
+
+    let hello = hello_proving(&s, name_field("NEO"), 0x33);
+    let (takeover, departures, answer) = rejoin(&mut s, &hello, new);
+    assert_eq!(
+        takeover,
+        vec![Send {
+            to: vec![watcher],
+            packet: Outbound::PlayerLeave { id, player_token },
+        }]
+    );
+    assert_eq!(
+        departures,
+        vec![ServerEvent::PlayerDisconnected {
+            id: PlayerId(id),
+            reason: DisconnectReason::Replaced,
+        }]
+    );
+    assert_eq!(
+        s.take_closing(),
+        vec![(old, CloseCode::Ended)],
+        "the old connection is closed"
+    );
+    let (new_id, new_token) = admitted(&answer);
+    assert_eq!(new_id, id, "the slot it freed");
+    assert_ne!(new_token, player_token, "a new session, not the old one resumed");
+    let named = s.api().player(PlayerId(new_id)).map(|p| name_str(&p.name));
+    assert_eq!(named.as_deref(), Some("NEO"));
+    let held = s.roster.control_binding(new_id).and_then(|binding| binding.credential);
+    assert_eq!(held, Some(hello.credential.key));
+}
+
+#[test]
+fn only_the_same_proven_credential_replaces_a_name_holder() {
+    let mut s = keyed();
+    let neo = hello_proving(&s, name_field("neo"), 0x33);
+    rejoin(&mut s, &neo, addr(1));
+    raw_hello(&mut s, addr(2), "trinity");
+    drain!(s, Lifecycle);
+
+    let name_taken = Some(ConnectRefusal::NameTaken);
+    let another_key = hello_proving(&s, name_field("neo"), 0x34);
+    assert_eq!(
+        refusal(&rejoin(&mut s, &another_key, addr(3)).2).map(|r| r.0),
+        name_taken
+    );
+    assert_eq!(
+        refusal(&raw_hello(&mut s, addr(3), "neo")).map(|r| r.0),
+        name_taken,
+        "no key at all"
+    );
+    let holder_without_key = hello_proving(&s, name_field("trinity"), 0x33);
+    assert_eq!(
+        refusal(&rejoin(&mut s, &holder_without_key, addr(3)).2).map(|r| r.0),
+        name_taken
+    );
+
+    // The holder's key with a proof made for another connection: refused before anybody leaves, and like another key,
+    // so the refusal does not tell whose key it is.
+    let replayed = Hello {
+        binding: [0x6C; 32],
+        ..hello_proving(&s, name_field("neo"), 0x33)
+    };
+    let (takeover, departures, answer) = rejoin(&mut s, &replayed, addr(3));
+    assert_eq!(refusal(&answer).map(|r| r.0), name_taken);
+    assert!(s.take_over(&replayed, addr(3)).is_empty());
+    assert!(takeover.is_empty() && departures.is_empty() && drain!(s, Lifecycle).is_empty());
+    assert_eq!(s.api().players().len(), 2);
+}
+
+#[test]
+fn client_hello_takes_only_a_free_name() {
+    let mut s = keyed();
+    let hello = hello_proving(&s, name_field("neo"), 0x33);
+    rejoin(&mut s, &hello, addr(1));
+    // Without the takeover the holder stays, and so does its name.
+    assert_eq!(
+        refusal(&s.client_hello(&hello, addr(2))).map(|r| r.0),
+        Some(ConnectRefusal::NameTaken)
+    );
+    assert_eq!(s.api().players().len(), 1);
+}
+
+#[test]
+fn a_rejoin_takes_the_slot_and_the_address_share_of_the_session_it_replaces() {
+    let mut s = keyed();
+    s.set_max_players(1);
+    s.set_max_connections_per_ip(1);
+    let hello = hello_proving(&s, name_field("neo"), 0x33);
+    rejoin(&mut s, &hello, public(1, 5000));
+    assert_eq!(
+        refusal(&raw_hello(&mut s, public(2, 5000), "trinity")).map(|r| r.0),
+        Some(ConnectRefusal::ServerFull)
+    );
+    drain!(s, Lifecycle);
+
+    let (_, departures, answer) = rejoin(&mut s, &hello, public(1, 5001));
+    assert_eq!(departures.len(), 1);
+    assert!(
+        matches!(answer[0].packet, Outbound::ServerHello { id: 0, .. }),
+        "{answer:?}"
+    );
+}
+
+#[test]
+fn a_rejoin_ends_a_connection_still_in_pre_auth_for_the_auth_resource() {
+    let mut s = keyed();
+    s.set_auth(Some(Duration::from_secs(120)));
+    let hello = hello_proving(&s, name_field("neo"), 0x33);
+    rejoin(&mut s, &hello, addr(1));
+    let waiting = drain!(s, Auth);
+    s.take_closing();
+
+    let (takeover, departures, answer) = rejoin(&mut s, &hello, addr(2));
+    assert!(
+        takeover.is_empty() && departures.is_empty(),
+        "no player left: there was none"
+    );
+    assert_eq!(
+        drain!(s, AuthDisconnect),
+        vec![PendingDisconnect {
+            id: waiting[0].id,
+            token: waiting[0].token,
+            reason: PendingEnd::Replaced,
+        }]
+    );
+    assert_eq!(s.take_closing(), vec![(addr(1), CloseCode::Ended)]);
+    assert!(matches!(
+        answer[0].packet,
+        Outbound::ServerHello { auth_pending: true, .. }
+    ));
 }
 
 // --- server password -----------------------------------------------------------------------------
@@ -673,6 +926,26 @@ fn the_password_comes_after_a_ban_and_before_the_name() {
         refusal(&s.client_hello(&hello, a)).map(|r| r.0),
         Some(ConnectRefusal::InvalidName)
     );
+}
+
+#[test]
+fn a_hello_whose_password_turned_wrong_after_the_gate_is_charged_once() {
+    let mut s = locked("old");
+    let a = public(1, 5000);
+    // Five wrong passwords fit the burst: none of these hellos may count twice.
+    for n in 0..5u8 {
+        s.set_password(Some("old".into()));
+        let hello = hello_with(&s, "neo", Some("old"), [n; 32]);
+        assert!(matches!(s.hello_gate(&hello, a), HelloGate::Gamemode(_)));
+        // A `player_connecting` handler changed the password.
+        s.set_password(Some("new".into()));
+        assert!(s.take_over(&hello, a).is_empty());
+        assert_eq!(
+            refusal(&s.client_hello(&hello, a)),
+            Some((ConnectRefusal::WrongPassword, 0)),
+            "hello {n}"
+        );
+    }
 }
 
 #[test]

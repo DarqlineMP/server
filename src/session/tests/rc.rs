@@ -162,6 +162,8 @@ fn an_rc_is_taken_by_its_key_on_foot_within_reach_unless_refused() {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid vehicle")
         .0
@@ -232,6 +234,8 @@ fn far_rc_driver(room: usize) -> (Session, u32) {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid vehicle")
         .0

@@ -6,18 +6,24 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use super::Roster;
-use crate::client_files::ClientResource;
+use crate::client_files::{ClientResource, game_models_named};
 use crate::event::{GameEvent, ViewActionEvent, ViewClosed, ViewReady};
 use crate::ids::{PlayerId, ViewId};
 use crate::protocol::{
-    CLIENT_PATH_LEN, MAX_RUNNING_CLIENT_FILES, MAX_RUNNING_CLIENT_RESOURCES, MAX_RUNNING_CLIENT_SIZE,
-    MAX_VIEW_DATA_PARTS, Outbound, RESOURCE_MODEL_NUMBERS, RESOURCE_MODELS_BODY_LEN, RESOURCE_MODELS_PER_PACKET,
-    RESOURCE_NAME_LEN, VIEW_DATA_LEN, VIEW_NAME_LEN, VIEW_ORIGINS_LEN, VIEW_STATUS_DOWNLOAD, VIEW_STATUS_INTEGRITY,
-    VIEW_STATUS_PAGE, VIEW_STATUS_READY, VIEW_STATUS_UNAVAILABLE, padded_text, put_resource_model_entry,
-    view_name_str_ok,
+    CLIENT_PATH_LEN, MAX_PED_BASE, MAX_RUNNING_CLIENT_FILES, MAX_RUNNING_CLIENT_RESOURCES, MAX_RUNNING_CLIENT_SIZE,
+    MAX_RUNNING_RESOURCE_TEXTURES, MAX_VIEW_DATA_PARTS, Outbound, RESOURCE_MODEL_NUMBERS, RESOURCE_MODELS_BODY_LEN,
+    RESOURCE_MODELS_PER_PACKET, RESOURCE_NAME_LEN, RESOURCE_TEXTURES_BODY_LEN, VIEW_DATA_LEN, VIEW_NAME_LEN,
+    VIEW_ORIGINS_LEN, VIEW_STATUS_DOWNLOAD, VIEW_STATUS_INTEGRITY, VIEW_STATUS_PAGE, VIEW_STATUS_READY,
+    VIEW_STATUS_UNAVAILABLE, padded_text, put_resource_model_entry, put_resource_texture_entry,
+    resource_texture_entry_len, view_name_str_ok,
 };
 use crate::send::Send;
+use crate::vehicle_models::{self, is_vehicle_model};
+use crate::vehicle_tuning::ModelTuning;
 use crate::views::{OpenView, ViewCloseReason, ViewFieldsError, ViewParams, read_fields};
+
+/// A player or an actor by id, with the base of the resource ped model it wears.
+pub(crate) type Wearer = (u32, u16);
 
 /// Why a resource's view call did nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +55,7 @@ pub(crate) enum ViewInputError {
     Fields(ViewFieldsError),
 }
 
-fn name_field(name: &str) -> [u8; RESOURCE_NAME_LEN] {
+pub(super) fn name_field(name: &str) -> [u8; RESOURCE_NAME_LEN] {
     let mut field = [0u8; RESOURCE_NAME_LEN];
     field[..name.len()].copy_from_slice(name.as_bytes());
     field
@@ -62,6 +68,64 @@ struct ModelsPart {
     entries: Box<[u8; RESOURCE_MODELS_BODY_LEN]>,
 }
 
+// One `ResourceTextures` worth of entries.
+struct TexturesPart {
+    first: u16,
+    count: u8,
+    entries: Box<[u8; RESOURCE_TEXTURES_BODY_LEN]>,
+}
+
+// The run's `ResourceTextures` parts, after its models, each as full as its body takes: none for a run without
+// textures.
+fn textures_parts(res: &ClientResource) -> Vec<TexturesPart> {
+    let mut parts: Vec<TexturesPart> = Vec::new();
+    let mut body: Vec<u8> = Vec::with_capacity(RESOURCE_TEXTURES_BODY_LEN);
+    let mut first = 0;
+    let close = |parts: &mut Vec<TexturesPart>, body: &mut Vec<u8>, first: usize, count: usize| {
+        let mut entries = Box::new([0u8; RESOURCE_TEXTURES_BODY_LEN]);
+        entries[..body.len()].copy_from_slice(body);
+        body.clear();
+        // <= MAX_RESOURCE_TEXTURES, checked by the manifest; a part holds at most 1088 / 6 entries.
+        parts.push(TexturesPart {
+            first: first as u16,
+            count: count as u8,
+            entries,
+        });
+    };
+    for (i, t) in res.textures.iter().enumerate() {
+        if body.len() + resource_texture_entry_len(&t.texture) > RESOURCE_TEXTURES_BODY_LEN {
+            close(&mut parts, &mut body, first, i - first);
+            first = i;
+        }
+        put_resource_texture_entry(&mut body, t.model, t.source.wire(), &t.texture);
+    }
+    if !body.is_empty() {
+        close(&mut parts, &mut body, first, res.textures.len() - first);
+    }
+    parts
+}
+
+fn enqueue_textures(
+    c: &mut super::Client,
+    addr: SocketAddr,
+    res: &ClientResource,
+    now: std::time::Instant,
+    out: &mut Vec<Send>,
+) {
+    for part in textures_parts(res) {
+        let pkt = c.reliable.enqueue_critical(now, |event_id| Outbound::ResourceTextures {
+            event_id,
+            name: name_field(&res.name),
+            generation: res.generation,
+            total: res.textures.len() as u16,
+            first: part.first,
+            count: part.count,
+            entries: part.entries.clone(),
+        });
+        out.extend(pkt.map(|p| Send::one(addr, p)));
+    }
+}
+
 impl Roster {
     // The run's `ResourceModels` parts, after its manifest: none for a run without models.
     fn models_parts(&self, res: &ClientResource) -> Vec<ModelsPart> {
@@ -72,7 +136,7 @@ impl Roster {
                 let mut body = Vec::with_capacity(RESOURCE_MODELS_BODY_LEN);
                 for m in models {
                     let number = self.resource_model(&res.name, &m.name).expect("numbered when added");
-                    put_resource_model_entry(&mut body, number, m.base, m.file);
+                    put_resource_model_entry(&mut body, number, m.base, m.file, m.replaces.unwrap_or(0));
                 }
                 let mut entries = Box::new([0u8; RESOURCE_MODELS_BODY_LEN]);
                 entries[..body.len()].copy_from_slice(&body);
@@ -137,6 +201,93 @@ impl Roster {
         self.objects.is_resource_model(model)
     }
 
+    pub(crate) fn is_timed_resource_model(&self, model: u16) -> bool {
+        self.objects.is_timed_resource_model(model)
+    }
+
+    /// The game vehicle model the running resource vehicle model `model` (ADR 0079) takes every rule from.
+    pub(crate) fn resource_vehicle_base(&self, model: u16) -> Option<u16> {
+        self.resource_vehicles.get(&model).map(|&(base, _)| base)
+    }
+
+    /// The own tuning of the running resource vehicle model `model` (ADR 0079): its paintjobs and the frames parts go on.
+    pub(crate) fn resource_vehicle_tuning(&self, model: u16) -> Option<&Arc<ModelTuning>> {
+        self.resource_vehicles.get(&model).map(|(_, tuning)| tuning)
+    }
+
+    /// The extras vehicles of `model` have: a running resource vehicle model's own frames (ADR 0079), else the game
+    /// model's.
+    pub(crate) fn vehicle_extra_count(&self, model: u16) -> u8 {
+        self.resource_vehicle_tuning(model)
+            .map_or_else(|| vehicle_models::extra_count(model), |own| own.extra_count())
+    }
+
+    /// The base skin of the running resource ped model `model` (ADR 0080).
+    pub(crate) fn resource_ped_base(&self, model: u32) -> Option<u16> {
+        u16::try_from(model)
+            .ok()
+            .and_then(|m| self.resource_peds.get(&m).copied())
+    }
+
+    /// The players and the actors that wear a ped model of the running resource `resource`, each with the model's base.
+    pub(crate) fn wearers_of_resource_peds(&self, resource: &str) -> (Vec<Wearer>, Vec<Wearer>) {
+        let numbers = self.resource_model_numbers(resource);
+        let base_of = |model: u32| {
+            u16::try_from(model)
+                .ok()
+                .filter(|m| numbers.contains(m))
+                .and_then(|m| self.resource_peds.get(&m).copied())
+        };
+        let players = self
+            .clients
+            .iter()
+            .filter_map(|(_, c)| base_of(c.player.skin).map(|base| (c.player.id, base)))
+            .collect();
+        let actors = self
+            .actors
+            .all_models()
+            .into_iter()
+            .filter_map(|(id, model)| base_of(model).map(|base| (id, base)))
+            .collect();
+        (players, actors)
+    }
+
+    /// Spawns armed with a ped model of the running resource `resource`, and spawn grants held for their floor, spawn in
+    /// the model's base instead.
+    pub(crate) fn rebase_armed_spawns(&mut self, resource: &str) {
+        let numbers = self.resource_model_numbers(resource);
+        let base_of = |skin: u32| {
+            u16::try_from(skin)
+                .ok()
+                .filter(|m| numbers.contains(m))
+                .and_then(|m| self.resource_peds.get(&m).copied())
+                .map(u32::from)
+        };
+        for (_, c) in self.clients.iter_mut() {
+            if let Some(cs) = c.player.connect_spawn.as_mut()
+                && let Some(base) = base_of(cs.skin)
+            {
+                cs.skin = base;
+            }
+            if let Some(held) = c.held_spawn_grant.as_mut()
+                && let Outbound::SpawnPlayer { skin, .. } = &mut held.packet
+                && let Some(base) = base_of(*skin)
+            {
+                *skin = base;
+            }
+        }
+    }
+
+    /// The vehicles that look as a model of the running resource `resource`.
+    pub(crate) fn vehicles_of_resource_models(&self, resource: &str) -> Vec<u32> {
+        let numbers = self.resource_model_numbers(resource);
+        self.vehicles
+            .iter()
+            .filter(|v| numbers.contains(&v.look))
+            .map(|v| v.id)
+            .collect()
+    }
+
     /// The objects of the models of the running resource `resource`.
     pub(crate) fn objects_of_resource_models(&self, resource: &str) -> Vec<u32> {
         self.objects.of_models(&self.resource_model_numbers(resource))
@@ -150,6 +301,10 @@ impl Roster {
         now: std::time::Instant,
         out: &mut Vec<Send>,
     ) {
+        // A run of camera screens alone has no files to fetch.
+        if res.files.is_empty() {
+            return;
+        }
         let pkt = c.reliable.enqueue_critical(now, |event_id| Outbound::ResourceFiles {
             event_id,
             name: name_field(&res.name),
@@ -178,10 +333,130 @@ impl Roster {
             .collect()
     }
 
+    /// A game model that a model of `res` replaces and a model of another running resource replaces too (ADR 0081): the
+    /// number, the name of the model of `res`, and the resource and model that replace it already.
+    pub(crate) fn replaced_already(&self, res: &ClientResource) -> Option<(u16, String, String, String)> {
+        res.models.iter().find_map(|m| {
+            let number = m.replaces?;
+            self.client_resources
+                .iter()
+                .filter(|r| r.name != res.name)
+                .find_map(|r| {
+                    r.models
+                        .iter()
+                        .find(|o| o.replaces == Some(number))
+                        .map(|o| (number, m.name.clone(), r.name.clone(), o.name.clone()))
+                })
+        })
+    }
+
+    /// Why `res` cannot run beside the other running resources' textures, effects and replacements (ADR 0082,
+    /// ADR 0107), naming both: a texture or an effect of a game model's texture another resource retextures or puts an
+    /// effect on, a texture or an effect of a game model another resource replaces, or a replacement of a game model
+    /// another resource retextures or puts an effect on.
+    pub(crate) fn retexture_conflict(&self, res: &ClientResource) -> Option<String> {
+        let others = || self.client_resources.iter().filter(|r| r.name != res.name);
+        for e in &res.effects {
+            let Some((model, texture)) = &e.target else { continue };
+            for other in others() {
+                if let Some(o) = other.effects.iter().find(|o| o.target.as_ref() == e.target.as_ref()) {
+                    return Some(format!(
+                        "effect '{}' of '{}' draws on '{texture}' of {}, which effect '{}' of the running resource \
+                         '{}' draws on",
+                        e.name,
+                        res.name,
+                        game_models_named(*model),
+                        o.name,
+                        other.name
+                    ));
+                }
+                if let Some(m) = other.models.iter().find(|m| m.replaces == Some(*model)) {
+                    return Some(format!(
+                        "effect '{}' of '{}' draws on game model {model}, which model '{}' of the running resource \
+                         '{}' replaces",
+                        e.name, res.name, m.name, other.name
+                    ));
+                }
+            }
+        }
+        for t in &res.textures {
+            for other in others() {
+                if let Some(o) = other
+                    .textures
+                    .iter()
+                    .find(|o| o.model == t.model && o.texture == t.texture)
+                {
+                    return Some(format!(
+                        "texture '{}' of '{}' retextures '{}' of {}, which texture '{}' of the running resource '{}' \
+                         retextures",
+                        t.name,
+                        res.name,
+                        t.texture,
+                        game_models_named(t.model),
+                        o.name,
+                        other.name
+                    ));
+                }
+                if let Some(m) = other.models.iter().find(|m| m.replaces == Some(t.model)) {
+                    return Some(format!(
+                        "texture '{}' of '{}' retextures game model {}, which model '{}' of the running resource '{}' \
+                         replaces",
+                        t.name, res.name, t.model, m.name, other.name
+                    ));
+                }
+            }
+        }
+        for m in &res.models {
+            let Some(number) = m.replaces else { continue };
+            for other in others() {
+                if let Some(o) = other.textures.iter().find(|o| o.model == number) {
+                    return Some(format!(
+                        "model '{}' of '{}' replaces game model {number}, which texture '{}' of the running resource \
+                         '{}' retextures",
+                        m.name, res.name, o.name, other.name
+                    ));
+                }
+                if let Some(o) = other
+                    .effects
+                    .iter()
+                    .find(|o| o.target.as_ref().is_some_and(|(m, _)| *m == number))
+                {
+                    return Some(format!(
+                        "model '{}' of '{}' replaces game model {number}, which effect '{}' of the running resource \
+                         '{}' draws on",
+                        m.name, res.name, o.name, other.name
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     /// Whether the model numbers and the client file limits other runs leave hold `res`; why not when they do not.
     pub(crate) fn resource_models_fit(&self, res: &ClientResource) -> Result<(), &'static str> {
+        if self.replaced_already(res).is_some() {
+            return Err("a running resource replaces a game model this one replaces");
+        }
+        if self.retexture_conflict(res).is_some() {
+            return Err(
+                "a running resource retextures, puts an effect on or replaces a game model this one retextures, puts \
+                 an effect on or replaces",
+            );
+        }
         if self.free_model_numbers(res).len() < res.models.len() {
             return Err("the running resources hold every resource model number");
+        }
+        if self.free_item_numbers(res).len() < res.clothes.len() {
+            return Err("the running resources hold every resource clothing item number");
+        }
+        if !self.resource_images_fit(res) {
+            return Err("the running resources would pass the image limit of the server");
+        }
+        if !self.resource_effects_fit(res) {
+            return Err("the running resources would pass the effect limit of the server");
+        }
+        if !self.resource_animations_fit(res) {
+            return Err("the running resources would pass the animation block or clip limit of the server");
         }
         let others = || self.client_resources.iter().filter(|r| r.name != res.name);
         if others().count() + 1 > MAX_RUNNING_CLIENT_RESOURCES {
@@ -192,6 +467,9 @@ impl Roster {
         }
         if others().map(|r| r.size()).sum::<u64>() + res.size() > MAX_RUNNING_CLIENT_SIZE {
             return Err("the running resources would pass the client file size limit of the server");
+        }
+        if others().map(|r| r.textures.len()).sum::<usize>() + res.textures.len() > MAX_RUNNING_RESOURCE_TEXTURES {
+            return Err("the running resources would pass the texture limit of the server");
         }
         Ok(())
     }
@@ -208,23 +486,104 @@ impl Roster {
         );
         for (m, &number) in res.models.iter().zip(&free) {
             self.resource_models.push((res.name.clone(), m.name.clone(), number));
-            self.objects.set_resource_model(number, Some(m.reach));
+            if is_vehicle_model(m.base) {
+                let tuning = m.tuning.clone().unwrap_or_default();
+                self.resource_vehicles.insert(number, (m.base, Arc::new(tuning)));
+            } else if m.base <= MAX_PED_BASE {
+                self.resource_peds.insert(number, m.base);
+            } else {
+                self.objects.set_resource_model(
+                    number,
+                    Some(crate::objects::ResourceObjectModel {
+                        reach: m.reach,
+                        breakable: m.breakable,
+                        timed: m.timed,
+                        replaces: m.replaces,
+                    }),
+                );
+            }
         }
+        self.number_resource_items(&res);
+        self.number_resource_images(&res);
+        self.number_resource_animations(&res);
+        self.number_resource_effects(&res);
         self.client_resources.retain(|r| r.name != res.name);
         let models = self.models_parts(&res);
+        let clothes = self.clothes_packets(&res);
+        let images = self.images_packets(&res);
+        let screens = self.screens_packets(&res);
+        let animations = self.animations_packet(&res);
+        let effects = self.effects_parts(&res);
         let now = self.now;
         let mut out = Vec::new();
         for (&addr, c) in self.clients.iter_mut() {
             Self::enqueue_manifest(c, addr, &res, now, &mut out);
+            Self::enqueue_screens(c, addr, &res, &screens, now, &mut out);
             Self::enqueue_models(c, addr, &res, &models, now, &mut out);
+            enqueue_textures(c, addr, &res, now, &mut out);
+            Self::enqueue_clothes(c, addr, &res, &clothes, now, &mut out);
+            Self::enqueue_images(c, addr, &res, &images, now, &mut out);
+            Self::enqueue_animations(c, addr, &res, animations.as_deref(), now, &mut out);
+            Self::enqueue_effects(c, addr, &res, &effects, now, &mut out);
         }
         self.client_resources.push(res);
+        self.looks_to_send();
+        self.reconcile_resource_looks(now, &mut out);
         Some(out)
+    }
+
+    /// Puts `res`, the running run of its name with its models compiled again (ADR 0074), in that run's place and
+    /// announces its renewed manifest to every connection; the model numbers stay. The objects of its models reach as far
+    /// as the new models do. Fails when no run of the name runs or the running resources' files would pass the server's
+    /// limits.
+    pub(crate) fn reload_client_resource(&mut self, res: Arc<ClientResource>) -> Result<Vec<Send>, &'static str> {
+        let at = self
+            .client_resources
+            .iter()
+            .position(|r| r.name == res.name)
+            .ok_or("the resource has no client files running")?;
+        let others = || self.client_resources.iter().filter(|r| r.name != res.name);
+        if others().map(|r| r.files.len()).sum::<usize>() + res.files.len() > MAX_RUNNING_CLIENT_FILES {
+            return Err("the running resources would pass the client file limit of the server");
+        }
+        if others().map(|r| r.size()).sum::<u64>() + res.size() > MAX_RUNNING_CLIENT_SIZE {
+            return Err("the running resources would pass the client file size limit of the server");
+        }
+        for m in &res.models {
+            let Some(number) = self.resource_model(&res.name, &m.name) else {
+                continue;
+            };
+            if !is_vehicle_model(m.base) && m.base > MAX_PED_BASE {
+                self.objects.set_resource_model(
+                    number,
+                    Some(crate::objects::ResourceObjectModel {
+                        reach: m.reach,
+                        breakable: m.breakable,
+                        timed: m.timed,
+                        replaces: m.replaces,
+                    }),
+                );
+            }
+        }
+        self.client_resources[at] = res.clone();
+        let now = self.now;
+        let mut out = Vec::new();
+        for (&addr, c) in self.clients.iter_mut() {
+            Self::enqueue_manifest(c, addr, &res, now, &mut out);
+        }
+        Ok(out)
     }
 
     fn release_resource_models(&mut self, resource: &str) {
         for number in self.resource_model_numbers(resource) {
-            self.objects.set_resource_model(number, None);
+            if self.resource_vehicles.remove(&number).is_some() {
+                debug_assert!(
+                    self.vehicles.iter().all(|v| v.look != number),
+                    "its vehicles went first"
+                );
+            } else if self.resource_peds.remove(&number).is_none() {
+                self.objects.set_resource_model(number, None);
+            }
         }
         self.resource_models.retain(|(r, _, _)| r != resource);
     }
@@ -234,11 +593,22 @@ impl Roster {
         let Some(at) = self.client_resources.iter().position(|r| r.name == name) else {
             return Vec::new();
         };
+        // Its clips stop on every player and actor and its replacements go, whichever resource set them (ADR 0088); each
+        // client gives the game's clips back and unloads the blocks with the run's ResourceRemove.
+        let mut out = self.stop_animations_of_resource(name);
         let res = self.client_resources.remove(at);
+        // Its images come off every entity, whichever resource set them (ADR 0087); clients get the change from the
+        // next streaming pass and draw the model's look for a number they no longer know until then.
+        self.remove_textures_of_resource(name);
+        self.release_screen_data(&res);
+        self.forget_looks(&res);
         self.release_resource_models(name);
+        self.release_resource_items(name);
+        self.release_resource_images(name);
+        self.release_resource_animations(name);
+        self.release_resource_effects(name);
         let field = name_field(name);
         let now = self.now;
-        let mut out = Vec::new();
         for (&addr, c) in self.clients.iter_mut() {
             if c.view.as_ref().is_some_and(|v| v.resource == name) {
                 c.view = None;
@@ -258,14 +628,39 @@ impl Roster {
         let now = self.now;
         let resources = self.client_resources.clone();
         let models: Vec<_> = resources.iter().map(|res| self.models_parts(res)).collect();
+        let clothes: Vec<_> = resources.iter().map(|res| self.clothes_packets(res)).collect();
+        let images: Vec<_> = resources.iter().map(|res| self.images_packets(res)).collect();
+        let screens: Vec<_> = resources.iter().map(|res| self.screens_packets(res)).collect();
+        let animations: Vec<_> = resources.iter().map(|res| self.animations_packet(res)).collect();
+        let effects: Vec<_> = resources.iter().map(|res| self.effects_parts(res)).collect();
         let Some((&addr, c)) = self.clients.entry_by_id_mut(id) else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for (res, models) in resources.iter().zip(&models) {
+        for ((((((res, models), clothes), images), screens), animations), effects) in resources
+            .iter()
+            .zip(&models)
+            .zip(&clothes)
+            .zip(&images)
+            .zip(&screens)
+            .zip(&animations)
+            .zip(&effects)
+        {
             Self::enqueue_manifest(c, addr, res, now, &mut out);
+            Self::enqueue_screens(c, addr, res, screens, now, &mut out);
             Self::enqueue_models(c, addr, res, models, now, &mut out);
+            enqueue_textures(c, addr, res, now, &mut out);
+            Self::enqueue_clothes(c, addr, res, clothes, now, &mut out);
+            Self::enqueue_images(c, addr, res, images, now, &mut out);
+            Self::enqueue_animations(c, addr, res, animations.as_deref(), now, &mut out);
+            Self::enqueue_effects(c, addr, res, effects, now, &mut out);
         }
+        self.looks_to_send();
+        self.reconcile_resource_looks(now, &mut out);
+        // The cameras of its scope and the screens' latest snapshots, after their screens; the effects' latest values
+        // after their effects.
+        self.reconcile_screens(now, &mut out);
+        self.reconcile_effect_values(now, &mut out);
         out
     }
 

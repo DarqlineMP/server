@@ -1,5 +1,6 @@
 -- Actors: /actor [model] | anim <lib> <name> [time_ms] [freeze 0/1] | stopanim | turn <degrees> |
--- skin <model> [variant] | here | weapon <type> | aim [x y z | off] (no point: at you) | seat [vehicle id] [seat] |
+-- skin <model> [variant] | wear <item> | unwear <slot> | here | weapon <type> | aim [x y z | off] (no point: at you) |
+-- seat [vehicle id] [seat] |
 -- unseat | giveseat (its seat to you) | takeseat (your seat to it) | crowd <count> [model] | clear. Each command but the first acts on the last actor made. What it made goes with the resource too.
 local own = require("own_vehicles")
 
@@ -45,6 +46,12 @@ local actions = {
     end,
     skin = function(player, actor, model, variant)
         reply(player, "model set", actor:set_model(tonumber(model) or 0, tonumber(variant)))
+    end,
+    wear = function(player, actor, item)
+        reply(player, "wears " .. tostring(item), actor:wear_clothes(item or ""))
+    end,
+    unwear = function(player, actor, slot)
+        reply(player, tostring(slot) .. " back to its default", actor:remove_clothes(slot or ""))
     end,
     here = function(player, actor)
         local x, y, z = player:position()

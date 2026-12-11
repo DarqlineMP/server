@@ -14,6 +14,10 @@ const PKT_PLAYER_NAMETAG: u8 = 0x74;
 
 const PKT_PLAYER_LIST_ENTRY: u8 = 0x75;
 
+const PKT_PLAYER_LIST_PING: u8 = 0xBE;
+
+const PKT_PLAYER_LIST_SHOWN: u8 = 0xC6;
+
 const PKT_DIALOG_TABLE_ROWS: u8 = 0x77;
 
 const PKT_DIALOG_TABLE: u8 = 0x78;
@@ -88,6 +92,9 @@ pub const CHAT_COLOR_DEFAULT: u32 = 0x0100_0000;
 
 /// A player's color on the wire when it has none: the client draws the theme's text color.
 pub const PLAYER_COLOR_DEFAULT: u32 = CHAT_COLOR_DEFAULT;
+
+/// Most rows of one `PlayerListPing`: as many as fit one game datagram after the id and count.
+pub const PLAYER_LIST_PING_MAX_ROWS: usize = (RELIABLE_BUNDLE_MAX_LEN - 2) / 6;
 
 /// One colored run of a `ServerMessage`: it ends at byte `end` of the text and starts where the previous one ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -755,6 +762,14 @@ impl Inbound {
                 };
                 r.finish(packet)
             }
+            PKT_PLAYER_LIST_SHOWN => {
+                let mut r = Reader::new(payload);
+                let packet = Inbound::PlayerListShown {
+                    event_id: r.u32()?,
+                    rows: r.u16()?,
+                };
+                r.finish(packet)
+            }
             PKT_ACTION_INPUT => {
                 let mut r = Reader::new(payload);
                 let event_id = r.u32()?;
@@ -849,6 +864,12 @@ impl Inbound {
                 b.u8(accept);
                 b.finish()
             }
+            Inbound::PlayerListShown { event_id, rows } => {
+                let mut b = Writer::new(PKT_PLAYER_LIST_SHOWN);
+                b.put(event_id);
+                b.put(rows);
+                b.finish()
+            }
             Inbound::ClientCommand { event_id, text } => {
                 let mut b = Writer::new(PKT_CLIENT_COMMAND);
                 b.put(event_id);
@@ -941,6 +962,7 @@ impl Outbound {
                     theme.radar_zoom,
                     theme.radar_zoom_out,
                     theme.radar_rotation,
+                    theme.player_list_ping,
                 ]);
                 for field in [&theme.label, &theme.label_accent, &theme.label_note] {
                     let len = field.iter().position(|&c| c == 0).unwrap_or(UI_LABEL_LEN);
@@ -1368,6 +1390,15 @@ impl Outbound {
                 b.put(color);
                 b.finish()
             }
+            Outbound::PlayerListPing { ref rows } => {
+                let mut b = Writer::new(PKT_PLAYER_LIST_PING);
+                b.u8(rows.len() as u8); // 1..=PLAYER_LIST_PING_MAX_ROWS: the roster splits
+                for &(id, ms) in rows {
+                    b.put(id);
+                    b.put(ms);
+                }
+                b.finish()
+            }
             _ => return None,
         })
     }
@@ -1429,6 +1460,7 @@ impl Outbound {
                     radar_zoom: 0,
                     radar_zoom_out: 0,
                     radar_rotation: 0,
+                    player_list_ping: 0,
                     font: r.u8()?,
                     font_size: r.u8()?,
                     chat_rows: r.u8()?,
@@ -1473,6 +1505,7 @@ impl Outbound {
                 theme.radar_zoom = r.u8()?;
                 theme.radar_zoom_out = r.u8()?;
                 theme.radar_rotation = r.u8()?;
+                theme.player_list_ping = r.u8()?;
                 // The labels go as a length byte and that many bytes each.
                 let mut text = || -> Option<[u8; UI_LABEL_LEN]> {
                     let len = usize::from(r.u8()?);
@@ -1969,6 +2002,15 @@ impl Outbound {
                     color: r.u32().filter(|&c| player_color_ok(c))?,
                 };
                 r.finish(packet)
+            }
+            PKT_PLAYER_LIST_PING => {
+                let mut r = Reader::new(payload);
+                let count = usize::from(r.u8()?);
+                if !(1..=PLAYER_LIST_PING_MAX_ROWS).contains(&count) {
+                    return None;
+                }
+                let rows = (0..count).map(|_| Some((r.u32()?, r.u16()?))).collect::<Option<_>>()?;
+                r.finish(Outbound::PlayerListPing { rows })
             }
             _ => None,
         }

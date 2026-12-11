@@ -1,3 +1,4 @@
+import { defineAsyncComponent } from 'vue'
 import type { Theme } from 'vitepress'
 import DefaultTheme from 'vitepress/theme'
 import AnimationList from './AnimationList.vue'
@@ -11,5 +12,10 @@ export default {
     app.component('Catalog', Catalog)
     app.component('AnimationList', AnimationList)
     app.component('ThemeEditor', ThemeEditor)
+    // Loaded with the one page that shows it: the catalog of textures is large.
+    app.component(
+      'TextureList',
+      defineAsyncComponent(() => import('./TextureList.vue')),
+    )
   },
 } satisfies Theme

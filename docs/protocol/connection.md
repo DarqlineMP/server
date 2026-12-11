@@ -9,7 +9,8 @@ and web auth packets.
 The game connection is an encrypted UDP protocol on the game's UDP port
 ([ADR 0066](../adr/0066-encrypted-game-connection.md)). A datagram in either direction carries at most 1200 bytes of
 UDP payload and has no field in the clear: to anyone without the server's [identity key](#server-identity) it is random
-bytes.
+bytes. Known-answer vectors of a handshake and of session datagrams both ways, with every random input fixed:
+[`game_connection.txt`](../fixtures/protocol/game_connection.txt).
 
 ### Handshake datagrams
 
@@ -37,7 +38,7 @@ datagram it answers.
   HMAC-SHA256 over the client's IP address octets and its port (big-endian) under a random server secret. The server
   replaces the secret every 60 s and still accepts the previous one, so a cookie holds for 60 to 120 s after the server gave it, even across a quiet period. A cookie
   request leaves no state on the server.
-- **The handshake** is the Noise pattern `Noise_NN_25519_ChaChaPoly_BLAKE2s` with the prologue
+- **The handshake** is the Noise pattern `Noise_NN_25519_AESGCM_BLAKE2s` with the prologue
   `"DarqlineMP game\0"` (16 bytes) ‖ `identity_key`. Message 1 is the client's ephemeral key with an empty payload.
   Message 2 is the server's ephemeral key and an encrypted payload of two 32-byte mask keys chosen at random per
   connection: the client's, then the server's (see [Session datagrams](#session-datagrams)).
@@ -60,15 +61,23 @@ datagram it answers.
 After the handshake, each direction encrypts with its Noise transport key and numbers its datagrams from 0:
 
 ```
-datagram = masked packet number (8) ‖ ChaCha20-Poly1305(transport key, n, no AAD, frame (u8) ‖ payload)
-mask     = the first 8 bytes of BLAKE2s-256 keyed with the sender's mask key over the first 16 ciphertext bytes
+datagram = masked packet number (8) ‖ AES-256-GCM(transport key, n, no AAD, frame (u8) ‖ payload)
+mask     = the first 8 bytes of AES-256(sender's mask key, sample)
+sample   = the first 16 bytes after the packet number: the encrypted frame, then its tag for a frame under 16 bytes
 masked   = n (u64, big-endian) XOR mask
 ```
 
-The AEAD nonce is the packet number `n`, encoded as Noise encodes its nonces (32 zero bits, then `n` little-endian). A
-receiver unmasks the number and accepts a datagram only if it authenticates and its number is new: above the highest
-number it accepted, or one of the 1024 below that it has not seen. A modified, replayed or very late datagram is
-dropped without a word.
+The AEAD nonce is the packet number `n`, encoded as Noise encodes AESGCM nonces (32 zero bits, then `n` big-endian).
+The mask is one AES block in ECB, as QUIC's header protection
+([RFC 9001 §5.4.3](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.4.3)). A receiver unmasks the number and
+accepts a datagram only if it authenticates and its number is new: above the highest number it accepted, or one it
+has not accepted among the 1024 numbers up to that one. A modified, replayed or very late datagram is dropped without a
+word.
+
+A key seals at most 2^28 datagrams, the bound of AES-GCM for packets of at most 2^11 bytes
+([RFC 9001 Appendix B.1.1](https://www.rfc-editor.org/rfc/rfc9001.html#appendix-B.1.1)); every seal counts, also of a
+datagram the socket did not send. An end that has sealed 2^28 − 2^16 datagrams closes the connection with
+[`key_limit`](#close), and seals nothing past 2^28. The rest is room for the close and its repeats.
 
 A session datagram costs 25 bytes: the packet number, the frame byte and the tag. A game packet is therefore at most
 1175 bytes, and a packet frame carries one packet or one [reliable bundle](README.md#reliable-bundle). Nothing resends a
@@ -80,10 +89,30 @@ datagram: the [reliable event lane](README.md#reliable-event-lane) resends its o
 | 1 | packet | One game packet or one reliable bundle |
 | 2 | close | The close code (u8), then the reason |
 | 3 | voice | One [voice](voice.md#voice-frames) envelope: `ClientVoice` from the client, `ServerVoice` from the server |
+| 4 | packets | Two or more game packets, from the server only (below) |
 
-- **The hello.** The client sends `ClientHello` as its first frame and again every 500 ms until the server answers. The
-  server hands the first copy to the session and ignores the rest until it has answered. After that it answers a
-  repeated hello with the same `ServerHello`, at most every 250 ms, until the first packet or voice frame of the client.
+- **Packets.** The server relays the frames of players and vehicles ([`RemotePlayerSync`](player.md#remoteplayersync-0x04),
+  [`RemoteVehicleFrame`](vehicles.md#remotevehicleframe-0x3b)) at a flush every 10 ms, in one datagram per connection
+  ([ADR 0112](../adr/0112-overload-sheds-frames-not-players.md)): as many frames as fit, oldest first. A packets frame carries two
+  or more game packets of up to 1175 bytes in all, each after its length; a frame that travels alone goes in a packet
+  frame. The client takes them in order, as if each came in a datagram of its own, and drops a packets frame that does
+  not split into two or more packets this way. The server drops a packets frame from a client.
+
+  ```
+  payload = count × { [u16 len] [len bytes: one game packet] }    // count >= 2, len >= 1
+  ```
+
+  The frames that do not fit wait for the next flush, ahead of newer ones, and a newer frame of the same player or
+  vehicle takes the place of a waiting one: a recipient shown more than 117.5 KB of frames a second gets each subject's
+  frames less often. Frames go after everything sent before the flush. The other packets leave at the end of the server
+  step that made them, so a packet sent after a frame may arrive before it.
+
+- **The hello.** The client sends `ClientHello` as its first frame and again every 500 ms until the server answers. A
+  hello of another `protocol_version`, or a hello frame without a `ClientHello`, closes the connection at once with code
+  `version` or `protocol_error`. The server puts the first copy of any other hello in the [join line](#the-join-line)
+  and answers each repeated copy with [`JoinQueued`](#joinqueued-0xc5) while the join waits there, at most every 250 ms.
+  Once the session has answered, the server answers a repeated hello with the same `ServerHello`, at most every 250 ms,
+  until the first packet or voice frame of the client.
 - **The address.** The server names a connection by its remote address and holds at most one connection per address.
   While the connection waits for its hello, the address may start over: a cookie request is answered, and a new
   handshake replaces the connection. Past the hello, a handshake from the address gets no answer until the connection
@@ -97,33 +126,53 @@ datagram: the [reliable event lane](README.md#reliable-event-lane) resends its o
   one address or IPv6 /64, and at most 5000 per second from all addresses together. The per-address share also bounds
   what a spoofed sender can reflect at another address; addresses share it by a keyed hash, so its memory is fixed.
   Loopback has no share of its own.
-- **A connection's share.** At most 64 packets of one connection, and 4096 packets of all connections together, wait
-  for the server at a time; the server drops the rest, as a congested link would. Room for every connection's hello and
-  close is kept apart, so packets never hold up a new connection.
+- **A connection's share.** The packets of each connection wait for the server in a queue of their own and in the
+  order they came; the server takes the connections in turn ([ADR 0112](../adr/0112-overload-sheds-frames-not-players.md)).
+  A frame (`PlayerSync`, `VehicleFrame`, `EditCamera`) replaces the waiting frame of the same player, vehicle or camera
+  and takes its place at the end, unless its `seq` is older than that frame's: then it is dropped. A `ClientAck` right
+  after another one merges into it, so under load the server handles fewer and newer frames instead of falling behind.
+  Reliable packets, `ClientAck`, `ClientPong` and the connection's close are never dropped for other packets: at most 64
+  of them of one connection, and 16384 of all connections, wait at a time. Of the other unreliable packets, at most 64
+  of one connection and 4096 of all connections wait, and frames of at most 8 subjects of one connection. Past these
+  shares the server drops a packet, as a congested link would. Hellos wait in a line of their own, so packets never hold
+  up a new connection.
 - **Timeouts.** `ClientHello` arrives within 3 s of the handshake, or the server forgets the connection. The server
-  answers it within 10 s, or closes the connection with `busy`. A session ends after 15 s without a game packet
+  answers it within 10 s of the client's last copy, or closes the connection with `busy`: a join that waits in line
+  keeps its place as long as its client keeps sending the hello. A session ends after 15 s without a game packet
   ([Disconnect](#disconnect)).
 
 There is no plain mode. Anything on the game port that is neither a datagram of this protocol nor a
 [server query](#server-query) gets no answer: a `ClientHello` of an older revision sent as a plain UDP datagram times
 out.
 
+### The join line
+
+The server lets new connections in at a pace its load allows, first come, first served
+([ADR 0112](../adr/0112-overload-sheds-frames-not-players.md)). Every 100 ms it takes up to 10 hellos from the line
+while its loop and its busiest sender thread are busy half the time or less, fewer as the load approaches 85 %, one
+at 85 % and above, and one every 500 ms once it sheds frames as far as it can. A hello it takes goes through the checks of
+[ConnectReject](#connectreject-0x76) and gets `ServerHello` or a close, as without a line. A hello that waits gets
+`JoinQueued` for each repeated copy; a join whose client stops sending the hello for 10 s leaves the line, and its
+connection is closed with `busy`.
+
 ### Close
 
-A close frame ends the connection. The client sends its close up to three times. After an end closes a connection, it
-answers the peer's next datagrams of that connection with its close for 2 s. A connection the client closes before
-its hello holds its place for those 2 s too. The code says why:
+A close frame ends the connection. The client sends up to three copies of its close at once and answers nothing after
+it. For 2 s after the server closes a connection, it answers every datagram of that connection it accepts, except a
+close, with its close again; a server that is stopping does not wait out those 2 s. A connection the client closes
+before its hello holds its place for those 2 s too. The code says why:
 
 | Code | Name | Who | Meaning |
 |---|---|---|---|
 | 0 | `bye` | client | The player left. The server ends the session at once. |
 | 1 | `refused` | server | The connection got no slot; the reason is the [`ConnectReject`](#connectreject-0x76). |
 | 2 | `kicked` | server | A kick; the reason is the [`KickNotify`](#kicknotify-0x14). |
-| 3 | `ended` | server | The session ended without a word: a timeout or a reliable lane that stopped moving. |
+| 3 | `ended` | server | The session ended without a word: a timeout, a reliable lane that stopped moving, or a [rejoin](#rejoin) of the same device. |
 | 4 | `shutdown` | server | The server is stopping. |
 | 5 | `version` | server | `ClientHello` names another `protocol_version`. |
 | 6 | `protocol_error` | server | The hello frame did not carry a `ClientHello`. |
 | 7 | `busy` | server | Over the connection attempt limit, or the server could not answer in time. |
+| 8 | `key_limit` | both | The closing end sealed 2^28 − 2^16 datagrams under its key ([Session datagrams](#session-datagrams)). The client connects again. |
 
 ## Handshake
 
@@ -169,12 +218,13 @@ server-scoped credential: `credential_key` is an Ed25519 public key the launcher
 An all-zero key means no credential, and the proof is not read. A key that is not a valid curve point, or a weak one,
 fails verification (strict Ed25519 verification). The server checks the credential after the password, the name, the
 connection limits and the attempt limit; a proof that does not verify for the server's own key and this connection's
-binding gets `ConnectReject` `invalid_credential`. A proof made for one connection is worth nothing on another, so a
-captured `ClientHello` opens nothing. The [secure control channel](control-channel.md#open-0x01) asks for a proof of the
-credential the connection holds.
+binding gets `ConnectReject` `invalid_credential`, or `name_taken` when its key is that of the [rejoin](#rejoin) it
+claims to be. A proof made for one connection is worth nothing on another, so a captured `ClientHello` opens nothing.
+The [secure control channel](control-channel.md#open-0x01) asks for a proof of the credential the connection holds.
 
 Only the auth resource sees the credential: an opaque id, the hex SHA-256 of the key, the same for this computer on this
-server. Neither the name, the IP nor the credential is an account.
+server. Neither the name, the IP nor the credential is an account. The core uses the credential for one thing of its
+own: it lets a [rejoin](#rejoin) of the same device take its name back.
 
 **Server password.** A server with a password (config `password`, console `password set` / `password clear`, Lua
 `dlmp.set_server_password`; empty means no password) admits a new connection only if `ClientHello.password_proof` is
@@ -306,23 +356,47 @@ the thief can sign one too. A launcher more than two rotations behind refuses th
 
 ### Disconnect
 
-The server removes a player (the id is released and the others get `PlayerLeave`) in four cases:
+The server removes a player (the id is released and the others get `PlayerLeave`) in five cases:
 
 1. **The connection closes.** The client closes it with code `bye` when the player leaves. The slot is released at
    once.
 2. **Timeout.** No game packet from the client for longer than `CLIENT_TIMEOUT` (15 s), although the connection is
-   open. The server closes the connection with code `ended`.
+   open, and none waiting for the server either. The server closes the connection with code `ended`.
 3. **Kick.** A server-side decision: the server removes the connection and closes it with code `kicked` and the
    [`KickNotify`](#kicknotify-0x14) as the reason.
 4. **Overflow.** A guard of reliable delivery: when the client's never-drop critical queue overflows, or when unacked
-   events have waited 15 s with no acknowledgement advancing the queue (the peer stopped sending `ClientAck` but keeps
-   the connection alive with other packets, so the timeout does not catch it), the server drops the dead connection
+   events have waited with no acknowledgement advancing the queue for 15 s, or for 30 s while packets of the client still
+   wait for the server (the peer stopped sending `ClientAck` but keeps the connection alive with other packets, so the
+   timeout does not catch it), the server drops the dead connection
    instead of growing the queue without bound. The removal takes the same path as a timeout: the connection is closed
    with code `ended`, and the others get `PlayerLeave`.
+5. **Rejoin.** A new connection of the same device takes the player's name ([Rejoin](#rejoin)). The connection is
+   closed with code `ended`.
 
 The client ends the session itself when the connection closes, and after 15 s without a game packet from the server: the
 server died, the link is lost, or the server already removed it. There is no automatic reconnect: after a kick it would
 bring the player back against the gamemode's will.
+
+### Rejoin
+
+A player whose link dropped often connects again before the server notices: the old session holds the name for up to
+15 s. A `ClientHello` that proves the same device credential as the holder of its name replaces that session instead of
+getting `name_taken` ([ADR 0111](../adr/0111-rejoin-replaces-the-session-of-the-same-device.md)):
+
+- the holder is a player or a connection in PreAuth whose `ClientHello` proved a credential key, and the new
+  `ClientHello` proves the same key for its own connection; a holder without a credential, or with another key, keeps
+  the name, and a `ClientHello` without a credential never replaces anybody; a proof of the holder's key that does not
+  verify gets `name_taken`, as another key does;
+- the old session ends only after the checks of [ConnectReject](#connectreject-0x76), and a connection refused by
+  them leaves it as it was; the checks run again after the resources have handled the old session's departure, so a
+  resource that then bans the address, changes the server password or lowers the slot limit refuses the new connection
+  after the old session has ended;
+- while resources are behind on the server's game events, the old session stays and the new connection gets
+  `name_taken`;
+- a player leaves as on a timeout (the others get `PlayerLeave`), a connection in PreAuth ends without a decision, and
+  the old connection is closed with code `ended`;
+- the new connection joins as a new one: the lowest free id, a new session token and `player_token`, and on a server
+  with an auth resource PreAuth again. Nothing carries over from the old session.
 
 Resends of reliable events are limited to 32 per connection per tick (100 ms), oldest first; the rest wait for the next
 tick.
@@ -356,7 +430,8 @@ dropped. Example: [`client_hello.bin`](../fixtures/protocol/client_hello.bin).
 - no control or format (Unicode Cf) characters;
 - words are separated by a single ordinary space (U+0020): a leading or trailing space, two spaces in a row and any
   other whitespace character are not allowed;
-- no other player holds it: names compare case-insensitively (Cyrillic included), and `_` equals a space.
+- no other player holds it: names compare case-insensitively (Cyrillic included), and `_` equals a space; a
+  [rejoin](#rejoin) of the same device takes the name back.
 
 Otherwise the answer is `ConnectReject`. The core imposes no roleplay name format ("First Last"); the gamemode checks
 that in `player_connecting`.
@@ -384,6 +459,20 @@ still with no events still gets an RTT update every second. The shot and death w
 ([Health accounting and death](combat.md#health-accounting-and-death)) and `Player:ping` read this RTT. Only the last
 keepalive can be answered: an RTT above one second is measured only by event acknowledgements.
 
+### JoinQueued (0xC5)
+
+Server → Client, in a hello frame instead of `ServerHello`: the answer to a repeated `ClientHello` while the join waits
+in [the join line](#the-join-line).
+
+```
+[u8  packet_id = 0xC5]
+[u16 ahead]           // joins the server lets in before this one at most
+```
+
+Total: 3 bytes. The client keeps sending its `ClientHello` every 500 ms and waits for `ServerHello` or a close; while
+`JoinQueued` keeps coming, the server is there. `ahead` may count joins that left the line before their turn. Example:
+[`join_queued.bin`](../fixtures/protocol/join_queued.bin).
+
 ### ConnectReject (0x76)
 
 Server → Client, the reason of the connection's close with code `refused`.
@@ -406,15 +495,18 @@ Checks run in this order:
 
 1. IP ban (`banned`);
 2. server password (`password_attempts` while the address must wait, else `wrong_password`);
-3. name (`invalid_name`), name taken (`name_taken`);
-4. connections per IP (`too_many_connections`), free slots (`server_full`);
+3. name (`invalid_name`), name taken (`name_taken`) unless the holder is replaced by a [rejoin](#rejoin);
+4. connections per IP (`too_many_connections`), free slots (`server_full`); the connection and slot a rejoin replaces
+   count as free;
 5. the per-IP attempt limit: 5 at once, then 1 per 2 s, except loopback unless `limit_local_connections` is set; past
    it the connection is closed with code
    `busy`;
-6. credential (`invalid_credential`);
+6. credential (`invalid_credential`; `name_taken` for the holder's key of a [rejoin](#rejoin));
 7. the refusable gamemode event `player_connecting(name, ip)` (`gamemode`; a handler error refuses,
    [ADR 0038](../adr/0038-refusable-events-fail-closed.md));
 8. `auth_unavailable`: the server names an auth resource that is not running.
+
+A connection that passes every check gets its slot. If it is a rejoin, the session it replaces ends first.
 
 The client drops a `ConnectReject` with an unknown `reason`; with a `text` that holds invalid UTF-8, control or format
 characters, or nonzero bytes after the NUL; with a non-empty `text` for any reason other than `gamemode` and `banned`;

@@ -26,9 +26,21 @@ pub struct BuildingRemovalId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SeaLevelId(pub u32);
 
+/// Server-domain handle for a gravity a resource set for a world scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WorldGravityId(pub u32);
+
 /// Server-domain handle for a checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CheckpointId(pub u32);
+
+/// Server-domain handle for a world marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WorldMarkerId(pub u32);
+
+/// Server-domain handle for an audio stream placed in the world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SoundId(pub u32);
 
 /// Server-domain handle for an object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -11,7 +11,7 @@ use crate::control::{OperatorCall, Output as ControlOutput};
 use crate::event_dispatch;
 use crate::operator::{self, OperatorStatus};
 use crate::perf::StepKind;
-use crate::resource::{Prepared, ResourceError, ResourceHost};
+use crate::resource::{Prepared, PreparedModels, ResourceError, ResourceHost};
 
 use super::ServerLoop;
 
@@ -24,7 +24,8 @@ pub(super) struct ConsoleAnswer {
     /// The line asks the server to stop, for this reason.
     pub(super) shutdown: Option<String>,
     pub(super) kind: StepKind,
-    /// The line starts or reloads a resource whose folder is read off the loop; it is answered when that ends.
+    /// The line starts or reloads a resource, or reloads its models, from its folder read off the loop; it is answered
+    /// when that ends.
     pub(super) load: Option<Load>,
 }
 
@@ -41,16 +42,29 @@ impl ConsoleAnswer {
     }
 }
 
-/// `resource start` or `reload` of `name`, from `dir`.
+/// What a load does with the folder it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoadKind {
+    Start,
+    Reload,
+    /// Only the models of the running resource are read again (ADR 0074).
+    Models,
+}
+
+/// `resource start`, `reload` or `reload_models` of `name`, from `dir`.
 pub(super) struct Load {
-    reload: bool,
-    name: String,
-    dir: PathBuf,
+    pub(super) kind: LoadKind,
+    pub(super) name: String,
+    pub(super) dir: PathBuf,
 }
 
 impl Load {
     fn verb(&self) -> &'static str {
-        if self.reload { "reload" } else { "start" }
+        match self.kind {
+            LoadKind::Start => "start",
+            LoadKind::Reload => "reload",
+            LoadKind::Models => "reload_models",
+        }
     }
 }
 
@@ -62,6 +76,8 @@ pub(super) enum Asker {
     Remote(OperatorCall),
     /// A tool in the process: the answer goes back to it.
     Tool(tokio::sync::oneshot::Sender<super::ConsoleReply>),
+    /// A resource's `dlmp.reload_models` with this ticket: the answer goes to its callback.
+    Resource(u64),
 }
 
 /// A console answer as a tool in the process gets it.
@@ -72,11 +88,17 @@ pub(super) fn reply_of(status: OperatorStatus, text: String) -> super::ConsoleRe
     }
 }
 
+/// What a load read from the folder.
+enum Read {
+    Resource(Box<Result<Prepared, ResourceError>>),
+    Models(Box<Result<PreparedModels, ResourceError>>),
+}
+
 /// A load whose folder was read, for the loop to start.
 pub(super) struct Loaded {
     load: Load,
     asker: Asker,
-    result: Result<Prepared, ResourceError>,
+    read: Read,
 }
 
 /// What a `resource` line did: answered now, or a load to begin.
@@ -162,9 +184,12 @@ impl ServerLoop {
     pub(super) fn run_console_line(&mut self, line: &str) -> Option<ConsoleAnswer> {
         line.split_whitespace().next()?;
         let answer = match crate::console::plane(line) {
-            crate::console::Plane::Perf => ConsoleAnswer::new(OperatorStatus::Success, self.perf_report().join("\n")),
+            crate::console::Plane::Perf => self.perf_command(line),
             crate::console::Plane::Resource => {
-                let lifecycle = matches!(line.split_whitespace().nth(1), Some("start" | "stop" | "reload"));
+                let lifecycle = matches!(
+                    line.split_whitespace().nth(1),
+                    Some("start" | "stop" | "reload" | "reload_models")
+                );
                 let kind = if lifecycle {
                     StepKind::Resource
                 } else {
@@ -287,29 +312,106 @@ impl ServerLoop {
         }
     }
 
-    /// Reads the load's folder on a blocking thread; the loop starts the resource when `Loaded` comes back.
+    /// Reads the load's folder on a blocking thread; the loop starts the resource, or takes its models, when `Loaded`
+    /// comes back.
     pub(super) fn begin_load(&mut self, load: Load, asker: Asker) {
         self.loading.push(load.name.clone());
-        let backend = self.resources.storage_backend();
+        let options = self.resources.prepare_options();
+        let store = self.resources.client_store();
         let done = self.loaded_tx.clone();
         tokio::task::spawn_blocking(move || {
+            let panicked = || ResourceError::Io("reading the resource's files panicked".into());
             // A panic still answers, or the name would stay in `loading` for good.
-            let result = std::panic::catch_unwind(|| ResourceHost::prepare(&load.dir, backend))
-                .unwrap_or_else(|_| Err(ResourceError::Io("reading the resource's files panicked".into())));
+            let read = match load.kind {
+                LoadKind::Models => Read::Models(Box::new(
+                    std::panic::catch_unwind(|| ResourceHost::prepare_models(&load.dir, &options, &store))
+                        .unwrap_or_else(|_| Err(panicked())),
+                )),
+                LoadKind::Start | LoadKind::Reload => Read::Resource(Box::new(
+                    std::panic::catch_unwind(|| ResourceHost::prepare(&load.dir, &options))
+                        .unwrap_or_else(|_| Err(panicked())),
+                )),
+            };
             // After the loop ended nobody waits for it.
-            let _ = done.send(Loaded { load, asker, result });
+            let _ = done.send(Loaded { load, asker, read });
         });
+    }
+
+    /// Begins the model reloads resources asked for with `dlmp.reload_models`; one that cannot begin is answered now, in
+    /// this step: a callback that asks again is begun after the next step, so asking cannot recurse.
+    pub(super) fn begin_model_reloads(&mut self) {
+        for (ticket, name) in self.resources.take_model_reloads() {
+            let dir = self
+                .resources
+                .resource_id(&name)
+                .and_then(|id| self.resources.resource_dir(id));
+            let refused = if self.loading.contains(&name) {
+                Some(format!("resource '{name}' is being read already"))
+            } else if dir.is_none() {
+                Some(format!("resource '{name}' does not run from a folder"))
+            } else {
+                None
+            };
+            match (refused, dir) {
+                (None, Some(dir)) => self.begin_load(
+                    Load {
+                        kind: LoadKind::Models,
+                        name,
+                        dir,
+                    },
+                    Asker::Resource(ticket),
+                ),
+                (why, _) => {
+                    let why = why.unwrap_or_default();
+                    let sends =
+                        event_dispatch::after_model_reload(&mut self.session, &mut self.resources, ticket, Err(why));
+                    self.deliver(&sends);
+                }
+            }
+        }
     }
 
     /// Starts what a load read and answers whoever asked, in one step.
     pub(super) fn loaded(&mut self, loaded: Loaded) {
-        let Loaded { load, asker, result } = loaded;
+        let Loaded { load, asker, read } = loaded;
         self.loading.retain(|name| *name != load.name);
         self.step(StepKind::Resource, |s| {
-            let (status, text) = s.finish_load(&load, result);
+            let (status, text, models) = match read {
+                Read::Resource(result) => {
+                    let (status, text) = s.finish_load(&load, *result);
+                    (status, text, None)
+                }
+                Read::Models(result) => {
+                    let result = s.finish_models(&load.name, *result);
+                    let (status, text) = match &result {
+                        Ok(changed) if changed.is_empty() => (
+                            OperatorStatus::Success,
+                            format!("resource models unchanged name={}", load.name),
+                        ),
+                        Ok(changed) => (
+                            OperatorStatus::Success,
+                            format!(
+                                "resource models reloaded name={} changed={}",
+                                load.name,
+                                changed.join(",")
+                            ),
+                        ),
+                        Err(e) => (OperatorStatus::Failed, format!("resource reload_models: {e}")),
+                    };
+                    (status, text, Some(result))
+                }
+            };
             let sends = event_dispatch::lifecycle(&mut s.session, &mut s.resources);
             s.deliver(&sends);
             match asker {
+                Asker::Resource(ticket) => {
+                    let result = models.unwrap_or_else(|| Err(text.clone()));
+                    if let Err(e) = &result {
+                        warn!("resource '{}': models not reloaded: {e}", load.name);
+                    }
+                    let sends = event_dispatch::after_model_reload(&mut s.session, &mut s.resources, ticket, result);
+                    s.deliver(&sends);
+                }
                 Asker::Local => log_answer(&ConsoleAnswer::new(status, text)),
                 Asker::Tool(reply) => {
                     let _ = reply.send(reply_of(status, text));
@@ -332,6 +434,25 @@ impl ServerLoop {
         });
     }
 
+    // Takes the models a load read in place of the running resource's: the names of those that changed, or why not.
+    fn finish_models(
+        &mut self,
+        name: &str,
+        result: Result<PreparedModels, ResourceError>,
+    ) -> Result<Vec<String>, String> {
+        let prepared = result.map_err(|e| e.to_string())?;
+        if self.resources.resource_id(name).is_none() {
+            return Err(format!("'{name}' stopped while its models were read"));
+        }
+        let (result, sends) = {
+            let mut api = self.session.api();
+            self.resources
+                .with_api(&mut api, |host| host.reload_models_prepared(name, prepared))
+        };
+        self.deliver(&sends);
+        result.map_err(|e| e.to_string())
+    }
+
     // The state may have moved while the folder was read: a reload finds the resource by name again.
     fn finish_load(&mut self, load: &Load, result: Result<Prepared, ResourceError>) -> (OperatorStatus, String) {
         let (verb, name) = (load.verb(), &load.name);
@@ -339,7 +460,7 @@ impl ServerLoop {
             Ok(prepared) => prepared,
             Err(e) => return (OperatorStatus::Failed, format!("resource {verb}: {e}")),
         };
-        let (result, sends) = if load.reload {
+        let (result, sends) = if load.kind == LoadKind::Reload {
             let Some(id) = self.resources.resource_id(name) else {
                 return (
                     OperatorStatus::Failed,
@@ -355,7 +476,7 @@ impl ServerLoop {
         };
         self.deliver(&sends);
         match result {
-            Ok(id) if load.reload => (
+            Ok(id) if load.kind == LoadKind::Reload => (
                 OperatorStatus::Success,
                 format!("resource reloaded name={name} id={}", id.0),
             ),
@@ -367,18 +488,31 @@ impl ServerLoop {
         }
     }
 
-    // `resource list|start|stop|reload <name>`; mutations run under a dispatch context, Sends go out after. A start or
-    // reload reads the folder off the loop first (`begin_load`). The root holds the installed resources (subdirectories
-    // with a `resource.toml`).
+    // `perf` closes the performance window; `perf memory` collects every Lua state in full and leaves the window open.
+    fn perf_command(&mut self, line: &str) -> ConsoleAnswer {
+        let mut parts = line.split_whitespace().skip(1);
+        match (parts.next(), parts.next()) {
+            (None, _) => ConsoleAnswer::new(OperatorStatus::Success, self.perf_report().join("\n")),
+            (Some("memory"), None) => {
+                let (bytes, gc) = self.resources.live_lua();
+                ConsoleAnswer::new(OperatorStatus::Success, crate::perf::memory_line(bytes, gc))
+            }
+            _ => ConsoleAnswer::new(OperatorStatus::Usage, "usage: perf [memory]"),
+        }
+    }
+
+    // `resource list|start|stop|reload|reload_models <name>`; mutations run under a dispatch context, Sends go out after.
+    // A start, a reload and a reload of models read the folder off the loop first (`begin_load`). The root holds the
+    // installed resources (subdirectories with a `resource.toml`).
     fn resource_command(&mut self, line: &str) -> ResourceLine {
-        const USAGE: &str = "usage: resource list | start <name> | stop <name> | reload <name>";
+        const USAGE: &str = "usage: resource list | start <name> | stop <name> | reload <name> | reload_models <name>";
         let root = self.resources_dir.clone();
         let mut parts = line.split_whitespace();
         parts.next(); // "resource"
         let (verb, name) = (parts.next(), parts.next());
         let failed = |text: String| ResourceLine::Done(OperatorStatus::Failed, text);
         let usage = |verb: &str| ResourceLine::Done(OperatorStatus::Usage, format!("usage: resource {verb} <name>"));
-        if let (Some("start" | "reload"), Some(name)) = (verb, name)
+        if let (Some("start" | "reload" | "reload_models"), Some(name)) = (verb, name)
             && self.loading.iter().any(|n| n == name)
         {
             return failed(format!("resource '{name}' is being read already"));
@@ -398,14 +532,14 @@ impl ServerLoop {
                     .collect();
                 ResourceLine::Done(OperatorStatus::Success, lines.join("\n"))
             }
-            (Some(verb @ ("start" | "stop" | "reload")), None) => usage(verb),
+            (Some(verb @ ("start" | "stop" | "reload" | "reload_models")), None) => usage(verb),
             (Some("start"), Some(name)) => {
                 if self.resources.resource_id(name).is_some() {
                     return failed(format!("resource '{name}' is already running"));
                 }
                 match installed_dir(&root, name) {
                     Some(dir) => ResourceLine::Load(Load {
-                        reload: false,
+                        kind: LoadKind::Start,
                         name: name.to_string(),
                         dir,
                     }),
@@ -426,17 +560,21 @@ impl ServerLoop {
                     Err(e) => failed(format!("resource stop: {e}")),
                 }
             }
-            (Some("reload"), Some(name)) => {
+            (Some(verb @ ("reload" | "reload_models")), Some(name)) => {
                 let Some(id) = self.resources.resource_id(name) else {
-                    return failed(format!("resource reload: '{name}' is not running"));
+                    return failed(format!("resource {verb}: '{name}' is not running"));
                 };
                 match self.resources.resource_dir(id) {
                     Some(dir) => ResourceLine::Load(Load {
-                        reload: true,
+                        kind: if verb == "reload" {
+                            LoadKind::Reload
+                        } else {
+                            LoadKind::Models
+                        },
                         name: name.to_string(),
                         dir,
                     }),
-                    None => failed(format!("resource reload: {}", ResourceError::NotReloadable)),
+                    None => failed(format!("resource {verb}: {}", ResourceError::NotReloadable)),
                 }
             }
             _ => ResourceLine::Done(OperatorStatus::Usage, USAGE.to_string()),

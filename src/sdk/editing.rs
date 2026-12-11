@@ -329,6 +329,7 @@ impl ServerApi<'_> {
                     interior: object.interior,
                 },
                 scale: object.scale,
+                collision: object.collision,
             };
             let added = self.roster.add_objects([spec]).ok_or(ApiError::TooManyPrimitives)?;
             ids.extend(added.into_iter().map(ObjectId));
@@ -527,6 +528,7 @@ impl ServerApi<'_> {
                 interior: object.interior,
             },
             scale: object.scale,
+            collision: object.collision,
         };
         let (id, mut sends) = self
             .roster
@@ -578,6 +580,8 @@ impl ServerApi<'_> {
             heading: v.rot[2],
             colors: v.colors,
             clockwise: true,
+            variant: None,
+            dirt: None,
         };
         let scope = WorldScope {
             virtual_world,

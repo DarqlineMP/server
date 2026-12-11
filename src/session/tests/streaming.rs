@@ -467,6 +467,57 @@ fn a_player_shows_inside_the_radius_and_hides_past_the_margin_without_flicker() 
 }
 
 #[test]
+fn a_show_carries_the_traits_set_while_the_player_was_hidden_and_goes_first() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0, stands at the spawn
+    join(&mut s, addr(2)); // id 1
+    let home = offset_from_spawn(&mut s, 0.0);
+    let far = offset_from_spawn(&mut s, 470.0);
+    let near = offset_from_spawn(&mut s, 400.0);
+    assert_eq!(hidden_to(&walk(&mut s, addr(2), 1, far), 0), vec![addr(2)]);
+
+    s.api().set_skin(PlayerId(0), 28, 3).expect("skin");
+    s.api().set_walking_style(PlayerId(0), 127).expect("blind man");
+    s.api().set_gravity(PlayerId(0), Some(0.004)).expect("gravity");
+    let echo = Frame {
+        pos: home,
+        physics_rev: 1,
+        ..test_frame()
+    };
+    let sends = sync_and_tick(&mut s, addr(1), 1, echo);
+    assert_eq!(
+        traits_to(&sends, addr(2), 0),
+        None,
+        "nothing goes to a player it is hidden from"
+    );
+
+    let traits = PlayerTraits {
+        skin: 28,
+        variant: 3,
+        walk_style: 127,
+        fight_style: DEFAULT_FIGHTING_STYLE,
+        headless: false,
+        damage_group: 0,
+        gravity: 0.004,
+    };
+    for seq in [2, 4] {
+        let sends = walk(&mut s, addr(2), seq, near);
+        assert_eq!(shown_to(&sends, 0), vec![addr(2)]);
+        assert_eq!(traits_to(&sends, addr(2), 0), Some(traits), "the show is a snapshot");
+        let first = sends
+            .iter()
+            .filter(|sd| sd.to.contains(&addr(2)))
+            .find_map(|sd| match sd.packet {
+                Outbound::PlayerTraits { id: 0, .. } => Some("traits"),
+                Outbound::PlayerSkills { id: 0, .. } => Some("skills"),
+                _ => None,
+            });
+        assert_eq!(first, Some("traits"), "the copy is built on them");
+        assert_eq!(hidden_to(&walk(&mut s, addr(2), seq + 1, far), 0), vec![addr(2)]);
+    }
+}
+
+#[test]
 fn the_stream_radius_covers_the_longest_shot() {
     use crate::roster::PLAYER_STREAM_DISTANCE;
     let longest = (0..=64)
@@ -732,9 +783,9 @@ fn other_streams_do_not_take_the_room_of_a_seated_players_show() {
     enter(&mut s, addr(2), 1, seated, 0);
     s.handle(Inbound::ClientAck { ack: 10_000 }, addr(1));
 
-    // A walks to them with room for the seated pair alone, counted as a bundle per event: the player's snapshot (2) and
+    // A walks to them with room for the seated pair alone, counted as a bundle per event: the player's snapshot (4) and
     // its vehicle (1). The empty one comes first by id and must not take that room.
-    s.fill_reliable_tx(0, 3);
+    s.fill_reliable_tx(0, 5);
     walk(&mut s, addr(1), 1, far);
     assert_eq!(seated_view(&mut s, seated), (true, true));
     assert!(
@@ -945,6 +996,31 @@ fn a_disconnect_leaves_no_stream_change_and_a_reused_id_starts_afresh() {
     let changes = drain!(s, PlayerStream);
     assert_eq!(changes.iter().filter(|c| c.shown && c.player == PlayerId(1)).count(), 1);
     assert_eq!(changes.iter().filter(|c| !c.shown).count(), 0);
+}
+
+#[test]
+fn a_reused_id_takes_no_place_among_the_viewers_of_its_old_owner() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    join(&mut s, addr(2)); // id 1
+    let far = offset_from_spawn(&mut s, 1000.0);
+    walk(&mut s, addr(1), 1, far);
+    walk(&mut s, addr(2), 1, far);
+    let vid = infernus_at(&mut s, far);
+    s.tick();
+    assert_eq!(s.streamed_to(0), vec![addr(2)]);
+    assert!(s.api().is_vehicle_streamed(PlayerId(1), VehicleId(vid)));
+    s.closed(addr(2));
+
+    crate::test_support::connect(&mut s, addr(3)); // id 1 again, at the spawn
+    s.tick();
+    assert!(!s.api().is_vehicle_streamed(PlayerId(1), VehicleId(vid)));
+    assert!(s.streamed_to(0).is_empty());
+    let sync = walk(&mut s, addr(1), 2, far);
+    assert!(recipients(&sync, |p| matches!(p, Outbound::RemotePlayerSync { .. })).is_empty());
+    let frame = vehicle_frame(&mut s, addr(1), vid, driving_state(far));
+    assert_eq!(s.api().vehicle(VehicleId(vid)).unwrap().pos, far, "the frame was taken");
+    assert!(recipients(&frame, |p| matches!(p, Outbound::RemoteVehicleFrame { .. })).is_empty());
 }
 
 #[test]
@@ -1206,6 +1282,8 @@ fn a_nearer_occupied_vehicle_at_the_cap_waits_for_the_farthest_to_go() {
         heading: 0.0,
         colors: [1, 1],
         clockwise: false,
+        variant: None,
+        dirt: None,
     };
     // As many as a client holds, the farthest last.
     let ids: Vec<VehicleId> = (0..1000)
@@ -1282,4 +1360,347 @@ fn a_respawn_that_does_not_fit_hides_the_old_life_later() {
             } if vehicle_id == vid
         )));
     assert!(!s.api().is_vehicle_streamed(PlayerId(0), VehicleId(vid)));
+}
+
+// --- the cap on shown players and the frame pace ------------------------------------------
+
+// Everyone's reliable lane is clear, and the streams caught up.
+fn settle(s: &mut Session, count: u16) {
+    for _ in 0..3 {
+        for n in 1..=count {
+            s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(n));
+        }
+        s.tick();
+    }
+}
+
+// Joins `count` players: id 0 stands at the spawn, each next one `step` m farther along x.
+fn row_of_players(s: &mut Session, count: u16, step: f32) {
+    for n in 1..=count {
+        join(s, addr(n));
+        s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(n));
+    }
+    for n in 2..=count {
+        let pos = offset_from_spawn(s, step * f32::from(n - 1));
+        sync_pos(s, 1, addr(n), pos);
+    }
+    settle(s, count);
+}
+
+fn shows(s: &mut Session, viewer: u32, subject: u32) -> bool {
+    s.api().is_player_streamed(PlayerId(viewer), PlayerId(subject))
+}
+
+// Player `a` stands at `pos`, its camera looking at `at`.
+fn sync_looking(s: &mut Session, seq: u32, a: SocketAddr, pos: [f32; 3], at: [f32; 3]) {
+    let to: [f32; 3] = std::array::from_fn(|i| at[i] - pos[i]);
+    let length = to.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let frame = Frame {
+        pos,
+        cam: to.map(|v| v / length),
+        ..test_frame()
+    };
+    s.handle(Inbound::PlayerSync { seq, frame }, a);
+}
+
+#[test]
+fn past_the_cap_a_viewer_is_shown_the_nearest_players_and_a_shown_one_keeps_its_place() {
+    use crate::roster::MAX_SHOWN_PLAYERS;
+    let count = MAX_SHOWN_PLAYERS as u16 + 2;
+    let step = 2.0;
+    let mut s = session();
+    row_of_players(&mut s, count, step);
+    let last = u32::from(count) - 1;
+    assert!(
+        (1..last).all(|id| shows(&mut s, 0, id)),
+        "the nearest {MAX_SHOWN_PLAYERS}"
+    );
+    assert!(!shows(&mut s, 0, last), "the farthest is past the cap");
+
+    // A little nearer than the farthest shown one is not enough to take its place.
+    let farthest = (last - 1) as f32 * step;
+    let pos = offset_from_spawn(&mut s, farthest - 10.0);
+    sync_pos(&mut s, 2, addr(count), pos);
+    settle(&mut s, count);
+    assert!(!shows(&mut s, 0, last) && shows(&mut s, 0, last - 1));
+
+    // Clearly nearer, it is shown and the farthest is hidden.
+    let pos = offset_from_spawn(&mut s, farthest * 0.7);
+    sync_pos(&mut s, 3, addr(count), pos);
+    settle(&mut s, count);
+    assert!(shows(&mut s, 0, last) && !shows(&mut s, 0, last - 1));
+    assert_eq!((1..=last).filter(|&id| shows(&mut s, 0, id)).count(), MAX_SHOWN_PLAYERS);
+}
+
+#[test]
+fn a_spectate_target_and_the_occupants_of_a_shown_vehicle_stay_shown_past_the_cap() {
+    use crate::roster::MAX_SHOWN_PLAYERS;
+    let crowd = MAX_SHOWN_PLAYERS as u16 + 2;
+    let mut s = session();
+    // The crowd all at the spawn: equally near, the lower ids first.
+    row_of_players(&mut s, crowd, 0.0);
+    let (target, driver) = (u32::from(crowd), u32::from(crowd) + 1);
+    join(&mut s, addr(crowd + 1));
+    join(&mut s, addr(crowd + 2));
+    let spawn = s.api().spawn_point().pos;
+    sync_pos(&mut s, 1, addr(crowd + 1), spawn);
+    let near = offset_from_spawn(&mut s, 150.0);
+    let vid = infernus_at(&mut s, near);
+    sync_pos(&mut s, 1, addr(crowd + 2), near);
+    enter(&mut s, addr(crowd + 2), 1, vid, 0);
+    s.api()
+        .spectate(PlayerId(0), PlayerId(target), None, None)
+        .expect("spectate");
+    settle(&mut s, crowd + 2);
+
+    assert!(s.api().is_vehicle_streamed(PlayerId(0), VehicleId(vid)));
+    assert!(shows(&mut s, 0, target), "the target, last of the crowd");
+    assert!(
+        shows(&mut s, 0, driver),
+        "the driver of a shown vehicle, behind the crowd"
+    );
+    let others = MAX_SHOWN_PLAYERS as u32 - 2;
+    assert!((1..=others).all(|id| shows(&mut s, 0, id)), "the rest of the cap");
+    assert!(!(others + 1..target).any(|id| shows(&mut s, 0, id)));
+}
+
+#[test]
+fn a_viewer_far_from_a_subject_gets_its_frames_five_times_a_second_and_every_edge() {
+    use crate::roster::{FRAME_NEAR_DISTANCE, PACED_FRAME_INTERVAL};
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0, the subject at the spawn
+    join(&mut s, addr(2)); // id 1, near it, looking at it
+    join(&mut s, addr(3)); // id 2, far from it
+    let spawn = s.api().spawn_point().pos;
+    sync_pos(&mut s, 1, addr(1), spawn);
+    let near = offset_from_spawn(&mut s, FRAME_NEAR_DISTANCE - 10.0);
+    sync_looking(&mut s, 1, addr(2), near, spawn);
+    let far = offset_from_spawn(&mut s, FRAME_NEAR_DISTANCE + 50.0);
+    sync_pos(&mut s, 1, addr(3), far);
+    settle(&mut s, 3);
+    assert!(shows(&mut s, 2, 0));
+
+    let frame = |keys: u16| Frame {
+        pos: spawn,
+        keys,
+        ..test_frame()
+    };
+    let relayed = |sends: &[Send]| recipients(sends, |p| matches!(p, Outbound::RemotePlayerSync { id: 0, .. }));
+    let mut got = (0, 0);
+    let step = Duration::from_millis(50);
+    for seq in 2..22u32 {
+        s.advance(step);
+        let to = relayed(&s.handle(
+            Inbound::PlayerSync {
+                seq,
+                frame: frame(0x0011),
+            },
+            addr(1),
+        ));
+        got.0 += usize::from(to.contains(&addr(2)));
+        got.1 += usize::from(to.contains(&addr(3)));
+    }
+    let per_second = (Duration::from_secs(1).as_millis() / PACED_FRAME_INTERVAL.as_millis()) as usize;
+    assert_eq!(got, (20, per_second), "every frame near, five a second far");
+
+    // A key change is an edge: it reaches the far viewer at once, and the pace starts over from it.
+    s.advance(step);
+    let to = relayed(&s.handle(
+        Inbound::PlayerSync {
+            seq: 22,
+            frame: frame(0x0013),
+        },
+        addr(1),
+    ));
+    assert_eq!(to, vec![addr(2), addr(3)]);
+    s.advance(step);
+    let to = relayed(&s.handle(
+        Inbound::PlayerSync {
+            seq: 23,
+            frame: frame(0x0013),
+        },
+        addr(1),
+    ));
+    assert_eq!(to, vec![addr(2)]);
+
+    // Shown again, the far viewer gets the next frame at once.
+    s.api().set_virtual_world(PlayerId(2), 1).expect("away");
+    s.api().set_virtual_world(PlayerId(2), 0).expect("back");
+    settle(&mut s, 3);
+    assert!(shows(&mut s, 2, 0));
+    s.advance(step);
+    let to = relayed(&s.handle(
+        Inbound::PlayerSync {
+            seq: 24,
+            frame: frame(0x0013),
+        },
+        addr(1),
+    ));
+    assert_eq!(to, vec![addr(2), addr(3)]);
+}
+
+#[test]
+fn a_viewer_far_from_a_vehicle_or_whose_camera_does_not_show_it_gets_its_frames_five_times_a_second() {
+    use crate::roster::{FRAME_NEAR_DISTANCE, PACED_FRAME_INTERVAL};
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0, the driver at the spawn
+    join(&mut s, addr(2)); // id 1, near it, looking at it
+    join(&mut s, addr(3)); // id 2, far from it, within the vehicle stream
+    join(&mut s, addr(4)); // id 3, near it, looking away
+    let vid = infernus_at_spawn(&mut s);
+    let spawn = s.api().spawn_point().pos;
+    let near = offset_from_spawn(&mut s, FRAME_NEAR_DISTANCE - 10.0);
+    let away = offset_from_spawn(&mut s, 2.0 * FRAME_NEAR_DISTANCE);
+    sync_looking(&mut s, 1, addr(2), near, spawn);
+    let far = offset_from_spawn(&mut s, FRAME_NEAR_DISTANCE + 50.0);
+    sync_pos(&mut s, 1, addr(3), far);
+    sync_looking(&mut s, 1, addr(4), near, away);
+    settle(&mut s, 4);
+    enter(&mut s, addr(1), 1, vid, 0);
+    assert!(s.api().is_vehicle_streamed(PlayerId(2), VehicleId(vid)));
+
+    let st = driving_state(spawn);
+    let mut got = [0; 3];
+    for _ in 0..30 {
+        s.advance(Duration::from_millis(33));
+        let to = recipients(&vehicle_frame(&mut s, addr(1), vid, st), |p| {
+            matches!(p, Outbound::RemoteVehicleFrame { .. })
+        });
+        for (n, got) in (2..).zip(got.iter_mut()) {
+            *got += usize::from(to.contains(&addr(n)));
+        }
+    }
+    let per_second = (Duration::from_secs(1).as_millis() / PACED_FRAME_INTERVAL.as_millis()) as usize;
+    assert_eq!(got, [30, per_second, per_second]);
+}
+
+#[test]
+fn a_viewer_whose_camera_does_not_show_a_subject_gets_its_frames_five_times_a_second_and_the_next_one_on_a_turn() {
+    use crate::roster::PACED_FRAME_INTERVAL;
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0, the subject at the spawn
+    join(&mut s, addr(2)); // id 1, 30 m from it, looking at it
+    join(&mut s, addr(3)); // id 2, 30 m from it, looking away
+    join(&mut s, addr(4)); // id 3, 3 m from it, looking away: its camera behind its body shows the subject
+    let spawn = s.api().spawn_point().pos;
+    sync_pos(&mut s, 1, addr(1), spawn);
+    let (aside, close, ahead) = (
+        offset_from_spawn(&mut s, 30.0),
+        offset_from_spawn(&mut s, 3.0),
+        offset_from_spawn(&mut s, 60.0),
+    );
+    sync_looking(&mut s, 1, addr(2), aside, spawn);
+    sync_looking(&mut s, 1, addr(3), aside, ahead);
+    sync_looking(&mut s, 1, addr(4), close, ahead);
+    settle(&mut s, 4);
+
+    let mut seq = 1;
+    let mut relayed = |s: &mut Session| {
+        seq += 1;
+        let frame = Frame {
+            pos: spawn,
+            ..test_frame()
+        };
+        let sends = s.handle(Inbound::PlayerSync { seq, frame }, addr(1));
+        recipients(&sends, |p| matches!(p, Outbound::RemotePlayerSync { id: 0, .. }))
+    };
+    let step = Duration::from_millis(50);
+    let mut got = [0; 3];
+    for _ in 0..20 {
+        s.advance(step);
+        let to = relayed(&mut s);
+        for (n, got) in (2..).zip(got.iter_mut()) {
+            *got += usize::from(to.contains(&addr(n)));
+        }
+    }
+    let per_second = (Duration::from_secs(1).as_millis() / PACED_FRAME_INTERVAL.as_millis()) as usize;
+    assert_eq!(
+        got,
+        [20, per_second, 20],
+        "every frame in view, five a second out of it"
+    );
+
+    // Turned to the subject, the viewer gets its next frame at once.
+    s.advance(PACED_FRAME_INTERVAL);
+    assert!(relayed(&mut s).contains(&addr(3)));
+    s.advance(step);
+    assert!(!relayed(&mut s).contains(&addr(3)), "paced");
+    sync_looking(&mut s, 2, addr(3), aside, spawn);
+    s.advance(step);
+    assert!(relayed(&mut s).contains(&addr(3)), "in view");
+}
+
+#[test]
+fn a_viewer_that_drives_an_rc_gets_every_frame_of_what_the_camera_behind_the_rc_shows() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0, the subject
+    join(&mut s, addr(2)); // id 1, at the spawn, looking away from the subject
+    let spawn = s.api().spawn_point().pos;
+    let (subject, rc_pos, behind) = (
+        offset_from_spawn(&mut s, 50.0),
+        offset_from_spawn(&mut s, 60.0),
+        offset_from_spawn(&mut s, -10.0),
+    );
+    sync_pos(&mut s, 1, addr(1), subject);
+    sync_looking(&mut s, 1, addr(2), spawn, behind);
+    let rc = vehicle_of(&mut s, 441, rc_pos);
+    settle(&mut s, 2);
+
+    let mut seq = 1;
+    let mut relayed = |s: &mut Session| {
+        seq += 1;
+        s.advance(Duration::from_millis(50));
+        let frame = Frame {
+            pos: subject,
+            ..test_frame()
+        };
+        let sends = s.handle(Inbound::PlayerSync { seq, frame }, addr(1));
+        recipients(&sends, |p| matches!(p, Outbound::RemotePlayerSync { id: 0, .. })).contains(&addr(2))
+    };
+    assert!(relayed(&mut s));
+    assert!(
+        !relayed(&mut s),
+        "paced: the camera behind the body does not show the subject"
+    );
+    // The same camera front behind the RC, which faces the body past the subject, shows it.
+    s.api()
+        .set_remote_vehicle(PlayerId(1), VehicleId(rc))
+        .expect("give the RC");
+    assert!(relayed(&mut s));
+    assert!(relayed(&mut s), "in view");
+}
+
+#[test]
+fn a_respawning_viewer_gets_frames_by_distance_alone_until_its_new_life_tells_where_its_camera_looks() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0, the subject 30 m behind the spawn
+    join(&mut s, addr(2)); // id 1, at the spawn, looking away from the subject
+    let spawn = s.api().spawn_point().pos;
+    let (subject, ahead) = (offset_from_spawn(&mut s, -30.0), offset_from_spawn(&mut s, 60.0));
+    sync_pos(&mut s, 1, addr(1), subject);
+    sync_looking(&mut s, 1, addr(2), spawn, ahead);
+    settle(&mut s, 2);
+
+    let mut seq = 1;
+    let mut relayed = |s: &mut Session| {
+        seq += 1;
+        s.advance(Duration::from_millis(50));
+        let frame = Frame {
+            pos: subject,
+            ..test_frame()
+        };
+        let sends = s.handle(Inbound::PlayerSync { seq, frame }, addr(1));
+        recipients(&sends, |p| matches!(p, Outbound::RemotePlayerSync { id: 0, .. })).contains(&addr(2))
+    };
+    assert!(relayed(&mut s));
+    assert!(!relayed(&mut s), "paced");
+    kill(&mut s, addr(2));
+    s.advance(MIN_RESPAWN_TIME);
+    s.handle(Inbound::RespawnRequest, addr(2));
+    // Granted, the respawn is not on its screen yet: the death camera still shows the subject.
+    assert!(relayed(&mut s));
+    assert!(relayed(&mut s), "respawning");
+    sync_looking(&mut s, 2, addr(2), spawn, ahead);
+    assert!(relayed(&mut s));
+    assert!(!relayed(&mut s), "paced again in the new life");
 }

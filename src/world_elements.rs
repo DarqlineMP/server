@@ -1,5 +1,5 @@
-//! World elements: 3D labels, map blips, markers, gang zones, removals of the game's buildings, sea levels, per-player
-//! checkpoints and the colshapes a client is shown. The server owns them; a client gets what is visible to it and draws or applies
+//! World elements: 3D labels, map blips, objective markers, world markers, gang zones, removals of the game's buildings,
+//! sea levels, per-player checkpoints and the colshapes a client is shown. The server owns them; a client gets what is visible to it and draws or applies
 //! that. See docs/protocol/world.md §Label3D.
 
 use std::collections::{HashMap, HashSet};
@@ -9,11 +9,15 @@ use std::time::{Duration, Instant};
 use tracing::warn;
 
 use crate::colshapes::ShownColshape;
+use crate::footprints::{Footprint, Footprints, Kind};
+use crate::grid::Placed;
+use crate::id_hash::{IdMap, IdSet};
 use crate::player_set::PlayerSet;
 use crate::protocol::pos_in_world;
 use crate::protocol::{
     ATTACH_NONE, ATTACH_PLAYER, ATTACH_VEHICLE, BLIP_PULSE, BLIP_SHORT_RANGE, BUILDING_ANY_MODEL, CHECKPOINT_AIR,
-    CHECKPOINT_AIR_FINISH, LABEL_TEXT_LEN, MARKER_TEXT_LEN, Outbound,
+    CHECKPOINT_AIR_FINISH, DEFAULT_GRAVITY, LABEL_TEXT_LEN, MARKER_TEXT_LEN, Outbound, WORLD_MARKER_CORONA,
+    WORLD_MARKER_CYLINDER,
 };
 use crate::reliable::{ReliableEndpoint, bundles_for};
 use crate::send::Send;
@@ -25,12 +29,17 @@ pub(crate) const MAX_ELEMENTS: usize = 4096;
 pub(crate) const MAX_BUILDING_REMOVALS: usize = 1024;
 /// Sea levels alive at once (ADR 0072): far more than world scopes a gamemode floods.
 pub(crate) const MAX_SEA_LEVELS: usize = 256;
-// How late a frame its client sent under a sea level may come after the ack of the next: a client applies a level at
-// its next frame, and frames do not wait on one another.
-const SEA_FRAME_LATENESS: Duration = Duration::from_secs(1);
+// How late a frame its client sent under a sea level or world gravity may come after the ack of the next: a client
+// applies one at its next frame, and frames do not wait on one another.
+const FRAME_LATENESS: Duration = Duration::from_secs(1);
 // Sea levels sent to one client and not yet replaced for every check. At the bound the next waits until its client
 // confirms one: it applies only the latest level anyway, so skipped ones change nothing.
 const MAX_UNSETTLED_SEAS: usize = 32;
+/// World gravities alive at once (ADR 0093), as many as sea levels.
+pub(crate) const MAX_WORLD_GRAVITIES: usize = 256;
+// World gravities sent to one client whose ack is not a frame window old. At the bound the next waits: the client
+// applies only the latest anyway.
+const MAX_UNSETTLED_GRAVITIES: usize = 32;
 /// Checkpoints of one player, well within what a client draws.
 pub(crate) const MAX_CHECKPOINTS_PER_PLAYER: usize = 16;
 // Shown to one player at once, nearest first: what a client draws and its map stays readable with.
@@ -38,6 +47,10 @@ const MAX_SHOWN_LABELS: usize = 256;
 const MAX_SHOWN_BLIPS: usize = 100;
 const MAX_SHOWN_MARKERS: usize = 32;
 const MARKER_SHOWN_FAVOR: f32 = 0.64;
+// A client draws world markers other than coronas in the game's 32 marker slots, which its checkpoints and the arrow
+// over a vehicle share; coronas cost no slot. See docs/protocol/world.md §WorldMarker.
+const MAX_SHOWN_WORLD_MARKERS: usize = 12;
+const MAX_SHOWN_CORONAS: usize = 32;
 const MAX_SHOWN_GANG_ZONES: usize = 1024;
 const MAX_SHOWN_COLSHAPES: usize = 256;
 const MAX_SHOWN_BUILDING_REMOVALS: usize = 1024;
@@ -110,6 +123,36 @@ pub struct MarkerSpec {
     pub scope: WorldScope,
 }
 
+/// A world marker: `kind` is a `WORLD_MARKER_*`, a ring faces `target`.
+#[derive(Debug, Clone, Copy)]
+pub struct WorldMarkerSpec {
+    pub kind: u8,
+    pub pos: [f32; 3],
+    pub size: f32,
+    pub color: u32,
+    pub alpha: u8,
+    pub target: [f32; 3],
+    pub viewer: Option<u32>, // None = everyone in scope
+    pub scope: WorldScope,
+}
+
+impl WorldMarkerSpec {
+    // A cylinder is a tube `size` wide and tall from its base, the rest are spheres of radius `size`.
+    fn contains(&self, pos: [f32; 3]) -> bool {
+        let d = [pos[0] - self.pos[0], pos[1] - self.pos[1], pos[2] - self.pos[2]];
+        let horizontal = d[0] * d[0] + d[1] * d[1];
+        let r2 = self.size * self.size;
+        if self.kind == WORLD_MARKER_CYLINDER {
+            return horizontal <= r2 && (0.0..=self.size).contains(&d[2]);
+        }
+        horizontal + d[2] * d[2] <= r2
+    }
+
+    fn concerns(&self, player: u32) -> bool {
+        self.viewer.is_none_or(|v| v == player)
+    }
+}
+
 /// Who a gang zone is shown to: everyone but `except`, or nobody but `except`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ZoneVisibility {
@@ -168,6 +211,18 @@ struct Label {
     rev: u32,
 }
 
+impl Label {
+    // Its own point, or its entity's with its offset; None while the entity has no place.
+    fn place(&self, entities: &Entities) -> Option<([f32; 3], WorldScope)> {
+        let (pos, scope) = entities.place(self.spec.attach, self.spec.pos, self.spec.scope)?;
+        let at = match self.spec.attach {
+            Attach::None => pos,
+            _ => [0, 1, 2].map(|i| pos[i] + self.spec.pos[i]),
+        };
+        Some((at, scope))
+    }
+}
+
 struct Blip {
     id: u32,
     spec: BlipSpec,
@@ -182,6 +237,14 @@ struct Marker {
     // The revision of its last edit: a later one only carries a position.
     edited_rev: u32,
     refreshed: Instant,
+}
+
+// `inside` holds the players its events have said are inside.
+struct WorldMarker {
+    id: u32,
+    spec: WorldMarkerSpec,
+    rev: u32,
+    inside: PlayerSet,
 }
 
 struct GangZone {
@@ -214,6 +277,13 @@ struct SeaLevel {
     scope: WorldScope,
 }
 
+// A gravity set for a scope; the latest one set for a scope is its gravity.
+struct WorldGravity {
+    id: u32,
+    gravity: f32,
+    scope: WorldScope,
+}
+
 struct Checkpoint {
     id: u32,
     spec: CheckpointSpec,
@@ -241,11 +311,19 @@ pub(crate) struct CheckpointCrossing {
     pub entered: bool,
 }
 
+/// A player crossed the bounds of a world marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WorldMarkerCrossing {
+    pub player: u32,
+    pub marker: u32,
+    pub entered: bool,
+}
+
 /// Where things a label or blip may follow are now.
 #[derive(Default)]
 pub(crate) struct Entities {
-    pub players: HashMap<u32, ([f32; 3], WorldScope)>,
-    pub vehicles: HashMap<u32, ([f32; 3], WorldScope)>,
+    pub players: IdMap<u32, ([f32; 3], WorldScope)>,
+    pub vehicles: IdMap<u32, ([f32; 3], WorldScope)>,
     // Players past their connect spawn: before it a player has no position to mark and sees no player's.
     pub spawned_players: PlayerSet,
 }
@@ -267,7 +345,9 @@ pub(crate) struct Viewer<'a> {
     pub pos: [f32; 3],
     pub scope: WorldScope,
     pub streamed_players: &'a PlayerSet,
-    pub streamed_vehicles: &'a HashSet<u32>,
+    pub streamed_vehicles: &'a IdSet<u32>,
+    /// A new world gravity waits: the body that follows it could not take its `SetGravity` now.
+    pub world_gravity_held: bool,
 }
 
 impl Viewer<'_> {
@@ -293,6 +373,7 @@ pub(crate) struct Shown {
     labels: HashMap<u32, u32>,
     blips: HashMap<u32, u32>,
     markers: HashMap<u32, u32>,
+    world_markers: HashMap<u32, u32>,
     gang_zones: HashMap<u32, u32>,
     building_removals: HashMap<u32, u32>,
     checkpoints: HashMap<u32, u32>,
@@ -301,6 +382,25 @@ pub(crate) struct Shown {
     sea_applied: Option<f32>,
     // The sea levels sent since, oldest first, which it may have applied.
     seas_sent: Vec<SentSea>,
+    // The world gravity its client has applied for sure, None for the game's own, and those sent since, oldest first.
+    gravity_applied: Option<f32>,
+    gravities_sent: Vec<SentGravity>,
+    // A zone or form was marked stale since the last reconcile, which sends it again.
+    resend: bool,
+}
+
+struct SentGravity {
+    gravity: Option<f32>,
+    event_id: u32,
+    acked: Option<Instant>,
+}
+
+impl SentGravity {
+    // Whether every frame its client sent before it applied this gravity has come by `now`.
+    fn replaces_earlier(&self, now: Instant) -> bool {
+        self.acked
+            .is_some_and(|t| now.saturating_duration_since(t) >= FRAME_LATENESS)
+    }
 }
 
 struct SentSea {
@@ -318,7 +418,7 @@ impl SentSea {
         match witness {
             SeaWitness::Frame => self
                 .acked
-                .is_some_and(|t| now.saturating_duration_since(t) >= SEA_FRAME_LATENESS),
+                .is_some_and(|t| now.saturating_duration_since(t) >= FRAME_LATENESS),
             SeaWitness::Report => self.applied,
         }
     }
@@ -327,7 +427,7 @@ impl SentSea {
 /// What a client sent that a check is about, which tells the sea levels it may have been sent under.
 #[derive(Clone, Copy)]
 pub(crate) enum SeaWitness {
-    /// A frame: unordered, and never sent after the next applied level's ack by more than `SEA_FRAME_LATENESS`.
+    /// A frame: unordered, and never sent after the next applied level's ack by more than `FRAME_LATENESS`.
     Frame,
     /// A report on the ordered lane: the client's `WaterApplied` of a level comes after every report it sent before,
     /// however long the lane holds them. A client that never confirms keeps the earlier levels for its own reports.
@@ -400,6 +500,50 @@ impl Shown {
         self.seas_sent.last().map_or(self.sea_applied, |s| s.level)
     }
 
+    /// The world gravities a frame the server takes at `now` may have been sent under, None for the game's own: the
+    /// last one whose ack is a frame window old, then each sent since. A change the server has not sent yet is not among
+    /// them.
+    pub(crate) fn world_gravities(&self, now: Instant) -> impl Iterator<Item = Option<f32>> + '_ {
+        let (applied, sent) = match self.gravities_sent.iter().rposition(|g| g.replaces_earlier(now)) {
+            Some(i) => (None, &self.gravities_sent[i..]),
+            None => (Some(self.gravity_applied), &self.gravities_sent[..]),
+        };
+        applied.into_iter().chain(sent.iter().map(|g| g.gravity))
+    }
+
+    /// Notes when the client acked each world gravity sent to it; `acked` tells whether it acked an event.
+    pub(crate) fn note_gravity_acks(&mut self, acked: impl Fn(u32) -> bool, now: Instant) {
+        for g in self.gravities_sent.iter_mut().filter(|g| g.acked.is_none()) {
+            if acked(g.event_id) {
+                g.acked = Some(now);
+            }
+        }
+        self.settle_gravities(now);
+    }
+
+    // Forgets the gravities a later one replaced for every frame.
+    fn settle_gravities(&mut self, now: Instant) {
+        if let Some(i) = self.gravities_sent.iter().rposition(|g| g.replaces_earlier(now)) {
+            self.gravity_applied = self.gravities_sent[i].gravity;
+            self.gravities_sent.drain(..=i);
+        }
+    }
+
+    /// Whether its client has applied `sea` and `gravity` for sure and waits for no other: a later pass has nothing of
+    /// either to send or to settle.
+    pub(crate) fn settled_with(&self, sea: Option<f32>, gravity: Option<f32>) -> bool {
+        !self.resend
+            && self.seas_sent.is_empty()
+            && self.gravities_sent.is_empty()
+            && self.sea_applied.map(f32::to_bits) == sea.map(f32::to_bits)
+            && self.gravity_applied.map(f32::to_bits) == gravity.map(f32::to_bits)
+    }
+
+    /// The world gravity sent to its client last, or the one it applied; None for the game's own.
+    pub(crate) fn world_gravity(&self) -> Option<f32> {
+        self.gravities_sent.last().map_or(self.gravity_applied, |g| g.gravity)
+    }
+
     pub(crate) fn has_colshape(&self, id: u32) -> bool {
         self.colshapes.contains_key(&id)
     }
@@ -408,6 +552,7 @@ impl Shown {
     pub(crate) fn stale_colshape(&mut self, id: u32) {
         if let Some(rev) = self.colshapes.get_mut(&id) {
             *rev = 0;
+            self.resend = true;
         }
     }
 
@@ -420,21 +565,26 @@ impl Shown {
     pub(crate) fn stale_gang_zone(&mut self, id: u32) {
         if let Some(rev) = self.gang_zones.get_mut(&id) {
             *rev = 0;
+            self.resend = true;
         }
     }
 }
 
-/// Every label, blip, gang zone, building removal, sea level and checkpoint. Ids are monotonic and never reused.
+/// Every label, blip, gang zone, building removal, sea level, world gravity and checkpoint. Ids are monotonic and never
+/// reused.
 pub(crate) struct WorldElements {
     labels: Vec<Label>,
     blips: Vec<Blip>,
     markers: Vec<Marker>,
+    world_markers: Vec<WorldMarker>,
     gang_zones: Vec<GangZone>,
     building_removals: Vec<BuildingRemoval>,
     sea_levels: Vec<SeaLevel>,
+    world_gravities: Vec<WorldGravity>,
     checkpoints: Vec<Checkpoint>,
     next_id: u32,
     crossings: Vec<CheckpointCrossing>,
+    marker_crossings: Vec<WorldMarkerCrossing>,
 }
 
 /// How many of each primitive exist.
@@ -442,9 +592,11 @@ pub(crate) struct ElementCounts {
     pub(crate) labels: usize,
     pub(crate) blips: usize,
     pub(crate) markers: usize,
+    pub(crate) world_markers: usize,
     pub(crate) gang_zones: usize,
     pub(crate) building_removals: usize,
     pub(crate) sea_levels: usize,
+    pub(crate) world_gravities: usize,
     pub(crate) checkpoints: usize,
 }
 
@@ -454,9 +606,11 @@ impl WorldElements {
             labels: self.labels.len(),
             blips: self.blips.len(),
             markers: self.markers.len(),
+            world_markers: self.world_markers.len(),
             gang_zones: self.gang_zones.len(),
             building_removals: self.building_removals.len(),
             sea_levels: self.sea_levels.len(),
+            world_gravities: self.world_gravities.len(),
             checkpoints: self.checkpoints.len(),
         }
     }
@@ -466,12 +620,15 @@ impl WorldElements {
             labels: Vec::new(),
             blips: Vec::new(),
             markers: Vec::new(),
+            world_markers: Vec::new(),
             gang_zones: Vec::new(),
             building_removals: Vec::new(),
             sea_levels: Vec::new(),
+            world_gravities: Vec::new(),
             checkpoints: Vec::new(),
             next_id: 1,
             crossings: Vec::new(),
+            marker_crossings: Vec::new(),
         }
     }
 
@@ -531,6 +688,49 @@ impl WorldElements {
         Some(id)
     }
 
+    pub(crate) fn add_world_marker(&mut self, spec: WorldMarkerSpec) -> Option<u32> {
+        if self.world_markers.len() >= MAX_ELEMENTS {
+            return None;
+        }
+        let id = self.take_id();
+        self.world_markers.push(WorldMarker {
+            id,
+            spec,
+            rev: 1,
+            inside: PlayerSet::default(),
+        });
+        Some(id)
+    }
+
+    pub(crate) fn remove_world_marker(&mut self, id: u32) -> bool {
+        let before = self.world_markers.len();
+        self.world_markers.retain(|m| m.id != id);
+        self.world_markers.len() != before
+    }
+
+    /// Applies `edit` to the world marker and marks it changed; false if it is gone. Who is inside is the caller's to
+    /// check again.
+    pub(crate) fn edit_world_marker(&mut self, id: u32, edit: impl FnOnce(&mut WorldMarkerSpec)) -> bool {
+        let Some(marker) = self.world_markers.iter_mut().find(|m| m.id == id) else {
+            return false;
+        };
+        edit(&mut marker.spec);
+        marker.rev = marker.rev.wrapping_add(1);
+        true
+    }
+
+    pub(crate) fn world_marker(&self, id: u32) -> Option<WorldMarkerSpec> {
+        self.world_markers.iter().find(|m| m.id == id).map(|m| m.spec)
+    }
+
+    /// The players inside the world marker as its events have told, ascending; None if it is gone.
+    pub(crate) fn world_marker_players(&self, id: u32) -> Option<Vec<u32>> {
+        self.world_markers
+            .iter()
+            .find(|m| m.id == id)
+            .map(|m| m.inside.iter().collect())
+    }
+
     pub(crate) fn add_gang_zone(&mut self, spec: GangZoneSpec, everyone: bool) -> Option<u32> {
         if self.gang_zones.len() >= MAX_ELEMENTS {
             return None;
@@ -582,6 +782,46 @@ impl WorldElements {
     /// The sea level of `scope`: the latest set there, None for the game's own.
     pub(crate) fn sea_level(&self, scope: WorldScope) -> Option<f32> {
         self.sea_levels.iter().rev().find(|s| s.scope == scope).map(|s| s.level)
+    }
+
+    /// Sets the gravity of `scope` until this one is removed or a later one is set for the scope.
+    pub(crate) fn add_world_gravity(&mut self, gravity: f32, scope: WorldScope) -> Option<u32> {
+        if self.world_gravities.len() >= MAX_WORLD_GRAVITIES {
+            return None;
+        }
+        let id = self.take_id();
+        self.world_gravities.push(WorldGravity { id, gravity, scope });
+        Some(id)
+    }
+
+    pub(crate) fn remove_world_gravity(&mut self, id: u32) -> bool {
+        let before = self.world_gravities.len();
+        self.world_gravities.retain(|g| g.id != id);
+        self.world_gravities.len() != before
+    }
+
+    /// Gives world gravity `id` a new value, as the latest set for its scope; false if there is no such gravity.
+    pub(crate) fn replace_world_gravity(&mut self, id: u32, gravity: f32) -> bool {
+        let Some(i) = self.world_gravities.iter().position(|g| g.id == id) else {
+            return false;
+        };
+        let mut g = self.world_gravities.remove(i);
+        g.gravity = gravity;
+        self.world_gravities.push(g);
+        true
+    }
+
+    pub(crate) fn world_gravity_scope(&self, id: u32) -> Option<WorldScope> {
+        self.world_gravities.iter().find(|g| g.id == id).map(|g| g.scope)
+    }
+
+    /// The gravity of `scope`: the latest set there, None for the game's own.
+    pub(crate) fn world_gravity(&self, scope: WorldScope) -> Option<f32> {
+        self.world_gravities
+            .iter()
+            .rev()
+            .find(|g| g.scope == scope)
+            .map(|g| g.gravity)
     }
 
     pub(crate) fn add_checkpoint(&mut self, spec: CheckpointSpec) -> Option<u32> {
@@ -800,6 +1040,10 @@ impl WorldElements {
             .retain(|b| b.spec.attach != Attach::Player(id) && b.spec.viewer != Some(id));
         self.markers
             .retain(|m| m.spec.attach != Attach::Player(id) && m.spec.viewer != Some(id));
+        self.world_markers.retain(|m| m.spec.viewer != Some(id));
+        for marker in &mut self.world_markers {
+            marker.inside.remove(id);
+        }
         for zone in &mut self.gang_zones {
             zone.visibility.except.retain(|&p| p != id);
         }
@@ -813,8 +1057,9 @@ impl WorldElements {
         self.markers.retain(|m| m.spec.attach != Attach::Vehicle(id));
     }
 
-    /// Records up to `budget` crossings of one player from where the server last knows it; a dead or unspawned one is
-    /// outside all. The rest keep their state for a later call. Returns how many.
+    /// Records up to `budget` crossings of one player's checkpoints and of the world markers it may enter, from where the
+    /// server last knows it; a dead or unspawned one is outside all. The rest keep their state for a later call. Returns
+    /// how many.
     pub(crate) fn update_crossings(
         &mut self,
         player: u32,
@@ -838,11 +1083,35 @@ impl WorldElements {
                 });
             }
         }
-        self.crossings.len() - before
+        let mut crossed = self.crossings.len() - before;
+        for m in self.world_markers.iter_mut().filter(|m| m.spec.concerns(player)) {
+            if crossed == budget {
+                break;
+            }
+            let inside = live && m.spec.scope == scope && m.spec.contains(pos);
+            if inside != m.inside.contains(player) {
+                if inside {
+                    m.inside.insert(player);
+                } else {
+                    m.inside.remove(player);
+                }
+                self.marker_crossings.push(WorldMarkerCrossing {
+                    player,
+                    marker: m.id,
+                    entered: inside,
+                });
+                crossed += 1;
+            }
+        }
+        crossed
     }
 
     pub(crate) fn drain_crossings(&mut self) -> Vec<CheckpointCrossing> {
         std::mem::take(&mut self.crossings)
+    }
+
+    pub(crate) fn drain_world_marker_crossings(&mut self) -> Vec<WorldMarkerCrossing> {
+        std::mem::take(&mut self.marker_crossings)
     }
 
     /// Moves the blips on entities to where those are now, at most once per `BLIP_REFRESH_INTERVAL` each.
@@ -892,29 +1161,94 @@ impl WorldElements {
         }
     }
 
+    /// Where each label stands in this pass, by its index: `reconcile` finds them through it.
+    pub(crate) fn place_labels(&self, entities: &Entities, placed: &mut Placed) {
+        placed.clear();
+        for l in &self.labels {
+            placed.push(l.place(entities), l.spec.draw_distance);
+        }
+    }
+
+    /// The footprints of the labels, blips and markers: the labels as `labels` placed them.
+    pub(crate) fn footprints(&self, entities: &Entities, labels: &Placed, out: &mut Footprints) {
+        for (i, l) in self.labels.iter().enumerate() {
+            if let Some((pos, scope)) = labels.get(i) {
+                let reach = l.spec.draw_distance;
+                let stamp = u64::from(l.rev);
+                out.add(
+                    Kind::Label,
+                    l.id,
+                    Footprint {
+                        scope,
+                        pos,
+                        reach,
+                        stamp,
+                    },
+                );
+            }
+        }
+        // One on a player shows only while both have spawned: the viewer's own spawn is part of its own state.
+        let spawned = |attach: Attach| matches!(attach, Attach::Player(id) if entities.spawned_players.contains(id));
+        for b in &self.blips {
+            if let Some((pos, scope)) = entities.place(b.spec.attach, b.spec.pos, b.spec.scope) {
+                let reach = b.spec.draw_distance.map_or(f32::INFINITY, |d| d + BLIP_DRAW_HYSTERESIS);
+                let stamp = u64::from(b.rev) << 1 | u64::from(spawned(b.spec.attach));
+                out.add(
+                    Kind::Blip,
+                    b.id,
+                    Footprint {
+                        scope,
+                        pos,
+                        reach,
+                        stamp,
+                    },
+                );
+            }
+        }
+        // The nearest are shown at any distance.
+        for m in &self.markers {
+            if let Some((pos, scope)) = entities.place(m.spec.attach, m.spec.pos, m.spec.scope) {
+                let stamp = u64::from(m.rev) << 33 | u64::from(m.edited_rev) << 1 | u64::from(spawned(m.spec.attach));
+                let reach = f32::INFINITY;
+                out.add(
+                    Kind::Marker,
+                    m.id,
+                    Footprint {
+                        scope,
+                        pos,
+                        reach,
+                        stamp,
+                    },
+                );
+            }
+        }
+    }
+
     /// Brings what `viewer` is shown to what is visible to it now: hides first, then shows and updates. Best effort like
-    /// the pickup stream: what does not fit the reliable queue is retried by the next reconcile.
+    /// the pickup stream: what does not fit the reliable queue is retried by the next reconcile. `labels` holds where the
+    /// labels stand (`place_labels`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reconcile(
         &self,
         viewer: Viewer<'_>,
         entities: &Entities,
+        labels: &Placed,
+        candidates: &mut Vec<u32>,
         shown: &mut Shown,
         reliable: &mut ReliableEndpoint<Outbound>,
         addr: SocketAddr,
         now: Instant,
         out: &mut Vec<Send>,
     ) {
-        let mut labels: Vec<(&Label, f32)> = self
-            .labels
+        shown.resend = false;
+        let placed = labels;
+        placed.near(viewer.scope, viewer.pos, candidates);
+        let mut labels: Vec<(&Label, f32)> = candidates
             .iter()
-            .filter(|l| viewer.may_see(l.spec.attach, l.spec.viewer) && viewer.can_place(l.spec.attach))
-            .filter_map(|l| {
-                let (pos, scope) = entities.place(l.spec.attach, l.spec.pos, l.spec.scope)?;
-                let at = match l.spec.attach {
-                    Attach::None => pos,
-                    _ => [pos[0] + l.spec.pos[0], pos[1] + l.spec.pos[1], pos[2] + l.spec.pos[2]],
-                };
+            .map(|&i| (&self.labels[i as usize], i as usize))
+            .filter(|(l, _)| viewer.may_see(l.spec.attach, l.spec.viewer) && viewer.can_place(l.spec.attach))
+            .filter_map(|(l, i)| {
+                let (at, scope) = placed.get(i)?;
                 let d2 = dist2(at, viewer.pos);
                 (scope == viewer.scope && d2 <= l.spec.draw_distance * l.spec.draw_distance).then_some((l, d2))
             })
@@ -1056,6 +1390,51 @@ impl WorldElements {
             },
         );
 
+        // Models and coronas are capped apart: a corona takes none of the client's marker slots.
+        let mut models: Vec<(&WorldMarker, f32)> = Vec::new();
+        let mut coronas: Vec<(&WorldMarker, f32)> = Vec::new();
+        for m in self
+            .world_markers
+            .iter()
+            .filter(|m| m.spec.scope == viewer.scope && m.spec.concerns(viewer.id))
+        {
+            let entry = (m, dist2(m.spec.pos, viewer.pos));
+            if m.spec.kind == WORLD_MARKER_CORONA {
+                coronas.push(entry);
+            } else {
+                models.push(entry);
+            }
+        }
+        nearest(&mut models, MAX_SHOWN_WORLD_MARKERS);
+        nearest(&mut coronas, MAX_SHOWN_CORONAS);
+        models.extend(coronas);
+        // The client limits each kind apart: a shown marker changing kind frees its slot before a new one takes it.
+        let mut wanted: Vec<(u32, u32)> = models.iter().map(|(m, _)| (m.id, m.rev)).collect();
+        wanted.sort_by_key(|(id, _)| !shown.world_markers.contains_key(id));
+        sync_family(
+            &wanted,
+            &mut shown.world_markers,
+            reliable,
+            addr,
+            now,
+            out,
+            world_marker_hide,
+            |id, event_id| {
+                let m = models.iter().find(|(m, _)| m.id == id).map(|(m, _)| *m)?;
+                Some(Outbound::WorldMarker {
+                    event_id,
+                    marker_id: id,
+                    active: true,
+                    kind: m.spec.kind,
+                    pos: m.spec.pos,
+                    size: m.spec.size,
+                    color: m.spec.color,
+                    alpha: m.spec.alpha,
+                    target: m.spec.target,
+                })
+            },
+        );
+
         let mut zones: Vec<(&GangZone, f32)> = self
             .gang_zones
             .iter()
@@ -1117,6 +1496,29 @@ impl WorldElements {
                 Outbound::WaterLevel { event_id, sea }
             }) {
                 shown.note_sea_sent(sea, sent_id);
+                out.push(Send::one(addr, pkt));
+            }
+        }
+
+        shown.settle_gravities(now);
+        let gravity = self.world_gravity(viewer.scope);
+        if gravity.map(f32::to_bits) != shown.world_gravity().map(f32::to_bits)
+            && shown.gravities_sent.len() < MAX_UNSETTLED_GRAVITIES
+            && !viewer.world_gravity_held
+        {
+            let mut sent_id = 0;
+            if let Some(pkt) = reliable.enqueue(now, |event_id| {
+                sent_id = event_id;
+                Outbound::WorldGravity {
+                    event_id,
+                    gravity: gravity.unwrap_or(DEFAULT_GRAVITY),
+                }
+            }) {
+                shown.gravities_sent.push(SentGravity {
+                    gravity,
+                    event_id: sent_id,
+                    acked: None,
+                });
                 out.push(Send::one(addr, pkt));
             }
         }
@@ -1257,6 +1659,20 @@ fn marker_hide(event_id: u32, marker_id: u32) -> Outbound {
     }
 }
 
+fn world_marker_hide(event_id: u32, marker_id: u32) -> Outbound {
+    Outbound::WorldMarker {
+        event_id,
+        marker_id,
+        active: false,
+        kind: 0,
+        pos: [0.0; 3],
+        size: 0.0,
+        color: 0,
+        alpha: 0,
+        target: [0.0; 3],
+    }
+}
+
 fn gang_zone_hide(event_id: u32, zone_id: u32) -> Outbound {
     Outbound::GangZone {
         event_id,
@@ -1375,7 +1791,7 @@ mod tests {
         assert_eq!(levels(&shown, SeaWitness::Frame, now), all, "none acked");
         shown.note_sea_acks(|event| event <= 1, now);
         assert_eq!(levels(&shown, SeaWitness::Frame, now), all, "just acked");
-        let t1 = now + SEA_FRAME_LATENESS;
+        let t1 = now + FRAME_LATENESS;
         let from_15 = vec![Some(15.0), Some(-20.0)];
         assert_eq!(
             levels(&shown, SeaWitness::Frame, t1),
@@ -1406,7 +1822,7 @@ mod tests {
             vec![Some(15.0), Some(-20.0), None],
             "a frame sent under the levels before may still come"
         );
-        let t2 = t1 + SEA_FRAME_LATENESS;
+        let t2 = t1 + FRAME_LATENESS;
         assert_eq!(levels(&shown, SeaWitness::Frame, t2), vec![None]);
         shown.note_sea_acks(|_| true, t2);
         assert_eq!((shown.sea_applied, shown.seas_sent.len()), (None, 0), "settled");

@@ -9,7 +9,7 @@ use crate::colshapes::ColshapeForm;
 use crate::dialogs::{FormAnswer, OfferAnswer};
 use crate::ids::{
     CheckpointId, ColshapeId, DialogId, GangZoneId, MenuId, ObjectId, OfferId, PickupId, PlayerId, VehicleId, ViewId,
-    VoiceChannelId,
+    VoiceChannelId, WorldMarkerId,
 };
 use crate::pickups::PickupBehavior;
 use crate::players::PlayerLifeState;
@@ -76,6 +76,7 @@ pub enum GameEvent {
     SpectateLoss(SpectateLoss),
     PlayerStream(PlayerStreamChange),
     Checkpoint(CheckpointEvent),
+    WorldMarker(WorldMarkerEvent),
     Colshape(ColshapeEvent),
     ObjectMoveEnd(ObjectId),
     ViewReady(ViewReady),
@@ -93,6 +94,7 @@ impl GameEvent {
             GameEvent::Offer(offer) => offer.player == player,
             GameEvent::PlayerStream(change) => change.player == player || change.for_player == player,
             GameEvent::Checkpoint(crossing) => crossing.player == player,
+            GameEvent::WorldMarker(crossing) => crossing.player == player,
             GameEvent::Colshape(crossing) => crossing.entity == ColshapeEntity::Player(player),
             GameEvent::VoiceChannel(change) => change.player == player,
             GameEvent::ViewReady(view) => view.player == player,
@@ -194,6 +196,8 @@ pub enum PendingEnd {
     Kicked,
     /// The auth resource's `player_auth` handler failed, so the core refused the connection.
     Error,
+    /// A new connection that proved the same device credential took its name (ADR 0111).
+    Replaced,
 }
 
 /// The outcome of one web auth assertion: the provider's id and the subject it vouches for, or why nobody is vouched
@@ -327,6 +331,8 @@ pub struct StudioAction {
     pub key: String,
     pub value: StudioValueArg,
     pub models: Vec<u16>,
+    /// `select_group`: the entities it selects, each shown to the player; whose they are is the dispatcher's check.
+    pub entities: Vec<EditEntity>,
     pub pos: [f32; 3],
     pub rot: [f32; 3],
 }
@@ -381,6 +387,14 @@ pub struct CheckpointEvent {
     pub entered: bool,
 }
 
+/// A player entered or left a world marker, as the server tracks its position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorldMarkerEvent {
+    pub player: PlayerId,
+    pub marker: WorldMarkerId,
+    pub entered: bool,
+}
+
 /// What crossed a colshape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColshapeEntity {
@@ -397,13 +411,15 @@ pub struct ColshapeEvent {
 }
 
 /// Why a player left: `Quit` (its connection closed), `Timeout` (liveness), `Kicked` (facade), `Overflow` (the critical reliable
-/// stream hit its hard cap: a dead link a timeout would miss). The kick reason is logged at the call site.
+/// stream hit its hard cap: a dead link a timeout would miss), `Replaced` (a new connection that proved the same device
+/// credential took its name, ADR 0111). The kick reason is logged at the call site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisconnectReason {
     Quit,
     Timeout,
     Kicked,
     Overflow,
+    Replaced,
 }
 
 /// Observe-only lifecycle event, emitted after the fact into the event stream (ADR 0048): logged, and a

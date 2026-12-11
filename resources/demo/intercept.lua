@@ -114,8 +114,8 @@ local function finish(text)
         activity.clear(player)
         dlmp.clear_status_line(player, activity.STATUS_SLOT)
     end
-    dlmp.destroy_marker(event.van_marker)
-    dlmp.destroy_marker(event.target_marker)
+    dlmp.destroy_objective_marker(event.van_marker)
+    dlmp.destroy_objective_marker(event.target_marker)
     dlmp.destroy_blip(event.van_blip)
     dlmp.destroy_blip(event.target_blip)
     dlmp.destroy_vehicle(event.van)
@@ -167,7 +167,12 @@ function M.start()
         targets = targets,
         step = 1,
         participants = {},
-        van_marker = dlmp.create_marker({ attach_vehicle = van, icon = "target", text = "Intercept", color = COLOR }),
+        van_marker = dlmp.create_objective_marker({
+            attach_vehicle = van,
+            icon = "target",
+            text = "Intercept",
+            color = COLOR,
+        }),
         van_blip = dlmp.create_blip({ attach_vehicle = van, color = COLOR, size = VAN_BLIP_SIZE, pulse = true }),
         target_blip = dlmp.create_blip({
             x = first.x,
@@ -177,7 +182,7 @@ function M.start()
             size = TARGET_BLIP_SIZE,
             icon = TARGET_ICON,
         }),
-        target_marker = dlmp.create_marker({
+        target_marker = dlmp.create_objective_marker({
             x = first.x,
             y = first.y,
             z = first.z,

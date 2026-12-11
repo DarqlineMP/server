@@ -6,7 +6,9 @@ resources with a manifest, events and exports, so server-side resources port wit
 
 - **No client scripts.** Client-side Lua, its GUI, DX drawing and `triggerClientEvent` have no equivalent. Use the
   built-in dialogs, menus and HUD widgets, or a [view](../guides/views.md): an HTML page of your resource that exchanges
-  actions and data with your server code. This page does not list the client-side functions.
+  actions and data with your server code. This page lists every client-side `engine` function in
+  [Models and textures](#models-and-textures), and other client-side functions only where the server has a
+  counterpart.
 - **Elements are typed handles.** Instead of one `setElementPosition(element, ...)` for every element type, each type
   has its own calls: `player:teleport`, `dlmp.set_vehicle_position`, `object:set_position`. There is no element tree and
   no element data.
@@ -42,7 +44,7 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `onPickupHit`, `onPickupUse`, `onPlayerPickupHit`, `onPlayerPickupUse` | `pickup_interact` |
 | `onPickupLeave`, `onPlayerPickupLeave`, `onPickupSpawn` | none |
 | `onColShapeHit`, `onColShapeLeave`, `onElementColShapeHit`, `onElementColShapeLeave` | `colshape_enter`, `colshape_leave` |
-| `onMarkerHit`, `onMarkerLeave`, `onPlayerMarkerHit`, `onPlayerMarkerLeave` | `checkpoint_enter`, `checkpoint_leave` for a checkpoint; a colshape for other markers |
+| `onMarkerHit`, `onMarkerLeave`, `onPlayerMarkerHit`, `onPlayerMarkerLeave` | `world_marker_enter`, `world_marker_leave` (players only); `checkpoint_enter`, `checkpoint_leave` for a checkpoint |
 | `onPlayerWeaponFire`, `onWeaponFire` | `player_weapon_fire` |
 | `onPlayerWeaponSwitch`, `onPedWeaponSwitch` | `player_weapon_switch` |
 | `onPlayerWeaponReload`, `onPedWeaponReload` | `player_weapon_reload` |
@@ -93,7 +95,7 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `getResourceConfig`, `addResourceConfig`, `get`, `set`, `setResourceDefaultSetting`, `removeResourceDefaultSetting` | none: keep settings in the resource's Lua or its database |
 | `addResourceMap`, `loadMapData`, `saveMapData`, `getMapName`, `setMapName`, `resetMapInfo` | [`dlmp.load_map`](../../resources/.types/dlmp.lua#dlmp.load_map), `dlmp.read_map`, `dlmp.save_map`, `dlmp.list_maps`; a `.map` file becomes a map with [`import-map`](map-import.md) |
 | `load`, `loadstring` | none: the [sandbox](../scripting/errors-and-sandbox.md) runs the resource's own files |
-| `addDebugHook`, `removeDebugHook`, `getPerformanceStats`, `getNetworkStats`, `getNetworkUsageData`, `getLoadedModules`, `getModuleInfo`, `getDevelopmentMode`, `setDevelopmentMode` | the console's `perf` command |
+| `addDebugHook`, `removeDebugHook`, `getPerformanceStats`, `getNetworkStats`, `getNetworkUsageData`, `getLoadedModules`, `getModuleInfo`, `getDevelopmentMode`, `setDevelopmentMode` | the console's `perf` command, which also gives the Lua time of each resource and the slowest calls |
 | `setGameType`, `getGameType` | `dlmp.set_mode_text`, `dlmp.mode_text` |
 | `getRuleValue`, `setRuleValue`, `removeRuleValue` | none: the server list shows the name, the mode text and the players |
 | `getServerName`, `getServerPort`, `getServerHttpPort`, `getServerIpFromMasterServer`, `getServerConfigSetting`, `getVersion`, `getMaxPlayers`, `setMaxPlayers` | none: these are the operator's settings in `server.toml` |
@@ -129,19 +131,21 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `getElementRotation`, `setElementRotation`, `getElementMatrix`, `setElementMatrix` | `player:heading()`; `vehicle:rotation()` and `dlmp.set_vehicle_rotation`; `object:rotation()` and `object:set_rotation` |
 | `getElementVelocity`, `setElementVelocity`, `getElementAngularVelocity`, `setElementAngularVelocity` | `player:velocity()`, `player:set_velocity`; `vehicle:velocity()`, `dlmp.set_vehicle_velocity`, `vehicle:turn_velocity()`, `dlmp.set_vehicle_turn_velocity` |
 | `getElementHealth`, `setElementHealth` | `player:health()`, `player:set_health`; `vehicle:health()`, `dlmp.set_vehicle_health` |
-| `getElementModel`, `setElementModel` | `player:skin()`, `player:set_skin`; `vehicle:model()`; `object:model()`; `actor:set_model` |
+| `getElementModel`, `setElementModel` | `player:skin()`, `player:set_skin`; `vehicle:model()`, `dlmp.set_vehicle_model`; `object:model()`, `object:set_model`; `actor:set_model`. The server decides what a vehicle keeps: occupants of seats the new model has stay seated, and parts, the paintjob and links the new model cannot take are removed |
 | `getElementInterior`, `setElementInterior`, `getElementDimension`, `setElementDimension` | `player:interior()`, `player:teleport({ ..., interior })`, `player:virtual_world()`, `player:set_virtual_world`; other elements take them when created |
 | `setElementFrozen`, `isElementFrozen` | `player:set_frozen`, `player:is_frozen()`; `dlmp.set_vehicle_frozen`, `vehicle:is_frozen()` |
 | `setElementOnFire`, `isElementOnFire` | `player:set_on_fire`, `player:is_on_fire()` |
 | `isElementInWater` | none |
-| `attachElements`, `detachElements`, `getAttachedElements`, `getElementAttachedTo`, `getElementAttachedOffsets`, `setElementAttachedOffsets`, `isElementAttached` | `object:attach(parent, ...)`, `object:attach_in_place(parent)`, `object:detach()`; a label, blip or effect takes `attach_player`, `attach_vehicle` or `attach_to` |
+| `attachElements`, `detachElements`, `getAttachedElements`, `getElementAttachedTo`, `getElementAttachedOffsets`, `setElementAttachedOffsets`, `isElementAttached` | `object:attach(parent, ...)`, `object:attach_in_place(parent)`, `object:detach()`; a label, blip, effect or sound takes `attach_player`, `attach_vehicle` or `attach_to` |
 | `setElementVisibleTo`, `isElementVisibleTo`, `clearElementVisibleTo` | `player` in the spec of an object, label, blip or marker; `zone:show(player)`, `colshape:show(player)` |
 | `setElementAlpha`, `getElementAlpha` | `player:set_visible(visible)` for players |
-| `setElementCollisionsEnabled`, `getElementCollisionsEnabled`, `setElementDoubleSided`, `isElementDoubleSided`, `setLowLODElement`, `getLowLODElement`, `isElementLowLOD` | none |
+| `setElementCollisionsEnabled`, `getElementCollisionsEnabled` (objects) | `object:set_collision(on)`, `object:has_collision()`; `collision = false` in `dlmp.create_object` and in a map document. The server sets it for every player, and counts no `hit_object` on an object without collision |
+| `setElementDoubleSided`, `isElementDoubleSided` | none |
+| `setLowLODElement`, `getLowLODElement`, `isElementLowLOD` | the model's own levels of detail: meshes `lod1` to `lod3` in its glb and `lod_distances` in its `[models.<name>]` table, for every object, vehicle or ped of the model ([Levels of detail](../scripting/resources.md#levels-of-detail)); there is no low-detail element to pair |
 | `getElementData`, `setElementData`, `removeElementData`, `hasElementData`, `getAllElementData`, `addElementDataSubscriber`, `removeElementDataSubscriber`, `hasElementDataSubscriber` | a Lua table keyed by the handle's `id()`; another resource reads it through an export |
 | `getElementSyncer`, `setElementSyncer` | `vehicle_syncer` reports it; the server picks the syncer |
 | `getElementZoneName`, `getZoneName` | none |
-| `getElementColShape`, `getElementsWithinColShape`, `isElementWithinColShape`, `isElementWithinMarker`, `getElementsWithinRange` | `colshape:players()`, `colshape:vehicles()`; `checkpoint:is_inside()`; distances in Lua |
+| `getElementColShape`, `getElementsWithinColShape`, `isElementWithinColShape`, `isElementWithinMarker`, `getElementsWithinRange` | `colshape:players()`, `colshape:vehicles()`; `world_marker:players()`; `checkpoint:is_inside()`; distances in Lua |
 
 ## Players and peds
 
@@ -176,7 +180,7 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `getPedOccupiedVehicle`, `getPedOccupiedVehicleSeat`, `isPedInVehicle` | `player:vehicle()`: the vehicle and the seat |
 | `warpPedIntoVehicle`, `removePedFromVehicle` | `dlmp.put_player_in_vehicle(player, vehicle, seat)`, `dlmp.remove_player_from_vehicle(player)` |
 | `getPedTarget`, `getPedContactElement` | `player:target()`; none for the contact |
-| `addPedClothes`, `removePedClothes`, `getPedClothes`, `getClothesByTypeIndex`, `getClothesTypeName`, `getTypeIndexFromClothes`, `getBodyPartName` | none: skins have variants (`player:set_skin(model, variant)`) |
+| `addPedClothes`, `removePedClothes`, `getPedClothes`, `getClothesByTypeIndex`, `getClothesTypeName`, `getTypeIndexFromClothes`, `getBodyPartName` | `player:wear_clothes(item)` by the item's name (MTA's texture name), `player:remove_clothes(slot)`, `player:clothes()` by slot name, the same on actors; the slots and items are in the [clothing catalog](../catalog/clothing.md). Other skins have variants (`player:set_skin(model, variant)`) |
 | `getValidPedModels` | the [skin catalog](../catalog/skins.md) |
 | `createPed` | `dlmp.create_actor(spec)`: a character that stands, plays animations, aims, sits in a vehicle and takes no damage |
 | `bindKey`, `unbindKey`, `isKeyBound`, `getFunctionsBoundToKey`, `getKeyBoundToFunction` | [`dlmp.register_action`](../../resources/.types/dlmp.lua#dlmp.register_action) and `player_action`; the player can bind the action to another key |
@@ -190,6 +194,8 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `redirectPlayer` | none |
 | `takePlayerScreenShot` | none |
 | `playSoundFrontEnd`, `playMissionAudio`, `preloadMissionAudio` | `player:play_sound(sound, x, y, z)`; only the ids of the [sound catalog](../catalog/sounds.md) |
+| `playSFX3D` attached to an element | `player:play_sound(sound, entity)`; only the world sounds of the [sound catalog](../catalog/sounds.md) |
+| `playSound3D`, `playSound` attached with `attachElements`, `setSoundMaxDistance`, `setSoundVolume`, `stopSound` | [`dlmp.create_sound`](../../resources/.types/dlmp.lua#dlmp.create_sound) with `attach_to`, `distance` and `volume`, `dlmp.destroy_sound`; created on the server for every player near it, the 4 nearest each; a change of distance or volume is a new sound |
 | `detonateSatchels` | `dlmp.detonate_satchels(player)` |
 
 ## Camera
@@ -219,7 +225,7 @@ says "none", adapt the part of your game mode that uses that function or event.
 
 | MTA | DarqlineMP |
 |---|---|
-| `createVehicle`, `spawnVehicle` | [`dlmp.create_vehicle(spec)`](../../resources/.types/dlmp.lua#dlmp.create_vehicle); a map's vehicles with `dlmp.load_map` |
+| `createVehicle`, `spawnVehicle` | [`dlmp.create_vehicle(spec)`](../../resources/.types/dlmp.lua#dlmp.create_vehicle); a map's vehicles with `dlmp.load_map`. `z` is the height of the bottom of the vehicle, usually the ground level, where `createVehicle` takes its center |
 | `respawnVehicle`, `toggleVehicleRespawn`, `isVehicleRespawnable`, `setVehicleRespawnDelay`, `getVehicleRespawnDelay`, `setVehicleIdleRespawnDelay`, `getVehicleIdleRespawnDelay`, `resetVehicleIdleTime`, `setVehicleRespawnPosition`, `getVehicleRespawnPosition`, `setVehicleRespawnRotation`, `getVehicleRespawnRotation` | `dlmp.respawn_vehicle(vehicle)` when you decide; a map vehicle has `respawn_delay` |
 | `blowVehicle`, `isVehicleBlown` | `dlmp.set_vehicle_health(vehicle, 0)`, `vehicle:is_wrecked()` |
 | `fixVehicle` | `dlmp.repair_vehicle(vehicle)` |
@@ -229,6 +235,7 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `getVehicleColor`, `setVehicleColor` | `vehicle:colors()`, `dlmp.set_vehicle_colors(vehicle, color1, color2)`: the game's color ids, not RGB |
 | `getVehicleHeadLightColor`, `setVehicleHeadLightColor` | none |
 | `getVehiclePaintjob`, `setVehiclePaintjob` | `vehicle:paintjob()`, `dlmp.set_vehicle_paintjob` |
+| `getVehicleVariant`, `setVehicleVariant` | `vehicle:variant()`, `dlmp.set_vehicle_variant(vehicle, extras)` and `variant` in `dlmp.create_vehicle`: a list of at most two extras numbered from 1 (MTA's 0 is 1), `{}` for none (MTA's 255, 255); `dlmp.vehicle_extras(model)` counts a model's extras. A model change picks the new model's extras at random, where MTA keeps valid ones |
 | `addVehicleUpgrade`, `removeVehicleUpgrade`, `getVehicleUpgrades`, `getVehicleUpgradeOnSlot`, `getVehicleUpgradeSlotName`, `getVehicleCompatibleUpgrades` | `dlmp.add_vehicle_component`, `dlmp.remove_vehicle_component`, `vehicle:components()`, `dlmp.vehicle_component_slot`, `dlmp.vehicle_compatible_components(model)` |
 | `getVehiclePlateText`, `setVehiclePlateText` | `vehicle:plate()`, `dlmp.set_vehicle_plate` |
 | `getVehicleEngineState`, `setVehicleEngineState` | `vehicle:engine()`, `dlmp.set_vehicle_engine` |
@@ -241,11 +248,12 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `isVehicleTaxiLightOn`, `setVehicleTaxiLightOn` | `vehicle:taxi_light()`, `dlmp.set_vehicle_taxi_light` |
 | `setVehicleDirtLevel` | `dlmp.set_vehicle_dirt(vehicle, level)` |
 | `setVehicleNitroActivated` | `dlmp.set_vehicle_nitro_charges(vehicle, charges)` gives the charges; the driver fires them |
-| `getVehicleHandling`, `setVehicleHandling`, `getOriginalHandling`, `getModelHandling`, `setModelHandling` | `vehicle:handling()`, `dlmp.set_vehicle_handling(vehicle, property, value)` per vehicle |
+| `getVehicleHandling`, `setVehicleHandling`, `getOriginalHandling`, `getModelHandling`, `setModelHandling` | `vehicle:handling()`, `dlmp.set_vehicle_handling(vehicle, property, value)` or `dlmp.set_vehicle_handling(vehicle, profile)` per vehicle; `dlmp.model_handling(model)`, `dlmp.set_model_handling(model, profile)` and `dlmp.reset_model_handling(model)` per model, where a property set on a vehicle overrides its model's profile and `vehicle:handling()` of a vehicle with nothing set gives the model's; `getOriginalHandling` has no counterpart; `driveType`, `suspensionUpperLimit`, `suspensionLowerLimit`, `suspensionFrontRearBias` and `suspensionAntiDiveMultiplier` are `drive_type` (`"fwd"`, `"rwd"`, `"awd"`) and `suspension_*`; of the handling flags, `steer_rear_wheels` and `handbrake_rear_wheel_steer` |
 | `attachTrailerToVehicle`, `detachTrailerFromVehicle`, `getVehicleTowedByVehicle`, `getVehicleTowingVehicle` | `dlmp.attach_trailer`, `dlmp.detach_trailer`, `vehicle:trailer()`, `vehicle:tractor()` |
 | `getTrainSpeed`, `setTrainSpeed`, `getTrainDirection`, `setTrainDirection`, `isTrainDerailed`, `setTrainDerailed` | `vehicle:train_speed()`, `dlmp.set_train_speed`, `vehicle:train_clockwise()`, `dlmp.set_train_direction`, `vehicle:is_derailed()`, `dlmp.set_train_derailed` |
 | `isTrainDerailable`, `setTrainDerailable`, `getTrainPosition`, `setTrainPosition` | none |
-| `getVehicleLandingGearDown`, `setVehicleLandingGearDown`, `getVehicleTurretPosition`, `setVehicleTurretPosition`, `getVehicleVariant`, `setVehicleVariant`, `isVehicleOnGround`, `spawnVehicleFlyingComponent` | none |
+| `getVehicleLandingGearDown`, `setVehicleLandingGearDown`, `getVehicleTurretPosition`, `setVehicleTurretPosition`, `spawnVehicleFlyingComponent` | none |
+| `isVehicleOnGround`; client-side `isVehicleWheelOnGround` | `vehicle:wheels_on_ground()`: every wheel at once, as the driver's (or syncer's) copy last reported them; nil without a report from the last half second |
 | `getVehicleName`, `getVehicleNameFromModel`, `getVehicleModelFromName`, `getVehicleType`, `getVehiclesOfType` | the [vehicle catalog](../catalog/vehicles.md); `vehicle:model()` |
 
 ## Objects, pickups and the world
@@ -257,7 +265,7 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `getObjectRotation`, `setObjectRotation` | `object:rotation()`, `object:set_rotation(rx, ry, rz)` |
 | `getObjectScale`, `setObjectScale` | `object:scale()`, `object:set_scale(scale)`: one size on all three axes |
 | `breakObject`, `respawnObject` | `object:set_broken(true)`, `object:set_broken(false)`; `object:is_broken()` reads the state |
-| `isObjectBreakable`, `setObjectBreakable`, `isObjectRespawnable`, `toggleObjectRespawn` | none: a model breaks as the game breaks it |
+| `isObjectBreakable`, `setObjectBreakable`, `isObjectRespawnable`, `toggleObjectRespawn` | none: a game model breaks as the game breaks it, a resource model when it has a broken look or pieces ([Broken looks, hours and moving parts](../scripting/resources.md#broken-looks-hours-and-moving-parts)); `Object:set_broken` breaks and restores |
 | `createBuilding` | `dlmp.create_object(spec)` |
 | `createPickup` | `dlmp.create_pickup(spec)`; the game mode gives its effect in `pickup_interact` |
 | `usePickup`, `isPickupSpawned`, `getPickupType`, `setPickupType`, `getPickupAmmo`, `getPickupAmount`, `getPickupWeapon`, `getPickupRespawnInterval`, `setPickupRespawnInterval` | `dlmp.collect_pickup(pickup)`; the spec's `behavior` and `respawn_ms` |
@@ -268,19 +276,56 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `createColCircle`, `createColRectangle` | a `cylinder` or `box` colshape tall enough to cover the heights |
 | `createColPolygon`, `addColPolygonPoint`, `removeColPolygonPoint`, `getColPolygonPoints`, `getColPolygonPointPosition`, `setColPolygonPointPosition`, `getColPolygonHeight`, `setColPolygonHeight` | none: cover the area with boxes |
 | `getColShapeType`, `getColShapeRadius`, `setColShapeRadius`, `getColShapeSize`, `setColShapeSize`, `isInsideColShape` | `colshape:form()`, `colshape:set_form(form)`, `colshape:players()` |
-| `createMarker` of type `checkpoint` or `ring` | `dlmp.create_checkpoint(spec)` of kind `normal`, `race` or `air` |
-| `createMarker` of another type, `getMarkerType`, `setMarkerType`, `getMarkerSize`, `setMarkerSize`, `getMarkerColor`, `setMarkerColor`, `getMarkerIcon`, `setMarkerIcon`, `getMarkerTarget`, `setMarkerTarget`, `getMarkerTargetArrowProperties`, `setMarkerTargetArrowProperties`, `getMarkerCount` | a checkpoint, a colshape, or a world marker with an icon and a text ([`dlmp.create_marker`](../../resources/.types/dlmp.lua#dlmp.create_marker), `marker:set_text`, `marker:set_color`) |
+| `createMarker` of type `cylinder`, `arrow`, `ring` or `corona` | [`dlmp.create_world_marker(spec)`](../../resources/.types/dlmp.lua#dlmp.create_world_marker); `visibleTo` of one player is `player` in the spec |
+| `createMarker` of type `checkpoint` | `dlmp.create_checkpoint(spec)` of kind `normal` or `race`, for one player |
+| `getMarkerType`, `setMarkerSize`, `setMarkerColor`, `setMarkerTarget` | `marker:kind()`, `marker:set_size(size)`, `marker:set_color(rgb, alpha)`, `marker:set_target(x, y, z)` |
+| `setMarkerType`, `getMarkerSize`, `getMarkerColor`, `getMarkerTarget`, `getMarkerCount`, `getMarkerTargetArrowProperties`, `setMarkerTargetArrowProperties` | none: create a marker of the other kind and keep what the script set in Lua |
+| `getMarkerIcon`, `setMarkerIcon` | an objective marker with an icon and a text ([`dlmp.create_objective_marker`](../../resources/.types/dlmp.lua#dlmp.create_objective_marker), `marker:set_text`, `marker:set_color`) |
 | `textCreateDisplay`, `textDestroyDisplay`, `textCreateTextItem`, `textDestroyTextItem`, `textDisplayAddText`, `textDisplayRemoveText`, `textDisplayAddObserver`, `textDisplayRemoveObserver`, `textDisplayGetObservers`, `textDisplayIsObserver`, `textItemGetText`, `textItemSetText`, `textItemGetColor`, `textItemSetColor`, `textItemGetPosition`, `textItemSetPosition`, `textItemGetPriority`, `textItemSetPriority`, `textItemGetScale`, `textItemSetScale` | HUD widgets: status lines, announcements, countdowns, progress, notifications, gauges ([Dialogs and the HUD](../guides/dialogs-and-hud.md)), or a view |
 | `removeWorldModel`, `restoreWorldModel`, `restoreAllWorldModels` | `dlmp.remove_buildings(spec)`, `dlmp.restore_buildings(removal)`: a removal is an element in a virtual world and interior; a stop of the owning resource restores them all |
 | `setWaterLevel(level, false, ...)` (the sea only), `resetWaterLevel` | `dlmp.set_sea_level(spec)`, `dlmp.reset_sea_level(sea_level)`: a level is an element in a virtual world and interior |
 | `createWater`, `getWaterVertexPosition`, `setWaterVertexPosition`, `getWaterColor`, `setWaterColor`, `resetWaterColor`, `getWaveHeight`, `setWaveHeight` | none: lakes, pools, the sea beyond the map's edge and waves have no counterpart |
 | `setTime`, `getTime`, `setMinuteDuration`, `getMinuteDuration` | `dlmp.run_clock(hour, minute, minute_ms)` and `dlmp.freeze_clock` for everyone, `player:set_time(hour, minute)` for one player |
 | `setWeather`, `setWeatherBlended`, `getWeather` | `player:set_weather(weather)` for each player |
-| `setGravity`, `getGravity` | `player:set_gravity(gravity)` for each player |
+| `setGravity`, `getGravity` | `dlmp.set_world_gravity({ gravity = g })` for each virtual world and interior you use. If you need to read it later, store the value in your resource. |
 | `setGarageOpen`, `isGarageOpen` | `dlmp.set_garage_open(id, open)`, `dlmp.is_garage_open(id)` |
 | `setGameSpeed`, `getGameSpeed`, `setGlitchEnabled`, `isGlitchEnabled`, `setWorldSpecialPropertyEnabled`, `isWorldSpecialPropertyEnabled`, `resetWorldProperties`, `setJetpackMaxHeight`, `getJetpackMaxHeight`, `setJetpackWeaponEnabled`, `getJetpackWeaponEnabled`, `setAircraftMaxHeight`, `getAircraftMaxHeight`, `setAircraftMaxVelocity`, `getAircraftMaxVelocity`, `setFPSLimit`, `getFPSLimit` | none |
 | `setTrafficLightState`, `getTrafficLightState`, `setTrafficLightsLocked`, `areTrafficLightsLocked` | none |
 | `setSkyGradient`, `getSkyGradient`, `resetSkyGradient`, `setHeatHaze`, `getHeatHaze`, `resetHeatHaze`, `setCloudsEnabled`, `getCloudsEnabled`, `setFogDistance`, `getFogDistance`, `resetFogDistance`, `setFarClipDistance`, `getFarClipDistance`, `resetFarClipDistance`, `setRainLevel`, `getRainLevel`, `resetRainLevel`, `setSunColor`, `getSunColor`, `resetSunColor`, `setSunSize`, `getSunSize`, `resetSunSize`, `setMoonSize`, `getMoonSize`, `resetMoonSize`, `setWindVelocity`, `getWindVelocity`, `resetWindVelocity`, `setOcclusionsEnabled`, `getOcclusionsEnabled`, `setInteriorSoundsEnabled`, `getInteriorSoundsEnabled` | none: the weather sets the sky |
+
+## Models and textures
+
+An MTA client script loads and replaces models on its own client. A DarqlineMP resource declares its models, textures
+and animations in `resource.toml`, and the server sends them to every player; what a script changes while the resource
+runs, the server also sets for every player, or for the players the script names.
+
+| MTA | DarqlineMP |
+|---|---|
+| `engineLoadDFF`, `engineLoadTXD`, `engineLoadCOL`, `engineReplaceModel`, `engineReplaceCOL` | `[models.<name>]` in `resource.toml` with `replaces` for a game model, its collision included ([Replacing the game's models](../scripting/resources.md#replacing-the-games-models)); a DFF with its TXD and COL files becomes such a model with [`import-model`](model-import.md) |
+| `engineRestoreModel`, `engineRestoreCOL` | `player:show_replacement(model, false)` shows one player the game model again ([Looks for some players](../scripting/resources.md#looks-for-some-players)); the replacement ends for every player when its resource stops. A collision is restored only with its model |
+| `engineRequestModel`, `engineFreeModel` | `[models.<name>]` with `base`: an [object](../scripting/resources.md#models), [vehicle](../scripting/resources.md#vehicle-models) or [ped](../scripting/resources.md#ped-models) model under a number that the server gives, the same for every player; `dlmp.get_model(name)` returns the number, and the stop of the resource frees it |
+| `engineImportTXD` | `[textures.<name>]` with `model`, `texture` and `image`: an image in place of a texture of the game model it names, not of every model that shares the texture ([Retexturing the game's models](../scripting/resources.md#retexturing-the-games-models)); `player:show_retexture` shows or hides it for one player |
+| `engineAddClothingTXD`, `engineAddClothingModel` | none: the clothes of skin 0 are the game's items of the [clothing catalog](../catalog/clothing.md); a [ped model](../scripting/resources.md#ped-models) of a resource gives a character a look of its own |
+| `engineGetModelTextureNames` | [`dlmp.model_textures(model)`](../../resources/.types/dlmp.lua#dlmp.model_textures); the [Textures](../catalog/textures.md) catalog |
+| `engineGetModelTextures` | none: textures are not script elements, and scripts do not get the pixels of the game's textures; `dlmp.model_textures(model)` returns their names. To draw over a game texture and keep the rest of it, as a render target that draws the texture and then an image does, declare an effect with `overlay`: an image of the resource over a rectangle of the texture, and the texture tinted around it ([Effects on surfaces](../scripting/resources.md#effects-on-surfaces)) |
+| `dxGetMaterialSize` on a texture of a game model | [`dlmp.model_texture_size(model, texture)`](../../resources/.types/dlmp.lua#dlmp.model_texture_size); the [Textures](../catalog/textures.md) catalog |
+| `engineGetVisibleTextureNames` | none: the textures a player draws at a given moment are the state of their client; `dlmp.model_textures(model)` returns the texture names of a model |
+| `engineApplyShaderToWorldTexture`, `engineRemoveShaderFromWorldTexture` | an effect, `[effects.<name>]` in `resource.toml`: a tint, a glow, opacity, a moving or rescaled texture, an image over a part of the texture (`overlay`), drawn with the game's own materials. With `model` and `texture` it draws on every entity of a game model; `vehicle:set_effect(texture, effect)`, `player:set_effect`, `actor:set_effect` and `object:set_effect` put it on one entity, nil takes it off ([Effects on surfaces](../scripting/resources.md#effects-on-surfaces)). An image or a [screen](../scripting/resources.md#screens) replaces a whole texture: `set_texture` for one entity ([Textures of one entity](../scripting/resources.md#textures-of-one-entity)), `[textures]` for every entity of a game model. A texture name may be a pattern such as `*road*`, and a texture or an effect without `model` covers every model of the game and the map's buildings, as a shader applied to a pattern of world textures does ([Texture name patterns](../scripting/resources.md#texture-name-patterns)) |
+| `dxCreateShader`, `dxSetShaderValue`, `dxSetShaderTessellation` | no shaders of a script's own: the game's build cannot compile them. A declared effect takes the place of a shader file, and `dlmp.set_effect(effect, properties, duration_ms)` that of `dxSetShaderValue`: it changes an effect's values for every player, moving to them over the duration ([Effects on surfaces](../scripting/resources.md#effects-on-surfaces)) |
+| `dxCreateRenderTarget`, `dxSetRenderTarget` with `dxDraw*` on a world texture | a page screen: `[screens.<name>]` with `page`, `width` and `height` in `resource.toml`, an HTML page of the resource that draws the snapshots of `dlmp.send_screen` and may animate on its own; a surface shows it by `screen` in `[textures]` or by `set_texture` ([Screens](../scripting/resources.md#screens)). There is no drawing that a script does per frame on the client. A camera screen (`camera = true`) shows the view of a camera the resource places with `dlmp.set_screen_camera` to the players of the camera's world and interior, which MTA has no counterpart for: `dxCreateScreenSource` copies the player's own view |
+| `createBrowser`, `guiCreateBrowser`, `loadBrowserURL`, `executeBrowserJavascript` on a world texture | a page screen ([Screens](../scripting/resources.md#screens)): a page of the resource's client files, not a web site, without input; `dlmp.send_screen(screen, topic, data)` sends it data. A page on the player's own screen is a [view](../guides/views.md) |
+| `engineGetModelTXDID`, `engineSetModelTXDID`, `engineResetModelTXDID` | none: SA DE has no TXD slots. Each model draws its own textures, and models of resources that use the same image share it ([Models](../scripting/resources.md#models)) |
+| `engineGetModelNameFromID`, `engineGetModelIDFromName` | the [catalogs](../catalog/README.md) for game models; `dlmp.get_model(name)` and `dlmp.get_model_name(number)` for models of resources |
+| `engineSetModelLODDistance`, `engineGetModelLODDistance`, `engineResetModelLODDistance` | `dlmp.set_model_draw_distance(model, meters)`, `dlmp.reset_model_draw_distance(model)` for an object model, for every player ([Draw distance of a model](../scripting/resources.md#draw-distance-of-a-model)); the game's own distance is not readable, so keep the distance you set in your resource's own state |
+| `engineSetModelVisibleTime`, `engineGetModelVisibleTime` | `dlmp.set_model_hours(model, on, off)`, `dlmp.reset_model_hours(model)` for every player: objects of the model follow the hours, the game's map buildings do not ([Hours of a model](../scripting/resources.md#hours-of-a-model)). The hours cannot be read back: when several resources set them, the hours set last apply, so a resource knows only the hours it set itself |
+| `engineLoadIFP`, `engineReplaceAnimation`, `engineRestoreAnimation` | `[animations.<name>]` in `resource.toml` and `lib = "<resource>.<block>"` in `apply_animation`; `player:replace_animation(lib, name, "<resource>.<block>/<clip>")`, `player:restore_animation`, the same on actors, set by the server for every player ([Character animations](../scripting/resources.md#character-animations)) |
+| `engineGetModelPhysicalPropertiesGroup`, `engineSetModelPhysicalPropertiesGroup`, `engineRestoreModelPhysicalPropertiesGroup`, `engineGetObjectGroupPhysicalProperty`, `engineSetObjectGroupPhysicalProperty`, `engineRestoreObjectGroupPhysicalProperties` | `dlmp.set_model_physics(model, properties)`, `dlmp.reset_model_physics(model)` for every player: a game model gets values of its own rather than a group shared with other models, and a model that should move like another one takes that model's values ([Physical properties of a model](../scripting/resources.md#physical-properties-of-a-model)). The server sets the values and stopping the resource takes them back; they cannot be read back. A model of a resource takes its mass from its `base` |
+| `engineGetSurfaceProperties`, `engineSetSurfaceProperties`, `engineResetSurfaceProperties` | `dlmp.set_surface(surface, properties)`, `dlmp.reset_surface(surface)` for every player, with the surface by name from the [catalog of surfaces](../catalog/surfaces.md): `adhesion` (MTA's `adhesiongroup`), `wet_grip` (`wetgrip`), `skidmarks` (`skidmarktype`), `bullet_effect` (`bulleteffect`), `shoot_through` (`shootthrough`), `see_through` (`seethrough`), `steep_slope` (`steepslope`), `climbable` (`canclimb`) ([Surface properties](../scripting/resources.md#surface-properties)). The server sets the values, stopping the resource takes them back, and they cannot be read back. `tyregrip` has no counterpart, since SA DE never reads it; `stairs`, sounds, footsteps, wheel effects, roughness, `glass`, `pavement` and `softlanding` have none until their effect in SA DE is confirmed. A model of a resource takes the surfaces it collides by from its collision ([Models](../scripting/resources.md#models)) |
+| `engineGetModelFlags`, `engineSetModelFlags`, `engineGetModelFlag`, `engineSetModelFlag`, `engineResetModelFlags` | none: SA DE draws a model by its materials, and the drawing flags (`draw_last`, `additive`, `no_zbuffer_write`, `dont_receive_shadows`, `disable_backface_culling`) do not change it. A resource model draws translucent or cut out by the `alphaMode` of its glb materials and shows both faces by `doubleSided`; a game model's look changes with surface effects ([ADR 0107](../adr/0107-surface-effects.md)). The flags that say what a model is (road, glass, tree, garage door, tag and the others) stay the game's: a resource model takes them from its `base` |
+| `engineStreamingFreeUpMemory`, `engineStreamingGetUsedMemory`, `engineStreamingSetMemorySize`, `engineStreamingGetMemorySize`, `engineStreamingRestoreMemorySize`, `engineStreamingSetModelCacheLimits`, `engineStreamingSetBufferSize`, `engineStreamingGetBufferSize`, `engineStreamingRestoreBufferSize`, `engineSetAsynchronousLoading` | none: each player's client loads and frees models on its own; the models of resources a player holds stay within 256 MiB of images ([Models](../scripting/resources.md#models)) |
+| `engineStreamingRequestModel`, `engineStreamingReleaseModel`, `engineStreamingGetModelLoadState`, `engineRequestTXD`, `engineFreeTXD`, `enginePreloadWorldArea`, `engineRestream`, `engineRestreamModel`, `engineRestreamWorld` | none: a player's client loads a model when an entity of it is shown to them; [`dlmp.reload_models`](../scripting/resources.md#reloading-models) puts edited models of a resource in place |
+| `engineGetPoolCapacity`, `engineGetPoolDefaultCapacity`, `engineGetPoolUsedCapacity`, `engineSetPoolCapacity` | none: the client sizes its own pools |
+| `engineLoadIMG`, `engineAddImage`, `engineRemoveImage`, `engineImageLinkDFF`, `engineImageLinkTXD`, `engineRestoreDFFImage`, `engineRestoreTXDImage`, `engineImageGetFilesCount`, `engineImageGetFiles`, `engineImageGetFile` | none: SA DE has no IMG archives; a resource declares its models in `resource.toml`, and `import-model` converts DFF, TXD and COL files |
 
 ## Shared functions
 

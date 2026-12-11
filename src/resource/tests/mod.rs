@@ -210,16 +210,17 @@ fn nested_watchdog_arm_restores_the_outer_deadline() {
     // inner arm/drop must NOT disarm the outer callback's time guard - it saves
     // and restores the outer deadline instead of clearing it to None.
     use super::dispatch::Watchdog;
+    use super::lua_time::Call;
 
     let wd = Watchdog::new();
     assert!(wd.deadline().is_none(), "starts disarmed");
 
-    let outer = wd.arm();
+    let outer = wd.arm(Call::load("outer.lua"));
     let outer_deadline = wd.deadline();
     assert!(outer_deadline.is_some(), "outer arms a deadline");
 
     {
-        let inner = wd.arm();
+        let inner = wd.arm(Call::load("inner.lua"));
         assert!(wd.deadline().is_some(), "inner arms its own deadline");
         drop(inner);
     }
@@ -565,6 +566,8 @@ fn refusals_under_a_broken_handler(mode: &str) -> (Vec<bool>, Vec<String>) {
                 heading: 0.0,
                 colors: [0, 0],
                 clockwise: true,
+                variant: None,
+                dirt: None,
             })
             .expect("vehicle");
     }
@@ -908,17 +911,18 @@ fn sandbox_baseline_strips_dangerous_globals() {
 }
 
 #[test]
-fn the_census_counts_the_live_lua_memory_not_the_garbage_waiting_for_the_collector() {
+fn the_live_lua_memory_leaves_out_the_garbage_the_census_still_counts() {
     let mut h = Harness::new();
     let (id, _log) = start_with_probe(&mut h, "t", "");
-    let live = h.host.census().lua_bytes;
+    let (live, _) = h.host.live_lua();
     let vm = h.host.vm_of(id).expect("vm");
     vm.load(r#"collectgarbage("stop") for i = 1, 20000 do local t = { i, tostring(i) } end"#)
         .exec()
         .expect("garbage");
     let held = vm.used_memory();
     assert!(held > live + 1024 * 1024, "the garbage is still held");
-    let counted = h.host.census().lua_bytes;
+    assert_eq!(h.host.census().lua_bytes, held, "the census collects nothing");
+    let (counted, _) = h.host.live_lua();
     // The string table keeps some of the room it grew to; the garbage itself is gone.
     assert!(
         counted - live < (held - live) / 10,
@@ -1035,12 +1039,31 @@ mod views_runtime;
 /// Resource models (ADR 0074): declared, compiled at start and used for objects.
 mod models_runtime;
 
+mod animations_runtime;
+mod images_runtime;
+/// Replacements and textures shown to some players (ADR 0081).
+mod looks_runtime;
+/// A reload of a running resource's models (ADR 0074).
+mod model_reload;
+/// Textures of the game's models (ADR 0082): declared and checked at start.
+mod textures_runtime;
+// Screens of resources (ADR 0108).
+/// Effects of resources (ADR 0107).
+mod effects_runtime;
+mod screens_runtime;
+
 /// `dlmp.http`: HTTPS requests seen from Lua (ADR 0076).
 mod http_runtime;
 
 /// `dlmp.db`: the storage namespace seen from Lua (ADR 0054).
 mod storage_runtime;
 mod tasks_runtime;
+
+/// The resources' Lua time in `perf` and the slow call warning.
+mod lua_time_runtime;
+
+/// The string and table functions the time limit stops, against Lua's own.
+mod stdlib_runtime;
 
 /// Web auth: the login view of a waiting connection, tickets and signed identities (ADR 0055).
 mod web_auth_runtime;
@@ -1068,17 +1091,20 @@ fn lua_stub_documents_exactly_the_bound_api() {
             H.Object = assert(dlmp.create_object({ model = 3095, x = 0, y = 0, z = 3 }))
             H.Actor = assert(dlmp.create_actor({ model = 28, x = 0, y = 0, z = 3 }))
             H.Effect = assert(dlmp.create_effect({ effect = "smoke", x = 0, y = 0, z = 3 }))
+            H.Sound = assert(dlmp.create_sound({ url = "https://radio.example.com/live.mp3", x = 0, y = 0, z = 3 }))
             H.Pickup = assert(dlmp.create_pickup({ model = 1240, x = 0, y = 0, z = 3 }))
             H.Label = assert(dlmp.create_label({ text = "label", x = 0, y = 0, z = 3 }))
             H.Blip = assert(dlmp.create_blip({ x = 0, y = 0, z = 3 }))
             H.GangZone = assert(dlmp.create_gang_zone({ min_x = 0, min_y = 0, max_x = 10, max_y = 10 }))
             H.BuildingRemoval = assert(dlmp.remove_buildings({ model = 17697, x = 2494.3, y = -1696.2, z = 17.1, radius = 2 }))
             H.SeaLevel = assert(dlmp.set_sea_level({ level = 10 }))
+            H.WorldGravity = assert(dlmp.set_world_gravity({ gravity = 0.004 }))
             H.Checkpoint = assert(dlmp.create_checkpoint({ player = player, x = 0, y = 0, z = 3 }))
+            H.WorldMarker = assert(dlmp.create_world_marker({ x = 0, y = 0, z = 3 }))
             H.Colshape = assert(dlmp.create_colshape({ kind = "sphere", x = 0, y = 0, z = 3, radius = 5 }))
             H.Team = assert(dlmp.create_team({ name = "team" }))
             H.VoiceChannel = assert(dlmp.create_voice_channel({ name = "channel" }))
-            H.Marker = assert(dlmp.create_marker({ x = 0, y = 0, z = 3 }))
+            H.ObjectiveMarker = assert(dlmp.create_objective_marker({ x = 0, y = 0, z = 3 }))
             H.Timer = dlmp.set_timer(1000, 1, function() end)
             H.View = assert(dlmp.open_view(player, { entry = "index.html" }))
             assert(dlmp.save_map("probe", { version = 1, scenario = {} }))

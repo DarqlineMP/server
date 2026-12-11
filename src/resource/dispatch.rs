@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use mlua::{Debug, HookTriggers, Lua, Thread, VmState};
 
+use super::lua_time::{Call, Meter};
 use crate::sdk::ServerApi;
 use crate::session::Send;
 
@@ -55,6 +56,11 @@ pub(crate) const TIME_LIMIT_ERROR: &str = "resource callback exceeded the time l
 
 /// Memory one resource VM may hold; an allocation past it raises `not enough memory` in the running callback.
 pub(crate) const VM_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
+
+/// Pause of each resource VM's incremental collector, in percent of the heap the last cycle left. Lua's 200 lets the
+/// heap grow without bound when all garbage is handles, whose finalizers keep them a cycle longer (ADR 0122). Lua 5.4
+/// stores the pause in steps of 4, so 150 takes effect as 148.
+pub(crate) const VM_GC_PAUSE: std::ffi::c_int = 150;
 
 #[cfg(test)]
 thread_local! {
@@ -165,7 +171,7 @@ pub(crate) fn is_installed(ctx: &SharedDispatch) -> bool {
 }
 
 /// Runs action `f` against the installed facade and send queue; outside a dispatch it is a Lua error. The streaming pass
-/// the callback's earlier changes deferred runs first, so the action sees what each client is shown (ADR 0056).
+/// the callback's earlier changes deferred runs first, so the action sees what each client is shown (ADR 0035).
 pub(crate) fn access<R>(
     ctx: &SharedDispatch,
     f: impl FnOnce(&mut ServerApi<'_>, &mut Vec<Send>) -> R,
@@ -184,6 +190,11 @@ pub(crate) fn access_deferred<R>(
 
 /// Reads through the facade without sending anything; the deferred streaming pass keeps waiting, so `f` must not consult
 /// what clients are shown (such a read goes through `access`).
+/// Whether a dispatch is open: inside handlers and timers, not while the resource's scripts load.
+pub(crate) fn in_dispatch(ctx: &SharedDispatch) -> bool {
+    ctx.borrow().api.is_some()
+}
+
 pub(crate) fn read<R>(ctx: &SharedDispatch, f: impl FnOnce(&mut ServerApi<'_>) -> R) -> mlua::Result<R> {
     run(ctx, false, |api, _| f(api))
 }
@@ -250,40 +261,66 @@ impl Drop for ExportDepthGuard {
 /// `arm()` is a STACK: a re-entry into the same VM (`A -> A`, `A -> B -> A`) saves and restores the outer deadline, so the
 /// outer callback keeps its guard.
 #[derive(Clone)]
-pub(crate) struct Watchdog(Rc<Cell<Option<Instant>>>);
+pub(crate) struct Watchdog {
+    deadline: Rc<Cell<Option<Instant>>>,
+    /// Where the calls `arm` guards count their time (`perf`); None for a Lua state the host does not run.
+    meter: Option<Meter>,
+}
 
 impl Watchdog {
     pub(crate) fn new() -> Watchdog {
-        Watchdog(Rc::new(Cell::new(None)))
+        Watchdog {
+            deadline: Rc::new(Cell::new(None)),
+            meter: None,
+        }
+    }
+
+    /// A watchdog that also times the calls it guards on `meter`.
+    pub(crate) fn metered(meter: Meter) -> Watchdog {
+        Watchdog {
+            meter: Some(meter),
+            ..Watchdog::new()
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.0.get()
+        self.deadline.get()
     }
 
     /// Whether the armed callback ran past its deadline.
     pub(crate) fn expired(&self) -> bool {
-        self.0.get().is_some_and(|deadline| Instant::now() > deadline)
+        self.deadline.get().is_some_and(|deadline| Instant::now() > deadline)
     }
 
-    pub(crate) fn arm(&self) -> WatchdogScope {
-        self.arm_until(Instant::now() + time_limit())
+    /// Guards `call`, an entry into the VM with a time limit of its own, and times it.
+    pub(crate) fn arm<'a>(&self, call: Call<'a>) -> WatchdogScope<'a> {
+        let now = Instant::now();
+        let timing = self.meter.as_ref().map(|meter| {
+            meter.open();
+            Timing {
+                meter: meter.clone(),
+                call,
+                started: now,
+            }
+        });
+        self.arm_until(now + time_limit(), timing)
     }
 
     /// Like `arm`, but never past the deadline already armed: code that runs inside a callback on its behalf, as a
-    /// module loaded by `require`, takes no time of its own.
-    pub(crate) fn arm_within(&self) -> WatchdogScope {
+    /// module loaded by `require`, takes no time of its own, and its time counts for that callback.
+    pub(crate) fn arm_within(&self) -> WatchdogScope<'static> {
         let fresh = Instant::now() + time_limit();
-        self.arm_until(self.0.get().map_or(fresh, |armed| armed.min(fresh)))
+        self.arm_until(self.deadline.get().map_or(fresh, |armed| armed.min(fresh)), None)
     }
 
-    fn arm_until(&self, deadline: Instant) -> WatchdogScope {
-        let previous = self.0.replace(Some(deadline));
+    fn arm_until<'a>(&self, deadline: Instant, timing: Option<Timing<'a>>) -> WatchdogScope<'a> {
+        let previous = self.deadline.replace(Some(deadline));
         WatchdogScope {
-            cell: self.0.clone(),
+            cell: self.deadline.clone(),
             previous,
             deadline,
+            timing,
         }
     }
 }
@@ -313,23 +350,33 @@ fn watchdog_hook(watchdog: Watchdog) -> impl Fn(&Lua, Debug) -> mlua::Result<VmS
     }
 }
 
-pub(crate) struct WatchdogScope {
+pub(crate) struct WatchdogScope<'a> {
     cell: Rc<Cell<Option<Instant>>>,
     /// The deadline in effect before this scope armed; restored on drop so a
     /// nested arm never disarms the callback it was nested inside.
     previous: Option<Instant>,
     deadline: Instant,
+    timing: Option<Timing<'a>>,
 }
 
-impl WatchdogScope {
+struct Timing<'a> {
+    meter: Meter,
+    call: Call<'a>,
+    started: Instant,
+}
+
+impl WatchdogScope<'_> {
     /// Whether the guarded callback ran past its time limit, even if it caught the guard's error.
     pub(crate) fn expired(&self) -> bool {
         Instant::now() > self.deadline
     }
 }
 
-impl Drop for WatchdogScope {
+impl Drop for WatchdogScope<'_> {
     fn drop(&mut self) {
         self.cell.set(self.previous);
+        if let Some(timing) = &self.timing {
+            timing.meter.close(&timing.call, timing.started, Instant::now());
+        }
     }
 }

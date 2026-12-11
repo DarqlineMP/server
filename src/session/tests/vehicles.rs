@@ -15,6 +15,8 @@ fn an_rc_tigers_minigun_fires_for_its_remote_driver_only() {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid vehicle")
         .0
@@ -294,6 +296,8 @@ fn a_turret_and_a_water_cannon_reach_others_only_from_their_models() {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid vehicle")
         .0
@@ -463,6 +467,7 @@ fn only_the_pilot_moves_a_part_and_every_new_show_carries_it() {
     // Nobody at the wheel moves it: the syncer's frame carries the server's part, whatever its copy shows.
     assert_eq!(s.api().vehicle_syncer(VehicleId(packer)), Some(PlayerId(0)));
     st.part = 0;
+    s.advance(crate::roster::PACED_FRAME_INTERVAL); // the watcher is far
     assert_eq!(relayed_part(&vehicle_frame(&mut s, addr(1), packer, st)), Some(250));
     assert_eq!(s.api().vehicle_part(VehicleId(packer)), 250);
     // A boom also moves on a hitch made on the syncer's copy.
@@ -510,6 +515,13 @@ fn only_the_pilot_moves_a_part_and_every_new_show_carries_it() {
     assert_eq!(s.api().vehicle_part(VehicleId(packer)), 0);
 }
 
+// Whether the server took a frame of `a` for vehicle `v`: its relay serial moved, whoever it reaches.
+fn accepted(s: &mut Session, a: SocketAddr, v: u32, state: VehicleState) -> bool {
+    let before = s.api().vehicle_relay_seq(VehicleId(v));
+    vehicle_frame(s, a, v, state);
+    s.api().vehicle_relay_seq(VehicleId(v)) != before
+}
+
 #[test]
 fn vehicle_frames_past_the_rate_a_client_sends_them_are_dropped() {
     let mut s = session();
@@ -520,11 +532,7 @@ fn vehicle_frames_past_the_rate_a_client_sends_them_are_dropped() {
     let vid = infernus_at_spawn(&mut s);
     enter(&mut s, addr(1), 1, vid, 0);
     let st = driving_state(s.api().spawn_point().pos);
-    let flood = |s: &mut Session| {
-        (0..40)
-            .filter(|_| !vehicle_frame(s, addr(1), vid, st).is_empty())
-            .count()
-    };
+    let flood = |s: &mut Session| (0..40).filter(|_| accepted(s, addr(1), vid, st)).count();
     // A driver: half a second of its 31 a second at once.
     let driven = flood(&mut s);
     assert!((15..=16).contains(&driven), "got {driven}");
@@ -561,7 +569,7 @@ fn a_syncer_of_many_vehicles_shares_one_allowance_across_them() {
             .all(|&v| s.api().vehicle_syncer(VehicleId(v)).map(|p| p.0) == Some(0))
     );
     let st = driving_state(s.api().spawn_point().pos);
-    let sent = |s: &mut Session, v: u32| !vehicle_frame(s, addr(1), v, st).is_empty();
+    let sent = |s: &mut Session, v: u32| accepted(s, addr(1), v, st);
     // What a client sends: its car every 33 ms, eight of the vehicles it syncs every 100 ms, the eight taking turns.
     for tick in 0..30 {
         s.advance(Duration::from_millis(100));
@@ -814,6 +822,69 @@ fn vehicle_show_carries_the_relay_serial_it_was_built_at() {
 }
 
 #[test]
+fn a_show_tells_a_moved_vehicle_from_one_at_its_spawn_point() {
+    // What a newcomer at the spawn point is sent while it spawns.
+    fn arrive(s: &mut Session, a: SocketAddr, id: u32) -> Vec<Send> {
+        let mut sends = s.client_hello(
+            &crate::session::Hello {
+                version: PROTOCOL_VERSION,
+                name: nm_at(a),
+                binding: crate::test_support::TEST_BINDING,
+                password_proof: [0; 32],
+                credential: crate::protocol::HelloCredential::NONE,
+            },
+            a,
+        );
+        let sp = s.api().spawn_point();
+        s.api()
+            .spawn_player(PlayerId(id), sp, skin_for(id as usize), variant_for(id as usize))
+            .expect("arm");
+        sends.extend(s.handle(Inbound::RequestSpawn, a));
+        sends.extend(s.tick());
+        sends
+    }
+    let mut s = session();
+    let vid = infernus_at_spawn(&mut s);
+    let moved = |sends: &[Send], to: SocketAddr| {
+        sends.iter().find_map(|send| match send.packet {
+            Outbound::VehicleSync {
+                vehicle_id,
+                active: true,
+                moved,
+                ..
+            } if vehicle_id == vid && send.to.contains(&to) => Some(moved),
+            _ => None,
+        })
+    };
+    let sends = arrive(&mut s, addr(1), 0);
+    assert_eq!(
+        moved(&sends, addr(1)),
+        Some(false),
+        "a new vehicle stands at its spawn point"
+    );
+    enter(&mut s, addr(1), 1, vid, 0);
+    let pos = s.api().spawn_point().pos;
+    vehicle_frame_seq(&mut s, addr(1), vid, 1, driving_state(pos));
+    let sends = arrive(&mut s, addr(2), 1);
+    assert_eq!(
+        moved(&sends, addr(2)),
+        Some(true),
+        "a driven vehicle is shown at its origin"
+    );
+    let sends = s.api().respawn_vehicle(VehicleId(vid)).expect("respawn");
+    assert_eq!(
+        moved(&sends, addr(2)),
+        Some(false),
+        "a respawn puts it back at its spawn point"
+    );
+    s.api()
+        .set_vehicle_position(VehicleId(vid), [pos[0], pos[1], pos[2] + 1.0])
+        .expect("move");
+    let sends = arrive(&mut s, addr(3), 2);
+    assert_eq!(moved(&sends, addr(3)), Some(true), "a gamemode move places its origin");
+}
+
+#[test]
 fn vehicle_frame_seq_wraps_around() {
     let mut s = session();
     join(&mut s, addr(1));
@@ -914,6 +985,8 @@ fn vehicle_enter_is_validated_and_broadcast_to_streamed_players() {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid vehicle")
         .0
@@ -976,6 +1049,8 @@ fn a_train_derails_from_its_drivers_frame_only_at_speed() {
                 heading: 0.0,
                 colors: [1, 1],
                 clockwise: true,
+                variant: None,
+                dirt: None,
             },
             WorldScope::default(),
         )
@@ -1045,6 +1120,8 @@ fn a_train_never_blows_up_or_drowns() {
                 heading: 0.0,
                 colors: [1, 1],
                 clockwise: true,
+                variant: None,
+                dirt: None,
             },
             WorldScope::default(),
         )
@@ -1089,6 +1166,8 @@ fn nobody_fires_from_a_train() {
                 heading: 0.0,
                 colors: [1, 1],
                 clockwise: true,
+                variant: None,
+                dirt: None,
             },
             WorldScope::default(),
         )
@@ -1115,6 +1194,8 @@ fn a_train_seats_its_carriages_along_its_length() {
                 heading: 0.0,
                 colors: [1, 1],
                 clockwise: true,
+                variant: None,
+                dirt: None,
             },
             WorldScope::default(),
         )
@@ -1164,6 +1245,8 @@ fn only_its_driver_derails_a_train() {
                 heading: 0.0,
                 colors: [1, 1],
                 clockwise: true,
+                variant: None,
+                dirt: None,
             },
             WorldScope::default(),
         )
@@ -1206,6 +1289,8 @@ fn nobody_gets_into_a_derailed_train_on_its_own() {
                 heading: 0.0,
                 colors: [1, 1],
                 clockwise: true,
+                variant: None,
+                dirt: None,
             },
             WorldScope::default(),
         )
@@ -1328,6 +1413,7 @@ fn driver_vehicle_frame_moves_the_vehicle_and_reaches_only_its_observers() {
     );
     let mut rolled = pos;
     rolled[1] += 2.0;
+    s.advance(crate::roster::PACED_FRAME_INTERVAL); // B is far
     assert_eq!(vehicle_frame(&mut s, addr(1), vid, driving_state(rolled)).len(), 1);
     assert_eq!(
         s.api().vehicle(VehicleId(vid)).unwrap().pos,
@@ -1648,6 +1734,8 @@ fn a_vehicle_blows_up_only_after_burning_and_an_aircraft_on_impact() {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid vehicle")
         .0
@@ -2175,18 +2263,23 @@ fn a_frozen_vehicle_is_held_where_the_server_has_it_on_every_copy() {
     let sends = s.api().set_vehicle_position(VehicleId(vid), away).expect("move");
     assert_eq!(transforms(&sends, vid)[0].1, held);
 
-    // A newcomer's show is followed by the freeze; a respawn keeps it, held at the spawn point, and is reported.
+    // A newcomer's show is followed by the freeze; a respawn keeps it, held where and as each copy stands at the spawn
+    // point (not an origin, so no position, and no rotation the gamemode set), and is reported.
     let tok_c = join(&mut s, addr(3)).token;
     let _ = tok_c;
     assert!(s.api().is_vehicle_streamed(PlayerId(2), VehicleId(vid)));
     let sends = s.api().respawn_vehicle(VehicleId(vid)).expect("respawn");
-    let spawn = s.api().spawn_point().pos;
+    let in_place = VEHICLE_TRANSFORM_FROZEN;
     assert_eq!(
         transforms(&sends, vid)
             .iter()
             .map(|t| (t.0, t.1, t.3))
             .collect::<Vec<_>>(),
-        vec![(addr(1), held, spawn), (addr(2), held, spawn), (addr(3), held, spawn)]
+        vec![
+            (addr(1), in_place, [0.0; 3]),
+            (addr(2), in_place, [0.0; 3]),
+            (addr(3), in_place, [0.0; 3])
+        ]
     );
     assert_eq!(drain!(s, VehicleRespawn), vec![VehicleId(vid)]);
     assert!(drain!(s, VehicleRespawn).is_empty());
@@ -2195,6 +2288,94 @@ fn a_frozen_vehicle_is_held_where_the_server_has_it_on_every_copy() {
     let sends = s.api().set_vehicle_frozen(VehicleId(vid), false).expect("unfreeze");
     assert!(transforms(&sends, vid).iter().all(|t| t.1 == 0));
     assert!(!s.api().vehicle(VehicleId(vid)).unwrap().frozen);
+}
+
+#[test]
+fn a_vehicle_frozen_at_its_spawn_point_is_held_where_it_stands_until_it_moves() {
+    use crate::protocol::{
+        VEHICLE_FLAG_HANDBRAKE, VEHICLE_FLAG_HELD, VEHICLE_FLAG_HORN, VEHICLE_TRANSFORM_FROZEN, VEHICLE_TRANSFORM_POS,
+        VEHICLE_TRANSFORM_ROT,
+    };
+    // Each copy holds it where and as it stands: the server knows neither its origin nor the tilt of the ground.
+    let in_place = VEHICLE_TRANSFORM_FROZEN;
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0, the driver
+    let _tok_b = join(&mut s, addr(2)).token; // id 1, an observer
+    let vid = infernus_at_spawn(&mut s);
+    enter(&mut s, addr(1), 1, vid, 0);
+    let sends = s.api().set_vehicle_frozen(VehicleId(vid), true).expect("freeze");
+    assert_eq!(
+        transforms(&sends, vid)
+            .iter()
+            .map(|t| (t.0, t.1, t.3))
+            .collect::<Vec<_>>(),
+        vec![(addr(1), in_place, [0.0; 3]), (addr(2), in_place, [0.0; 3])]
+    );
+    // The driver's frame is taken and carries the held spawn point back, which does not make it an origin: the relay
+    // says so, with no input that would drive a copy whose freeze is late. The horn still sounds.
+    let away = offset_from_spawn(&mut s, 3.0);
+    let mut pressing = with_pose_rev(driving_state(away), 1);
+    pressing.flags = VEHICLE_FLAG_HANDBRAKE | VEHICLE_FLAG_HORN;
+    let relays = relayed(&vehicle_frame(&mut s, addr(1), vid, pressing), vid);
+    assert_eq!(relays.len(), 1);
+    let r = relays[0];
+    assert_eq!(r.flags, VEHICLE_FLAG_HELD | VEHICLE_FLAG_HORN);
+    assert_eq!(
+        (r.pos, r.move_speed, r.turn_speed),
+        (s.api().spawn_point().pos, [0.0; 3], [0.0; 3])
+    );
+    assert_eq!((r.raw_steer, r.steer, r.gas, r.brake), (0.0, 0.0, 0.0, 0.0));
+    let sends = s.api().set_vehicle_frozen(VehicleId(vid), false).expect("unfreeze");
+    assert!(transforms(&sends, vid).iter().all(|t| t.1 == 0));
+    let sends = s.api().set_vehicle_frozen(VehicleId(vid), true).expect("freeze again");
+    assert!(transforms(&sends, vid).iter().all(|t| t.1 == in_place));
+    // Once moved, the freeze holds it at the server's origin and rotation.
+    let dest = offset_from_spawn(&mut s, 4.0);
+    let held = in_place | VEHICLE_TRANSFORM_POS | VEHICLE_TRANSFORM_ROT;
+    let sends = s.api().set_vehicle_position(VehicleId(vid), dest).expect("move");
+    assert_eq!(
+        transforms(&sends, vid)
+            .iter()
+            .map(|t| (t.0, t.1, t.3))
+            .collect::<Vec<_>>(),
+        vec![(addr(1), held, dest), (addr(2), held, dest)]
+    );
+    // Its frames now carry the origin the copies hold.
+    let relays = relayed(
+        &vehicle_frame(&mut s, addr(1), vid, with_pose_rev(driving_state(away), 4)),
+        vid,
+    );
+    assert_eq!(relays.len(), 1);
+    assert_eq!((relays[0].flags & VEHICLE_FLAG_HELD, relays[0].pos), (0, dest));
+}
+
+#[test]
+fn a_vehicle_the_gamemode_turned_at_its_spawn_point_is_frozen_at_that_rotation() {
+    use crate::protocol::{VEHICLE_TRANSFORM_FROZEN, VEHICLE_TRANSFORM_ROT};
+    let mut s = session();
+    let _tok_a = join(&mut s, addr(1)).token;
+    let vid = infernus_at_spawn(&mut s);
+    s.tick();
+    s.api()
+        .set_vehicle_rotation(VehicleId(vid), 10.0, 0.0, 90.0)
+        .expect("turn");
+    let sends = s.api().set_vehicle_frozen(VehicleId(vid), true).expect("freeze");
+    let rots: Vec<_> = sends
+        .iter()
+        .filter_map(|x| match x.packet {
+            Outbound::VehicleTransform {
+                vehicle_id, flags, rot, ..
+            } if vehicle_id == vid => Some((flags, rot != [0.0; 4])),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rots, vec![(VEHICLE_TRANSFORM_FROZEN | VEHICLE_TRANSFORM_ROT, true)]);
+    // A respawn returns it to its spawn heading, which each copy's ground tilts again.
+    let sends = s.api().respawn_vehicle(VehicleId(vid)).expect("respawn");
+    assert_eq!(
+        transforms(&sends, vid).iter().map(|t| t.1).collect::<Vec<_>>(),
+        vec![VEHICLE_TRANSFORM_FROZEN]
+    );
 }
 
 #[test]
@@ -2645,6 +2826,8 @@ fn vehicle_at_spawn(s: &mut Session, model: u16) -> u32 {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid vehicle")
         .0
@@ -3196,10 +3379,10 @@ fn paintjob_plate_dirt_and_taxi_light_are_checked() {
     assert_eq!(s.api().vehicle(landstalker).unwrap().plate, Some(*b"DLMP 1  "));
 
     assert_eq!(
-        s.api().set_vehicle_dirt(landstalker, Some(16)).map(|_| ()),
+        s.api().set_vehicle_dirt(landstalker, 16).map(|_| ()),
         Err(ApiError::InvalidVehicleDirt(16))
     );
-    assert!(s.api().set_vehicle_dirt(landstalker, Some(15)).is_ok());
+    assert!(s.api().set_vehicle_dirt(landstalker, 15).is_ok());
 
     assert_eq!(
         s.api().set_vehicle_taxi_light(landstalker, true).map(|_| ()),
@@ -3472,6 +3655,81 @@ fn handling_set_from_lua_reaches_everyone_and_is_checked() {
 }
 
 #[test]
+fn advanced_handling_is_sent_and_a_broken_suspension_is_refused() {
+    use crate::sdk::ApiError;
+    let mut s = session();
+    join(&mut s, addr(1));
+    join(&mut s, addr(2));
+    // The Infernus: all-wheel drive, 0.25 / -0.1 m of travel, suspension force 1.2.
+    let infernus = VehicleId(vehicle_at_spawn(&mut s, 411));
+    s.tick();
+    let index = |name| crate::sdk::vehicle_handling_property(name).unwrap();
+    let (drive, upper, lower, force, steer) = (
+        index("drive_type"),
+        index("suspension_upper_limit"),
+        index("suspension_lower_limit"),
+        index("suspension_force_level"),
+        index("steer_rear_wheels"),
+    );
+    let h = s.api().vehicle(infernus).unwrap().handling;
+    assert_eq!((h[drive], h[upper], h[lower], h[steer]), (2.0, 0.25, -0.1, 0.0));
+
+    let sends = s.api().set_vehicle_handling(infernus, drive, Some(1.0)).unwrap();
+    let sent = handling_of(&sends, infernus.0);
+    assert_eq!(sent.len(), 2, "both players get it");
+    assert_eq!((sent[0].1, sent[0].2[drive]), (1 << drive, 1.0));
+    assert!(
+        s.api().set_vehicle_handling(infernus, drive, Some(3.0)).is_err(),
+        "no fourth drive type"
+    );
+    assert!(
+        s.api().set_vehicle_handling(infernus, steer, Some(0.5)).is_err(),
+        "half a flag"
+    );
+    assert!(
+        !s.api()
+            .set_vehicle_handling(infernus, steer, Some(1.0))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Against the model's lower limit -0.1, then against the gamemode's.
+    let refused = Err(ApiError::InvalidHandlingSuspension(infernus));
+    assert_eq!(
+        s.api().set_vehicle_handling(infernus, upper, Some(-0.095)).map(|_| ()),
+        refused
+    );
+    let sends = s.api().set_vehicle_handling(infernus, upper, Some(0.4)).unwrap();
+    assert_eq!(handling_of(&sends, infernus.0)[0].2[upper], 0.4);
+    assert_eq!(
+        s.api().set_vehicle_handling(infernus, lower, Some(0.395)).map(|_| ()),
+        refused
+    );
+    assert!(s.api().set_vehicle_handling(infernus, lower, Some(0.3)).is_ok());
+    // No suspension force below 0.01 while a limit is set; one without a limit keeps any force in range.
+    assert_eq!(
+        s.api().set_vehicle_handling(infernus, force, Some(0.005)).map(|_| ()),
+        refused
+    );
+    // The model's upper limit 0.25 under the gamemode's lower 0.3: the lower one goes first.
+    assert_eq!(s.api().set_vehicle_handling(infernus, upper, None).map(|_| ()), refused);
+    assert!(s.api().set_vehicle_handling(infernus, lower, None).is_ok());
+    assert!(s.api().set_vehicle_handling(infernus, upper, None).is_ok());
+    let sends = s.api().set_vehicle_handling(infernus, force, Some(0.0)).unwrap();
+    assert_eq!(handling_of(&sends, infernus.0)[0].2[force], 0.0);
+    assert_eq!(
+        s.api().set_vehicle_handling(infernus, lower, Some(0.0)).map(|_| ()),
+        refused
+    );
+    let h = s.api().vehicle(infernus).unwrap().handling;
+    assert_eq!(
+        (h[upper], h[lower], h[force]),
+        (0.25, -0.1, 0.0),
+        "a refused change changes nothing"
+    );
+}
+
+#[test]
 fn handling_follows_a_show_and_a_respawn_and_a_wreck_keeps_it() {
     let mut s = session();
     join(&mut s, addr(1));
@@ -3494,32 +3752,245 @@ fn handling_follows_a_show_and_a_respawn_and_a_wreck_keeps_it() {
     );
 }
 
+// Everything a newcomer at `a` is sent through its connect and spawn.
+fn join_sends(s: &mut Session, a: SocketAddr) -> Vec<Send> {
+    let mut sends = s.client_hello(
+        &crate::session::Hello {
+            version: PROTOCOL_VERSION,
+            name: nm_at(a),
+            binding: crate::test_support::TEST_BINDING,
+            password_proof: [0; 32],
+            credential: crate::protocol::HelloCredential::NONE,
+        },
+        a,
+    );
+    let (id, _) = match sends[0].packet {
+        Outbound::ServerHello { id, token, .. } => (id, token),
+        _ => panic!("expected ServerHello"),
+    };
+    let sp = s.api().spawn_point();
+    s.api()
+        .spawn_player(PlayerId(id), sp, skin_for(id as usize), variant_for(id as usize))
+        .expect("arm connect spawn");
+    sends.extend(s.handle(Inbound::RequestSpawn, a));
+    sends.extend(s.tick());
+    sends
+}
+
+#[test]
+fn a_model_profile_reaches_every_vehicle_of_the_model_under_their_own() {
+    use crate::sdk::{HandlingOwner, HandlingProfile};
+    let mut s = session();
+    join(&mut s, addr(1));
+    join(&mut s, addr(2));
+    let index = |name| crate::sdk::vehicle_handling_property(name).unwrap();
+    let (mass, top) = (index("mass"), index("max_velocity"));
+    let first = VehicleId(vehicle_at_spawn(&mut s, 411));
+    let second = VehicleId(vehicle_at_spawn(&mut s, 411));
+    let other = VehicleId(vehicle_at_spawn(&mut s, 400));
+    s.tick();
+
+    let mut profile = HandlingProfile::default();
+    profile[mass] = Some(2000.0);
+    profile[top] = Some(200.0);
+    let sends = s.api().set_model_handling(411, profile, HandlingOwner(1)).unwrap();
+    for v in [first, second] {
+        let sent = handling_of(&sends, v.0);
+        assert_eq!(sent.len(), 2, "both players get vehicle {}", v.0);
+        assert_eq!(
+            (sent[0].1, sent[0].2[mass], sent[0].2[top]),
+            ((1 << mass) | (1 << top), 2000.0, 200.0)
+        );
+        assert_eq!(s.api().vehicle(v).unwrap().handling[mass], 2000.0);
+    }
+    assert!(handling_of(&sends, other.0).is_empty(), "another model keeps its own");
+    assert_eq!(s.api().model_handling(411).unwrap()[mass], 2000.0);
+
+    // A property set on the vehicle wins; set back to nil it is the model's profile again, not the game's.
+    let sends = s.api().set_vehicle_handling(first, mass, Some(900.0)).unwrap();
+    assert_eq!(handling_of(&sends, first.0)[0].2[mass], 900.0);
+    assert_eq!(s.api().vehicle(second).unwrap().handling[mass], 2000.0);
+    let mut own = HandlingProfile::default();
+    own[top] = Some(260.0);
+    let sends = s.api().set_vehicle_handling_profile(first, own).unwrap();
+    let sent = handling_of(&sends, first.0);
+    assert_eq!(
+        (sent[0].1, sent[0].2[mass], sent[0].2[top]),
+        ((1 << mass) | (1 << top), 2000.0, 260.0),
+        "a profile on the vehicle replaces what was set on it"
+    );
+    let sends = s
+        .api()
+        .set_vehicle_handling_profile(first, HandlingProfile::default())
+        .unwrap();
+    assert_eq!(handling_of(&sends, first.0)[0].2[top], 200.0);
+
+    // A vehicle created later, a newcomer and a respawn get it too.
+    let pos = s.api().spawn_point().pos;
+    let (later, sends) = s
+        .api()
+        .add_vehicle(crate::vehicles::VehicleSpec {
+            model: 411,
+            pos,
+            heading: 0.0,
+            colors: [1, 1],
+            clockwise: true,
+            variant: None,
+            dirt: None,
+        })
+        .expect("valid vehicle");
+    assert_eq!(handling_of(&sends, later.0).len(), 2);
+    let sends = join_sends(&mut s, addr(3));
+    for v in [first, second, later] {
+        assert_eq!(
+            handling_of(&sends, v.0)[0].2[mass],
+            2000.0,
+            "newcomer gets vehicle {}",
+            v.0
+        );
+    }
+    let sends = s.api().respawn_vehicle(second).expect("respawn");
+    assert_eq!(handling_of(&sends, second.0).len(), 3);
+    assert_eq!(handling_of(&sends, second.0)[0].2[mass], 2000.0);
+
+    // Without the profile the game's values come back; nothing goes out when nothing was set.
+    let sends = s.api().reset_model_handling(411, HandlingOwner(1));
+    assert_eq!(handling_of(&sends, first.0)[0].1, 0);
+    assert_eq!(s.api().vehicle(later).unwrap().handling[mass], 1400.0);
+    assert!(s.api().reset_model_handling(411, HandlingOwner(1)).is_empty());
+}
+
+#[test]
+fn a_later_model_profile_wins_and_a_reset_brings_back_the_one_before() {
+    use crate::sdk::{HandlingOwner, HandlingProfile};
+    let mut s = session();
+    join(&mut s, addr(1));
+    let car = VehicleId(vehicle_at_spawn(&mut s, 411));
+    s.tick();
+    let mass = crate::sdk::vehicle_handling_property("mass").unwrap();
+    let with_mass = |kg| {
+        let mut p = HandlingProfile::default();
+        p[mass] = Some(kg);
+        p
+    };
+    let (map, race) = (HandlingOwner(1), HandlingOwner(2));
+    let mass_now = |s: &mut Session| s.api().vehicle(car).unwrap().handling[mass];
+
+    s.api().set_model_handling(411, with_mass(2000.0), map).unwrap();
+    s.api().set_model_handling(411, with_mass(3000.0), race).unwrap();
+    assert_eq!(mass_now(&mut s), 3000.0, "the latest wins");
+    s.api().set_model_handling(411, with_mass(2500.0), map).unwrap();
+    assert_eq!(mass_now(&mut s), 2500.0, "set again, it is the latest");
+
+    // Taking away one under the latest changes nothing anyone sees.
+    let sends = s.api().set_model_handling(411, with_mass(2600.0), race).unwrap();
+    assert_eq!(handling_of(&sends, car.0)[0].2[mass], 2600.0);
+    assert!(s.api().reset_model_handling(411, map).is_empty());
+    s.api().set_model_handling(411, with_mass(2500.0), map).unwrap();
+    let sends = s.api().reset_model_handlings_of(map);
+    assert_eq!(handling_of(&sends, car.0)[0].2[mass], 2600.0, "the one set before");
+    s.api().reset_model_handlings_of(race);
+    assert_eq!(mass_now(&mut s), 1400.0, "the game's");
+
+    // Profiles are counted over every model and resource.
+    for owner in 0..crate::roster::MAX_MODEL_HANDLINGS as u32 {
+        s.api()
+            .set_model_handling(400, with_mass(1500.0), HandlingOwner(owner))
+            .unwrap();
+    }
+    assert_eq!(
+        s.api().set_model_handling(411, with_mass(1500.0), map).map(|_| ()),
+        Err(crate::sdk::ApiError::TooManyModelHandlings)
+    );
+    assert!(
+        s.api()
+            .set_model_handling(400, with_mass(1600.0), HandlingOwner(0))
+            .is_ok(),
+        "in place of its own"
+    );
+}
+
+#[test]
+fn a_model_profile_is_checked_whole_against_the_model_and_its_vehicles() {
+    use crate::sdk::{ApiError, HandlingOwner, HandlingProfile};
+    let mut s = session();
+    join(&mut s, addr(1));
+    // The Infernus: 0.25 / -0.1 m of travel.
+    let car = VehicleId(vehicle_at_spawn(&mut s, 411));
+    s.tick();
+    let index = |name| crate::sdk::vehicle_handling_property(name).unwrap();
+    let (mass, upper, lower, force) = (
+        index("mass"),
+        index("suspension_upper_limit"),
+        index("suspension_lower_limit"),
+        index("suspension_force_level"),
+    );
+    let travel = |up: f32, low: f32| {
+        let mut p = HandlingProfile::default();
+        p[upper] = Some(up);
+        p[lower] = Some(low);
+        p
+    };
+    let (map, race) = (HandlingOwner(1), HandlingOwner(2));
+
+    // A value out of range or a suspension that fails on the model refuses the whole profile.
+    let mut bad = travel(0.4, 0.3);
+    bad[mass] = Some(2000.0);
+    bad[force] = Some(-1.0);
+    assert_eq!(
+        s.api().set_model_handling(411, bad, map).map(|_| ()),
+        Err(ApiError::InvalidHandlingValue("suspension_force_level", -1.0))
+    );
+    let mut bad = travel(0.1, 0.095);
+    bad[mass] = Some(2000.0);
+    assert_eq!(
+        s.api().set_model_handling(411, bad, map).map(|_| ()),
+        Err(ApiError::InvalidModelHandlingSuspension(411))
+    );
+    assert_eq!(
+        s.api().set_model_handling(399, travel(0.4, 0.3), map).map(|_| ()),
+        Err(ApiError::InvalidVehicleModel(399))
+    );
+    assert_eq!(s.api().vehicle(car).unwrap().handling[mass], 1400.0, "nothing changed");
+
+    // A vehicle's own limits hold over the profile, or the profile is refused.
+    s.api().set_vehicle_handling(car, upper, Some(0.4)).unwrap();
+    let mut no_force = HandlingProfile::default();
+    no_force[force] = Some(0.0);
+    assert_eq!(
+        s.api().set_model_handling(411, no_force, map).map(|_| ()),
+        Err(ApiError::InvalidHandlingSuspension(car))
+    );
+    s.api().set_vehicle_handling(car, upper, None).unwrap();
+
+    // The properties of a vehicle hold over every profile its model may fall back to: here `map`'s 0.3 lower limit under
+    // `race`'s.
+    s.api().set_model_handling(411, travel(0.6, 0.3), map).unwrap();
+    s.api().set_model_handling(411, travel(0.5, -0.2), race).unwrap();
+    assert_eq!(
+        s.api().set_vehicle_handling(car, upper, Some(0.2)).map(|_| ()),
+        Err(ApiError::InvalidHandlingSuspension(car))
+    );
+    let mut low = HandlingProfile::default();
+    low[upper] = Some(0.2);
+    low[mass] = Some(2000.0);
+    assert_eq!(
+        s.api().set_vehicle_handling_profile(car, low).map(|_| ()),
+        Err(ApiError::InvalidHandlingSuspension(car))
+    );
+    assert_eq!(
+        s.api().vehicle(car).unwrap().handling[mass],
+        1400.0,
+        "a refused profile changes nothing"
+    );
+    s.api().set_vehicle_handling(car, upper, Some(0.35)).unwrap();
+    s.api().reset_model_handlings_of(race);
+    let h = s.api().vehicle(car).unwrap().handling;
+    assert_eq!((h[upper], h[lower]), (0.35, 0.3));
+}
+
 #[test]
 fn tuning_follows_a_show_and_survives_a_respawn() {
-    // Everything a newcomer at `a` is sent through its connect and spawn.
-    fn join_sends(s: &mut Session, a: SocketAddr) -> Vec<Send> {
-        let mut sends = s.client_hello(
-            &crate::session::Hello {
-                version: PROTOCOL_VERSION,
-                name: nm_at(a),
-                binding: crate::test_support::TEST_BINDING,
-                password_proof: [0; 32],
-                credential: crate::protocol::HelloCredential::NONE,
-            },
-            a,
-        );
-        let (id, _) = match sends[0].packet {
-            Outbound::ServerHello { id, token, .. } => (id, token),
-            _ => panic!("expected ServerHello"),
-        };
-        let sp = s.api().spawn_point();
-        s.api()
-            .spawn_player(PlayerId(id), sp, skin_for(id as usize), variant_for(id as usize))
-            .expect("arm connect spawn");
-        sends.extend(s.handle(Inbound::RequestSpawn, a));
-        sends.extend(s.tick());
-        sends
-    }
     let mut s = session();
     join(&mut s, addr(1));
     let vid = VehicleId(vehicle_at_spawn(&mut s, 400));
@@ -3915,6 +4386,8 @@ fn a_jack_is_denied_when_jacking_is_off_too_far_or_stale() {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid vehicle")
         .0

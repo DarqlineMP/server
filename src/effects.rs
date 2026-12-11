@@ -6,6 +6,8 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::Instant;
 
+use crate::footprints::{Footprint, Footprints, Kind};
+use crate::grid::Placed;
 use crate::protocol::Outbound;
 use crate::reliable::ReliableEndpoint;
 use crate::send::Send;
@@ -106,16 +108,22 @@ impl Effect {
         self.spec.expires_at.is_none_or(|t| t > now)
     }
 
-    // Where it is for a viewer and in which scope; None while its entity is not shown there.
-    fn place(&self, viewer: &Viewer, entities: &Entities) -> Option<([f32; 3], WorldScope)> {
+    // Where it is and in which scope; None while its entity has no place.
+    fn place(&self, entities: &Entities) -> Option<([f32; 3], WorldScope)> {
         match self.spec.attach {
             Attach::None => Some((self.spec.pos, self.spec.scope)),
+            Attach::Player(id) => entities.players.get(&id).copied(),
+            Attach::Vehicle(id) => entities.vehicles.get(&id).copied(),
+        }
+    }
+
+    // Whether a viewer may see it: one on an entity only while that entity is shown to it.
+    fn shown_with(&self, viewer: &Viewer) -> bool {
+        match self.spec.attach {
+            Attach::None => true,
             // A player is always shown to itself.
-            Attach::Player(id) if id == viewer.id || viewer.streamed_players.contains(id) => {
-                entities.players.get(&id).copied()
-            }
-            Attach::Vehicle(id) if viewer.streamed_vehicles.contains(&id) => entities.vehicles.get(&id).copied(),
-            _ => None,
+            Attach::Player(id) => id == viewer.id || viewer.streamed_players.contains(id),
+            Attach::Vehicle(id) => viewer.streamed_vehicles.contains(&id),
         }
     }
 
@@ -201,15 +209,50 @@ impl Effects {
         self.items.retain(|e| e.live(now));
     }
 
+    /// Where each live effect is at `now`, by its index: `reconcile` finds them through it.
+    pub(crate) fn places_into(&self, entities: &Entities, now: Instant, placed: &mut Placed) {
+        placed.clear();
+        let reach = EFFECT_STREAM_DISTANCE + EFFECT_STREAM_HYSTERESIS;
+        for e in &self.items {
+            placed.push(e.live(now).then(|| e.place(entities)).flatten(), reach);
+        }
+    }
+
+    /// The footprints of the effects as `placed` placed them.
+    pub(crate) fn footprints(&self, placed: &Placed, out: &mut Footprints) {
+        for (i, e) in self.items.iter().enumerate() {
+            if let Some((pos, scope)) = placed.get(i) {
+                let reach = EFFECT_STREAM_DISTANCE + EFFECT_STREAM_HYSTERESIS;
+                out.add(
+                    Kind::Effect,
+                    e.id,
+                    Footprint {
+                        scope,
+                        pos,
+                        reach,
+                        stamp: 0,
+                    },
+                );
+            }
+        }
+    }
+
     // Nearest first, as many as a client plays; the ones it plays are favored.
-    fn visible_to(&self, viewer: &Viewer, entities: &Entities, shown: &HashSet<u32>, now: Instant) -> Vec<&Effect> {
+    fn visible_to(
+        &self,
+        viewer: &Viewer,
+        placed: &Placed,
+        shown: &HashSet<u32>,
+        candidates: &mut Vec<u32>,
+    ) -> Vec<&Effect> {
         let reach = EFFECT_STREAM_DISTANCE * EFFECT_STREAM_DISTANCE;
         let kept = (EFFECT_STREAM_DISTANCE + EFFECT_STREAM_HYSTERESIS).powi(2);
-        let mut visible: Vec<(&Effect, f32)> = self
-            .items
+        placed.near(viewer.scope, viewer.pos, candidates);
+        let mut visible: Vec<(&Effect, f32)> = candidates
             .iter()
-            .filter(|e| e.live(now))
-            .filter_map(|e| e.place(viewer, entities).map(|place| (e, place)))
+            .map(|&i| (&self.items[i as usize], i as usize))
+            .filter(|(e, _)| e.shown_with(viewer))
+            .filter_map(|(e, i)| placed.get(i).map(|place| (e, place)))
             .filter(|(_, (_, scope))| *scope == viewer.scope)
             .filter_map(|(e, (pos, _))| {
                 let d = dist2(pos, viewer.pos);
@@ -227,19 +270,21 @@ impl Effects {
 
     /// Brings what a viewer plays to what is visible to it now: hides first, critical, so an effect never keeps playing in
     /// a scope the player left or after it ended; then shows nearest first, as far as the queue allows. An effect never
-    /// changes, so one shown stays as it is until hidden.
+    /// changes, so one shown stays as it is until hidden. `placed` holds where the live ones are at `now`
+    /// (`places_into`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reconcile(
         &self,
         viewer: &Viewer,
-        entities: &Entities,
+        placed: &Placed,
+        candidates: &mut Vec<u32>,
         shown: &mut HashSet<u32>,
         reliable: &mut ReliableEndpoint<Outbound>,
         addr: SocketAddr,
         now: Instant,
         out: &mut Vec<Send>,
     ) {
-        let visible = self.visible_to(viewer, entities, shown, now);
+        let visible = self.visible_to(viewer, placed, shown, candidates);
         let keep: HashSet<u32> = visible.iter().map(|e| e.id).collect();
         let stale: Vec<u32> = shown.iter().copied().filter(|id| !keep.contains(id)).collect();
         for id in stale {

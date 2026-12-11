@@ -263,11 +263,79 @@ impl Roster {
         self.world_elements.sea_level(scope)
     }
 
+    pub(crate) fn add_world_gravity(&mut self, gravity: f32, scope: WorldScope) -> Option<(u32, Vec<Send>)> {
+        let id = self.world_elements.add_world_gravity(gravity, scope)?;
+        Some((id, self.reconcile_streaming()))
+    }
+
+    pub(crate) fn remove_world_gravity(&mut self, id: u32) -> Option<Vec<Send>> {
+        self.world_elements
+            .remove_world_gravity(id)
+            .then(|| self.reconcile_streaming())
+    }
+
+    /// The gravity of `scope`, None for the game's own (ADR 0093).
+    pub(crate) fn world_gravity(&self, scope: WorldScope) -> Option<f32> {
+        self.world_elements.world_gravity(scope)
+    }
+
+    pub(crate) fn replace_world_gravity(&mut self, id: u32, gravity: f32) -> Option<Vec<Send>> {
+        self.world_elements
+            .replace_world_gravity(id, gravity)
+            .then(|| self.reconcile_streaming())
+    }
+
+    pub(crate) fn world_gravity_scope(&self, id: u32) -> Option<WorldScope> {
+        self.world_elements.world_gravity_scope(id)
+    }
+
     pub(crate) fn add_checkpoint(&mut self, spec: CheckpointSpec) -> Option<(u32, Vec<Send>)> {
         let player = spec.player;
         let id = self.world_elements.add_checkpoint(spec)?;
         self.update_crossings_of(player);
         Some((id, self.reconcile_streaming()))
+    }
+
+    /// Creates a world marker; the players already inside get their enter now.
+    pub(crate) fn add_world_marker(&mut self, spec: WorldMarkerSpec) -> Option<(u32, Vec<Send>)> {
+        let id = self.world_elements.add_world_marker(spec)?;
+        self.update_world_marker_crossings(spec.viewer);
+        Some((id, self.reconcile_streaming()))
+    }
+
+    pub(crate) fn remove_world_marker(&mut self, id: u32) -> Option<Vec<Send>> {
+        self.world_elements
+            .remove_world_marker(id)
+            .then(|| self.reconcile_streaming())
+    }
+
+    pub(crate) fn world_marker_spec(&self, id: u32) -> Option<WorldMarkerSpec> {
+        self.world_elements.world_marker(id)
+    }
+
+    pub(crate) fn world_marker_players(&self, id: u32) -> Option<Vec<u32>> {
+        self.world_elements.world_marker_players(id)
+    }
+
+    /// Changes the world marker; who is inside is checked again at once. None if it is gone.
+    pub(crate) fn edit_world_marker(&mut self, id: u32, edit: impl FnOnce(&mut WorldMarkerSpec)) -> Option<Vec<Send>> {
+        if !self.world_elements.edit_world_marker(id, edit) {
+            return None;
+        }
+        let viewer = self.world_elements.world_marker(id)?.viewer;
+        self.update_world_marker_crossings(viewer);
+        Some(self.reconcile_streaming())
+    }
+
+    // The crossings of the players a world marker of `viewer` may concern: that one player, or everyone.
+    fn update_world_marker_crossings(&mut self, viewer: Option<u32>) {
+        let players: Vec<u32> = match viewer {
+            Some(player) => vec![player],
+            None => self.clients.values().map(|c| c.player.id).collect(),
+        };
+        for player in players {
+            self.update_crossings_of(player);
+        }
     }
 
     pub(crate) fn remove_label(&mut self, id: u32) -> Option<Vec<Send>> {
@@ -291,25 +359,28 @@ impl Roster {
     }
 
     pub(super) fn object_parents(&self) -> ObjectParents {
-        ObjectParents {
-            players: self
-                .clients
-                .values()
-                .map(|c| {
-                    let rot = rotation_of_heading(c.player.last_yaw);
-                    (c.player.id, ParentPlace::new(c.player.last_pos, c.player.scope, rot))
-                })
-                .collect(),
-            vehicles: self
-                .vehicles
+        let mut parents = ObjectParents::default();
+        self.object_parents_into(&mut parents);
+        parents
+    }
+
+    /// `object_parents` into the room of an earlier pass.
+    pub(super) fn object_parents_into(&self, parents: &mut ObjectParents) {
+        parents.players.clear();
+        parents.players.extend(self.clients.values().map(|c| {
+            let rot = rotation_of_heading(c.player.last_yaw);
+            (c.player.id, ParentPlace::new(c.player.last_pos, c.player.scope, rot))
+        }));
+        parents.vehicles.clear();
+        parents.vehicles.extend(
+            self.vehicles
                 .iter()
-                .map(|v| (v.id, ParentPlace::new(v.pos, v.scope, v.rot)))
-                .collect(),
-        }
+                .map(|v| (v.id, ParentPlace::new(v.pos, v.scope, v.rot))),
+        );
     }
 
     pub(crate) fn add_object(&mut self, spec: ObjectSpec) -> Result<(u32, Vec<Send>), ObjectEditError> {
-        self.objects.check_new_parent(spec.parent)?;
+        self.objects.check_new_parent(spec.model, spec.parent)?;
         let id = self.objects.add(spec).ok_or(ObjectEditError::NotFound)?;
         Ok((id, self.reconcile_streaming()))
     }
@@ -347,6 +418,33 @@ impl Roster {
         self.effects.spec(id, self.now)
     }
 
+    /// Creates a sound and plays it for whoever shares its scope and is in its earshot. An attached one needs its entity.
+    pub(crate) fn add_sound(&mut self, spec: SoundSpec) -> Result<(u32, Vec<Send>), SoundLimit> {
+        let id = self.sounds.add(spec)?;
+        Ok((id, self.reconcile_streaming()))
+    }
+
+    pub(crate) fn remove_sound(&mut self, id: u32) -> Option<Vec<Send>> {
+        self.sounds.remove(id).then(|| self.reconcile_streaming())
+    }
+
+    /// Sound `id`; None once removed, also with its entity.
+    pub(crate) fn sound_spec(&self, id: u32) -> Option<SoundSpec> {
+        self.sounds
+            .spec(id)
+            .filter(|s| s.attach.is_none_or(|e| self.sound_entity_exists(e)))
+            .cloned()
+    }
+
+    pub(crate) fn sound_entity_exists(&self, entity: SoundEntity) -> bool {
+        match entity {
+            SoundEntity::Player(id) => self.player_exists(id),
+            SoundEntity::Vehicle(id) => self.vehicle(id).is_some(),
+            SoundEntity::Object(id) => self.objects.contains(id),
+            SoundEntity::Actor(id) => self.actors.spec(id).is_some(),
+        }
+    }
+
     /// Removes every effect of `owner`.
     pub(crate) fn remove_effects_of(&mut self, owner: EffectOwner) -> Vec<Send> {
         if self.effects.remove_owner(owner) {
@@ -360,7 +458,7 @@ impl Roster {
         self.vehicles.iter().map(|v| (v.id, (v.pos, v.scope))).collect()
     }
 
-    pub(super) fn player_places(&self) -> HashMap<u32, ([f32; 3], WorldScope)> {
+    pub(super) fn player_places(&self) -> IdMap<u32, ([f32; 3], WorldScope)> {
         self.clients
             .values()
             .map(|c| (c.player.id, (c.player.last_pos, c.player.scope)))
@@ -405,7 +503,14 @@ impl Roster {
 
     /// Changes actor `id` and shows it again to whoever holds it. None for no such actor.
     pub(crate) fn edit_actor(&mut self, id: u32, change: impl FnOnce(&mut ActorSpec)) -> Option<Vec<Send>> {
-        self.actors.edit(id, change).then(|| self.reconcile_streaming())
+        let model = self.actors.spec(id)?.model;
+        if !self.actors.edit(id, change) {
+            return None;
+        }
+        if self.actors.spec(id).is_some_and(|spec| spec.model != model) {
+            self.drop_entity_surfaces(EntityKey::Actor(id));
+        }
+        Some(self.reconcile_streaming())
     }
 
     /// Starts `anim` on actor `id` now, or clears its animation with `None`. None for no such actor.
@@ -432,10 +537,12 @@ impl Roster {
     /// How many actors player `id` holds that it would not hold at `pos` in `interior`.
     pub(super) fn actors_stale_at(&self, id: u32, pos: [f32; 3], interior: i32) -> usize {
         match (self.clients.by_id(id), self.scope_at(id, interior)) {
-            (Some(c), Some(scope)) => self
-                .actors
-                .stale_at(pos, scope, &self.vehicle_places(), &c.shown_actors)
-                .len(),
+            (Some(c), Some(scope)) => {
+                let placed = self.actors.places(&self.vehicle_places());
+                self.actors
+                    .stale_at(pos, scope, &placed, &c.shown_actors, &mut Vec::new())
+                    .len()
+            }
             _ => 0,
         }
     }
@@ -448,10 +555,10 @@ impl Roster {
         let Some(scope) = self.scope_at(id, interior) else {
             return out;
         };
-        let vehicles = self.vehicle_places();
+        let placed = self.actors.places(&self.vehicle_places());
         let actors = &self.actors;
         if let Some((&addr, c)) = self.clients.entry_by_id_mut(id) {
-            let stale = actors.stale_at(pos, scope, &vehicles, &c.shown_actors);
+            let stale = actors.stale_at(pos, scope, &placed, &c.shown_actors, &mut Vec::new());
             Actors::hide(&stale, &mut c.shown_actors, &mut c.reliable, addr, now, &mut out);
         }
         out
@@ -523,6 +630,23 @@ impl Roster {
         self.objects.scale(id)
     }
 
+    pub(crate) fn object_has_collision(&self, id: u32) -> Option<bool> {
+        self.objects.has_collision(id)
+    }
+
+    /// Whether it changed, and what tells the viewers.
+    pub(crate) fn set_object_collision(&mut self, id: u32, on: bool) -> Result<(bool, Vec<Send>), ObjectEditError> {
+        let changed = self.objects.set_collision(id, on, self.now)?;
+        Ok((
+            changed,
+            if changed {
+                self.reconcile_streaming()
+            } else {
+                Vec::new()
+            },
+        ))
+    }
+
     pub(crate) fn object_material(&self, id: u32, slot: u8) -> Option<Option<ObjectMaterial>> {
         self.objects.material(id, slot)
     }
@@ -568,6 +692,16 @@ impl Roster {
                 Vec::new()
             },
         ))
+    }
+
+    /// Whether it changed, and what tells the viewers.
+    pub(crate) fn set_object_model(&mut self, id: u32, model: u16) -> Result<(bool, Vec<Send>), ObjectEditError> {
+        let changed = self.objects.set_model(id, model, self.now)?;
+        if !changed {
+            return Ok((false, Vec::new()));
+        }
+        self.drop_entity_surfaces(EntityKey::Object(id));
+        Ok((true, self.reconcile_streaming()))
     }
 
     /// Whether it changed, and what tells the viewers.
@@ -729,7 +863,8 @@ impl Roster {
         self.advance_held_grant(id)
     }
 
-    // The held grant of `id` if its floor is on the client by now: all of it on the queue, and that part acked.
+    // The held grant of `id` if its floor and the physical properties of models and surfaces are on the client by now: all
+    // of the floor on the queue, and that part and every ModelPhysics and SurfaceProperties queued by then acked.
     pub(super) fn advance_held_grant(&mut self, id: u32) -> Option<Send> {
         let mut held = self.clients.by_id(id)?.held_spawn_grant.clone()?;
         let wanted = if held.after_event.is_none() {
@@ -742,9 +877,16 @@ impl Roster {
             if missing > 0 {
                 return None;
             }
-            held.after_event = c.reliable.newest_unacked(
+            let floor = c.reliable.newest_unacked(
                 |p| matches!(p, Outbound::ObjectState { object_id, active: true, .. } if ids.contains(object_id)),
             );
+            // The map's objects at the spawn move by the models' properties, and the player steps, drives and shoots on
+            // the surfaces. Properties queued later reach the client as after a spawn, so a resource that keeps changing
+            // them cannot hold the grant.
+            let properties = c
+                .reliable
+                .newest_unacked(|p| matches!(p, Outbound::ModelPhysics { .. } | Outbound::SurfaceProperties { .. }));
+            held.after_event = floor.max(properties);
         }
         if held.after_event.is_some_and(|event| !c.reliable.acked(event)) {
             c.held_spawn_grant = Some(held);
@@ -907,7 +1049,7 @@ impl Roster {
     // A wreck is outside all. Its crossings spend the budget of the connection that names its position: a syncer's over a
     // seated driver, as that one is paused; without either only the gamemode moves it.
     pub(super) fn scan_vehicle_colshapes(&mut self, id: u32, pass: ColshapePass) {
-        let Some(v) = self.vehicles.iter().find(|v| v.id == id) else {
+        let Some(v) = self.vehicles.get(id) else {
             return;
         };
         let controller = v.syncer.or(v.occupants[0]);
@@ -934,7 +1076,7 @@ impl Roster {
         self.update_crossings(id, scan);
     }
 
-    /// Records the checkpoint and colshape crossings of one player from its last server-known position.
+    /// Records the checkpoint, world marker and colshape crossings of one player from its last server-known position.
     pub(crate) fn update_crossings_of(&mut self, id: u32) {
         self.update_crossings(id, true);
     }
@@ -956,6 +1098,16 @@ impl Roster {
                 GameEvent::Checkpoint(CheckpointEvent {
                     player: PlayerId(c.player),
                     checkpoint: CheckpointId(c.checkpoint),
+                    entered: c.entered,
+                }),
+            );
+        }
+        for c in self.world_elements.drain_world_marker_crossings() {
+            self.events.push(
+                self.now,
+                GameEvent::WorldMarker(WorldMarkerEvent {
+                    player: PlayerId(c.player),
+                    marker: WorldMarkerId(c.marker),
                     entered: c.entered,
                 }),
             );

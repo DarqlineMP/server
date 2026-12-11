@@ -25,6 +25,11 @@ pub(crate) enum ElementId {
         id: u32,
         owner: Option<ResourceId>,
     },
+    /// A world marker, as the source of world_marker_enter / world_marker_leave. Parented like a pickup.
+    WorldMarker {
+        id: u32,
+        owner: Option<ResourceId>,
+    },
     /// A colshape, as the source of colshape_enter / colshape_leave. Parented like a pickup.
     Colshape {
         id: u32,
@@ -63,6 +68,7 @@ impl ElementId {
             ElementId::Pickup { id, .. } => format!("pickup:{id}"),
             ElementId::Vehicle { id, .. } => format!("vehicle:{id}"),
             ElementId::Checkpoint { id, .. } => format!("checkpoint:{id}"),
+            ElementId::WorldMarker { id, .. } => format!("world_marker:{id}"),
             ElementId::Colshape { id, .. } => format!("colshape:{id}"),
             ElementId::Object { id, .. } => format!("object:{id}"),
             ElementId::GangZone { id, .. } => format!("gang_zone:{id}"),
@@ -84,6 +90,8 @@ pub(crate) fn parent(of: ElementId) -> Option<ElementId> {
         ElementId::Vehicle { owner: None, .. } => Some(ElementId::Root),
         ElementId::Checkpoint { owner: Some(rid), .. } => Some(ElementId::ResourceRoot(rid)),
         ElementId::Checkpoint { owner: None, .. } => Some(ElementId::Root),
+        ElementId::WorldMarker { owner: Some(rid), .. } => Some(ElementId::ResourceRoot(rid)),
+        ElementId::WorldMarker { owner: None, .. } => Some(ElementId::Root),
         ElementId::Colshape { owner: Some(rid), .. } => Some(ElementId::ResourceRoot(rid)),
         ElementId::Colshape { owner: None, .. } => Some(ElementId::Root),
         ElementId::Object { owner: Some(rid), .. } => Some(ElementId::ResourceRoot(rid)),

@@ -10,8 +10,8 @@ use crate::session::{Send, Session};
 use crate::test_support::{Harness, connect};
 
 // The sandbox's surface: every module's handlers and commands.
-const SANDBOX_EVENT_HANDLERS: usize = 54;
-const SANDBOX_COMMANDS: usize = 146;
+const SANDBOX_EVENT_HANDLERS: usize = 58;
+const SANDBOX_COMMANDS: usize = 159;
 
 #[test]
 fn rmb_removes_buildings_around_the_caller_and_off_brings_them_back() {
@@ -52,6 +52,28 @@ fn sea_sets_the_sea_of_the_callers_world_and_reset_gives_it_back() {
     assert!(levels(&sends).is_empty(), "out of range");
     let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "sea reset"));
     assert_eq!(levels(&sends), vec![None]);
+}
+
+#[test]
+fn worldgravity_sets_the_gravity_of_the_callers_world_and_reset_gives_it_back() {
+    let (mut h, _token) = world_with("sandbox");
+    let gravities = |sends: &[Send]| {
+        sends
+            .iter()
+            .filter_map(|s| match s.packet {
+                Outbound::WorldGravity { gravity, .. } => Some(gravity),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "worldgravity 0.002"));
+    assert_eq!(gravities(&sends), vec![0.002]);
+    let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "worldgravity -0.001"));
+    assert_eq!(gravities(&sends), vec![-0.001], "replaces the caller's gravity");
+    let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "worldgravity 1"));
+    assert!(gravities(&sends).is_empty(), "out of range");
+    let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "worldgravity reset"));
+    assert_eq!(gravities(&sends), vec![crate::protocol::DEFAULT_GRAVITY]);
 }
 
 #[test]

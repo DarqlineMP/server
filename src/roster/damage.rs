@@ -447,9 +447,8 @@ impl Roster {
         });
         let driven_near = self.vehicle_seat_of(attacker_id).is_some_and(|(vehicle_id, seat)| {
             seat == 0
-                && self.vehicles.iter().any(|v| {
-                    v.id == vehicle_id
-                        && !v.wrecked
+                && self.vehicles.get(vehicle_id).is_some_and(|v| {
+                    !v.wrecked
                         && v.scope == victim_scope
                         && (vehicle_models::is_helicopter(v.model) || v.moved_lately(now))
                         && (0..3).map(|i| (v.pos[i] - victim_pos[i]).powi(2)).sum::<f32>()
@@ -559,10 +558,7 @@ impl Roster {
                 c.player
                     .combat
                     .area_cause(weapon, victim_key, victim_pos, victim_scope, now, |(id, epoch)| {
-                        self.vehicles
-                            .iter()
-                            .find(|v| (v.id, v.epoch) == (id, epoch))
-                            .map(|v| v.pos)
+                        self.vehicles.get(id).filter(|v| v.epoch == epoch).map(|v| v.pos)
                     })
             })
         else {
@@ -647,10 +643,7 @@ impl Roster {
     pub(super) fn hit_reach(&self, victim_id: u32) -> f32 {
         let (speed, seat_reach) = match self.vehicle_seat_of(victim_id) {
             Some((vehicle_id, _)) => (
-                self.vehicles
-                    .iter()
-                    .find(|v| v.id == vehicle_id)
-                    .map_or(0.0, |v| v.path_speed(self.now)),
+                self.vehicles.get(vehicle_id).map_or(0.0, |v| v.path_speed(self.now)),
                 SEATED_VICTIM_REACH,
             ),
             None => (self.clients.by_id(victim_id).map_or(0.0, |c| c.player.last_speed), 0.0),
@@ -734,7 +727,7 @@ impl Roster {
     // Where vehicle `id` stood for rays aimed at `when`: only one they can matter to, where its frames are. A frozen
     // vehicle is held where it stands, a wreck is out of the game's rules.
     pub(super) fn rewound_vehicle(&self, id: u32, when: Instant, rays: &[Ray]) -> Option<ShotRewind> {
-        let v = self.vehicles.iter().find(|v| v.id == id)?;
+        let v = self.vehicles.get(id)?;
         if v.frozen || v.wrecked {
             return None;
         }
@@ -863,7 +856,7 @@ impl Roster {
         let driver_inactive = self.driver_inactive(id);
         let damage = self.shot_damage(shooter, weapon);
         let view_age = self.clients.by_id(shooter).map_or(Duration::ZERO, shot_view_age);
-        let Some(v) = self.vehicles.iter().find(|v| v.id == id) else {
+        let Some(v) = self.vehicles.get(id) else {
             return;
         };
         // Where the shooter saw it: where its controller's copy stood for the ray.
@@ -894,7 +887,7 @@ impl Roster {
         else {
             return;
         };
-        if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == id) {
+        if let Some(v) = self.vehicles.get_mut(id) {
             if v.hit_owner != Some(controller) {
                 v.hit_owner = Some(controller);
                 v.hit_ledger.reset();
@@ -969,12 +962,7 @@ impl Roster {
                         <= reach
             })
         };
-        let vehicle_near = |id: u32, reach: f32| {
-            self.vehicles
-                .iter()
-                .find(|v| v.id == id)
-                .is_some_and(|v| dist2(v.pos) <= reach * reach)
-        };
+        let vehicle_near = |id: u32, reach: f32| self.vehicles.get(id).is_some_and(|v| dist2(v.pos) <= reach * reach);
         // Within `reach` of the end of the ray over `from..=until` alone of a player's or vehicle's way: an object mark's
         // reach holds only there, as its size or parent changed at the ends.
         let player_way_near = |id: u32, reach: f32, from: Instant, until: Instant| {
@@ -987,7 +975,7 @@ impl Roster {
             })
         };
         let vehicle_way_near = |id: u32, reach: f32, from: Instant, until: Instant| {
-            self.vehicles.iter().find(|v| v.id == id).is_some_and(|v| {
+            self.vehicles.get(id).is_some_and(|v| {
                 self.vehicle_poses
                     .get(&id)
                     .map_or(Some(dist2(v.pos).sqrt()), |h| {
@@ -1006,7 +994,7 @@ impl Roster {
             }
             ShotHit::Vehicle { id, epoch } => {
                 client.player.streamed_vehicles.contains(&id)
-                    && self.vehicles.iter().any(|v| v.id == id && v.epoch == epoch)
+                    && self.vehicles.get(id).is_some_and(|v| v.epoch == epoch)
                     && vehicle_near(id, SHOT_HIT_VEHICLE_REACH)
             }
             ShotHit::Object { id } => {
@@ -1086,7 +1074,7 @@ impl Roster {
             .clients
             .by_id(attacker_id)
             .ok_or(StealthKillReject::NoSuchAttacker)?;
-        if attacker.player.frozen || self.vehicles.iter().any(|v| v.remote == Some(attacker_id)) {
+        if attacker.player.frozen || self.vehicles.remote_of(attacker_id).is_some() {
             return Err(StealthKillReject::AttackerFrozen);
         }
         let victim = self.clients.by_id(victim_id).ok_or(StealthKillReject::NoSuchVictim)?;
@@ -1249,20 +1237,21 @@ impl Roster {
     pub(crate) fn fence_scope_change(&mut self, id: u32) -> Option<Send> {
         let now = self.now;
         // Its observers hide it now, even when a resource callback brings it back before the streaming pass
-        // (ADR 0056): the stream-out is what drops its satchels there.
-        for viewer in self.clients.values_mut() {
-            if viewer.player.id != id && viewer.player.streamed_players.contains(id) {
-                viewer.player.streamed_players.remove(id);
-                viewer.player.owed_stream_outs.insert(id);
-                self.events.push(
-                    now,
-                    GameEvent::PlayerStream(PlayerStreamChange {
-                        player: PlayerId(id),
-                        for_player: PlayerId(viewer.player.id),
-                        shown: false,
-                    }),
-                );
-            }
+        // (ADR 0035): the stream-out is what drops its satchels there.
+        for viewer_id in self.viewers.of_player(id).iter() {
+            let Some(viewer) = self.clients.by_id_mut(viewer_id) else {
+                continue;
+            };
+            self.viewers.hide_player(&mut viewer.player, id);
+            viewer.player.owed_stream_outs.insert(id);
+            self.events.push(
+                now,
+                GameEvent::PlayerStream(PlayerStreamChange {
+                    player: PlayerId(id),
+                    for_player: PlayerId(viewer_id),
+                    shown: false,
+                }),
+            );
         }
         let (&addr, c) = self.clients.entry_by_id_mut(id)?;
         c.player.combat.drop_satchels();
@@ -1421,7 +1410,7 @@ impl Roster {
     pub(crate) fn drives_rc(&self, addr: SocketAddr) -> bool {
         self.clients
             .get(&addr)
-            .is_some_and(|c| self.vehicles.iter().any(|v| v.remote == Some(c.player.id)))
+            .is_some_and(|c| self.vehicles.remote_of(c.player.id).is_some())
     }
 
     /// A blast or a vehicle hit the player at `addr`.

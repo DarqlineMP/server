@@ -1,21 +1,23 @@
-//! The voice relay of the game connection (ADR 0067). A thread of its own takes the voice frames the reader opened,
-//! checks them, follows the routes of the last voice pass and sends one sealed copy to each listener. It never holds up
-//! the reader or the server loop: its queue is bounded, and a copy the socket does not take is lost.
+//! The voice relay of the game connection (ADR 0051). A thread of its own takes the voice frames the reader opened,
+//! checks them, follows the routes the voice plane gave it and sends one sealed copy to each listener. It never holds
+//! up the reader or the server loop: its queue is bounded, and a copy the socket does not take is lost. A speaker's route
+//! carries listeners only while it speaks: the first frames of a transmission wait in the relay until the loop picks
+//! them (ADR 0051).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use dlmp_game::{BINDING_LEN, Frame, Sealer};
+use dlmp_game::{BINDING_LEN, Frame};
 use dlmp_voice::wire::{ClientVoice, NEARBY, ServerVoice};
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{Notify, OwnedSemaphorePermit};
 
-use super::{SWEEP, Shared, State};
+use super::{Counts, Link, SWEEP, Shared, State};
 use crate::voice::intake::{Drop, Intake};
-use crate::voice::{Peer, Routes};
+use crate::voice::{Peer, Route, RouteChange, Targets};
 
 /// Voice frames the reader handed over and the relay has not taken yet, all connections together.
 pub(super) const VOICE_QUEUE: usize = 1024;
@@ -23,6 +25,13 @@ pub(super) const VOICE_QUEUE: usize = 1024;
 pub(super) const VOICE_QUEUED_PER_CONNECTION: usize = 16;
 /// How long voice sends nothing after the socket refused a datagram, so the game packets get the room that frees.
 const VOICE_YIELD: Duration = Duration::from_millis(100);
+/// The frames the relay holds for one speaker until a pass picks its listeners: 320 ms of speech. Past it the oldest is
+/// dropped. A speaker holds no room another one needs, so the frames of all are bounded by the connections.
+const HELD_PER_SPEAKER: usize = 16;
+/// How long a held frame stays worth sending: as long as the frames held for one speaker last.
+const HELD_AGE: Duration = Duration::from_millis(20 * HELD_PER_SPEAKER as u64);
+/// How long a speaker's frames wait before the relay asks the loop for its listeners again.
+const ASK_AGAIN: Duration = SWEEP;
 
 /// One voice frame the reader opened, from the connection at `from` with `binding`.
 pub(super) struct VoiceIn {
@@ -47,7 +56,8 @@ pub struct VoiceStats {
     pub dropped_not_allowed: u64,
     /// Frames into a channel the speaker is not a member of, or that does not exist.
     pub dropped_channel: u64,
-    /// Duplicates, late frames, and frames that overlap the last one or jump far ahead of it.
+    /// Duplicates, late frames, frames that overlap the last one or jump far ahead of it, and frames that waited too
+    /// long for the speaker's listeners.
     pub dropped_stale: u64,
     pub dropped_flood: u64,
     /// Frames the reader dropped: the relay's queue, or the connection's share of it, was full.
@@ -76,21 +86,41 @@ fn bump(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
 
+fn bump_by(counter: &AtomicU64, n: usize) {
+    counter.fetch_add(n as u64, Ordering::Relaxed);
+}
+
+/// What the relay's queue brings.
+pub(super) enum RelayIn {
+    Frame(VoiceIn),
+    /// Wakes an idle relay: the loop changed the routes, and frames held for a speaker may have listeners now.
+    Routes,
+}
+
 /// The relay's part of the listener's state.
 #[derive(Default)]
 pub(super) struct VoiceShared {
-    pub(super) routes: RwLock<Arc<Routes>>,
+    // The route of every connection that may transmit, by its address, and how many times the loop changed them.
+    pub(super) routes: RwLock<HashMap<SocketAddr, Arc<Route>>>,
+    pub(super) generation: AtomicU64,
+    // The addresses whose route the loop took away since the relay last looked: their streams end.
+    pub(super) removed: Mutex<Vec<SocketAddr>>,
     // The (player id, token) of every speaker whose frames the relay took since the loop last asked.
     pub(super) talking: Mutex<HashSet<(u32, u32)>>,
+    // The (player id, token) of every speaker whose frames the relay holds for listeners, since the loop last asked.
+    pub(super) waiting: Mutex<HashSet<(u32, u32)>>,
+    // Rung with each new entry of `waiting`.
+    pub(super) asks: Arc<Notify>,
     pub(super) counters: Counters,
+    // The relay's traffic on the wire, its copies to each listener among it.
+    pub(super) wire: Mutex<Counts>,
 }
 
 impl VoiceShared {
-    // Whether the last voice pass gave the connection of `frame` a route; a frame without one is counted and dropped.
+    // Whether the voice plane gave the connection of `frame` a route; a frame without one is counted and dropped.
     pub(super) fn admits(&self, frame: &VoiceIn) -> bool {
         let routes = self.routes.read().expect("the voice routes");
         if routes
-            .speakers
             .get(&frame.from)
             .is_some_and(|route| route.binding == frame.binding)
         {
@@ -101,6 +131,30 @@ impl VoiceShared {
         c.bytes_in.fetch_add(frame.bytes.len() as u64, Ordering::Relaxed);
         bump(&c.dropped_not_allowed);
         false
+    }
+
+    // Applies the plane's changes in order. The removals and the generation change under the table's lock, so whoever
+    // reads the changed table reads them with it.
+    pub(super) fn apply(&self, changes: Vec<RouteChange>) {
+        let mut routes = self.routes.write().expect("the voice routes");
+        let mut removed = self.removed.lock().expect("the removed voice routes");
+        for change in changes {
+            match change {
+                RouteChange::Set(addr, route) => {
+                    routes.insert(addr, Arc::new(route));
+                }
+                RouteChange::Remove(peer) => {
+                    if routes
+                        .get(&peer.addr)
+                        .is_some_and(|route| route.binding == peer.binding)
+                    {
+                        routes.remove(&peer.addr);
+                        removed.push(peer.addr);
+                    }
+                }
+            }
+        }
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn take_stats(&self) -> VoiceStats {
@@ -123,19 +177,30 @@ impl VoiceShared {
 }
 
 /// Runs the relay until the reader is gone or the listener stops.
-pub(super) fn run(shared: Arc<Shared>, socket: UdpSocket, inputs: Receiver<VoiceIn>) {
+pub(super) fn run(shared: Arc<Shared>, socket: UdpSocket, inputs: Receiver<RelayIn>) {
     let mut relay = Relay {
         shared,
         socket,
-        routes: Arc::default(),
         intakes: HashMap::new(),
+        held: HashMap::new(),
+        generation: 0,
         refusals: 0,
         quiet_until: Instant::now(),
     };
     while !relay.shared.stop.load(Ordering::Relaxed) {
-        match inputs.recv_timeout(SWEEP) {
-            Ok(input) => relay.frame(&input),
-            Err(RecvTimeoutError::Timeout) => {}
+        let input = inputs.recv_timeout(SWEEP);
+        // Every change of the routes meets the held frames before the next frame does, also when its wakeup was lost to
+        // a full queue.
+        let generation = relay.shared.voice.generation.load(Ordering::Acquire);
+        if generation != relay.generation {
+            relay.generation = generation;
+            relay.end_removed_streams();
+            relay.sweep_held();
+        }
+        match input {
+            Ok(RelayIn::Frame(input)) => relay.frame(input),
+            Ok(RelayIn::Routes) => {}
+            Err(RecvTimeoutError::Timeout) => relay.sweep_held(),
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }
@@ -160,20 +225,31 @@ pub(super) fn fan_out<'a>(
     false
 }
 
+// The frames held for one speaker with the time each came, oldest first, and when the relay last asked the loop for its
+// listeners.
+struct Held {
+    binding: [u8; BINDING_LEN],
+    player: (u32, u32),
+    frames: VecDeque<(Instant, Vec<u8>)>,
+    asked: Option<Instant>,
+}
+
 struct Relay {
     shared: Arc<Shared>,
     socket: UdpSocket,
-    // The routes the intakes were last pruned against.
-    routes: Arc<Routes>,
     // The frames of each speaker so far, by its address, for the connection of that binding.
     intakes: HashMap<SocketAddr, ([u8; BINDING_LEN], Intake)>,
+    // The frames of speakers whose routes carried no listeners, by address.
+    held: HashMap<SocketAddr, Held>,
+    // The generation of the routes the held frames last met.
+    generation: u64,
     // The socket's refusals last seen, and until when voice yields the socket after the last one.
     refusals: u64,
     quiet_until: Instant,
 }
 
 impl Relay {
-    fn frame(&mut self, input: &VoiceIn) {
+    fn frame(&mut self, input: VoiceIn) {
         let c = &self.shared.voice.counters;
         bump(&c.frames_in);
         c.bytes_in.fetch_add(input.bytes.len() as u64, Ordering::Relaxed);
@@ -181,39 +257,30 @@ impl Relay {
             bump(&c.dropped_malformed);
             return;
         };
-        let routes = self.shared.voice.routes.read().expect("the voice routes").clone();
-        if !Arc::ptr_eq(&routes, &self.routes) {
-            // A speaker the new routes no longer name starts a new stream if it comes back.
-            self.intakes
-                .retain(|addr, (binding, _)| routes.speakers.get(addr).is_some_and(|r| r.binding == *binding));
-            self.routes = routes.clone();
+        let (route, generation) = {
+            let routes = self.shared.voice.routes.read().expect("the voice routes");
+            let generation = self.shared.voice.generation.load(Ordering::Acquire);
+            (
+                routes.get(&input.from).filter(|r| r.binding == input.binding).cloned(),
+                generation,
+            )
+        };
+        // A route taken away and given back since this iteration looked ends its stream before this frame meets it.
+        if generation != self.generation {
+            self.end_removed_streams();
         }
-        let Some(route) = routes.speakers.get(&input.from).filter(|r| r.binding == input.binding) else {
-            bump(&c.dropped_not_allowed);
+        let Some(route) = route else {
+            bump(&self.shared.voice.counters.dropped_not_allowed);
             return;
         };
-        // Listeners who hear the frame in its channel, and listeners who hear it as a voice nearby.
-        let (in_channel, nearby): (&[Peer], &[Peer]) = if frame.channel == NEARBY {
-            match &route.nearby {
-                Some(nearby) => (&[], nearby),
-                None => {
-                    bump(&c.dropped_not_allowed);
-                    return;
-                }
+        // What waited for the listeners goes first. A frame the speaker may not send there takes no place in the stream.
+        if let Some(targets) = &route.targets {
+            self.release(input.from, &route, targets);
+            if !pick(&self.shared.voice.counters, targets, frame.channel) {
+                return;
             }
-        } else {
-            match route.channels.iter().find(|(id, _)| *id == frame.channel) {
-                Some((_, Some(target))) => (&target.members, &target.nearby),
-                Some((_, None)) => {
-                    bump(&c.dropped_not_allowed);
-                    return;
-                }
-                None => {
-                    bump(&c.dropped_channel);
-                    return;
-                }
-            }
-        };
+        }
+        let c = &self.shared.voice.counters;
         let now = Instant::now();
         let (binding, intake) = self
             .intakes
@@ -234,6 +301,140 @@ impl Relay {
                 return;
             }
         }
+        match &route.targets {
+            Some(targets) => self.forward(&route, targets, &frame),
+            None => self.hold(input.from, &route, input.bytes, now),
+        }
+    }
+
+    // Keeps a frame of a speaker whose route carries no listeners until a pass picks them, and asks the loop for that
+    // pass when the speaker starts waiting or has waited a while.
+    fn hold(&mut self, from: SocketAddr, route: &Route, bytes: Vec<u8>, now: Instant) {
+        let c = &self.shared.voice.counters;
+        let player = (route.player_id, route.player_token);
+        let held = self.held.entry(from).or_insert_with(|| Held {
+            binding: route.binding,
+            player,
+            frames: VecDeque::new(),
+            asked: None,
+        });
+        if held.binding != route.binding {
+            // Another connection at the address: what the old one left is nobody's.
+            bump_by(&c.dropped_not_allowed, held.frames.len());
+            *held = Held {
+                binding: route.binding,
+                player,
+                frames: VecDeque::new(),
+                asked: None,
+            };
+        }
+        if held.frames.len() >= HELD_PER_SPEAKER {
+            held.frames.pop_front();
+            bump(&c.dropped_stale);
+        }
+        held.frames.push_back((now, bytes));
+        if held
+            .asked
+            .is_none_or(|at| now.saturating_duration_since(at) >= ASK_AGAIN)
+        {
+            held.asked = Some(now);
+            ask_for(&self.shared.voice, player);
+        }
+    }
+
+    // Sends the frames held for the speaker at `from` now that its route carries listeners, oldest first; one that
+    // waited too long is dropped.
+    fn release(&mut self, from: SocketAddr, route: &Route, targets: &Targets) {
+        let Some(held) = self.held.remove(&from) else {
+            return;
+        };
+        if held.binding != route.binding {
+            bump_by(&self.shared.voice.counters.dropped_not_allowed, held.frames.len());
+            return;
+        }
+        let now = Instant::now();
+        for (at, bytes) in &held.frames {
+            if now.saturating_duration_since(*at) > HELD_AGE {
+                bump(&self.shared.voice.counters.dropped_stale);
+                continue;
+            }
+            if let Some(frame) = ClientVoice::decode(bytes)
+                && pick(&self.shared.voice.counters, targets, frame.channel)
+            {
+                self.forward(route, targets, &frame);
+            }
+        }
+    }
+
+    // A speaker whose route the loop took away starts a new stream if it comes back, and the frames held for it are
+    // dropped, also when the route came back before the relay looked. Only the removed routes are read, so the streams of
+    // every player who ever spoke cost nothing while nobody does.
+    fn end_removed_streams(&mut self) {
+        let removed = std::mem::take(&mut *self.shared.voice.removed.lock().expect("the removed voice routes"));
+        for addr in removed {
+            self.intakes.remove(&addr);
+            if let Some(held) = self.held.remove(&addr) {
+                bump_by(&self.shared.voice.counters.dropped_not_allowed, held.frames.len());
+            }
+        }
+    }
+
+    // The routes changed, or a while passed: the frames of a speaker that got listeners leave, those of one that may no
+    // longer transmit and those that waited too long are dropped, and a speaker still without listeners asks again
+    // after a while.
+    fn sweep_held(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let shared = self.shared.clone();
+        let c = &shared.voice.counters;
+        let addrs: Vec<SocketAddr> = self.held.keys().copied().collect();
+        for addr in addrs {
+            // Read just before its frames leave, so a change the loop made while others left reaches them.
+            let route = {
+                let binding = self.held[&addr].binding;
+                let table = shared.voice.routes.read().expect("the voice routes");
+                table.get(&addr).filter(|r| r.binding == binding).cloned()
+            };
+            match route.as_deref() {
+                None => {
+                    let held = self.held.remove(&addr).expect("held");
+                    bump_by(&c.dropped_not_allowed, held.frames.len());
+                }
+                Some(
+                    route @ Route {
+                        targets: Some(targets), ..
+                    },
+                ) => self.release(addr, route, targets),
+                Some(Route { targets: None, .. }) => {
+                    let held = self.held.get_mut(&addr).expect("held");
+                    while held
+                        .frames
+                        .front()
+                        .is_some_and(|(at, _)| now.saturating_duration_since(*at) > HELD_AGE)
+                    {
+                        held.frames.pop_front();
+                        bump(&c.dropped_stale);
+                    }
+                    if held.frames.is_empty() {
+                        self.held.remove(&addr);
+                    } else if held
+                        .asked
+                        .is_none_or(|at| now.saturating_duration_since(at) >= ASK_AGAIN)
+                    {
+                        held.asked = Some(now);
+                        ask_for(&shared.voice, held.player);
+                    }
+                }
+            }
+        }
+    }
+
+    // One copy of `frame` to each listener its target names, under the speaker's identity. The caller checked the target
+    // (`pick`).
+    fn forward(&mut self, route: &Route, targets: &Targets, frame: &ClientVoice<'_>) {
+        let (in_channel, nearby) = listeners(targets, frame.channel).expect("a target picked");
         self.shared
             .voice
             .talking
@@ -250,14 +451,14 @@ impl Relay {
                 timestamp: frame.timestamp,
                 flags: frame.flags,
                 channel,
-                distance: route.distance,
+                distance: targets.distance,
                 opus: frame.opus,
             }
             .encode()
         };
         // The listeners are picked under the table's lock and sealed for after it, so the reader and the loop's sends
         // never wait for a fan-out.
-        let mut sealers: Vec<(Arc<Sealer>, SocketAddr, usize)> = Vec::new();
+        let mut links: Vec<(Arc<Link>, SocketAddr, usize)> = Vec::new();
         let groups = [(in_channel, frame.channel), (nearby, NEARBY)];
         {
             let table = self.shared.table.lock().expect("the game connection table");
@@ -270,19 +471,19 @@ impl Relay {
                     if listener.binding != peer.binding || !matches!(listener.state, State::Answered(_) | State::Open) {
                         continue;
                     }
-                    sealers.push((listener.sealer.clone(), peer.addr, group));
+                    links.push((listener.link.clone(), peer.addr, group));
                 }
             }
         }
-        if sealers.is_empty() {
+        if links.is_empty() {
             return;
         }
         let envelopes = groups.map(|(listeners, channel)| (!listeners.is_empty()).then(|| envelope(channel)));
-        let out: Vec<(Vec<u8>, SocketAddr)> = sealers
+        let out: Vec<(Vec<u8>, SocketAddr)> = links
             .iter()
-            .filter_map(|(sealer, addr, group)| {
+            .filter_map(|(link, addr, group)| {
                 let bytes = envelopes[*group].as_ref()?;
-                Some((sealer.seal(Frame::Voice, bytes)?, *addr))
+                Some((link.sealer.seal(Frame::Voice, bytes)?, *addr))
             })
             .collect();
         self.send(&out);
@@ -314,11 +515,11 @@ impl Relay {
                     *seen = refusals;
                     *quiet_until = now + VOICE_YIELD;
                 }
-                now >= *quiet_until && !crate::udp_send::send_buffer_half_full(socket)
+                now >= *quiet_until && !crate::udp_io::send_buffer_half_full(socket)
             },
             |at, chunk| {
                 let mut taken = 0;
-                crate::udp_send::send_all(socket, chunk, |i| {
+                crate::udp_io::send_all(socket, chunk, |i| {
                     left[at + i] = true;
                     taken += 1;
                 });
@@ -329,7 +530,7 @@ impl Relay {
             self.quiet_until = Instant::now() + VOICE_YIELD;
         }
         let (mut bytes, mut datagrams) = (0u64, 0u64);
-        let mut table = self.shared.table.lock().expect("the game connection table");
+        let mut wire = self.shared.voice.wire.lock().expect("the relay's counts");
         for ((sealed, to), left) in out.iter().zip(left) {
             if !left {
                 bump(&c.send_failed);
@@ -338,14 +539,51 @@ impl Relay {
             bytes += sealed.len() as u64;
             datagrams += 1;
             // A listener's voice counts in its own traffic, next to its game packets.
-            let peer = table.out_by_peer.entry(*to).or_default();
-            peer.0 += sealed.len() as u64;
-            peer.1 += 1;
+            let peer = wire.by_peer.entry(*to).or_default();
+            peer.bytes += sealed.len() as u64;
+            peer.datagrams += 1;
         }
-        table.wire.out_bytes += bytes;
-        table.wire.out_datagrams += datagrams;
-        drop(table);
+        wire.out_bytes += bytes;
+        wire.out_datagrams += datagrams;
+        drop(wire);
         c.frames_out.fetch_add(datagrams, Ordering::Relaxed);
         c.bytes_out.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+// Asks the loop for the listeners of `player`, whose frames the relay holds.
+fn ask_for(voice: &VoiceShared, player: (u32, u32)) {
+    voice.waiting.lock().expect("the voice waiting set").insert(player);
+    voice.asks.notify_one();
+}
+
+// Listeners who hear a frame to `channel` in that channel, and listeners who hear it as a voice nearby. Err(true) when
+// the speaker may not speak there, Err(false) when it is in no such channel.
+fn listeners(targets: &Targets, channel: u32) -> Result<(&[Peer], &[Peer]), bool> {
+    if channel == NEARBY {
+        return match &targets.nearby {
+            Some(nearby) => Ok((&[], nearby)),
+            None => Err(true),
+        };
+    }
+    match targets.channels.iter().find(|(id, _)| *id == channel) {
+        Some((_, Some(target))) => Ok((&target.members, &target.nearby)),
+        Some((_, None)) => Err(true),
+        None => Err(false),
+    }
+}
+
+// Whether the speaker may send a frame to `channel`; a frame it may not send is counted.
+fn pick(c: &Counters, targets: &Targets, channel: u32) -> bool {
+    match listeners(targets, channel) {
+        Ok(_) => true,
+        Err(true) => {
+            bump(&c.dropped_not_allowed);
+            false
+        }
+        Err(false) => {
+            bump(&c.dropped_channel);
+            false
+        }
     }
 }

@@ -164,7 +164,7 @@ end)
 -- Transform, freeze and colors. Each acts on the vehicle you sit in, or on vehicle [id] (see
 -- own_vehicles.target_vehicle): /vtp <x> <y> <z> moves it, /vbring puts it next to you, /flip rights it, /vpush
 -- <m/s> drives it forward, /vspin <rad/s> spins it, /vfreeze holds it or lets it go, /vcolor <c1> <c2> repaints it,
--- /vinfo shows its state.
+-- /vmodel <model> gives it another model in place, /vinfo shows its state.
 
 -- Seats the player in a vehicle by id (default: the one it spawned with /veh), at the wheel unless a seat is given.
 dlmp.add_command_handler("enter", function(player, id, seat)
@@ -264,6 +264,44 @@ dlmp.add_command_handler("vcolor", function(player, color1, color2, id)
     return true
 end)
 
+dlmp.add_command_handler("vmodel", function(player, model, id)
+    local m = tonumber(model)
+    if not m then
+        player:send_message("usage: /vmodel <model> [vehicle id]")
+        return true
+    end
+    local vehicle = target_vehicle(player, id)
+    if vehicle then
+        report(player, dlmp.set_vehicle_model(vehicle, math.floor(m)))
+    end
+    return true
+end)
+
+-- /vextras <extras|none> [vehicle id]: shows other extras, such as "2,4" or "none".
+dlmp.add_command_handler("vextras", function(player, list, id)
+    local usage = "usage: /vextras <extra,extra|none> [vehicle id]"
+    if not list then
+        player:send_message(usage)
+        return true
+    end
+    local extras = {}
+    if list ~= "none" then
+        for item in (list .. ","):gmatch("([^,]*),") do
+            local digit = item:match("^[1-9]$")
+            if not digit or #extras == 2 then
+                player:send_message(usage)
+                return true
+            end
+            extras[#extras + 1] = tonumber(digit)
+        end
+    end
+    local vehicle = target_vehicle(player, id)
+    if vehicle then
+        report(player, dlmp.set_vehicle_variant(vehicle, extras))
+    end
+    return true
+end)
+
 dlmp.add_command_handler("vinfo", function(player, id)
     local vehicle = target_vehicle(player, id)
     if not vehicle then
@@ -273,6 +311,7 @@ dlmp.add_command_handler("vinfo", function(player, id)
     local pitch, roll, heading = vehicle:rotation()
     local vx, vy, vz = vehicle:velocity()
     local c1, c2 = vehicle:colors()
+    local extras = vehicle:variant() or {}
     local last = vehicle:last_driver()
     player:send_message(
         string.format(
@@ -291,10 +330,11 @@ dlmp.add_command_handler("vinfo", function(player, id)
     )
     player:send_message(
         string.format(
-            "frozen %s, %d seated, last driver %s",
+            "frozen %s, %d seated, last driver %s, extras %s",
             tostring(vehicle:is_frozen()),
             vehicle:occupant_count(),
-            last and last:name() or "none"
+            last and last:name() or "none",
+            #extras > 0 and table.concat(extras, ",") or "none"
         )
     )
     return true

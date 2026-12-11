@@ -1,7 +1,7 @@
-# A protocol envelope: revision check, session token, stale-packet protection and strict decoding
+# A protocol envelope: revision check, stale-packet protection and strict decoding
 
-Status: Accepted (2026-06-15); the per-packet session token is superseded by [ADR 0066](0066-encrypted-game-connection.md): the game connection authenticates
-every packet
+Status: Accepted (2026-06-15); revised 2026-12-11: the per-packet session token gave way to the encrypted connection of
+[ADR 0066](0066-encrypted-game-connection.md).
 
 ## Context
 
@@ -20,14 +20,13 @@ Combat packets and everything after them rely on these being impossible, so the 
 ## Decision
 
 - **The revision is checked in the handshake only.** `ClientHello` carries `protocol_version`, and the server compares
-  it by strict equality. On a mismatch it does not answer at all, so an incompatible client times out on connect
+  it by strict equality. On a mismatch it closes the connection with the code `version` and sends no `ServerHello`
   (fail-closed). The client checks the revision in `ServerHello` as well. Packets after the handshake carry no version
   byte: both sides are already known to be compatible, and a per-packet byte would cost on every frame for nothing. See
   [Handshake](../protocol/connection.md#handshake).
-- **Every Client → Server packet after the handshake echoes the session token.** The server issues it in `ServerHello`
-  and drops any packet whose token does not match the one bound to the sender address. This discards stray and stale
-  datagrams, including those of an earlier connection from the same address. The token is a secret, separate from the
-  player's public generation ([ADR 0042](0042-session-secret-and-return-address-cookie.md)).
+- **A Client → Server packet belongs to its connection.** Every datagram is authenticated under the keys of one
+  encrypted connection and accepted once ([ADR 0066](0066-encrypted-game-connection.md)), so a stray datagram, a
+  replayed one or one of an earlier connection from the same address is dropped before it is decoded.
 - **Server → Client packets about a player carry its generation (`player_token`).** The generation is unique for the
   lifetime of the server process and grows monotonically. A receiver keeps, per `player_id`, the live generation and a
   tombstone of the generation that has just left. A new generation means the id was reused (even if its `PlayerLeave`
@@ -63,3 +62,5 @@ Combat packets and everything after them rely on these being impossible, so the 
   handshake. Rejected.
 - **Identifying a client by its address alone.** Any datagram from that address, including an old one, would pass as
   valid. Rejected.
+- **A session token echoed in every Client → Server packet.** The first form of this envelope. Anyone on the path could
+  read and replay the token, while the encrypted connection authenticates every packet. Rejected.

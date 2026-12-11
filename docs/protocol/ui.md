@@ -235,6 +235,59 @@ Total: 78 bytes.
 
 Example: [`player_list_entry.bin`](../fixtures/protocol/player_list_entry.bin).
 
+### PlayerListShown (0xC6)
+
+Client → Server, reliable event lane: how many rows of other players the sender's player list shows on screen.
+
+```
+[u8  packet_id = 0xC6]
+[u32 event_id]
+[u16 rows]             // 0..=999; 0 = the list is closed
+```
+
+Total: 7 bytes.
+
+- The list shows rows in ascending `id` order while they fit on the screen, so the rows on screen are the first `rows`
+  rows of the list by `id`. The sender's own row is not counted.
+- The client sends the number when it changes: when the list opens or closes and when more or fewer rows fit on the
+  screen. It does not send it while it waits for its login ([PreAuth](connection.md#serverhello-0x02)). A new
+  connection starts with a closed list.
+- The server stores the number and replies with the ack only; [PlayerListPing](#playerlistping-0xbe) reads it once per
+  second, so opening and closing the list does not add sends. The server drops a `rows` of `MAX_PLAYERS` or more
+  ([Player IDs](connection.md#player-ids-and-the-player-limit)) and keeps the previous number.
+
+Example: [`player_list_shown.bin`](../fixtures/protocol/player_list_shown.bin).
+
+### PlayerListPing (0xBE)
+
+Server → Client, unreliable: the ping of the rows the recipient's player list shows.
+
+```
+[u8  packet_id = 0xBE]
+[u8  count]            // 1..=195
+count × {
+  [u32 id]
+  [u16 ping_ms]        // as ServerKeepalive.rtt_ms: 65535 not measured yet, larger values 65534
+}
+```
+
+Total: 2 bytes plus 6 per row, at most 1172 bytes: one game datagram.
+
+- Sent once per second with every `ServerKeepalive` while the recipient's list is open: one packet with the first
+  `rows` ([PlayerListShown](#playerlistshown-0xc6)) rows by `id` of the list as the server last reconciled it, at most
+  195. A closed list, or an open list with no rows, gets none.
+- `ping_ms` is the player's connection RTT ([Connection RTT](connection.md#serverkeepalive-0x8c)), the value
+  `Player:ping` returns at the time of sending.
+- The packet carries no row of the recipient: the client shows its own `ServerKeepalive.rtt_ms` there.
+- The client drops a packet with `count` out of range, a length other than `2 + 6 × count` or an `id` of `MAX_PLAYERS`
+  or more ([Player IDs](connection.md#player-ids-and-the-player-limit)), and skips a row of an `id` its list does not
+  hold. A replaced row keeps its ping; a new row has none until the next packet.
+- The client applies a packet as it arrives. The packet carries no generation or sequence: a delayed or reordered
+  packet, with a row of an id's previous owner too, stands until a later packet carries the row. The values only affect
+  drawing.
+
+Example: [`player_list_ping.bin`](../fixtures/protocol/player_list_ping.bin).
+
 ### UiTheme (0x61)
 
 Server → Client, reliable event lane, critical: the look of the built-in UI, server-wide. Sent to every connection on a
@@ -285,6 +338,7 @@ the default theme.
 [u8  radar_zoom]   // how far the radar sees, 50..=200 percent of the game's own range
 [u8  radar_zoom_out] // 1 lets the player's Radar zoom out key widen the radar for a while, 0 does not
 [u8  radar_rotation] // 0 the radar turns with the camera, 1 the north stays up
+[u8  player_list_ping] // 1 the player list shows the ping column (PlayerListPing), 0 it does not
 [u8  label_len]    // then the three texts of the corner label, each a length 0..=31 and that many bytes:
 [..  label]        // the name, in color_text
 [u8  label_accent_len]
@@ -293,17 +347,17 @@ the default theme.
 [..  label_note]   // what stands after the name; empty = the player's name
 ```
 
-Total: 118..211 bytes; no bytes follow the texts. When both name texts are empty, the label shows the word DarqlineMP.
+Total: 119..212 bytes; no bytes follow the texts. When both name texts are empty, the label shows the word DarqlineMP.
 Each text is one line of UTF-8 without NUL; the client rejects any other text and cuts what it shows to the screen
 width.
 
 Default: every widget except the speedometer (`widgets = 0x01FF`), every component of the game's HUD except the
 vehicle name (`game_hud = 0x06FF`), all of them drawn by the built-in widgets (`game_hud_core = 0x07FF`) where the game puts them (the radar and the radio station at the bottom left, the area and
-vehicle names at the bottom right, the rest at the top right) at 100 percent, shown on demand in the column arrangement, a built-in radar as a rectangle with a bevelled corner and a plain frame of 4 in `03040A` (end color `B548FF`) that sees as far as the game's own, turns with the camera and lets the player zoom it out, the money in the theme's bold face, km/h, the voice indicator at the bottom center,
+vehicle names at the bottom right, the rest at the top right) at 100 percent, shown on demand in the column arrangement, a built-in radar as a rectangle with a bevelled corner and a plain frame of 4 in `03040A` (end color `B548FF`) that sees as far as the game's own, turns with the camera and lets the player zoom it out, the ping column in the player list, the money in the theme's bold face, km/h, the voice indicator at the bottom center,
 empty texts, sans, 18, 10 lines, rail for the kill feed, the status lines and the built-in game HUD widgets, chip for the countdown, width 0.42, opacity 0.72, glow 1, colors `F2F4FF`, `7DB4FF`,
 `A4A9C4`, `009DFF`, `B548FF`, `03040A`, `F2F4FF`, `B548FF`, `F2F4FF`, `009DFF`, `6BE38A` (in field order).
 
-The client rejects a value out of range (including NaN), an unknown font, look or place, an unknown `game_hud` or `game_hud_core` bit, an unknown radar shape or gradient, an unknown money face, an unknown `hud_show`, `hud_arrangement` or `radar_rotation`, a `radar_zoom` out of range, a `radar_zoom_out` other than 0 or 1, a frame wider than 8 and a color
+The client rejects a value out of range (including NaN), an unknown font, look or place, an unknown `game_hud` or `game_hud_core` bit, an unknown radar shape or gradient, an unknown money face, an unknown `hud_show`, `hud_arrangement` or `radar_rotation`, a `radar_zoom` out of range, a `radar_zoom_out` or `player_list_ping` other than 0 or 1, a frame wider than 8 and a color
 above `0xFFFFFF`.
 
 A component whose place is the game's own keeps the arrangement of `hud_arrangement`; a scale makes it bigger or

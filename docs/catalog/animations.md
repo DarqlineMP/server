@@ -5,7 +5,9 @@ outline: 2
 # Animations
 
 [`Player:apply_animation`](../../resources/.types/dlmp.lua#Player:apply_animation) plays an animation by its block,
-`lib`, and its `name`; neither is case-sensitive. An unknown name plays nothing. Click an entry to copy both:
+`lib`, and its `name`; neither is case-sensitive. An unknown name plays nothing. A resource's own blocks are
+`"<resource>.<block>"` ([Character animations](../scripting/resources.md#character-animations)). Click an entry to copy
+both:
 
 ```lua
 player:apply_animation({ lib = "DANCING", name = "DAN_LOOP_A", looped = true })

@@ -1,6 +1,7 @@
 # Death and respawn: server-owned life state plus reliable lifecycle events
 
-Status: Accepted (2026-06-25)
+Status: Accepted (2026-06-25); revised 2026-12-11: the frame carries `alive` only, and the server keeps the life
+generation ([ADR 0117](0117-lean-frames.md)).
 
 ## Context
 
@@ -24,12 +25,12 @@ respawn rule. A death, on the other hand, is first seen by the victim's own game
 ### Life state is the server's
 
 - The server keeps each player's life state: `alive`, the life generation, and whether a granted respawn is still
-  unconfirmed. It stamps `alive` and the generation (`death_epoch`) into every relayed frame; the values the client put
-  there are not relayed. A client cannot fake a revival through `PlayerSync`.
+  unconfirmed. It stamps `alive` into every relayed frame; the value the client put there is not relayed. A client
+  cannot fake a revival through `PlayerSync`.
 - While the server holds a player alive, the relayed health is never lethal: a frame with `hp <= 0` is relayed with
   `hp = 1`, so a receiver never sees a living player at zero health without a death event.
-- The frame keeps `alive` as state (for a late show and to stop replaying input on a corpse) and `death_epoch` as the
-  generation; neither triggers a death or a respawn on the receiver.
+- The frame keeps `alive` as state (for a late show and to stop replaying input on a corpse); it triggers neither a
+  death nor a respawn on the receiver.
 
 ### Death is reported by the victim and committed once
 
@@ -78,8 +79,8 @@ respawn rule. A death, on the other hand, is first seen by the victim's own game
   per event type.
 - The death commit and the respawn grant are the natural points for gamemode events; `player_death` and `player_spawn`
   are raised there.
-- `death_epoch` in the frame may become redundant now that the edges are events; removing it waits for a per-packet
-  life check of combat traffic.
+- The life generation is not on the frame ([ADR 0117](0117-lean-frames.md)): the edges are events, and no receiver
+  needs it there.
 
 ## Alternatives considered
 

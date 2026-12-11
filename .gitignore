@@ -10,6 +10,8 @@
 /server_secrets.key
 /server_secrets.key.tmp
 /data/
+# Compiled model images kept between starts (ADR 0074): deleting them costs only time.
+/cache/
 # Drafts of the map editor: the maps themselves are committed with their resource.
 /resources/*/maps/.autosave/
 # The signing key of the web auth provider example, made on its first run.

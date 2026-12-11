@@ -1,11 +1,12 @@
-//! Handles of pickups, objects, actors and effects.
+//! Handles of pickups, objects, actors, effects and sounds.
 
 use mlua::{AnyUserData, IntoLuaMulti, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value};
 
 use crate::resource::actions;
 use crate::resource::args;
 use crate::resource::dispatch::{self, SharedDispatch};
-use crate::sdk::{ActorAimTarget, ActorId, EffectId, ObjectId, ObjectParentId, PickupId};
+use crate::roster::EntityKey;
+use crate::sdk::{ActorAimTarget, ActorId, EffectId, ObjectId, ObjectParentId, PickupId, SoundEntity, SoundId};
 
 use super::players::{LuaPlayer, player_arg};
 use super::vehicles::{LuaVehicle, vehicle_arg};
@@ -72,6 +73,11 @@ impl UserData for LuaObject {
                 None => (Value::Nil, format!("object {} not found", this.id.0)).into_lua_multi(lua),
             }
         });
+        methods.add_method("set_model", |lua, this, model: u16| {
+            actions::act(lua, &this.ctx, |api| {
+                api.set_object_model(this.id, model).map(|(_, v)| v)
+            })
+        });
         methods.add_method("position", |lua, this, ()| {
             match dispatch::read(&this.ctx, |api| api.object_pose(this.id))? {
                 Some((pos, _)) => (pos[0], pos[1], pos[2]).into_lua_multi(lua),
@@ -98,6 +104,17 @@ impl UserData for LuaObject {
         });
         methods.add_method("set_broken", |lua, this, on: bool| {
             actions::act(lua, &this.ctx, |api| api.set_object_broken(this.id, on).map(|(_, v)| v))
+        });
+        methods.add_method("has_collision", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.object_has_collision(this.id))? {
+                Some(on) => on.into_lua_multi(lua),
+                None => (Value::Nil, format!("object {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("set_collision", |lua, this, on: bool| {
+            actions::act(lua, &this.ctx, |api| {
+                api.set_object_collision(this.id, on).map(|(_, v)| v)
+            })
         });
         methods.add_method("scale", |lua, this, ()| {
             match dispatch::read(&this.ctx, |api| api.object_scale(this.id))? {
@@ -130,6 +147,34 @@ impl UserData for LuaObject {
             actions::act(lua, &this.ctx, |api| {
                 api.set_object_material(this.id, slot, look).map(|(_, v)| v)
             })
+        });
+        methods.add_method(
+            "set_texture",
+            |lua, this, (texture, image): (String, Option<String>)| {
+                super::set_entity_texture(lua, &this.ctx, EntityKey::Object(this.id.0), texture, image)
+            },
+        );
+        methods.add_method("textures", |lua, this, ()| {
+            super::entity_textures(
+                lua,
+                &this.ctx,
+                EntityKey::Object(this.id.0),
+                &format!("object {}", this.id.0),
+            )
+        });
+        methods.add_method(
+            "set_effect",
+            |lua, this, (texture, effect): (String, Option<String>)| {
+                super::set_entity_effect(lua, &this.ctx, EntityKey::Object(this.id.0), texture, effect)
+            },
+        );
+        methods.add_method("effects", |lua, this, ()| {
+            super::entity_effects(
+                lua,
+                &this.ctx,
+                EntityKey::Object(this.id.0),
+                &format!("object {}", this.id.0),
+            )
         });
         methods.add_method("set_position", |lua, this, (x, y, z): (f32, f32, f32)| {
             actions::act(lua, &this.ctx, |api| api.set_object_position(this.id, [x, y, z]))
@@ -266,6 +311,69 @@ impl UserData for LuaActor {
         methods.add_method("set_weapon", |lua, this, weapon: u8| {
             actions::act(lua, &this.ctx, |api| api.set_actor_weapon(this.id, weapon))
         });
+        methods.add_method("wear_clothes", |lua, this, item: String| {
+            actions::act(lua, &this.ctx, |api| api.wear_actor_clothes(this.id, &item))
+        });
+        methods.add_method("remove_clothes", |lua, this, slot: String| {
+            actions::act(lua, &this.ctx, |api| api.remove_actor_clothes(this.id, &slot))
+        });
+        methods.add_method(
+            "set_texture",
+            |lua, this, (texture, image): (String, Option<String>)| {
+                super::set_entity_texture(lua, &this.ctx, EntityKey::Actor(this.id.0), texture, image)
+            },
+        );
+        methods.add_method("replace_animation", |lua, this, args: (String, String, String)| {
+            super::replace_animation(lua, &this.ctx, EntityKey::Actor(this.id.0), args)
+        });
+        methods.add_method(
+            "restore_animation",
+            |lua, this, args: (Option<String>, Option<String>)| {
+                super::restore_animation(lua, &this.ctx, EntityKey::Actor(this.id.0), args)
+            },
+        );
+        methods.add_method("replaced_animations", |lua, this, ()| {
+            super::replaced_animations(
+                lua,
+                &this.ctx,
+                EntityKey::Actor(this.id.0),
+                &format!("actor {}", this.id.0),
+            )
+        });
+        methods.add_method("textures", |lua, this, ()| {
+            super::entity_textures(
+                lua,
+                &this.ctx,
+                EntityKey::Actor(this.id.0),
+                &format!("actor {}", this.id.0),
+            )
+        });
+        methods.add_method(
+            "set_effect",
+            |lua, this, (texture, effect): (String, Option<String>)| {
+                super::set_entity_effect(lua, &this.ctx, EntityKey::Actor(this.id.0), texture, effect)
+            },
+        );
+        methods.add_method("effects", |lua, this, ()| {
+            super::entity_effects(
+                lua,
+                &this.ctx,
+                EntityKey::Actor(this.id.0),
+                &format!("actor {}", this.id.0),
+            )
+        });
+        methods.add_method("clothes", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.actor_clothes(this.id))? {
+                Some(items) => {
+                    let t = lua.create_table()?;
+                    for (slot, item) in items {
+                        t.set(slot, item)?;
+                    }
+                    (Value::Table(t), Value::Nil).into_lua_multi(lua)
+                }
+                None => (Value::Nil, format!("actor {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
         // aim_at(player) or aim_at(x, y, z).
         methods.add_method("aim_at", |lua, this, args: MultiValue| {
             let target = match args.front() {
@@ -354,6 +462,81 @@ impl UserData for LuaEffect {
             }
         });
     }
+}
+
+/// `sound:id()`, `sound:url()`, `sound:volume()`, `sound:distance()`, `sound:position()` (the offset when attached),
+/// `sound:attached_to()` (nil for a sound at a point); reads are `nil, err` once it is gone, also with its entity.
+pub(crate) struct LuaSound {
+    pub id: SoundId,
+    pub ctx: SharedDispatch,
+}
+
+impl LuaSound {
+    fn read<R: IntoLuaMulti>(
+        &self,
+        lua: &mlua::Lua,
+        get: impl FnOnce(crate::sdk::SoundParams) -> R,
+    ) -> mlua::Result<MultiValue> {
+        match dispatch::read(&self.ctx, |api| api.sound(self.id))? {
+            Some(sound) => get(sound).into_lua_multi(lua),
+            None => (Value::Nil, format!("sound {} not found", self.id.0)).into_lua_multi(lua),
+        }
+    }
+}
+
+impl UserData for LuaSound {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other.borrow::<LuaSound>().map(|s| s.id == this.id).unwrap_or(false))
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(format!("sound:{}", this.id.0)));
+        methods.add_method("id", |_, this, ()| Ok(this.id.0));
+        methods.add_method("url", |lua, this, ()| this.read(lua, |s| s.url));
+        methods.add_method("volume", |lua, this, ()| this.read(lua, |s| s.volume));
+        methods.add_method("distance", |lua, this, ()| this.read(lua, |s| s.distance));
+        methods.add_method("position", |lua, this, ()| {
+            this.read(lua, |s| (s.pos[0], s.pos[1], s.pos[2]))
+        });
+        methods.add_method("attached_to", |lua, this, ()| {
+            let Some(sound) = dispatch::read(&this.ctx, |api| api.sound(this.id))? else {
+                return (Value::Nil, format!("sound {} not found", this.id.0)).into_lua_multi(lua);
+            };
+            let ctx = this.ctx.clone();
+            match sound.attach {
+                None => Value::Nil.into_lua_multi(lua),
+                Some(SoundEntity::Player(id)) => LuaPlayer::new(crate::sdk::PlayerId(id), &ctx).into_lua_multi(lua),
+                Some(SoundEntity::Vehicle(id)) => LuaVehicle {
+                    id: crate::sdk::VehicleId(id),
+                    ctx,
+                }
+                .into_lua_multi(lua),
+                Some(SoundEntity::Object(id)) => LuaObject { id: ObjectId(id), ctx }.into_lua_multi(lua),
+                Some(SoundEntity::Actor(id)) => LuaActor { id: ActorId(id), ctx }.into_lua_multi(lua),
+            }
+        });
+    }
+}
+
+pub(crate) fn sound_arg(ud: &AnyUserData) -> mlua::Result<SoundId> {
+    ud.borrow::<LuaSound>()
+        .map(|s| s.id)
+        .map_err(|_| mlua::Error::RuntimeError("expected a sound handle".into()))
+}
+
+/// A player, vehicle, object or actor a sound follows.
+pub(crate) fn sound_entity_arg(ud: &AnyUserData) -> mlua::Result<SoundEntity> {
+    if let Ok(p) = player_arg(ud) {
+        return Ok(SoundEntity::Player(p.0));
+    }
+    if let Ok(v) = vehicle_arg(ud) {
+        return Ok(SoundEntity::Vehicle(v.0));
+    }
+    if let Ok(o) = object_arg(ud) {
+        return Ok(SoundEntity::Object(o.0));
+    }
+    actor_arg(ud)
+        .map(|a| SoundEntity::Actor(a.0))
+        .map_err(|_| mlua::Error::RuntimeError("expected a player, vehicle, object or actor handle".into()))
 }
 
 pub(crate) fn effect_arg(ud: &AnyUserData) -> mlua::Result<EffectId> {

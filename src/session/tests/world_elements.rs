@@ -9,10 +9,11 @@ use crate::protocol::{
     MAX_TABLE_CELL_LEN, MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, TABLE_ALIGN_LEFT, TABLE_ALIGN_RIGHT, TABLE_COLUMN_TITLE_LEN,
 };
 use crate::protocol::{MENU_INPUT_BACK, MENU_INPUT_SELECT, MENU_NO_ITEM, ObjectMaterial};
+use crate::protocol::{WORLD_MARKER_ARROW, WORLD_MARKER_CORONA, WORLD_MARKER_CYLINDER};
 use crate::reliable::MAX_PENDING_RELIABLE;
 use crate::sdk::{
     Attach, BlipParams, BuildingRemovalParams, CheckpointParams, DialogParams, GangZoneParams, LabelParams,
-    MaterialLook, ObjectParams, ObjectParentId, SeaLevelParams, TableCell, TableColumn, TableParams,
+    MaterialLook, ObjectParams, ObjectParentId, SeaLevelParams, TableCell, TableColumn, TableParams, WorldMarkerParams,
 };
 
 fn label(pos: [f32; 3]) -> LabelParams {
@@ -294,6 +295,8 @@ fn an_attached_label_is_measured_from_itself_and_a_vehicle_blip_starts_at_the_ve
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid");
     let (_, sends) = s
@@ -337,6 +340,8 @@ fn a_label_on_a_vehicle_is_shown_only_while_the_vehicle_is_streamed() {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid");
     let (_, sends) = s
@@ -374,6 +379,8 @@ fn a_blip_is_filtered_by_scope_not_distance_and_goes_with_its_vehicle() {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid");
     let (id, sends) = s
@@ -591,6 +598,8 @@ fn a_blip_on_a_vehicle_outside_the_world_stays_where_the_client_accepts_it() {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid");
     // No API puts it there; the blip must hold even so.
@@ -652,6 +661,7 @@ fn object(pos: [f32; 3]) -> ObjectParams {
         viewer: None,
         scope: WorldScope::default(),
         scale: 1.0,
+        collision: true,
     }
 }
 
@@ -844,6 +854,8 @@ fn a_vehicle_removal_takes_what_it_carries() {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid");
     let (carried, _) = s
@@ -1366,6 +1378,7 @@ fn a_map_with_a_size_the_world_has_no_room_for_creates_nothing() {
         stream_distance: 100.0,
         scale,
         materials: Vec::new(),
+        collision: true,
         spawn: true,
     };
     let document = MapDocument {
@@ -1414,6 +1427,7 @@ fn a_map_object_of_a_resource_model_loads_while_its_resource_runs() {
         stream_distance: 100.0,
         scale: 1.0,
         materials: Vec::new(),
+        collision: true,
         spawn: true,
     };
     let document = MapDocument {
@@ -1444,8 +1458,21 @@ fn a_map_object_of_a_resource_model_loads_while_its_resource_runs() {
     let compiled = CompiledModel {
         bytes: vec![0; 16],
         reach: 2.0,
+        tuning: None,
+        breakable: false,
+        timed_or_moving: false,
+        timed: false,
+        material_names: Vec::new(),
+        images: Vec::new(),
     };
-    let run = ClientResource::with_models("props", 1, Vec::new(), vec![("ramp".into(), 3095, compiled)]).unwrap();
+    let ramp = crate::resource_models::DeclaredModel {
+        name: "ramp".into(),
+        base: 3095,
+        replaces: None,
+        chosen: false,
+        compiled,
+    };
+    let run = ClientResource::with_models("props", 1, Vec::new(), vec![ramp], Vec::new(), Vec::new()).unwrap();
     s.api().add_client_resource(std::sync::Arc::new(run)).unwrap();
     let (loaded, _) = load(&mut s).expect("loads");
     let number = s.api().resource_model("props", "ramp").expect("running");
@@ -1973,6 +2000,231 @@ fn an_air_checkpoint_is_a_sphere_and_a_removed_one_is_silent() {
     sync_at(&mut s, 3, addr(1), at);
     s.api().remove_checkpoint(id).expect("known");
     assert!(crossings(&mut s).is_empty(), "the entry went with it, no leave");
+}
+
+fn world_marker(kind: u8, pos: [f32; 3], viewer: Option<u32>) -> WorldMarkerParams {
+    WorldMarkerParams {
+        kind,
+        pos,
+        size: 2.0,
+        color: 0xFFC000,
+        alpha: 0xFF,
+        target: pos,
+        viewer: viewer.map(PlayerId),
+        scope: WorldScope::default(),
+    }
+}
+
+// World marker shows (true) and hides (false) in `sends`, per recipient.
+fn world_marker_edges(sends: &[Send]) -> Vec<(SocketAddr, bool)> {
+    sends
+        .iter()
+        .filter_map(|send| match send.packet {
+            Outbound::WorldMarker { active, .. } => Some((send.to[0], active)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn marker_crossings(s: &mut Session) -> Vec<(u32, u32, bool)> {
+    drain!(s, WorldMarker)
+        .into_iter()
+        .map(|e| (e.player.0, e.marker.0, e.entered))
+        .collect()
+}
+
+#[test]
+fn a_world_marker_reaches_everyone_in_its_scope_or_its_one_player() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    join(&mut s, addr(2));
+    let at = spawn_pos(&mut s);
+    let (everyone, sends) = s
+        .api()
+        .add_world_marker(world_marker(WORLD_MARKER_CYLINDER, offset(at, 50.0), None))
+        .expect("valid");
+    let mut edges = world_marker_edges(&sends);
+    edges.sort();
+    assert_eq!(edges, vec![(addr(1), true), (addr(2), true)]);
+    let (_, sends) = s
+        .api()
+        .add_world_marker(world_marker(WORLD_MARKER_ARROW, offset(at, 50.0), Some(1)))
+        .expect("valid");
+    assert_eq!(world_marker_edges(&sends), vec![(addr(2), true)], "only its player");
+    let hidden = s.api().set_virtual_world(PlayerId(0), 7).expect("known");
+    assert_eq!(world_marker_edges(&hidden), vec![(addr(1), false)], "another scope");
+    let hides = s.api().remove_world_marker(everyone).expect("known");
+    assert_eq!(world_marker_edges(&hides), vec![(addr(2), false)]);
+    assert_eq!(
+        s.api().remove_world_marker(everyone),
+        Err(ApiError::WorldMarkerNotFound(everyone))
+    );
+
+    let bad = [
+        WorldMarkerParams {
+            kind: WORLD_MARKER_CORONA + 1,
+            ..world_marker(WORLD_MARKER_CYLINDER, at, None)
+        },
+        WorldMarkerParams {
+            size: 0.0,
+            ..world_marker(WORLD_MARKER_CYLINDER, at, None)
+        },
+        WorldMarkerParams {
+            size: f32::NAN,
+            ..world_marker(WORLD_MARKER_CYLINDER, at, None)
+        },
+        WorldMarkerParams {
+            color: 0x100_0000,
+            ..world_marker(WORLD_MARKER_CYLINDER, at, None)
+        },
+        world_marker(WORLD_MARKER_CYLINDER, [9000.0, 0.0, 0.0], None),
+        world_marker(WORLD_MARKER_CYLINDER, at, Some(9)),
+    ];
+    for params in bad {
+        assert!(s.api().add_world_marker(params).is_err(), "{params:?}");
+    }
+}
+
+#[test]
+fn any_player_crosses_a_world_marker_by_its_shape() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    join(&mut s, addr(2));
+    let at = spawn_pos(&mut s);
+    let far = offset(at, 20.0);
+    sync_at(&mut s, 1, addr(1), far);
+    sync_at(&mut s, 1, addr(2), far);
+    let (id, _) = s
+        .api()
+        .add_world_marker(world_marker(WORLD_MARKER_CYLINDER, at, None))
+        .expect("valid");
+    assert!(marker_crossings(&mut s).is_empty(), "outside when created");
+
+    sync_at(&mut s, 2, addr(2), offset([at[0], at[1], at[2] + 1.0], 1.5));
+    assert_eq!(marker_crossings(&mut s), vec![(1, id.0, true)], "within the tube");
+    assert_eq!(s.api().world_marker_players(id), Some(vec![PlayerId(1)]));
+    sync_at(&mut s, 3, addr(2), [at[0], at[1], at[2] - 0.5]);
+    assert_eq!(marker_crossings(&mut s), vec![(1, id.0, false)], "below the base");
+    sync_at(&mut s, 4, addr(2), [at[0], at[1], at[2] + 2.5]);
+    assert!(marker_crossings(&mut s).is_empty(), "above the top");
+
+    let (ball, _) = s
+        .api()
+        .add_world_marker(world_marker(WORLD_MARKER_ARROW, [at[0], at[1], at[2] + 2.5], None))
+        .expect("valid");
+    assert_eq!(
+        marker_crossings(&mut s),
+        vec![(1, ball.0, true)],
+        "created around the player"
+    );
+    sync_at(&mut s, 5, addr(2), [at[0] + 1.5, at[1] + 1.5, at[2] + 2.5]);
+    assert_eq!(
+        marker_crossings(&mut s),
+        vec![(1, ball.0, false)],
+        "a sphere: the corner is out"
+    );
+
+    // Moving it onto a player checks again at once; removing it raises nothing.
+    s.api().edit_world_marker(ball, |m| m.pos = far).expect("known");
+    assert_eq!(marker_crossings(&mut s), vec![(0, ball.0, true)]);
+    s.api().remove_world_marker(ball).expect("known");
+    assert!(marker_crossings(&mut s).is_empty(), "no leave");
+    assert_eq!(
+        s.api().edit_world_marker(ball, |m| m.size = 3.0),
+        Err(ApiError::WorldMarkerNotFound(ball))
+    );
+    assert!(s.api().edit_world_marker(id, |m| m.size = -1.0).is_err());
+}
+
+#[test]
+fn a_world_marker_of_one_player_is_crossed_by_that_player_only() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    join(&mut s, addr(2));
+    let at = spawn_pos(&mut s);
+    sync_at(&mut s, 1, addr(1), at);
+    sync_at(&mut s, 1, addr(2), at);
+    let (id, _) = s
+        .api()
+        .add_world_marker(world_marker(WORLD_MARKER_CORONA, at, Some(1)))
+        .expect("valid");
+    assert_eq!(marker_crossings(&mut s), vec![(1, id.0, true)]);
+    s.api().kick(PlayerId(1), "bye").expect("known");
+    assert!(s.api().world_marker(id).is_none(), "it goes with its player");
+}
+
+#[test]
+fn a_viewer_is_shown_the_nearest_models_and_coronas_apart() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    let at = spawn_pos(&mut s);
+    sync_at(&mut s, 1, addr(1), at);
+    let mut shown = 0;
+    for i in 0..14 {
+        let (_, sends) = s
+            .api()
+            .add_world_marker(world_marker(WORLD_MARKER_CYLINDER, offset(at, 10.0 + i as f32), None))
+            .expect("valid");
+        shown += world_marker_edges(&sends).iter().filter(|e| e.1).count();
+    }
+    assert_eq!(shown, 12, "the nearest 12 models");
+    let (_, sends) = s
+        .api()
+        .add_world_marker(world_marker(WORLD_MARKER_CORONA, offset(at, 90.0), None))
+        .expect("valid");
+    assert_eq!(
+        world_marker_edges(&sends),
+        vec![(addr(1), true)],
+        "a corona takes no model slot"
+    );
+    let (_, sends) = s
+        .api()
+        .add_world_marker(world_marker(WORLD_MARKER_ARROW, offset(at, 1.0), None))
+        .expect("valid");
+    let mut edges = world_marker_edges(&sends);
+    edges.sort();
+    assert_eq!(
+        edges,
+        vec![(addr(1), false), (addr(1), true)],
+        "a nearer one takes the farthest's place"
+    );
+}
+
+#[test]
+fn a_model_turning_into_a_corona_frees_its_slot_before_the_next_model_is_shown() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    let at = spawn_pos(&mut s);
+    sync_at(&mut s, 1, addr(1), at);
+    let mut ids = Vec::new();
+    for i in 0..13 {
+        let (id, _) = s
+            .api()
+            .add_world_marker(world_marker(WORLD_MARKER_CYLINDER, offset(at, 10.0 + i as f32), None))
+            .expect("valid");
+        ids.push(id);
+    }
+    let sends = s
+        .api()
+        .edit_world_marker(ids[0], |m| m.kind = WORLD_MARKER_CORONA)
+        .expect("known");
+    let shows: Vec<(u32, u8)> = sends
+        .iter()
+        .filter_map(|send| match send.packet {
+            Outbound::WorldMarker {
+                marker_id,
+                kind,
+                active: true,
+                ..
+            } => Some((marker_id, kind)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        shows,
+        vec![(ids[0].0, WORLD_MARKER_CORONA), (ids[12].0, WORLD_MARKER_CYLINDER)],
+        "the kind change goes first"
+    );
 }
 
 fn dialog(kind: u8) -> DialogParams {

@@ -13,7 +13,7 @@ use crate::event::{
 };
 use crate::ids::{PlayerId, VehicleId};
 use crate::protocol::{Outbound, VehicleDamageStatus, VehicleState};
-use crate::roster::Flood;
+use crate::roster::{Flood, FrameSubject};
 use crate::session::{Send, Session};
 
 impl Session {
@@ -120,7 +120,14 @@ impl Session {
             sends.extend(out);
             return Ok(sends);
         }
-        for (to, relation) in self.roster.split_by_relation(sender_id, accepted.to) {
+        let to = self.roster.frame_viewers(
+            FrameSubject::Vehicle(vehicle_id),
+            Some(sender_id),
+            state.pos,
+            accepted.relay_seq,
+            false,
+        );
+        if !to.is_empty() {
             sends.push(Send {
                 to,
                 packet: Outbound::RemoteVehicleFrame {
@@ -129,7 +136,6 @@ impl Session {
                     seq: accepted.relay_seq,
                     vehicle_id,
                     state,
-                    relation,
                 },
             });
         }

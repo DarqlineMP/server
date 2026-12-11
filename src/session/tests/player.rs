@@ -168,39 +168,23 @@ fn sync_broadcasts_to_others_only_with_generation() {
                 player_token: gen_of(tok),
                 seq: 7,
                 frame: relayed,
-                skin: skin_for(0),
-                variant: variant_for(0),
-                walk_style: 0,
-                fight_style: DEFAULT_FIGHTING_STYLE,
-                headless: false,
-                damage_group: 0,
-                relation: Default::default(),
-                gravity: DEFAULT_GRAVITY,
             },
         }]
     );
 }
 
 #[test]
-fn fighting_style_rides_the_relay_survives_respawn_and_resets_on_reconnect() {
+fn fighting_style_reaches_observers_survives_respawn_and_resets_on_reconnect() {
     let mut s = session();
     join(&mut s, addr(1)); // id 0
     join(&mut s, addr(2)); // id 1
     s.api().set_fighting_style(PlayerId(0), 6).expect("kung fu");
-    let relayed_style = |sends: &[Send]| {
-        sends.iter().find_map(|sd| match sd.packet {
-            Outbound::RemotePlayerSync { fight_style, .. } => Some(fight_style),
-            _ => None,
-        })
-    };
-    let sends = s.handle(
-        Inbound::PlayerSync {
-            seq: 1,
-            frame: test_frame(),
-        },
-        addr(1),
+    let sends = s.tick();
+    assert_eq!(
+        traits_to(&sends, addr(2), 0).map(|t| t.fight_style),
+        Some(6),
+        "observers get the change"
     );
-    assert_eq!(relayed_style(&sends), Some(6), "observers converge from the relay");
 
     kill(&mut s, addr(1));
     s.advance(MIN_RESPAWN_TIME);
@@ -224,37 +208,22 @@ fn fighting_style_rides_the_relay_survives_respawn_and_resets_on_reconnect() {
 }
 
 #[test]
-fn headless_rides_the_relay_and_the_respawn_grant_clears_it() {
+fn headless_reaches_observers_and_the_respawn_grant_clears_it() {
     let mut s = session();
     join(&mut s, addr(1)); // id 0
     join(&mut s, addr(2)); // id 1
     let send = s.api().set_headless(PlayerId(0), true).expect("headless");
     assert_eq!(send.to, vec![addr(1)], "the owner gets SetHeadless");
     assert!(matches!(send.packet, Outbound::SetHeadless { headless: true, .. }));
-    let relayed_headless = |sends: &[Send]| {
-        sends.iter().find_map(|sd| match sd.packet {
-            Outbound::RemotePlayerSync { headless, .. } => Some(headless),
-            _ => None,
-        })
-    };
-    let sync = |s: &mut Session, seq: u32| {
-        s.handle(
-            Inbound::PlayerSync {
-                seq,
-                frame: test_frame(),
-            },
-            addr(1),
-        )
-    };
     assert_eq!(
-        relayed_headless(&sync(&mut s, 1)),
+        traits_to(&s.tick(), addr(2), 0).map(|t| t.headless),
         Some(true),
-        "observers converge from the relay"
+        "observers get the change"
     );
 
     kill(&mut s, addr(1));
     s.advance(MIN_RESPAWN_TIME);
-    let grant = s.handle(Inbound::RespawnRequest, addr(1));
+    let mut grant = s.handle(Inbound::RespawnRequest, addr(1));
     assert!(
         grant
             .iter()
@@ -262,7 +231,8 @@ fn headless_rides_the_relay_and_the_respawn_grant_clears_it() {
         "the grant clears it on the owner through the reliable lane"
     );
     assert!(!s.api().player(PlayerId(0)).unwrap().headless, "the grant clears it");
-    assert_eq!(relayed_headless(&sync(&mut s, 2)), Some(false));
+    grant.extend(s.tick());
+    assert_eq!(traits_to(&grant, addr(2), 0).map(|t| t.headless), Some(false));
 }
 
 #[test]
@@ -696,6 +666,8 @@ fn the_world_streams_around_the_camera_and_back_around_the_body() {
         heading: 0.0,
         colors: [1, 1],
         clockwise: true,
+        variant: None,
+        dirt: None,
     };
     let (VehicleId(near_body), _) = s
         .api()
@@ -741,6 +713,8 @@ fn sedan_at(s: &mut Session, x: f32) -> u32 {
         heading: 0.0,
         colors: [1, 1],
         clockwise: true,
+        variant: None,
+        dirt: None,
     };
     let (VehicleId(id), _) = s
         .api()
@@ -812,6 +786,8 @@ fn a_vehicle_spectate_needs_the_vehicle_in_the_spectators_world() {
         heading: 0.0,
         colors: [1, 1],
         clockwise: true,
+        variant: None,
+        dirt: None,
     };
     let (elsewhere, _) = s
         .api()
@@ -887,6 +863,8 @@ fn camera_way_vehicles(s: &mut Session) -> (u32, u32) {
         heading: 0.0,
         colors: [1, 1],
         clockwise: true,
+        variant: None,
+        dirt: None,
     };
     let (VehicleId(near_body), _) = s
         .api()
@@ -1410,6 +1388,8 @@ fn a_frozen_train_driver_does_not_move_the_train() {
                 heading: 0.0,
                 colors: [1, 1],
                 clockwise: true,
+                variant: None,
+                dirt: None,
             },
             WorldScope::default(),
         )
@@ -1574,6 +1554,7 @@ fn on_fire_is_the_living_owner_observation_with_throttled_edges() {
     let mut s = session();
     join(&mut s, addr(1)); // id 0
     join(&mut s, addr(2)); // id 1
+    s.place_for_test(&addr(2), test_frame().pos); // near enough for every frame
     let sync = |s: &mut Session, seq: u32, on_fire: bool| {
         s.handle(
             Inbound::PlayerSync {
@@ -1630,6 +1611,7 @@ fn only_the_owner_at_the_current_rev_ends_the_special_action() {
     let mut s = session();
     join(&mut s, addr(1)); // id 0
     join(&mut s, addr(2)); // id 1
+    s.place_for_test(&addr(2), test_frame().pos); // near enough for every frame
     let gamemode_sees = |s: &mut Session| s.api().player(PlayerId(0)).unwrap().special_action;
     let jet = |rev: u16, action: u8| Frame {
         special_action: action,
@@ -1687,6 +1669,7 @@ fn a_frame_neither_claims_nor_swaps_hands_up_or_phone() {
     let mut s = session();
     join(&mut s, addr(1)); // id 0
     join(&mut s, addr(2)); // id 1
+    s.place_for_test(&addr(2), test_frame().pos); // near enough for every frame
     let gamemode_sees = |s: &mut Session| s.api().player(PlayerId(0)).unwrap().special_action;
     let frame = |rev: u16, action: u8| Frame {
         special_action: action,
@@ -1732,6 +1715,7 @@ fn a_frame_does_not_swap_one_dance_for_another() {
     let mut s = session();
     join(&mut s, addr(1)); // id 0
     join(&mut s, addr(2)); // id 1
+    s.place_for_test(&addr(2), test_frame().pos); // near enough for every frame
     let frame = |rev: u16, action: u8| Frame {
         special_action: action,
         special_rev: rev,
@@ -2127,6 +2111,41 @@ fn spawn_surfaces_on_first_alive_sync_for_connect_and_respawn_not_on_hello_grant
         addr(1),
     );
     assert!(drain!(s, Spawn).is_empty(), "a later alive frame does not re-surface");
+}
+
+#[test]
+fn repeats_of_a_spawn_request_tell_the_viewers_nothing_and_regrant_at_a_limited_rate() {
+    // A repeat while the connect grant is in flight sends the grant again: twice at once, then once a second. It changes
+    // none of the player's traits, so the players it is shown to get no `PlayerTraits` from it.
+    let mut s = session();
+    let sp = s.api().spawn_point();
+    join(&mut s, addr(0));
+    sync_pos(&mut s, 1, addr(0), sp.pos);
+    let newcomer = crate::test_support::connect(&mut s, addr(1));
+    s.api()
+        .spawn_player(newcomer.id, sp, skin_for(1), variant_for(1))
+        .expect("arm connect spawn");
+    let first = s.handle(Inbound::RequestSpawn, addr(1));
+    assert!(matches!(first[0].packet, Outbound::SpawnPlayer { .. }), "the grant");
+    assert_eq!(
+        s.streamed_to(newcomer.id.0),
+        vec![addr(0)],
+        "shown to the player beside it"
+    );
+    s.seal_reliable();
+
+    let grants = |sends: &[Send]| {
+        sends
+            .iter()
+            .filter(|sd| matches!(sd.packet, Outbound::SpawnPlayer { .. }))
+            .count()
+    };
+    let repeats: Vec<Send> = (0..10).flat_map(|_| s.handle(Inbound::RequestSpawn, addr(1))).collect();
+    assert_eq!(grants(&repeats), 2, "a burst of two repeats");
+    assert_eq!(traits_to(&repeats, addr(0), newcomer.id.0), None, "no traits changed");
+    s.advance(Duration::from_secs(1));
+    let later: Vec<Send> = (0..10).flat_map(|_| s.handle(Inbound::RequestSpawn, addr(1))).collect();
+    assert_eq!(grants(&later), 1, "one repeat a second");
 }
 
 #[test]

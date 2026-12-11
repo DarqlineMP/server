@@ -44,6 +44,75 @@ fn resource_vehicles_read_back_and_are_removed_on_stop() {
 }
 
 #[test]
+fn a_vehicle_takes_another_model_from_lua_and_keeps_its_handle() {
+    let mut h = Harness::new();
+    let script = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                local v = assert(dlmp.create_vehicle({ model = 560, x = 1.0, y = 2.0, z = 3.0, color1 = 3 }))
+                assert(dlmp.set_vehicle_model(v, 522))
+                assert(v:model() == 522 and v:colors() == 3)
+                local no, why = dlmp.set_vehicle_model(v, 537)
+                assert(no == nil and why:find("train"), why)
+                no, why = dlmp.set_vehicle_model(v, 399)
+                assert(no == nil and why:find("model"), why)
+                probe("ok")
+            end)
+        "#;
+    let (_id, log) = start_with_probe(&mut h, "models", script);
+    assert_eq!(*log.borrow(), vec!["ok"]);
+}
+
+#[test]
+fn a_variant_is_given_set_and_read_from_lua_by_extra_numbers() {
+    let mut h = Harness::new();
+    let script = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                assert(dlmp.vehicle_extras(414) == 4 and dlmp.vehicle_extras(560) == 0)
+                local v = assert(dlmp.create_vehicle({ model = 414, x = 1.0, y = 2.0, z = 3.0, variant = { 4, 1 } }))
+                local extras = v:variant()
+                assert(#extras == 2 and extras[1] == 4 and extras[2] == 1)
+                assert(dlmp.set_vehicle_variant(v, { 2 }))
+                extras = v:variant()
+                assert(#extras == 1 and extras[1] == 2)
+                assert(dlmp.set_vehicle_variant(v, {}))
+                assert(#v:variant() == 0)
+                local no, why = dlmp.set_vehicle_variant(v, { 5 })
+                assert(no == nil and why:find("no extra 5"), why)
+                no, why = dlmp.create_vehicle({ model = 414, x = 1.0, y = 2.0, z = 3.0, variant = { 3, 3 } })
+                assert(no == nil and why:find("extra 3 is given twice"), why)
+                assert(not pcall(dlmp.set_vehicle_variant, v, { 0 }))
+                assert(not pcall(dlmp.set_vehicle_variant, v, { 1, 2, 3 }))
+                probe("ok")
+            end)
+        "#;
+    let (_id, log) = start_with_probe(&mut h, "variants", script);
+    assert_eq!(*log.borrow(), vec!["ok"]);
+}
+
+#[test]
+fn a_dirt_level_is_given_set_and_read_from_lua() {
+    let mut h = Harness::new();
+    let script = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                local v = assert(dlmp.create_vehicle({ model = 414, x = 1.0, y = 2.0, z = 3.0, dirt = 15 }))
+                assert(v:dirt() == 15)
+                local any = assert(dlmp.create_vehicle({ model = 414, x = 1.0, y = 2.0, z = 3.0 }))
+                assert(math.type(any:dirt()) == "integer" and any:dirt() >= 0 and any:dirt() < 15, any:dirt())
+                assert(dlmp.set_vehicle_dirt(v, 0))
+                assert(v:dirt() == 0)
+                local no, why = dlmp.set_vehicle_dirt(v, 16)
+                assert(no == nil and why:find("dirt level 16"), why)
+                no, why = dlmp.create_vehicle({ model = 414, x = 1.0, y = 2.0, z = 3.0, dirt = 16 })
+                assert(no == nil and why:find("dirt level 16"), why)
+                assert(not pcall(dlmp.set_vehicle_dirt, v, nil))
+                probe("ok")
+            end)
+        "#;
+    let (_id, log) = start_with_probe(&mut h, "dirt", script);
+    assert_eq!(*log.borrow(), vec!["ok"]);
+}
+
+#[test]
 fn handling_from_lua_takes_each_property_in_its_own_type() {
     let mut h = Harness::new();
     let script = r#"
@@ -68,11 +137,190 @@ fn handling_from_lua_takes_each_property_in_its_own_type() {
                 assert(h.abs == true and h.number_of_gears == 4 and h.mass == 2500.5)
                 assert(dlmp.set_vehicle_handling(car, "abs", nil) == true)
                 assert(car:handling().abs == false)
+
+                assert(car:handling().drive_type == "awd" and car:handling().steer_rear_wheels == false)
+                assert(dlmp.set_vehicle_handling(car, "drive_type", "fwd") == true)
+                assert(dlmp.set_vehicle_handling(car, "steer_rear_wheels", true) == true)
+                assert(dlmp.set_vehicle_handling(car, "suspension_upper_limit", 0.4) == true)
+                h = assert(car:handling())
+                assert(h.drive_type == "fwd" and h.steer_rear_wheels == true and h.handbrake_rear_wheel_steer == false)
+                ok, err = dlmp.set_vehicle_handling(car, "drive_type", 0)
+                assert(ok == nil and err:find("drive_type takes"))
+                ok, err = dlmp.set_vehicle_handling(car, "drive_type", "4wd")
+                assert(ok == nil and err:find("drive_type takes"))
+                ok, err = dlmp.set_vehicle_handling(car, "handbrake_rear_wheel_steer", 1)
+                assert(ok == nil and err:find("handbrake_rear_wheel_steer takes a boolean"))
+                ok, err = dlmp.set_vehicle_handling(car, "suspension_lower_limit", 0.395)
+                assert(ok == nil and err:find("upper limit must stay 0.01 above"))
+                assert(dlmp.set_vehicle_handling(car, "drive_type", nil) == true)
+                assert(car:handling().drive_type == "awd")
             end)
         "#;
     let (result, _sends) =
         h.run_in_dispatch(|h| h.start_resource("t", vec![("server.lua".into(), script.into())], |_| {}));
     result.expect("start");
+}
+
+#[test]
+fn a_handling_profile_from_lua_is_taken_whole_or_refused_whole() {
+    let mut h = Harness::new();
+    let script = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                local car = assert(dlmp.create_vehicle({ model = 411, x = 0.0, y = 0.0, z = 3.0 }))
+                assert(dlmp.set_vehicle_handling(car, { mass = 2000, abs = true, drive_type = "rwd" }) == true)
+                local h = assert(car:handling())
+                assert(h.mass == 2000 and h.abs == true and h.drive_type == "rwd")
+
+                -- Every property at once: the ones not in the table go back to the model's.
+                assert(dlmp.set_vehicle_handling(car, { number_of_gears = 4 }) == true)
+                h = assert(car:handling())
+                assert(h.number_of_gears == 4 and h.mass == 1400 and h.abs == false and h.drive_type == "awd")
+
+                local ok, err = dlmp.set_vehicle_handling(car, { mass = 3000, wheelbase = 2 })
+                assert(ok == nil and err:find("unknown handling property"))
+                ok, err = dlmp.set_vehicle_handling(car, { mass = 3000, abs = 1 })
+                assert(ok == nil and err:find("abs takes a boolean"))
+                ok, err = dlmp.set_vehicle_handling(car, { mass = 3000, max_velocity = 5000 })
+                assert(ok == nil and err:find("max_velocity value 5000 out of range"))
+                ok, err = dlmp.set_vehicle_handling(car, { mass = 3000, max_velocity = 1000.00001 })
+                assert(ok == nil and err:find("max_velocity value 1000.00001 out of range"))
+                ok, err = dlmp.set_vehicle_handling(car, { mass = 3000, number_of_gears = 4.00000001 })
+                assert(ok == nil and err:find("number_of_gears value"))
+                ok, err = dlmp.set_vehicle_handling(car, { 3000 })
+                assert(ok == nil and err:find("keyed by property names"))
+                assert(car:handling().mass == 1400 and car:handling().number_of_gears == 4)
+                assert(dlmp.set_vehicle_handling(car, nil) == true)
+                assert(car:handling().number_of_gears == 5)
+                assert(dlmp.set_vehicle_handling(car, "max_velocity", 0.1) == true)
+                assert(dlmp.set_vehicle_handling(car, { max_velocity = 1000, mass = 1 }) == true)
+                assert(dlmp.set_vehicle_handling(car, nil) == true)
+
+                ok, err = dlmp.set_model_handling(411, { mass = 2500, traction = 1 })
+                assert(ok == nil and err:find("unknown handling property"))
+                ok, err = dlmp.set_model_handling(399, { mass = 2500 })
+                assert(ok == nil and err:find("vehicle model 399"))
+                ok, err = dlmp.model_handling(399)
+                assert(ok == nil and err:find("not a vehicle model"))
+                assert(dlmp.model_handling(411).mass == 1400)
+            end)
+        "#;
+    let (result, _sends) =
+        h.run_in_dispatch(|h| h.start_resource("t", vec![("server.lua".into(), script.into())], |_| {}));
+    result.expect("start");
+    assert!(
+        h.host.registries.borrow().handling_writers.is_empty(),
+        "no profile was set"
+    );
+}
+
+#[test]
+fn a_model_profile_of_a_stopped_resource_gives_way_to_the_one_before() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    let script = r#"
+        function set(model, mass)
+            local ok, err = dlmp.set_model_handling(model, { mass = mass, drive_type = "rwd" })
+            return ok == true and "ok" or err
+        end
+        function reset(model)
+            return dlmp.reset_model_handling(model) == true and "ok" or "failed"
+        end
+        function mass_of(model)
+            return dlmp.model_handling(model).mass
+        end
+    "#;
+    let (map, race) = h
+        .run_in_dispatch(|h| (start_probed(h, "map", script).0, start_probed(h, "race", script).0))
+        .0;
+    let eval = |h: &mut Harness, id: crate::resource::ResourceId, code: &str| -> String {
+        h.run_in_dispatch(|h| h.vm_of(id).expect("vm").load(code).eval::<String>().expect("eval"))
+            .0
+    };
+    let mass = crate::sdk::vehicle_handling_property("mass").unwrap();
+    let car = h
+        .session
+        .api()
+        .add_vehicle(crate::vehicles::VehicleSpec {
+            model: 411,
+            pos: [0.0, 0.0, 3.0],
+            heading: 0.0,
+            colors: [1, 1],
+            clockwise: true,
+            variant: None,
+            dirt: None,
+        })
+        .expect("vehicle")
+        .0;
+
+    assert_eq!(eval(&mut h, map, "return set(411, 2000)"), "ok");
+    assert_eq!(eval(&mut h, race, "return set(411, 3000)"), "ok");
+    assert_eq!(eval(&mut h, map, "return tostring(mass_of(411))"), "3000.0");
+    assert_eq!(h.session.api().vehicle(car).unwrap().handling[mass], 3000.0);
+    assert_eq!(eval(&mut h, map, "return set(560, 1800)"), "ok");
+
+    // The latest holder's stop brings back the profile set before it; the stopped one's other models get the game's.
+    h.run_in_dispatch(|h| h.stop_resource(race)).0.expect("stopped");
+    assert_eq!(h.session.api().vehicle(car).unwrap().handling[mass], 2000.0);
+    assert_eq!(eval(&mut h, map, "return reset(411)"), "ok");
+    assert_eq!(h.session.api().vehicle(car).unwrap().handling[mass], 1400.0);
+    h.run_in_dispatch(|h| h.stop_resource(map)).0.expect("stopped");
+    assert_eq!(
+        h.session.api().model_handling(560),
+        crate::vehicle_handling::defaults(560),
+        "the game's"
+    );
+    assert!(h.host.registries.borrow().handling_writers.is_empty());
+}
+
+#[test]
+fn model_profiles_changed_in_one_callback_reach_a_client_once_a_vehicle() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let pos = h.session.api().spawn_point().pos;
+    let car = h
+        .session
+        .api()
+        .add_vehicle(crate::vehicles::VehicleSpec {
+            model: 411,
+            pos,
+            heading: 0.0,
+            colors: [1, 1],
+            clockwise: true,
+            variant: None,
+            dirt: None,
+        })
+        .expect("vehicle")
+        .0;
+    h.session.tick();
+    let script = r#"
+        function churn()
+            for mass = 2001, 2005 do
+                assert(dlmp.set_model_handling(411, { mass = mass }))
+                -- Out of everyone's sight: its creation leaves a streaming pass for the next action to run early.
+                assert(dlmp.create_vehicle({ model = 400, x = 2900.0, y = 2900.0, z = 10.0 }))
+            end
+            return true
+        end
+    "#;
+    let id = h.run_in_dispatch(|h| start_probed(h, "map", script).0).0;
+    let (ok, sends) = h.run_in_dispatch(|h| {
+        h.vm_of(id)
+            .expect("vm")
+            .load("return churn()")
+            .eval::<bool>()
+            .expect("eval")
+    });
+    assert!(ok);
+    let sent: Vec<f32> = sends
+        .iter()
+        .filter(|s| s.to.contains(&host_addr(1)))
+        .filter_map(|s| match s.packet {
+            Outbound::VehicleHandling { vehicle_id, values, .. } if vehicle_id == car.0 => Some(values[0]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, vec![2005.0], "the latest, once");
 }
 
 #[test]
@@ -863,4 +1111,98 @@ fn winches_are_given_and_read_from_lua_and_a_players_pickup_can_be_refused() {
             "detach 2 1 2",
         ]
     );
+}
+
+#[test]
+fn wheels_on_ground_read_the_drivers_latest_report() {
+    use crate::protocol::VehicleState;
+    let mut h = Harness::new();
+    let (id, _log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            function make_car(x, y, z)
+                car = assert(dlmp.create_vehicle({ model = 411, x = x, y = y, z = z }))
+                return true
+            end
+            function wheels()
+                local w, err = car:wheels_on_ground()
+                if w == nil then
+                    return err == nil and "nil" or err
+                end
+                local names = {}
+                for i, on in ipairs(w) do
+                    names[i] = tostring(on)
+                end
+                return table.concat(names, ",")
+            end
+            "#,
+    );
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let pos = h.session.api().spawn_point().pos;
+    assert!(eval(
+        &mut h,
+        id,
+        &format!("return make_car({}, {}, {})", pos[0], pos[1], pos[2])
+    ));
+    let car = crate::sdk::VehicleId(1);
+    assert!(eval(&mut h, id, "return wheels() == 'nil'"));
+    h.session
+        .api()
+        .put_player_in_vehicle(PlayerId(0), car, 0)
+        .expect("seat");
+    let state = VehicleState {
+        pos,
+        rot: [0.0, 0.0, 0.0, 1.0],
+        move_speed: [0.0; 3],
+        turn_speed: [0.0; 3],
+        raw_steer: 0.0,
+        steer: 0.0,
+        gas: 0.0,
+        brake: 0.0,
+        flags: 0,
+        health: 1000.0,
+        epoch: 0,
+        doors: [0; 6],
+        lean: 0.0,
+        lean_angle: 0.0,
+        pedal: 0.0,
+        hop: 0.0,
+        yaw: 0.0,
+        pitch: 0.0,
+        roll: 0.0,
+        throttle: 0.0,
+        rotor: 0.0,
+        part: 0,
+        gear: 0,
+        health_rev: 0,
+        turret_yaw: 0.0,
+        turret_pitch: 0.0,
+        rail: 0.0,
+        rail_speed: 0.0,
+        track: 0,
+        rope: 0.0,
+        siren_rev: 0,
+        nitro: 1.0,
+        hydraulics: 0,
+        hydraulic_axes: [0, 0],
+        pose_rev: 0,
+        wheels: 0b1001 | crate::protocol::VEHICLE_WHEELS_KNOWN,
+    };
+    h.session.handle(
+        Inbound::VehicleFrame {
+            seq: 1,
+            vehicle_id: car.0,
+            state,
+        },
+        host_addr(1),
+    );
+    assert!(eval(&mut h, id, "return wheels() == 'true,false,false,true'"));
+    h.session.api().remove_vehicle(car).expect("remove");
+    assert!(eval(
+        &mut h,
+        id,
+        "local w, err = car:wheels_on_ground() return w == nil and err:find('not found') ~= nil"
+    ));
 }

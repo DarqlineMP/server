@@ -21,15 +21,16 @@ use crate::sdk::{Attach, PlayerId, WorldScope};
 use crate::spawn::SpawnPoint;
 
 pub(crate) use body::{
-    parse_animation, parse_player_stat, parse_sound_pos, parse_special_action, player_stat, special_action_name,
-    world_bounds,
+    parse_animation, parse_player_stat, parse_sound, parse_sound_place, parse_sound_pos, parse_special_action,
+    player_stat, special_action_name, world_bounds,
 };
-pub(crate) use camera::spectate_actions;
+pub(crate) use camera::{parse_screen_camera, spectate_actions};
 pub(crate) use dialogs::{DialogSpec, form_values_table, parse_dialog_spec, parse_menu, parse_offer, parse_table};
 pub(crate) use editing::{parse_edit, parse_studio_form, parse_studio_rows, parse_studio_state};
 pub(crate) use elements::{
     colshape_form_table, parse_blip, parse_building_removal, parse_checkpoint, parse_colshape, parse_colshape_form,
-    parse_gang_zone, parse_label, parse_marker, parse_sea_level,
+    parse_gang_zone, parse_label, parse_marker, parse_sea_level, parse_world_gravity, parse_world_marker,
+    world_marker_kind_name,
 };
 pub(crate) use hud::{
     game_hud_component, hud_target, parse_announcement, parse_gauge, parse_kill_feed, parse_notification,
@@ -38,10 +39,13 @@ pub(crate) use hud::{
 pub(crate) use players::{life_state_name, message_runs, parse_message, parse_spawn, parse_teleport, player_name};
 pub(crate) use server::ip_arg;
 pub(crate) use vehicles::{
-    parse_vehicle, parse_vehicle_damage, parse_vehicle_door, parse_winch, vehicle_damage_table, winch_name,
+    parse_variant, parse_vehicle, parse_vehicle_damage, parse_vehicle_door, parse_winch, vehicle_damage_table,
+    winch_name,
 };
 pub(crate) use weapons::{parse_explosion, parse_extinguish, parse_fire};
-pub(crate) use world::{bone_by_name, parse_actor, parse_effect, parse_material_look, parse_object, parse_pickup};
+pub(crate) use world::{
+    bone_by_name, parse_actor, parse_effect, parse_effect_patch, parse_material_look, parse_object, parse_pickup,
+};
 
 /// Lossy view of a NUL-padded fixed-width string field (animation lib/name readback).
 pub(crate) fn str_field(f: &[u8]) -> String {

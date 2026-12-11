@@ -1,14 +1,14 @@
 # World
 
 Server-owned world state shown to each client: pickups, time of day and weather, garage doors, 3D labels, checkpoints,
-radar blips, gang zones, removals of the game's buildings, the sea level, colshape outlines, objects, static actors,
-visual effects and map waypoints. All of it is server-authoritative; the client
+world markers, radar blips, gang zones, removals of the game's buildings, the sea level, the gravity, draw distances, hours and physical properties of object models, the textures of
+vehicles, players and actors, colshape outlines, objects, static actors, visual effects and map waypoints. All of it is server-authoritative; the client
 reports only pickup touches, its map waypoint and the sea levels it applied. "World bounds" on this page means |x|, |y| ≤ 6650 and z from −200 to
 4000.
 
 Every Server → Client packet here travels on the [reliable event lane](README.md#reliable-event-lane): its `event_id`
 is the position in the per-recipient stream, acknowledged with the shared
-[ClientAck (0x0E)](connection.md#clientack-0x0e). The per-player primitives (Label3D, Checkpoint, Blip, GangZone,
+[ClientAck (0x0E)](connection.md#clientack-0x0e). The per-player primitives (Label3D, Checkpoint, WorldMarker, Blip, GangZone,
 ColshapeShape, ObjectState, ActorState, EffectState) share one `active` contract: `active = 1` shows the primitive or replaces its shown state,
 `active = 0` hides it and only the id matters. Scope (virtual world and interior) is never on the wire.
 
@@ -232,6 +232,43 @@ tick.
 
 Example: [`checkpoint.bin`](../fixtures/protocol/checkpoint.bin).
 
+### WorldMarker (0xBF)
+
+A marker drawn in the world. Server → Client, reliable event lane, per player, with the same `active` contract. Shown
+while the player is in its scope; a marker with a single viewer is shown only to that viewer. Of the cylinders, arrows
+and rings the recipient gets the 12 nearest, of the coronas the 32 nearest.
+
+```
+[u8  packet_id = 0xBF]
+[u32 event_id]
+[u32 marker_id]        // one counter shared with Label3D, Blip, GangZone and Checkpoint
+[u8  active]
+[u8  kind]             // 0 cylinder, 1 arrow, 2 ring, 3 corona
+[f32 x, y, z]          // within the world bounds
+[f32 size]             // (0, 100], meters
+[u32 color]            // 0xRRGGBB
+[u8  alpha]
+[f32 target_x, y, z]   // the point a ring faces; equal to the position: the ring faces east
+```
+
+Total: 44 bytes. The decoder rejects `active` other than 0 / 1 and, with `active = 1`, a kind, position, size or color
+out of range or a target that is not finite.
+
+- A cylinder stands on the ground or the water below its position; an arrow is a cone pointing down that sits on a
+  surface within 1.5 m below its position, at half its size; a ring is upright; a corona is a glow at its position.
+- The game draws cylinders, arrows and rings in 32 slots that the client's checkpoints share: a race checkpoint takes
+  two slots, any other checkpoint one, the arrow of a vehicle objective one. A marker that finds no slot is not drawn
+  until one frees up; coronas take no slot.
+
+The server computes entry and exit from the last accepted [PlayerSync](player.md#playersync-0x03) position of a living,
+spawned player in the marker's scope, and for a marker with a single viewer only of that player; the client reports
+nothing. A cylinder is a tube of radius `size` from its position up to `size` above it; the other kinds are spheres of
+radius `size`. Death and a change of scope count as an exit. Lua events: `world_marker_enter`, `world_marker_leave`;
+deleting a marker and the player leaving raise none. Crossings share the checkpoints' limit of 20 at once and 4 per
+second per connection.
+
+Example: [`world_marker.bin`](../fixtures/protocol/world_marker.bin).
+
 ### Blip (0x68)
 
 A marker on the radar and the map. Server → Client, reliable event lane, per player, with the same `active` contract.
@@ -360,6 +397,293 @@ applied yet. Never relayed to anyone.
 
 Example: [`water_applied.bin`](../fixtures/protocol/water_applied.bin).
 
+### WorldGravity (0xBD)
+
+The gravity of the player's world scope ([ADR 0093](../adr/0093-world-gravity-by-world-scope.md)). Server → Client,
+reliable event lane, per player. Sent when the gravity of the player's scope changes and when the player moves to a
+scope with another gravity. A new connection starts with the game's gravity and receives the gravity of its scope if one
+is set.
+
+```
+[u8  packet_id = 0xBD]
+[u32 event_id]
+[f32 gravity]          // units per step²; 0.008 = the game's; -0.1..0.1, finite, otherwise the packet fails decoding; < 0 pulls up
+```
+
+Total: 9 bytes. The client applies the gravity to every vehicle, object and actor it steps, its copies of other players'
+vehicles included: each physics step the game pulls them by `gravity` instead of 0.008. An empty vehicle at rest, which
+the game no longer steps, is woken when the gravity changes, and every frame while it is below 0. The client caps each
+vehicle's speed just under 5 units per step and stops its climb 25 m below the top of the world, so its frames stay
+within the bounds of [VehicleFrame](vehicles.md#vehicleframe-0x3a) under any gravity and after one is reset. A
+WorldGravity waits while the player's body has no gravity of its own and 32 of its physics commands await their echo,
+so the [SetGravity](player.md#setgravity-0x91) that follows it can go out with it. Player bodies keep the gravity
+of [SetGravity](player.md#setgravity-0x91) and of `PlayerTraits.gravity`. When a connection ends, the client goes
+back to the game's gravity. There is no confirmation packet: the server judges a vehicle's frames against the gravity
+the client acknowledged more than a second ago and every one sent since. At most 32 WorldGravities the client has not
+acknowledged for a second are outstanding; a change past that waits, and the client then receives the gravity its scope
+has at that moment.
+
+Example: [`world_gravity.bin`](../fixtures/protocol/world_gravity.bin).
+
+### ModelDrawDistances (0xB6)
+
+Draw distances of object models ([ADR 0085](../adr/0085-model-draw-distance.md)). Server → Client, reliable event lane,
+to every connection. Sent on each change, and after a connect, once the connection has the models of the running
+resources ([ResourceModels](resources.md#resourcemodels-0xb4)) and before any object is shown to it, in parts of up to
+128 entries while any model has a distance. A new connection starts with every model at the game's own distance.
+
+```
+[u8  packet_id = 0xB6]
+[u32 event_id]
+[u8  count]            // 1..128 entries
+[768 entries]          // 128 × (u16 model, f32 meters), the first `count` used, the rest zero
+```
+
+Total: 774 bytes. `model` is 1..19999; `meters` is 1..750, or 0 for the game's own distance. The decoder rejects a
+`count` out of range, a model or distance out of range, a non-finite distance and a non-zero byte after the last entry.
+Each entry replaces what the client had for its model. The server keeps at most 1024 models with a distance, so a
+newcomer gets at most 8 parts.
+
+The client draws every entity of an object model with a distance, the objects the server shows and the game's own
+buildings of that number, while the camera is within the distance and not beyond it, from its next frame; scaled
+objects of the model follow it too. The game's buildings draw no further than the detailed map around the camera
+whatever the distance; the merged meshes of the far map keep the game's look, and so does a part of a building the
+game draws at any distance or hands over to the merged mesh of its area. A number that is not an object model
+on the client, and a resource model that has not loaded yet, has no effect until it is one. A distance changes only
+what is drawn: collision, streaming and every rule stay as they are. With 0, and when a connection ends, the client
+gives the model the game's own distance back.
+
+Example: [`model_draw_distances.bin`](../fixtures/protocol/model_draw_distances.bin).
+
+### ModelHours (0xC2)
+
+Hours of the day of timed object models ([ADR 0104](../adr/0104-hours-of-time-models.md)). Server → Client, reliable
+event lane, to every connection. Sent when the hours in force for a model change, and after a connect, once the
+connection has the models of the running resources ([ResourceModels](resources.md#resourcemodels-0xb4)) and before any
+object is shown to it, in parts of up to 128 entries while any model has hours set. A new connection starts with every
+model at its own hours.
+
+```
+[u8  packet_id = 0xC2]
+[u32 event_id]
+[u8  count]            // 1..128 entries
+[512 entries]          // 128 × (u16 model, u8 on, u8 off), the first `count` used, the rest zero
+```
+
+Total: 518 bytes. `model` is 1..19999; `on` is 0..23 and `off` 0..24, different from `on`, or both are 0xFF for the
+model's own hours. The decoder rejects a `count` out of range, a model or hours out of range, and a non-zero byte after
+the last entry. Each entry replaces what the client had for its model. The server holds at most 1024 values over every
+model and resource and sends one entry a model, so a newcomer gets at most 8 parts.
+
+The client draws every object of a timed model with hours while the player's clock is at or past `on` and before `off`,
+through midnight when `off` is smaller, the objects shown and those shown later, from a few frames after the packet.
+The game's map buildings of the number do not follow the hours. A number that is not a timed object model on the
+client, and a resource model that has not loaded yet, has no effect until it is one. Hours change only what is drawn:
+collision, streaming and every rule stay as they are. With 0xFF, and when a connection ends, the client gives the model
+its own hours back.
+
+Example: [`model_hours.bin`](../fixtures/protocol/model_hours.bin).
+
+### ModelPhysics (0xC8)
+
+Physical properties of game object models ([ADR 0109](../adr/0109-physical-properties-of-game-object-models.md)).
+Server → Client, reliable event lane, to every connection. Sent when the properties in force for a model change, and
+after a connect, before any object is shown to it, in parts of up to 32 entries while any model has properties set. A
+new connection starts with every model at the game's properties.
+
+```
+[u8  packet_id = 0xC8]
+[u32 event_id]
+[u8  count]            // 1..32 entries
+[992 entries]          // 32 × (u16 model, u8 set, 7 × f32 value), the first `count` used, the rest zero
+```
+
+Total: 998 bytes. `model` is 1..19999. Bit `i` of `set` (0..6) says that value `i` is set; bit 7 is `fixed`. The values,
+in order, with the range of a value that is set:
+
+| # | Property | Range | Meaning |
+|---|---|---|---|
+| 0 | `mass` | 1..90000 | Mass, kg |
+| 1 | `turn_mass` | 0.001..1000000 | How hard the object is to turn |
+| 2 | `air_resistance` | 0..1 | The share of its speed the object keeps against the air at each step |
+| 3 | `elasticity` | 0..1 | How much the object bounces |
+| 4 | `submerged` | 1..1000 | The percentage of the object under water when it floats |
+| 5 | `uproot_limit` | 0..100000 | How hard a hit must be to tear a post-like object off its base |
+| 6 | `damage_multiplier` | 0..100 | How much damage a collision does to the object |
+
+A value that is not set is zero. `fixed` keeps the objects where they stand whatever hits them and comes without
+`mass`. `set = 0` gives the model the game's properties back. The decoder rejects a `count` out of range, a model out
+of range, a set value out of its range or not finite, a value that is not set and not zero, `fixed` with `mass`, and a
+non-zero byte after the last entry. Each entry replaces what the client had for its model. The server holds at most
+1024 values over every model and resource and sends one entry a model, so a newcomer gets at most 26 parts.
+
+A property that is not set keeps the game's value for the model. The client gives every object of the model the
+properties: the objects of the game's map already in the world and those created later, from the frame after the
+packet. When `mass` is set and `submerged` is not, the object floats as deep as with the game's values. The objects the
+server places stay fixed and protected whatever the properties. A number that is not an object model with physical
+properties on the client has no effect. With `set = 0`, and when a connection ends, the client gives the model the
+game's properties back.
+
+Example: [`model_physics.bin`](../fixtures/protocol/model_physics.bin).
+
+### SurfaceProperties (0xC9)
+
+Properties of the game's surfaces ([ADR 0110](../adr/0110-collision-surfaces-and-surface-properties.md)). Server →
+Client, reliable event lane, to every connection. Sent when the properties in force for a surface change, and after a
+connect, before the player enters the world, in parts of up to 64 entries while any surface has properties set. A new
+connection starts with every surface at the game's properties.
+
+```
+[u8  packet_id = 0xC9]
+[u32 event_id]
+[u8  count]            // 1..64 entries
+[448 entries]          // 64 × (u8 surface, u8 set, i8 wet_grip, u8 adhesion, u8 skidmarks, u8 bullet_effect,
+                       //       u8 switches), the first `count` used, the rest zero
+```
+
+Total: 454 bytes. `surface` is 0..178, the number of the [catalog of surfaces](../catalog/surfaces.md). Bit `i` of `set`
+says that property `i` is set:
+
+| Bit | Property | Value | Meaning |
+|---|---|---|---|
+| 0 | `wet_grip` | −100..100 | How much the grip of tyres changes in full rain, in hundredths of it |
+| 1 | `adhesion` | 0..5 | How it slides against other surfaces, tyres included: rubber, hard, road, loose, sand, wet |
+| 2 | `skidmarks` | 0..2 | The marks tyres leave: normal, mud, sand |
+| 3 | `bullet_effect` | 0..4 | What a bullet throws up where it hits: none, sparks, sand, wood, dust |
+| 4 | `shoot_through` | bit 0 of `switches` | Bullets pass through it |
+| 5 | `see_through` | bit 1 of `switches` | The camera passes through it |
+| 6 | `steep_slope` | bit 2 of `switches` | Characters cannot jump up it |
+| 7 | `climbable` | bit 3 of `switches` | Characters can climb onto it |
+
+A value or switch that is not set is zero. `set = 0` gives the surface the game's properties back. The decoder rejects
+a `count` out of range, a surface out of range, a value out of its range, a value or a switch that is not set and
+not zero, and a non-zero byte after the last entry. Each entry replaces what the client had for its
+surface. The server holds at most 1024 values over every surface and resource and sends one entry a surface, so a
+newcomer gets at most 3 parts.
+
+A property that is not set keeps the game's value for the surface. The client gives the surface the properties from the
+frame after the packet, for every collision of it: the map's, the server's objects' and the resource models'. A bullet
+with `bullet_effect` 0 leaves no hole or debris either. With `set = 0`, and when a connection ends, the client gives the
+surface the game's properties back.
+
+Example: [`surface_properties.bin`](../fixtures/protocol/surface_properties.bin).
+
+### EntityTextures (0xB9)
+
+The whole set of textures of one vehicle, player, actor or object ([ADR 0087](../adr/0087-entity-textures.md)). Server → Client,
+reliable event lane. A client gets it once the entity is shown to it, after the entity's show, whenever the set it has
+of that entity is not the current one: when the set changes while the entity is shown, and at the next show after it
+changed while hidden. A client keeps the set of an entity while the entity is hidden from it, until another
+EntityTextures of the entity replaces it; a player's set also goes when the player leaves. A player gets its own.
+
+```
+[u8  packet_id = 0xB9]
+[u32 event_id]
+[u8  kind]             // 0 vehicle, 1 player, 2 actor, 3 object
+[u32 id]               // the vehicle, player, actor or object id
+[u32 player_token]     // the player's connection generation; 0 for the other kinds
+[u8  count]            // 0..16 entries; 0 clears the entity's textures
+[1088 entries]         // 16 × 68 bytes, the first `count` used, the rest zero
+```
+
+Total: 1103 bytes. Entry: `[u16 image]` the number of an image ([ResourceImages](resources.md#resourceimages-0xba)) or a
+screen ([ResourceScreens](resources.md#resourcescreens-0xc3)) of a running start, not 0; `[u8 target]`; `[u8 reserved = 0]`; `[u8 name[64]]`. `target` 0 names a texture of a game model: `name` is its
+name or a pattern of names as [ResourceTextures](resources.md#resourcetextures-0xb5) gives it, `[a-z0-9_-]` with `*`
+and `?` in a pattern, 1..63 bytes, NUL-padded, and a name without a `_var<N>` suffix also covers its variants. Of the
+entries that name a surface's texture, the one named as the texture itself comes first, then the one named as the base
+of its variant, then of the patterns that match it the one that sorts first. `target` 1 names a material of a resource model by its name
+in the model file ([Material names](resources.md#material-names)): 1..63 bytes of UTF-8 without control characters,
+NUL-padded. `target` 2, on a vehicle only, is the livery of its body; `name` is zero. The decoder rejects a `kind` above
+3, a `player_token` other than 0 on a vehicle, an actor or an object, a player `id` of 1000 or more, a `count` above 16, an image
+number 0, a target above 2, a non-zero `reserved`, a `name` its target does not take, a target twice and a non-zero byte
+after the last entry.
+
+A client draws each image on the entity's actor once the image has loaded, in place of what the entity's model draws
+there: a name on the slots whose color is that texture, a material name on the material of that name in the resource
+model the client draws the entity as (an entity of no resource model, and a model without such a material, ignore it), a
+livery on the slots of the vehicle's first color, tinted by that color and following each change of it. Because a client
+finds a material by its name in the model file it loaded, an entity texture stays on its material through a [reload of
+the model](resources.md#resourcefiles-0x96) that moves the material to another slot. The surface keeps its relief and
+shininess. An entity's texture takes precedence over a texture of its model
+([ResourceTextures](resources.md#resourcetextures-0xb5)). An image number the client does not know, and one that did not
+load, leaves that part of the entity in its model's look. A new actor of the entity (a stream-in, a skin change, a
+vehicle created again) is dressed again. Textures change only what is drawn.
+
+A number of a screen draws the screen's frame as an image once the screen has one; until then that part of the entity
+keeps its model's look. An entity shown to the client asks for its screens at its distance from the camera, which
+decides the screens it renders ([ResourceScreens](resources.md#resourcescreens-0xc3)). A slot of an object that its
+[ObjectState](#objectstate-0x8a) material dresses keeps that material.
+
+Examples: [`entity_textures.bin`](../fixtures/protocol/entity_textures.bin),
+[`entity_textures_object.bin`](../fixtures/protocol/entity_textures_object.bin).
+
+### EntityEffects (0xCD)
+
+The whole set of effects of one vehicle, player, actor or object ([ADR 0107](../adr/0107-surface-effects.md)), as
+[EntityTextures](#entitytextures-0xb9) is the set of its textures. Server → Client, reliable event lane. A client gets it
+on the same terms as EntityTextures: once the entity is shown, whenever the set it has is not the current one; it keeps
+the set while the entity is hidden from it, and a player's set goes when the player leaves. A player gets its own.
+
+```
+[u8  packet_id = 0xCD]
+[u32 event_id]
+[u8  kind]             // 0 vehicle, 1 player, 2 actor, 3 object
+[u32 id]               // the vehicle, player, actor or object id
+[u32 player_token]     // the player's connection generation; 0 for the other kinds
+[u8  count]            // 0..16 entries; 0 clears the entity's effects
+[1088 entries]         // 16 × 68 bytes, the first `count` used, the rest zero
+```
+
+Total: 1103 bytes. Entry: `[u16 effect]` the number of an effect of a running start
+([ResourceEffects](resources.md#resourceeffects-0xcb)), not 0; `[u8 target]`; `[u8 reserved = 0]`; `[u8 name[64]]`.
+`target` 0 names a texture of a game model and 1 a material of a resource model, as in EntityTextures. The decoder rejects
+a `kind` above 3, a `player_token` other than 0 on a vehicle, an actor or an object, a player `id` of 1000 or more, a
+`count` above 16, an effect number 0, a target above 1, a non-zero `reserved`, a `name` its target does not take, a
+target twice and a non-zero byte after the last entry.
+
+A client draws each effect over the surfaces of the entity's actor that the entry names, over its images, in place of
+the effects of its model there, with the material its declared properties choose. An effect number the client does not
+know leaves those surfaces with their own look; a scrolling effect leaves a skinned mesh with its own look. A new
+actor of the entity is dressed again. Effects change only what is drawn.
+
+Example: [`entity_effects.bin`](../fixtures/protocol/entity_effects.bin).
+
+### AnimationReplacements (0xBC)
+
+The whole set of clips of the game one player or actor plays a clip of a resource's animation block in place of
+([ADR 0088](../adr/0088-resource-animations.md)). Server → Client, reliable event lane, critical. A client gets it once
+the player or actor is shown to it, after its show, whenever the set it has is not the current one: when the set changes
+while it is shown, and at the next show after it changed while hidden. A client keeps the set while the player or actor
+is hidden from it, until another AnimationReplacements replaces it; a player's set also goes when the player leaves, an
+actor's set is cleared when the actor is removed. A player gets its own.
+
+```
+[u8  packet_id = 0xBC]
+[u32 event_id]
+[u8  kind]             // 1 player, 2 actor
+[u32 id]               // the player or actor id
+[u32 player_token]     // the player's connection generation; 0 for an actor
+[u8  count]            // 0..24 entries; 0 gives every clip of the game back
+[1056 entries]         // 24 × 44 bytes, the first `count` used, the rest zero
+```
+
+Total: 1071 bytes. Entry: `[u8 lib[16]]` the game's animation block, printable ASCII without spaces or a dot, 1..15
+bytes, NUL-padded; `[u8 name[24]]` the game's clip, printable ASCII without spaces, 1..23 bytes, NUL-padded; `[u16 block]`
+the number of a block of a running start ([ResourceAnimations](resources.md#resourceanimations-0xbb)), not 0; `[u16 clip]`
+the clip's index in that block's file, below 256. The decoder rejects a `kind` other than 1 or 2, a `player_token` other
+than 0 on an actor, a player `id` of 1000 or more, a `count` above 24, a bad block or clip name, a block number 0, a clip
+index of 256 or more, the same game clip twice (letter case ignored) and a non-zero byte after the last entry.
+
+Wherever the game plays the clip `lib`/`name` for that player's or actor's ped from its animation group (idle, walk, run,
+fight and weapon clips the game picks by itself), the client plays the block's clip instead, from the same share of its
+length: a clip playing when the set arrives is swapped at once. Blending, speed and the game's decisions stay the
+game's. A clip played by name ([ApplyAnimation](player.md#applyanimation-0x2b), an actor's animation) is not replaced.
+The clip moves the bones it has sequences for. An entry whose block number the client does not know or has not loaded,
+whose clip index is past the block's clips or whose game block the client does not have, leaves the game's clip. A new
+ped of the player or actor (a stream-in, a skin change) gets the set again. Replacements change only what is drawn.
+
+Example: [`animation_replacements.bin`](../fixtures/protocol/animation_replacements.bin).
+
 ### ColshapeShape (0x95)
 
 The outline of a colshape: only its form; who is inside is known only to the server. Server → Client, reliable event
@@ -396,7 +720,9 @@ queue free; the nearest go first, the rest in following passes. Before a landing
 one kept for [TeleportPlayer (0x15)](player.md#teleportplayer-0x15), and go before hides, except that a client holding
 12000 objects gets the hide of one it leaves behind before each new show; if there is no room for the
 floor (up to 31 objects), the teleport is refused and changes nothing. A change of the parent's interior resends the
-shown object with the new `interior`.
+shown object with the new `interior`. A show of a shown object with another `model` is a model change
+([ADR 0105](../adr/0105-changing-the-model-of-an-object-or-a-vehicle.md)): the recipient removes its copy and places the
+new model where the object is, and the objects attached to it follow it.
 
 ```
 [u8  packet_id = 0x8A]
@@ -415,6 +741,7 @@ shown object with the new `interior`.
 [u32 rev]              // object revision; echoed by EntityEdit
 [u8  bone]             // 0 = the body's root; 1..17 = a body bone of the player (only with attach_kind = 1)
 [u8  broken]           // 0 intact, 1 broken; never on a bone
+[u8  collision]        // 1 collides, 0 players, vehicles and shots pass through it; 0 with active = 0
 [f32 scale]            // with active = 1, times the model's size: 0.1..10
 [u32 pose_rev]         // changes when the gamemode places or moves the object anew
 [u8  material_count]   // 0..16; 0 with active = 0
@@ -427,10 +754,10 @@ material_count × {
 }
 ```
 
-Total: 88 bytes plus 9 a material slot. With `active = 1` the decoder rejects `model`, `attach_kind`, `interior` and `move_ms` out of range,
+Total: 89 bytes plus 9 a material slot. With `active = 1` the decoder rejects `model`, `attach_kind`, `interior` and `move_ms` out of range,
 non-finite values, a position or target outside world bounds, an offset above 1000 on any axis, movement of an
-attached object, `bone` above 17, a nonzero `bone` not on a player, `broken` other than 0 / 1, a broken object on a
-bone, and `scale` out of 0.1..10. It rejects a material list that breaks any rule above, in any state. The client
+attached object, `bone` above 17, a nonzero `bone` not on a player, `broken` or `collision` other than 0 / 1, a broken
+object on a bone, the satchel's model (363) on an object (`attach_kind = 3`), and `scale` out of 0.1..10. It rejects a material list that breaks any rule above, in any state. The client
 checks the model against its own game build and does not create anything that is not an object model or a weapon
 model. A weapon model has no collision: players, vehicles and shots pass through its object.
 With `bone = 0` the offset is from the body's root. An object's rotation is `Rz(rz) Rx(rx) Ry(ry)`; the world pose of
@@ -457,12 +784,23 @@ server treats the object as standing at the player's root (streaming, `detach`).
 objects, there is no `attach_in_place` onto a bone, and an object on a bone has no collision.
 
 **Breaking.** Only the gamemode breaks and restores an object (`Object:set_broken`), only for a model the game can break
-(flag `b` of the server's model table, 299 models), and never on a bone; repeating the current state sends nothing.
+(flag `b` of the server's model table, 299 models) or a resource model with a broken look
+([ADR 0083](../adr/0083-breakable-timed-animated-resource-models.md)), and never on a bone; repeating the current
+state sends nothing. A broken object of a resource model draws its broken look in place, without collision.
 Shots, explosions and vehicles do not break the client's copies. A shown copy going from `broken` 0 → 1 breaks in front
 of everyone, with the game's debris and without its explosion (the gamemode creates a barrel's explosion itself with
 [CreateExplosion (0x5A)](combat.md#createexplosion-0x5a)); an object shown already broken appears at once without a
 model or collision; 1 → 0 places the copy again intact, with its whole chain. A broken object stays an object: it moves,
 carries others and streams like an intact one, but has no collision.
+
+**Collision.** Only the gamemode turns an object's collision off and on (`Object:set_collision`, `collision` of
+`dlmp.create_object` and of a map document); repeating the current state sends nothing. A copy with `collision = 0`
+stands in the world without collision: players, vehicles and shots pass through it, nobody stands on it, and a place
+or a movement into a player does not push the player out. A change applies to the shown copy in place, with what hangs
+on it, and a player who arrives later gets the current state with the show. A broken object, an object on a bone and
+an object of a weapon model have no collision whatever `collision` says. The server counts no shot at an object over
+the time it had no collision ([WeaponShot (0x09)](combat.md#weaponshot-0x09)). The game drops a satchel stuck to an object without collision,
+and a client would drop an object of the satchel's model the same way, so the server never hangs one on an object.
 
 **Scale.** `scale` sizes the object about the model's origin, its look and its collision alike: players stand on it and
 shots stop at it at that size, and the server checks a shot at the object within the model's reach times `scale`. Only
@@ -496,10 +834,12 @@ waiting for a frame may be applied, so the revision, not the movement's target, 
 **Ordering around spawns.** The objects nearest the landing point go before
 [TeleportPlayer (0x15)](player.md#teleportplayer-0x15) in the same queue.
 [SpawnPlayer (0x2A)](player.md#spawnplayer-0x2a) and [RespawnPlayer (0x0D)](player.md#respawnplayer-0x0d) travel
-outside that queue, so the server holds the grant until every object at the spawn point is queued and acknowledged by
-the client, then sends it on its own. The client places everything it has received before the landing. When the
-parent goes, the object is deleted with its whole chain; a player's death and respawn and a vehicle's respawn do not
-detach. A new connection receives its objects again.
+outside that queue, so the server holds the grant until every object at the spawn point is queued and the client has
+acknowledged those objects and every [ModelPhysics (0xC8)](#modelphysics-0xc8) and
+[SurfaceProperties (0xC9)](#surfaceproperties-0xc9) queued by then, then sends it on its own. Properties queued later
+do not hold the grant and may arrive after it. The client places everything it has received before the landing. When
+the parent goes, the object is deleted with its whole chain; a player's death and respawn and a vehicle's respawn do
+not detach. A new connection receives its objects again.
 
 Example: [`object_state.bin`](../fixtures/protocol/object_state.bin).
 
@@ -512,8 +852,9 @@ among the 100 nearest. Shows leave 32 slots of the send queue free; the nearest 
 Hides do not wait for queue room, so an actor never stays behind in a world or interior the player has left; ahead of a
 [TeleportPlayer (0x15)](player.md#teleportplayer-0x15), the actors the player would not hold at the destination are
 hidden first on the same stream. Any change of the actor resends it with a new `rev`; a resend that stops the
-receiver's animation or changes the actor's seat does not wait for queue room either, so it reaches the receiver
-ahead of a [VehicleOccupancy](vehicles.md) that gives the seat to a player.
+receiver's animation, changes the actor's seat or takes a resource clothing item off it does not wait for queue room
+either, so it reaches the receiver ahead of a [VehicleOccupancy](vehicles.md) that gives the seat to a player, and ahead
+of the [ResourceRemove](resources.md#resourceremove-0x97) of the item's resource.
 
 ```
 [u8  packet_id = 0xA8]
@@ -540,16 +881,20 @@ ahead of a [VehicleOccupancy](vehicles.md) that gives the seat to a player.
 [u32 vehicle_id]       // the server vehicle it sits in, 0 = it stands at x, y, z
 [u8  seat]             // 0 = driver; 0 when it stands
 [u8  on_ground]        // 1 = stands on the surface under x, y, z
+[u16 clothes[17]]      // the actor's outfit, as in PlayerClothes
 ```
 
-Total: 145 bytes. With `active = 1` the decoder rejects `variant` 0, a position outside world bounds, a non-finite or
+Total: 179 bytes. With `active = 1` the decoder rejects `variant` 0, a position outside world bounds, a non-finite or
 out-of-range `heading`, a `lib` without a `name` or the reverse, a name that fills its field, an animation whose
 `delta` is not finite and positive, a `weapon` other than 0, 1..15 (melee) or 22..33 (hand guns up to the rifle), an
-`aim` above 2, an aim point outside world bounds, a `seat` without a vehicle and an `on_ground` above 1. The client checks `model` against its
-own skin table and creates nothing for a model that is not there.
+`aim` above 2, an aim point outside world bounds, a `seat` without a vehicle, an `on_ground` above 1 and a `clothes`
+entry that [PlayerClothes](player.md#playerclothes-0xb7) rejects. The client checks `model` against its own skin table,
+or takes it as a resource ped model ([Ped model files](resources.md#ped-model-files)), and creates nothing for a model
+that is neither.
 
 - `model` and `variant` follow [SetSkin (0x20)](player.md#setskin-0x20): the same pair gives the same look on every
-  client.
+  client. An actor of model 0 wears `clothes` as a player wears its [PlayerClothes](player.md#playerclothes-0xb7); a new
+  actor is in the default outfit.
 - The client restarts the animation only when `anim_rev` changes; a resend with the same `anim_rev` moves or restyles
   the actor and leaves the animation playing. `lib`, `name`, `delta`, `flags` and `time` have the meaning they have in
   [ApplyAnimation (0x2B)](player.md#applyanimation-0x2b). A receiver that is shown the actor later seeks the animation

@@ -11,13 +11,20 @@ publish = false
 [lib]
 name = "dlmp_game"
 
+[features]
+# Repeatable handshakes and the checks both ends and the fuzz targets share (`test_support`); for tests only.
+test-support = []
+
 [dependencies]
-# The Noise framework: the handshake and the session's packet encryption.
-snow = { version = "0.10", default-features = false, features = ["std", "default-resolver", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
+# The Noise framework: the handshake and the session's packet encryption. Its AEAD comes from ring, X25519 and BLAKE2s
+# from its default resolver (`random`); 0.10.3 is the first that builds that pair without a cipher of its own.
+snow = { version = "0.10.3", default-features = false, features = ["std", "default-resolver", "ring-resolver", "use-blake2", "use-curve25519"] }
 # The seal of the datagrams before the handshake completes.
 chacha20poly1305 = "0.10"
-# The seal's key and the packet number mask.
+# The seal's key.
 blake2 = "0.10"
+# The packet number mask: one AES-256 block (ADR 0066).
+aes = "0.9"
 # The address cookie.
 hmac = "0.12"
 sha2 = "0.10"

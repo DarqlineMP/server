@@ -1,18 +1,21 @@
-//! World elements: labels, blips, markers, gang zones, building removals, checkpoints and colshapes.
+//! World elements: labels, blips, objective markers, world markers, gang zones, building removals, checkpoints and
+//! colshapes.
 
 use crate::colshapes::ColshapeForm;
 use crate::ids::{
-    BlipId, BuildingRemovalId, CheckpointId, ColshapeId, GangZoneId, LabelId, MarkerId, PlayerId, SeaLevelId, VehicleId,
+    BlipId, BuildingRemovalId, CheckpointId, ColshapeId, GangZoneId, LabelId, MarkerId, PlayerId, SeaLevelId,
+    VehicleId, WorldGravityId, WorldMarkerId,
 };
 use crate::object_models::is_object_model;
 use crate::protocol::{
     ATTACH_NONE, ATTACH_PLAYER, ATTACH_VEHICLE, LABEL_TEXT_LEN, MARKER_TEXT_LEN, MAX_BLIP_SIZE, MIN_BLIP_SIZE,
-    UI_COLOR_MAX, blip_ok, building_removal_ok, checkpoint_ok, gang_zone_ok, label_ok, marker_ok, sea_level_ok,
+    UI_COLOR_MAX, blip_ok, building_removal_ok, checkpoint_ok, gang_zone_ok, gravity_ok, label_ok, marker_ok,
+    sea_level_ok, world_marker_ok,
 };
 use crate::protocol::{gang_zone_area_ok, pos_in_world};
 use crate::send::Send;
 use crate::world_elements::{
-    Attach, BlipSpec, BuildingRemovalSpec, CheckpointSpec, GangZoneSpec, LabelSpec, MarkerSpec,
+    Attach, BlipSpec, BuildingRemovalSpec, CheckpointSpec, GangZoneSpec, LabelSpec, MarkerSpec, WorldMarkerSpec,
 };
 use crate::world_scope::WorldScope;
 
@@ -97,6 +100,13 @@ pub struct SeaLevelParams {
     pub scope: WorldScope,
 }
 
+/// A gravity to set: what pulls every vehicle, object and body without its own gravity in `scope` (ADR 0093).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorldGravityParams {
+    pub gravity: f32,
+    pub scope: WorldScope,
+}
+
 /// A checkpoint of one player to create. `kind` is a `CHECKPOINT_*`; `next` is where a race checkpoint points.
 #[derive(Debug, Clone, Copy)]
 pub struct CheckpointParams {
@@ -107,6 +117,32 @@ pub struct CheckpointParams {
     pub radius: f32,
     pub color: u32,
     pub scope: WorldScope,
+}
+
+/// A world marker to create. `kind` is a `WORLD_MARKER_*`; a ring faces `target`. Without a `viewer` everyone in `scope`
+/// sees it and may enter it.
+#[derive(Debug, Clone, Copy)]
+pub struct WorldMarkerParams {
+    pub kind: u8,
+    pub pos: [f32; 3],
+    pub size: f32,
+    pub color: u32,
+    pub alpha: u8,
+    pub target: [f32; 3],
+    pub viewer: Option<PlayerId>,
+    pub scope: WorldScope,
+}
+
+fn world_marker_spec_ok(spec: &WorldMarkerSpec) -> Result<(), ApiError> {
+    if !pos_in_world(spec.pos) {
+        return Err(ApiError::InvalidPosition);
+    }
+    if !world_marker_ok(spec.kind, spec.pos, spec.size, spec.color, spec.target) {
+        return Err(ApiError::InvalidPrimitive(
+            "world marker kind, size, color or target out of range",
+        ));
+    }
+    Ok(())
 }
 
 fn blip_draw_distance_ok(draw_distance: Option<f32>) -> Result<(), ApiError> {
@@ -418,6 +454,47 @@ impl ServerApi<'_> {
         self.roster.sea_level(scope)
     }
 
+    /// Sets the gravity of the scope in the game's units (`DEFAULT_GRAVITY` is the game's own, up to `MAX_GRAVITY` either
+    /// way; below 0 pulls up) for its vehicles, objects and the bodies without their own (`set_gravity`), until this one
+    /// is reset; a later one set for the same scope takes over while it exists.
+    pub fn set_world_gravity(&mut self, params: WorldGravityParams) -> Result<(WorldGravityId, Vec<Send>), ApiError> {
+        if !gravity_ok(params.gravity) {
+            return Err(ApiError::InvalidPhysics("gravity (finite, -0.1..=0.1)"));
+        }
+        let (id, sends) = self
+            .roster
+            .add_world_gravity(params.gravity, params.scope)
+            .ok_or(ApiError::TooManyWorldGravities)?;
+        Ok((WorldGravityId(id), sends))
+    }
+
+    /// Gives world gravity `id` a new value, which applies as the latest set for its scope (ADR 0092: a resource's new
+    /// value replaces its own).
+    pub fn replace_world_gravity(&mut self, id: WorldGravityId, gravity: f32) -> Result<Vec<Send>, ApiError> {
+        if !gravity_ok(gravity) {
+            return Err(ApiError::InvalidPhysics("gravity (finite, -0.1..=0.1)"));
+        }
+        self.roster
+            .replace_world_gravity(id.0, gravity)
+            .ok_or(ApiError::WorldGravityNotFound(id))
+    }
+
+    pub fn reset_world_gravity(&mut self, id: WorldGravityId) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .remove_world_gravity(id.0)
+            .ok_or(ApiError::WorldGravityNotFound(id))
+    }
+
+    /// The gravity of a world scope, None for the game's own.
+    pub fn world_gravity(&self, scope: WorldScope) -> Option<f32> {
+        self.roster.world_gravity(scope)
+    }
+
+    /// The scope a world gravity was set for, None once it is reset.
+    pub fn world_gravity_scope(&self, id: WorldGravityId) -> Option<WorldScope> {
+        self.roster.world_gravity_scope(id.0)
+    }
+
     pub fn remove_building_removal(&mut self, id: BuildingRemovalId) -> Result<Vec<Send>, ApiError> {
         self.roster
             .remove_building_removal(id.0)
@@ -533,6 +610,77 @@ impl ServerApi<'_> {
     /// The player a checkpoint belongs to, or `None` if it is gone.
     pub fn checkpoint_player(&self, id: CheckpointId) -> Option<PlayerId> {
         self.roster.checkpoint_player(id.0).map(PlayerId)
+    }
+
+    /// Creates a world marker. Entering and leaving it surface as `WorldMarkerEvent`.
+    pub fn add_world_marker(&mut self, params: WorldMarkerParams) -> Result<(WorldMarkerId, Vec<Send>), ApiError> {
+        let spec = WorldMarkerSpec {
+            kind: params.kind,
+            pos: params.pos,
+            size: params.size,
+            color: params.color,
+            alpha: params.alpha,
+            target: params.target,
+            viewer: params.viewer.map(|p| p.0),
+            scope: params.scope,
+        };
+        world_marker_spec_ok(&spec)?;
+        self.viewer_exists(params.viewer)?;
+        let (id, sends) = self.roster.add_world_marker(spec).ok_or(ApiError::TooManyPrimitives)?;
+        Ok((WorldMarkerId(id), sends))
+    }
+
+    /// Removes a world marker; no leave event follows.
+    pub fn remove_world_marker(&mut self, id: WorldMarkerId) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .remove_world_marker(id.0)
+            .ok_or(ApiError::WorldMarkerNotFound(id))
+    }
+
+    /// The world marker as it is now, or `None` if it is gone.
+    pub fn world_marker(&self, id: WorldMarkerId) -> Option<WorldMarkerParams> {
+        self.roster.world_marker_spec(id.0).map(|s| WorldMarkerParams {
+            kind: s.kind,
+            pos: s.pos,
+            size: s.size,
+            color: s.color,
+            alpha: s.alpha,
+            target: s.target,
+            viewer: s.viewer.map(PlayerId),
+            scope: s.scope,
+        })
+    }
+
+    /// Changes a world marker's look or place; who is inside is checked again at once.
+    pub fn edit_world_marker(
+        &mut self,
+        id: WorldMarkerId,
+        edit: impl FnOnce(&mut WorldMarkerParams),
+    ) -> Result<Vec<Send>, ApiError> {
+        let mut params = self.world_marker(id).ok_or(ApiError::WorldMarkerNotFound(id))?;
+        let (viewer, scope) = (params.viewer, params.scope);
+        edit(&mut params);
+        let spec = WorldMarkerSpec {
+            kind: params.kind,
+            pos: params.pos,
+            size: params.size,
+            color: params.color,
+            alpha: params.alpha,
+            target: params.target,
+            viewer: viewer.map(|p| p.0),
+            scope,
+        };
+        world_marker_spec_ok(&spec)?;
+        self.roster
+            .edit_world_marker(id.0, |m| *m = spec)
+            .ok_or(ApiError::WorldMarkerNotFound(id))
+    }
+
+    /// The players inside a world marker as its events have told, ascending; `None` if it is gone.
+    pub fn world_marker_players(&self, id: WorldMarkerId) -> Option<Vec<PlayerId>> {
+        self.roster
+            .world_marker_players(id.0)
+            .map(|players| players.into_iter().map(PlayerId).collect())
     }
 
     /// Creates a colshape. Crossing it surfaces as `ColshapeEvent`; a dead player and a wreck count as outside.

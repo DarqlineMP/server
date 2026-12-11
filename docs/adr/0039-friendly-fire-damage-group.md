@@ -1,6 +1,7 @@
 # Friendly fire is refused by the victim's client through damage groups
 
-Status: Accepted (2026-10-31)
+Status: Accepted (2026-10-31); revised 2026-12-11: the relation travels in `PlayerTraits` on the reliable lane, not in
+frames ([ADR 0117](0117-lean-frames.md)).
 
 ## Context
 
@@ -19,10 +20,10 @@ This extends [ADR 0029](0029-damage-event-and-death-attribution.md): refused dam
 - A player's damage group is its team id while that team's friendly fire is off, and 0 otherwise. Two different players
   with the same non-zero group are teammates. Teams, names and colors do not go on the wire; only the group does.
 - **The victim decides by what it knew at the time.** The server stamps the relation "the sender is your teammate" with
-  a global revision into every relayed frame (of a player and of a vehicle), shot, projectile and detonation, and into
-  every server effect with a creator, separately for each recipient. A shot is judged by its own stamp; everything else
-  by the stamp of the newest packet. A team change sends nothing by itself: frames carry it within a heartbeat. The
-  rules are in [Damage groups and relations](../protocol/combat.md#damage-groups-and-relations).
+  a global revision into every relayed shot, projectile and detonation, and into every server effect with a creator,
+  separately for each recipient; `PlayerTraits` carries it on the reliable lane with every show and change
+  ([ADR 0117](0117-lean-frames.md)). A shot is judged by its own stamp; everything else by the stamp of the newest
+  packet. The rules are in [Damage groups and relations](../protocol/combat.md#damage-groups-and-relations).
 - The client refuses teammate damage before it applies: no damage, no hit reaction, no report. The server does not
   credit a report between teammates (no `player_damage`, no last damage), does not accept a stealth kill of a teammate,
   and never names a teammate as the killer, including for damage dealt before the two joined the same team.
@@ -46,9 +47,9 @@ This extends [ADR 0029](0029-damage-event-and-death-attribution.md): refused dam
 - **Teams on the wire.** A client needs neither the name, the color nor the membership list to refuse damage.
 - **Only a reliable broadcast of groups.** A UDP shot overtakes it when a packet is lost (retransmission after 250 ms),
   and the victim loses health.
-- **A reliable relation packet in addition to the stamps.** One packet per pair of players: changing a big team
-  overflows the reliable lane (limit 512) and disconnects clients, while frames carry the change within a heartbeat
-  anyway.
+- **The relation stamped into every frame.** It cost bytes in every frame of every player and vehicle for a value
+  that changes only with a team, and a reliable packet per pair overflowed the lane only while every player was shown
+  to everyone; a recipient is now shown at most 200 players. Rejected.
 - **Hold frames until the revision is applied.** Every remote player would freeze on one lost reliable packet.
 - **Server-side rejection only.** A teammate would lose health without the damage ever being credited.
 - **Correct the victim's health from the server.** A different authority model; the server does not correct a living

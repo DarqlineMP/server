@@ -4,8 +4,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use blake2::Blake2sMac256;
-use blake2::digest::{KeyInit, Mac};
+use aes::Aes256;
+use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use snow::StatelessTransportState;
 
 use crate::{BINDING_LEN, Frame, MAX_DATAGRAM_LEN, OVERHEAD};
@@ -15,8 +15,14 @@ pub(crate) const TAG_LEN: usize = 16;
 /// The ciphertext bytes the packet number mask is computed from: always there, as every frame has its byte and tag.
 const SAMPLE_LEN: usize = 16;
 /// Packet numbers a receiver remembers below the highest one it accepted.
-const WINDOW: u64 = 1024;
+pub(crate) const WINDOW: u64 = 1024;
 pub(crate) const MASK_KEY_LEN: usize = 32;
+/// Datagrams one key seals at most: the confidentiality bound of AES-GCM for packets of at most 2^11 bytes (RFC 9001
+/// Appendix B.1.1). It counts seals, also of datagrams the socket did not send.
+pub const SEAL_LIMIT: u64 = 1 << 28;
+/// A side closes its connection once it has sealed this many datagrams: the rest of `SEAL_LIMIT` is room for the close
+/// and its repeats.
+pub const CLOSE_AT: u64 = SEAL_LIMIT - (1 << 16);
 
 /// Both directions of an established connection and its binding.
 pub struct Connection {
@@ -36,12 +42,12 @@ impl Connection {
         Connection {
             sealer: Sealer {
                 noise: noise.clone(),
-                mask: send_mask,
+                mask: mask_cipher(&send_mask),
                 next: AtomicU64::new(0),
             },
             opener: Opener {
                 noise,
-                mask: receive_mask,
+                mask: mask_cipher(&receive_mask),
                 window: ReplayWindow::default(),
             },
             binding,
@@ -52,24 +58,33 @@ impl Connection {
 /// The sending direction. Any thread may seal: packet numbers are taken atomically.
 pub struct Sealer {
     noise: Arc<StatelessTransportState>,
-    mask: [u8; MASK_KEY_LEN],
+    mask: Aes256,
     next: AtomicU64,
 }
 
 impl Sealer {
-    /// One datagram carrying `frame` with `payload`; None when the payload is longer than `MAX_DATAGRAM_LEN`.
+    /// One datagram carrying `frame` with `payload`; None when the payload is longer than `MAX_DATAGRAM_LEN` or the
+    /// key has sealed `SEAL_LIMIT` datagrams.
     pub fn seal(&self, frame: Frame, payload: &[u8]) -> Option<Vec<u8>> {
         if payload.len() > MAX_DATAGRAM_LEN {
             return None;
         }
-        let number = self.next.fetch_add(1, Ordering::Relaxed);
         let mut plain = Vec::with_capacity(1 + payload.len());
         plain.push(frame as u8);
         plain.extend_from_slice(payload);
-        let mut datagram = vec![0u8; OVERHEAD + payload.len()];
+        self.seal_plain(&plain)
+    }
+
+    /// One datagram carrying `plain` where the frame byte and the payload go: what a peer holding the keys can send.
+    pub(crate) fn seal_plain(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        let number = self.next.fetch_add(1, Ordering::Relaxed);
+        if number >= SEAL_LIMIT {
+            return None;
+        }
+        let mut datagram = vec![0u8; PACKET_NUMBER_LEN + plain.len() + TAG_LEN];
         let written = self
             .noise
-            .write_message(number, &plain, &mut datagram[PACKET_NUMBER_LEN..])
+            .write_message(number, plain, &mut datagram[PACKET_NUMBER_LEN..])
             .ok()?;
         datagram.truncate(PACKET_NUMBER_LEN + written);
         let mask = number_mask(&self.mask, &datagram[PACKET_NUMBER_LEN..]);
@@ -78,12 +93,23 @@ impl Sealer {
         }
         Some(datagram)
     }
+
+    /// Whether this end must close the connection now: it has sealed `CLOSE_AT` datagrams.
+    pub fn spent(&self) -> bool {
+        self.next.load(Ordering::Relaxed) >= CLOSE_AT
+    }
+
+    /// Makes `number` the next packet number, so a test reaches the seal limit without sealing up to it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn skip_to(&self, number: u64) {
+        self.next.store(number, Ordering::Relaxed);
+    }
 }
 
 /// The receiving direction, with its replay window.
 pub struct Opener {
     noise: Arc<StatelessTransportState>,
-    mask: [u8; MASK_KEY_LEN],
+    mask: Aes256,
     window: ReplayWindow,
 }
 
@@ -115,17 +141,23 @@ impl Opener {
     }
 }
 
-fn number_mask(key: &[u8; MASK_KEY_LEN], sealed: &[u8]) -> [u8; PACKET_NUMBER_LEN] {
-    let mut mac = <Blake2sMac256 as KeyInit>::new_from_slice(key).expect("a 32-byte BLAKE2s key");
-    mac.update(&sealed[..SAMPLE_LEN]);
-    let out = mac.finalize().into_bytes();
+pub(crate) fn mask_cipher(key: &[u8; MASK_KEY_LEN]) -> Aes256 {
+    Aes256::new(key.into())
+}
+
+/// The packet number mask of a datagram whose ciphertext, after the packet number, is `sealed`: the first bytes of
+/// one AES-256 block of its first `SAMPLE_LEN` bytes, as QUIC's header protection.
+pub(crate) fn number_mask(cipher: &Aes256, sealed: &[u8]) -> [u8; PACKET_NUMBER_LEN] {
+    let mut block: [u8; SAMPLE_LEN] = sealed[..SAMPLE_LEN].try_into().expect("a ciphertext sample");
+    cipher.encrypt_block((&mut block).into());
     let mut mask = [0u8; PACKET_NUMBER_LEN];
-    mask.copy_from_slice(&out[..PACKET_NUMBER_LEN]);
+    mask.copy_from_slice(&block[..PACKET_NUMBER_LEN]);
     mask
 }
 
-/// The packet numbers a receiver has accepted: every one above the highest, and those of the last `WINDOW` below it
-/// that it has not seen.
+/// The packet numbers a receiver takes: every one above the highest it accepted, and those it has not accepted among
+/// the `WINDOW` numbers up to that one. `u64::MAX` is never taken: Noise reserves it, so no datagram authenticates under
+/// it.
 #[derive(Default)]
 pub struct ReplayWindow {
     // The highest accepted number plus one; 0 before the first.
@@ -136,13 +168,20 @@ pub struct ReplayWindow {
 
 impl ReplayWindow {
     pub fn is_fresh(&self, number: u64) -> bool {
+        if number == u64::MAX {
+            return false;
+        }
         if number >= self.next {
             return true;
         }
         self.next - 1 - number < WINDOW && !self.bit(number)
     }
 
+    /// Remembers a fresh `number`.
     pub fn accept(&mut self, number: u64) {
+        if number == u64::MAX {
+            return;
+        }
         if number >= self.next {
             // The slots of the numbers the window now moves past start empty.
             if number - self.next >= WINDOW {
@@ -198,6 +237,17 @@ mod tests {
         window.accept(10 + 3 * WINDOW);
         assert!(!window.is_fresh(10 + WINDOW), "fell out of the window");
         assert!(window.is_fresh(10 + 3 * WINDOW - 1));
+    }
+
+    // Accepting it would wrap the highest number to 0 and take every old number again.
+    #[test]
+    fn the_last_noise_nonce_is_never_fresh() {
+        let mut window = ReplayWindow::default();
+        window.accept(u64::MAX - 1);
+        assert!(!window.is_fresh(u64::MAX));
+        window.accept(u64::MAX);
+        assert!(!window.is_fresh(u64::MAX - 1));
+        assert!(!window.is_fresh(0));
     }
 
     #[test]

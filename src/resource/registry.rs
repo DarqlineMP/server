@@ -220,6 +220,16 @@ pub(crate) struct HttpCall {
     pub abort: tokio::task::AbortHandle,
 }
 
+/// A `dlmp.reload_models` call: the resource whose models are read again (ADR 0074) and the callback the end goes to.
+pub(crate) struct ModelReloadCall {
+    pub ticket: u64,
+    pub resource: ResourceId,
+    pub target: String,
+    pub callback: Option<Function>,
+    /// The server loop began reading the models.
+    pub begun: bool,
+}
+
 /// A password job waiting for the worker's answer.
 pub(crate) struct SecretCall {
     pub ticket: u64,
@@ -239,6 +249,16 @@ pub(crate) struct Registries {
     pub owned: Ownership,
     /// Resources that set a player's voice distance: a stop puts the default back where it set the value last.
     pub voice_distance_writers: Vec<ResourceId>,
+    /// Resources that set a model's draw distance: a stop gives the models it holds the game's distance back.
+    pub draw_distance_writers: Vec<ResourceId>,
+    /// Resources that set a model's handling profile: a stop takes away the profiles it set.
+    pub handling_writers: Vec<ResourceId>,
+    /// Resources that set hours of a model: a stop takes away the hours they set.
+    pub hours_writers: Vec<ResourceId>,
+    /// Resources that set physical properties of a model: a stop takes away the properties they set.
+    pub physics_writers: Vec<ResourceId>,
+    /// Resources that set properties of a surface: a stop takes away the properties they set.
+    pub surface_writers: Vec<ResourceId>,
     /// Edit sessions and the resource that opened each. One per player: an entry of a departed player is replaced when
     /// its id opens a new one, and its stop ends only a session the core still holds.
     pub edit_sessions: Vec<(ResourceId, PlayerId)>,
@@ -279,6 +299,8 @@ pub(crate) struct Registries {
     pub http: Option<std::sync::Arc<crate::fetch::Fetcher>>,
     /// HTTP requests waiting for their answer; a stop aborts its resource's, and their callbacks never run.
     pub http_calls: Vec<HttpCall>,
+    /// Model reloads waiting to begin or for their end; a stop drops its resource's, and their callbacks never run.
+    pub model_reloads: Vec<ModelReloadCall>,
     /// The server's secret primitives; None on a host that was given none.
     pub secrets: Option<std::sync::Arc<crate::secrets::Secrets>>,
     /// Password jobs waiting for their answer; a stop drops its resource's, and their callbacks never run.
@@ -388,6 +410,11 @@ impl Registries {
         self.owned.holds_any(id)
             || self.offers.iter().any(|o| o.resource == id)
             || self.voice_distance_writers.contains(&id)
+            || self.draw_distance_writers.contains(&id)
+            || self.handling_writers.contains(&id)
+            || self.hours_writers.contains(&id)
+            || self.physics_writers.contains(&id)
+            || self.surface_writers.contains(&id)
             || self.edit_sessions.iter().any(|(r, _)| *r == id)
             || self.dialogs.iter().any(|d| d.resource == id)
             || self.menus.iter().any(|m| m.resource == id)
@@ -418,6 +445,11 @@ impl Registries {
         self.owned.release_all(id);
         self.offers.retain(|o| o.resource != id);
         self.voice_distance_writers.retain(|r| *r != id);
+        self.draw_distance_writers.retain(|r| *r != id);
+        self.handling_writers.retain(|r| *r != id);
+        self.hours_writers.retain(|r| *r != id);
+        self.physics_writers.retain(|r| *r != id);
+        self.surface_writers.retain(|r| *r != id);
         self.edit_sessions.retain(|(r, _)| *r != id);
         self.dialogs.retain(|d| d.resource != id);
         self.menus.retain(|m| m.resource != id);
@@ -446,5 +478,6 @@ impl Registries {
             c.resource != id
         });
         self.tasks.retain(|t| t.resource != id);
+        self.model_reloads.retain(|c| c.resource != id);
     }
 }

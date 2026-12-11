@@ -11,7 +11,9 @@ use crate::object_models::{is_object_model, is_pickup_model, is_placeable_model,
 use crate::objects::MAX_ATTACH_DEPTH;
 use crate::objects::MAX_MATERIAL_SOURCES;
 use crate::pickups::PickupBehavior;
-use crate::protocol::{BUILDING_ANY_MODEL, building_removal_ok, gang_zone_area_ok, pickup_pos_in_world, pos_in_world};
+use crate::protocol::{
+    BUILDING_ANY_MODEL, SATCHEL_OBJECT_MODEL, building_removal_ok, gang_zone_area_ok, pickup_pos_in_world, pos_in_world,
+};
 use crate::protocol::{
     CHECKPOINT_AIR, CHECKPOINT_AIR_FINISH, CHECKPOINT_NORMAL, CHECKPOINT_RACE, CHECKPOINT_RACE_FINISH,
     COLSHAPE_MAX_SIZE, LABEL_TEXT_LEN, MARKER_TEXT_LEN, MAX_BLIP_SIZE, MAX_BLIP_SPRITE, MAX_CHECKPOINT_RADIUS,
@@ -103,6 +105,7 @@ pub struct MapObject {
     pub stream_distance: f32,
     pub scale: f32,                     // times the model's size, as `Object:set_scale`
     pub materials: Vec<ObjectMaterial>, // by slot, each slot once, as `Object:set_material`
+    pub collision: bool,                // as `Object:set_collision`
     pub spawn: bool,                    // false: it waits for `Map:spawn`
 }
 
@@ -449,7 +452,13 @@ fn parse_object(entry: &toml::Table) -> Result<(MapObject, Option<String>), Stri
         }
         MapModel::Resource { .. } => {}
     }
+    if parent.is_some() && model == MapModel::Game(SATCHEL_OBJECT_MODEL) {
+        return Err(format!(
+            "{what}: an object of the satchel's model ({SATCHEL_OBJECT_MODEL}) cannot hang on another object"
+        ));
+    }
     let materials = parse_materials(entry, &what)?;
+    let collision = flag(entry, "collision", &what)?.unwrap_or(true);
     let spawn = flag(entry, "spawn", &what)?.unwrap_or(true);
     if !spawn && parent.is_some() {
         return Err(format!("{what}: an attached object cannot wait for Map:spawn"));
@@ -464,6 +473,7 @@ fn parse_object(entry: &toml::Table) -> Result<(MapObject, Option<String>), Stri
         stream_distance,
         scale,
         materials,
+        collision,
         spawn,
     };
     Ok((object, parent))
@@ -1408,6 +1418,21 @@ rot = [0.0, 0.0, 0.0]
 {extra}
 "
         )
+    }
+
+    #[test]
+    fn an_object_keeps_its_collision_and_the_satchel_hangs_on_no_object() {
+        let doc = parse_document(&document(&cone("collision = false"))).expect("valid");
+        assert!(!doc.objects[0].collision);
+        assert!(parse_document(&document(&cone(""))).expect("valid").objects[0].collision);
+        let err = parse_document(&document(&cone("collision = 0"))).unwrap_err();
+        assert!(err.contains("collision"), "{err}");
+        let satchel = |extra: &str| object("b", extra).replace("model = 3095", "model = 363");
+        let free = format!("{}{}", object("a", ""), satchel(""));
+        parse_document(&document(&free)).expect("a free satchel");
+        let hung = format!("{}{}", object("a", ""), satchel("parent = \"a\""));
+        let err = parse_document(&document(&hung)).unwrap_err();
+        assert!(err.contains("satchel"), "{err}");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! A player's body: animations, walking and fighting styles, physics, effects, stats and sounds.
 
 use crate::ids::PlayerId;
+use crate::protocol::ATTACH_NONE;
 use crate::protocol::pos_in_world;
 use crate::protocol::{
     ANIM_FLAG_DONT_INTERRUPT, ANIM_FLAG_FREEZE, ANIM_FLAG_LOCK_X, ANIM_FLAG_LOCK_Y, ANIM_FLAG_LOOP,
@@ -8,10 +9,11 @@ use crate::protocol::{
     SPECIAL_ACTION_CARRY, SPECIAL_ACTION_DANCE1, SPECIAL_ACTION_DANCE2, SPECIAL_ACTION_DANCE3, SPECIAL_ACTION_DANCE4,
     SPECIAL_ACTION_HANDS_UP, SPECIAL_ACTION_JETPACK, SPECIAL_ACTION_NONE, SPECIAL_ACTION_PHONE,
     audio_stream_distance_ok, audio_stream_url_str_ok, audio_stream_volume_ok, gravity_ok, is_fighting_style,
-    set_velocity_ok, sound_ok, world_bounds_ok,
+    set_velocity_ok, sound_ok, world_bounds_ok, world_sound_ok,
 };
 use crate::roster::{AnimState, STEPS_PER_SECOND, VisibilityError};
 use crate::send::Send;
+use crate::sounds::SoundPlace;
 
 use super::ServerApi;
 use super::error::ApiError;
@@ -218,8 +220,9 @@ impl ServerApi<'_> {
         name: &str,
         params: AnimationParams,
     ) -> Result<Vec<Send>, ApiError> {
-        let lib = anim_name_field(lib)?;
-        let name = anim_name_field(name)?;
+        let (lib_field, name_field) = (anim_name_field(lib)?, anim_name_field(name)?);
+        self.resource_clip_ok(lib, name)?;
+        let (lib, name) = (lib_field, name_field);
         if !params.delta.is_finite() || params.delta <= 0.0 {
             return Err(ApiError::InvalidAnimDelta(params.delta));
         }
@@ -290,8 +293,8 @@ impl ServerApi<'_> {
     }
 
     /// Sets the walking style (the move-anim group of the gait) under full player control, unlike `apply_animation`. 0 =
-    /// default; valid ids are 54..=70 and 118..=138. Stored: the owner gets `SetWalkingStyle`, others converge via
-    /// `RemotePlayerSync`, kept across respawn. Valid in PreSpawn or dead.
+    /// default; valid ids are 54..=70 and 118..=138. Stored: the owner gets `SetWalkingStyle`, the others its
+    /// `PlayerTraits`; kept across respawn. Valid in PreSpawn or dead.
     pub fn set_walking_style(&mut self, id: PlayerId, style: u8) -> Result<Send, ApiError> {
         if !is_allowed_walking_style(style) {
             return Err(ApiError::InvalidWalkingStyle(style));
@@ -302,8 +305,8 @@ impl ServerApi<'_> {
     }
 
     /// Sets the fighting style: the combo set of unarmed and brass-knuckle melee. Valid: 4 normal, 5 boxing, 6 kung fu,
-    /// 7 knee-head, 15 grab-kick, 16 elbow. Stored: the owner gets `SetFightingStyle`, others converge via
-    /// `RemotePlayerSync`, kept across respawn and skin changes. Valid in PreSpawn or dead.
+    /// 7 knee-head, 15 grab-kick, 16 elbow. Stored: the owner gets `SetFightingStyle`, the others its
+    /// `PlayerTraits`; kept across respawn and skin changes. Valid in PreSpawn or dead.
     pub fn set_fighting_style(&mut self, id: PlayerId, style: u8) -> Result<Send, ApiError> {
         if !is_fighting_style(style) {
             return Err(ApiError::InvalidFightingStyle(style));
@@ -313,7 +316,7 @@ impl ServerApi<'_> {
             .map_err(ApiError::reliable(id))
     }
 
-    /// Hides or restores the player's head. Stored: the owner gets `SetHeadless`, others converge via `RemotePlayerSync`;
+    /// Hides or restores the player's head. Stored: the owner gets `SetHeadless`, the others its `PlayerTraits`;
     /// kept across skin changes, cleared by the respawn grant. Valid in PreSpawn or dead.
     pub fn set_headless(&mut self, id: PlayerId, headless: bool) -> Result<Send, ApiError> {
         self.roster.set_headless(id.0, headless).map_err(ApiError::reliable(id))
@@ -380,14 +383,15 @@ impl ServerApi<'_> {
     }
 
     /// Sets the gravity of the player's body in the game's units (`DEFAULT_GRAVITY` is the game's own, up to
-    /// `MAX_GRAVITY` either way; below 0 pulls it up). Only its body: vehicles and other players keep the game's. Others
-    /// see it fall the same. Kept through death and respawn, gone on a disconnect; valid in PreSpawn or dead. No packet
-    /// for no change.
-    pub fn set_gravity(&mut self, id: PlayerId, gravity: f32) -> Result<Vec<Send>, ApiError> {
-        if !gravity_ok(gravity) {
+    /// `MAX_GRAVITY` either way; below 0 pulls it up), or None for the gravity of its world (`set_world_gravity`), which
+    /// it then follows into other worlds. Only its body: vehicles and other players keep their world's. Others see it
+    /// fall the same. Kept through death and respawn, gone on a disconnect; valid in PreSpawn or dead. No packet for no
+    /// change.
+    pub fn set_gravity(&mut self, id: PlayerId, gravity: Option<f32>) -> Result<Vec<Send>, ApiError> {
+        if gravity.is_some_and(|g| !gravity_ok(g)) {
             return Err(ApiError::InvalidPhysics("gravity (finite, -0.1..=0.1)"));
         }
-        self.store_send(id, |roster| roster.set_gravity(id.0, gravity))
+        self.store_send(id, |roster| roster.set_own_gravity(id.0, gravity))
     }
 
     /// Sets how drunk the player is, 0 = sober, 255 the most (the game's own scale):
@@ -397,18 +401,31 @@ impl ServerApi<'_> {
         self.store_send(id, |roster| roster.set_drunk_level(id.0, level))
     }
 
-    /// Plays the game sound `sound` (one of `protocol::SOUNDS`) on the player's client: at `pos` in the world, or
-    /// without one as an interface sound. Nobody else hears it. A music track plays until its stop sound or the end
-    /// of the session.
-    pub fn play_sound(&mut self, id: PlayerId, sound: u16, pos: Option<[f32; 3]>) -> Result<Send, ApiError> {
+    /// Plays the game sound `sound` (one of `protocol::SOUNDS`) on the player's client at `place`. Nobody else hears
+    /// it. A sound on an entity moves with it and stops with it; the client plays nothing while the entity is not
+    /// streamed to it. A music track plays until its stop sound or the end of the session.
+    pub fn play_sound(&mut self, id: PlayerId, sound: u16, place: SoundPlace) -> Result<Send, ApiError> {
         if !sound_ok(sound) {
             return Err(ApiError::InvalidSound(sound));
         }
-        if pos.is_some_and(|p| !p.iter().all(|v| v.is_finite()) || !pos_in_world(p)) {
-            return Err(ApiError::InvalidSoundPosition);
-        }
+        let (pos, (attach_kind, attach_id)) = match place {
+            SoundPlace::Interface => (None, (ATTACH_NONE, 0)),
+            SoundPlace::Point(p) if p.iter().all(|v| v.is_finite()) && pos_in_world(p) => (Some(p), (ATTACH_NONE, 0)),
+            SoundPlace::Point(_) => return Err(ApiError::InvalidSoundPosition),
+            SoundPlace::Entity(_) if !world_sound_ok(sound) => return Err(ApiError::SoundNotInWorld(sound)),
+            SoundPlace::Entity(entity) => {
+                self.sound_entity_exists(entity)?;
+                (None, entity.wire())
+            }
+        };
         self.roster
-            .audio_command(id.0, |event_id| Outbound::PlaySound { event_id, sound, pos })
+            .audio_command(id.0, |event_id| Outbound::PlaySound {
+                event_id,
+                sound,
+                pos,
+                attach_kind,
+                attach_id,
+            })
             .map_err(ApiError::reliable(id))
     }
 

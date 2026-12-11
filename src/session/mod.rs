@@ -2,8 +2,8 @@
 //! timeouts. `handle` / `tick` return `Send`s without touching a socket, so the rules are testable without transport.
 //! State lives in the roster; this layer goes through its domain methods, never raw fields.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use crate::protocol::{
     BINDING_LEN, CONNECT_REJECT_TEXT_LEN, CREDENTIAL_KEY_LEN, ConnectRefusal, HelloCredential, Inbound, NAME_LEN,
     Outbound, PASSWORD_PROOF_LEN, PROTOCOL_VERSION, password_proof_ok,
 };
-use crate::roster::{Roster, ServerDeath};
+use crate::roster::{Roster, ServerDeath, TickPart};
 use crate::sdk::ServerApi;
 pub use crate::send::Send;
 use crate::spawn::SpawnPolicy;
@@ -94,6 +94,12 @@ impl Hello {
     }
 }
 
+// A new connection the core would admit: its accepted name, and the connection holding that name it replaces.
+struct Admission {
+    name: String,
+    replaces: Option<SocketAddr>,
+}
+
 // A core refusal of a new connection: the fields of its `ConnectReject`.
 struct Refusal {
     reason: ConnectRefusal,
@@ -122,6 +128,10 @@ pub enum HelloGate {
 pub enum Carriage {
     /// A game packet of the connection.
     Datagram,
+    /// A latest-wins frame of the player or vehicle `subject` names, relayed to its viewers: a newer frame of the same
+    /// subject takes the place of one still waiting for its connection's datagram, and the transport sends frames after
+    /// the rest and drops them first when the socket has no room (ADR 0112).
+    Frame { subject: u64 },
     /// The answer to the hello: `ServerHello`.
     Hello,
     /// The reason of the connection's close with this code: `ConnectReject` or `KickNotify`.
@@ -134,8 +144,18 @@ impl Carriage {
             Outbound::ServerHello { .. } => Carriage::Hello,
             Outbound::ConnectReject { .. } => Carriage::Close(CloseCode::Refused),
             Outbound::KickNotify { .. } => Carriage::Close(CloseCode::Kicked),
+            Outbound::RemotePlayerSync { id, .. } => Carriage::Frame {
+                subject: u64::from(*id),
+            },
+            Outbound::RemoteVehicleFrame { vehicle_id, .. } => Carriage::Frame {
+                subject: 1 << 32 | u64::from(*vehicle_id),
+            },
             _ => Carriage::Datagram,
         }
+    }
+
+    pub fn is_frame(self) -> bool {
+        matches!(self, Carriage::Frame { .. })
     }
 }
 
@@ -148,7 +168,7 @@ pub struct Datagram {
 }
 
 /// The datagrams of `sends`, in order: each packet encoded once for all its recipients, except that the reliable packets
-/// of one recipient's bundle (one `event_id`) travel as one `ReliableBundle` in the place of the first (ADR 0057).
+/// of one recipient's bundle (one `event_id`) travel as one `ReliableBundle` in the place of the first (ADR 0007).
 pub fn datagrams(sends: &[Send]) -> Vec<Datagram> {
     // One datagram to be: a lone packet, or the packets of one bundle so far.
     struct Part {
@@ -227,6 +247,8 @@ pub struct Session {
     voice: crate::voice::Voice,
     // How long a new connection waits in PreAuth for the auth resource; None is guest mode, joining at once (ADR 0052).
     auth_timeout: Option<Duration>,
+    // Connections whose packets wait in the server loop's inbox, as the loop saw before the tick.
+    inbound_waiting: HashSet<SocketAddr>,
 }
 
 impl Session {
@@ -248,6 +270,7 @@ impl Session {
             control: crate::control::Channel::default(),
             voice: crate::voice::Voice::default(),
             auth_timeout: None,
+            inbound_waiting: HashSet::new(),
         }
     }
 
@@ -399,10 +422,23 @@ impl Session {
         self.roster.password().is_some()
     }
 
-    // Whether a new connection may have a slot, as far as the core decides: its accepted name, or the refusal. A banned
-    // address learns nothing else, and one without the server password nothing past it. A wrong password is charged to the
-    // address; over its limit no password is checked.
-    fn check_new_connection(&mut self, hello: &Hello, from: SocketAddr) -> Result<String, Refusal> {
+    // `admission`, with a wrong password charged to the address.
+    fn check_new_connection(&mut self, hello: &Hello, from: SocketAddr) -> Result<Admission, Refusal> {
+        let checked = self.admission(hello, from);
+        if checked
+            .as_ref()
+            .is_err_and(|refusal| refusal.reason == ConnectRefusal::WrongPassword)
+        {
+            self.handshake.charge_password(from.ip(), self.roster.now());
+        }
+        checked
+    }
+
+    // Whether a new connection may have a slot, as far as the core decides, or the refusal. A banned address learns
+    // nothing else, and one without the server password nothing past it; over its limit of wrong passwords no password is
+    // checked. A holder of the name is replaced only when its Hello proved the key this one claims (ADR 0111); this proof
+    // is verified later, after the attempt limit, and before anything is replaced.
+    fn admission(&mut self, hello: &Hello, from: SocketAddr) -> Result<Admission, Refusal> {
         if let Some(ban) = self.bans.active(from.ip(), self.roster.unix_now()) {
             return Err(Refusal {
                 reason: ConnectRefusal::Banned,
@@ -427,21 +463,57 @@ impl Session {
             let key = self.proof_key().expect("the server has a password");
             let server_key = self.identity.public_key();
             if !password_proof_ok(&key, &server_key, &hello.binding, &hello.password_proof) {
-                self.handshake.charge_password(from.ip(), now);
                 return Err(core(ConnectRefusal::WrongPassword));
             }
         }
-        let clean = valid_name(&hello.name).ok_or(core(ConnectRefusal::InvalidName))?;
-        if self.roster.name_taken(from, &clean) {
-            return Err(core(ConnectRefusal::NameTaken));
-        }
-        if self.roster.ip_at_limit(from.ip()) {
+        let name = valid_name(&hello.name).ok_or(core(ConnectRefusal::InvalidName))?;
+        let replaces = match self.roster.name_holder(from, &name) {
+            None => None,
+            Some(holder)
+                if hello.credential.present() && self.roster.credential_at(holder) == Some(hello.credential.key) =>
+            {
+                Some(holder)
+            }
+            Some(_) => return Err(core(ConnectRefusal::NameTaken)),
+        };
+        if self.roster.ip_at_limit(from.ip(), replaces) {
             return Err(core(ConnectRefusal::TooManyConnections));
         }
-        if self.roster.is_full() {
+        if self.roster.is_full(replaces) {
             return Err(core(ConnectRefusal::ServerFull));
         }
-        Ok(clean)
+        Ok(Admission { name, replaces })
+    }
+
+    /// Ends the session holding the name of `from`'s hello when that session proved the device credential this hello
+    /// proves (ADR 0111): a player leaves with reason `replaced`, a connection in PreAuth ends for the auth resource with
+    /// the same reason, and its connection closes with `ended`. The last step before the hello takes its slot, after every
+    /// check and `player_connecting`; the departure must reach the resources before `client_hello`, which takes only a
+    /// free name.
+    pub fn take_over(&mut self, hello: &Hello, from: SocketAddr) -> Vec<Send> {
+        let name = valid_name(&hello.name);
+        if name.is_none_or(|name| self.roster.name_holder(from, &name).is_none()) {
+            return vec![];
+        }
+        // Uncharged: `client_hello` checks this hello again and charges a wrong password once.
+        let Ok(Admission {
+            replaces: Some(holder), ..
+        }) = self.admission(hello, from)
+        else {
+            return vec![];
+        };
+        if !matches!(self.check_credential(hello), Ok(Some(_))) {
+            return vec![];
+        }
+        info!(%from, %holder, name = ?name_str(&hello.name), "ClientHello proves the credential of the session holding its name - that session ends");
+        if self.roster.is_pending(holder) {
+            self.roster.end_pending(holder, PendingEnd::Replaced);
+            return vec![];
+        }
+        match self.roster.replace(holder) {
+            Some((id, player_token)) => self.leave_sends(id, player_token),
+            None => vec![],
+        }
     }
 
     /// Who answers a `ClientHello`. The gamemode hears only of a connection the core would admit, at a limited rate per
@@ -456,26 +528,29 @@ impl Session {
             warn!(%from, "ClientHello from an address that already has a session");
             return HelloGate::Close(CloseCode::ProtocolError);
         }
-        let clean = match self.check_new_connection(hello, from) {
-            Ok(clean) => clean,
+        let admission = match self.check_new_connection(hello, from) {
+            Ok(admission) => admission,
             Err(refusal) => return HelloGate::Refuse(Box::new(self.refusal_send(from, &hello.name, refusal))),
         };
         if !self.handshake.allow_attempt(from.ip(), self.roster.now()) {
             warn!(%from, "ClientHello over the connection attempt limit - closed");
             return HelloGate::Close(CloseCode::Busy);
         }
-        match self.check_credential(hello) {
-            Ok(_) => HelloGate::Gamemode(clean),
-            Err(()) => HelloGate::Refuse(Box::new(self.refusal_send(
-                from,
-                &hello.name,
-                Refusal {
-                    reason: ConnectRefusal::InvalidCredential,
-                    text: [0; CONNECT_REJECT_TEXT_LEN],
-                    ban_seconds: 0,
-                },
-            ))),
+        if self.check_credential(hello).is_ok() {
+            return HelloGate::Gamemode(admission.name);
         }
+        // A bad proof of the holder's key is refused like any other key, so a refusal never tells whose key it is.
+        let reason = if admission.replaces.is_some() {
+            ConnectRefusal::NameTaken
+        } else {
+            ConnectRefusal::InvalidCredential
+        };
+        let refusal = Refusal {
+            reason,
+            text: [0; CONNECT_REJECT_TEXT_LEN],
+            ban_seconds: 0,
+        };
+        HelloGate::Refuse(Box::new(self.refusal_send(from, &hello.name, refusal)))
     }
 
     /// Closes the connection of `from` without a packet once the step ends.
@@ -505,36 +580,60 @@ impl Session {
     }
 
     /// Settles the hits nobody reported on, prunes timed-out and stuck connections (announcing each departure), then runs
-    /// the world's own step (`Roster::step_world`). Driven on the periodic tick; the interval is only the wakeup
-    /// granularity.
+    /// the world's own step (`Roster::step_world`) with the streaming of every viewer.
     pub fn tick(&mut self) -> Vec<Send> {
+        self.tick_with(TickPart::WHOLE)
+    }
+
+    /// `tick` with the streaming of the viewers of `part` only: the first part of the server loop's tick (ADR 0035).
+    pub(crate) fn tick_with(&mut self, part: TickPart) -> Vec<Send> {
         let now = self.roster.now();
         let mut sends = Vec::new();
         self.control_tick();
         self.roster.settle_quiet_hits(now);
-        for (addr, end) in self.roster.prune_pending() {
+        // A connection whose packets still wait for the loop is neither silent nor stuck: they may hold its
+        // acknowledgements, and the server's own backlog is no fault of the peer.
+        let waiting = std::mem::take(&mut self.inbound_waiting);
+        for (addr, end) in self.roster.prune_pending(|addr| waiting.contains(addr)) {
             if end == PendingEnd::AuthTimeout {
                 info!(%addr, "PreAuth timed out - the auth resource gave no decision");
                 sends.push(Send::kick(addr, AUTH_TIMEOUT_TEXT));
             }
         }
-        for (_addr, id, token) in self.roster.prune() {
+        for (_addr, id, token) in self.roster.prune(|addr| waiting.contains(addr)) {
             sends.extend(self.leave_sends(id, token));
         }
         // Tear down connections whose reliable lane is stuck: a dead link CLIENT_TIMEOUT misses because other packets refresh
         // liveness. Same leave path as a timeout, distinct log reason.
-        for (_addr, id, token) in self.roster.prune_stuck_reliable() {
+        for (_addr, id, token) in self.roster.prune_stuck_reliable(|addr| waiting.contains(addr)) {
             warn!(id, "reliable lane stuck - disconnecting (peer not acking)");
             sends.extend(self.leave_sends(id, token));
         }
-        sends.extend(self.roster.step_world(&self.clock));
+        sends.extend(self.roster.step_world(&self.clock, part));
         sends
     }
 
-    /// A keepalive to every connection, each with its own nonce and round trip. After `tick`, so a client it just
-    /// removed hears silence.
+    /// The streaming of the viewers of `part`: every other part of the server loop's tick (ADR 0035).
+    pub(crate) fn stream_part(&mut self, part: TickPart) -> Vec<Send> {
+        self.roster.stream_changes(part)
+    }
+
+    /// A keepalive to every connection, each with its own nonce and round trip, and the ping of the rows its open player
+    /// list shows. After `tick`, so a client it just removed hears silence.
     pub fn keepalive(&mut self) -> Vec<Send> {
-        self.roster.keepalives().into_iter().collect()
+        let mut out = self.roster.keepalives();
+        out.extend(self.roster.list_pings());
+        out
+    }
+
+    /// The connections whose packets wait in the server loop's inbox, for the next `tick`.
+    pub fn note_inbound_waiting(&mut self, waiting: HashSet<SocketAddr>) {
+        self.inbound_waiting = waiting;
+    }
+
+    /// While the server loop is behind, each viewer gets one in `share` of a subject's frames from now on (1: all).
+    pub fn set_frame_share(&mut self, share: u32) {
+        self.roster.set_frame_share(share);
     }
 
     /// Reliable event-lane resend tick (ADR 0007). Driven on a faster cadence than `tick`; the
@@ -565,7 +664,7 @@ impl Session {
     }
 
     /// Ends every connection's open reliable bundle: the sends produced so far are being handed to the wire, and a later
-    /// event must not join a bundle that already left (ADR 0057).
+    /// event must not join a bundle that already left (ADR 0007).
     pub fn seal_reliable(&mut self) {
         self.roster.seal_reliable();
     }
@@ -634,7 +733,7 @@ impl Session {
         started
     }
 
-    // A vehicle, object, checkpoint or colshape removed after the event was raised takes the event with it (their ids
+    // A vehicle, object, checkpoint, world marker or colshape removed after the event was raised takes the event with it (their ids
     // are never reused); a syncer change names only the players still here.
     fn still_live(&self, event: &mut GameEvent) -> bool {
         match event {
@@ -653,6 +752,7 @@ impl Session {
                 .control_binding(request.id.0)
                 .is_some_and(|b| b.token == request.token),
             GameEvent::Checkpoint(crossing) => self.roster.checkpoint_player(crossing.checkpoint.0).is_some(),
+            GameEvent::WorldMarker(crossing) => self.roster.world_marker_spec(crossing.marker.0).is_some(),
             GameEvent::Colshape(crossing) => {
                 self.roster.colshape_exists(crossing.colshape.0)
                     && match crossing.entity {

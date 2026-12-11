@@ -1,13 +1,18 @@
 //! Colshapes: invisible zones a resource watches. The server alone decides who is inside, from its own copy of each
 //! position; only the form goes on the wire, to the players a resource shows it to.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
+use crate::grid::Grid;
 use crate::player_set::PlayerSet;
 use crate::protocol::pos_in_world;
 use crate::protocol::{COLSHAPE_BOX, COLSHAPE_CYLINDER, COLSHAPE_MAX_SIZE, COLSHAPE_SPHERE, colshape_shape_ok};
 use crate::world_elements::MAX_ELEMENTS;
 use crate::world_scope::WorldScope;
+
+// Cells of the grid colshapes are found by. A shape across more of them is looked at for every collider instead.
+const SHAPE_CELL: f32 = 250.0;
+const MAX_SHAPE_CELLS: i64 = 64;
 
 /// The volume of a colshape. Its surface counts as inside.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -82,6 +87,16 @@ impl ColshapeForm {
         }
     }
 
+    // The rectangle it covers on the ground.
+    fn ground(&self) -> ([f32; 2], [f32; 2]) {
+        match *self {
+            ColshapeForm::Sphere { center: c, radius: r } | ColshapeForm::Cylinder { base: c, radius: r, .. } => {
+                ([c[0] - r, c[1] - r], [c[0] + r, c[1] + r])
+            }
+            ColshapeForm::Box { min, max } => ([min[0], min[1]], [max[0], max[1]]),
+        }
+    }
+
     fn contains(&self, pos: [f32; 3]) -> bool {
         match *self {
             ColshapeForm::Sphere { center, radius } => {
@@ -97,7 +112,7 @@ impl ColshapeForm {
 }
 
 /// What a colshape tracks. A player id is reused, so a departure goes through `forget_player`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Collider {
     Player(u32),
     Vehicle(u32),
@@ -174,6 +189,37 @@ pub(crate) struct Colshapes {
     shapes: Vec<Colshape>,
     next_id: u32,
     crossings: Vec<ColshapeCrossing>,
+    // Where the shapes are, for a check to walk only those near its collider; None after a shape came, went or changed
+    // form, until the next check builds it again.
+    index: Option<ShapeIndex>,
+    // By collider: the ids of the shapes it is inside of or was last told it entered, which a check walks however far
+    // the collider is now.
+    held: HashMap<Collider, Vec<u32>>,
+}
+
+// The shapes by the cells their ground rectangle crosses and the wide ones apart, as indices in `shapes`.
+struct ShapeIndex {
+    grid: Grid,
+    wide: Vec<u32>,
+    at: HashMap<u32, usize>,
+}
+
+impl ShapeIndex {
+    fn of(shapes: &[Colshape]) -> Self {
+        let mut index = ShapeIndex {
+            grid: Grid::new(SHAPE_CELL),
+            wide: Vec::new(),
+            at: HashMap::with_capacity(shapes.len()),
+        };
+        for (i, shape) in shapes.iter().enumerate() {
+            let (min, max) = shape.form.ground();
+            if !index.grid.insert_area(shape.scope, min, max, MAX_SHAPE_CELLS, i as u32) {
+                index.wide.push(i as u32);
+            }
+            index.at.insert(shape.id, i);
+        }
+        index
+    }
 }
 
 impl Colshapes {
@@ -186,6 +232,8 @@ impl Colshapes {
             shapes: Vec::new(),
             next_id: 1,
             crossings: Vec::new(),
+            index: None,
+            held: HashMap::new(),
         }
     }
 
@@ -208,6 +256,7 @@ impl Colshapes {
             rev: 1,
             shown_to: PlayerSet::default(),
         });
+        self.index = None;
         Some(id)
     }
 
@@ -218,6 +267,7 @@ impl Colshapes {
         };
         shape.form = form;
         shape.rev = shape.rev.wrapping_add(1);
+        self.index = None;
         true
     }
 
@@ -275,6 +325,7 @@ impl Colshapes {
     pub(crate) fn remove(&mut self, id: u32) -> Option<bool> {
         let at = self.shapes.iter().position(|s| s.id == id)?;
         let shape = self.shapes.remove(at);
+        self.index = None;
         Some(shape.shown_to.iter().next().is_some())
     }
 
@@ -310,14 +361,22 @@ impl Colshapes {
         budget: usize,
     ) -> usize {
         let before = self.crossings.len();
-        let first = match pass {
-            ColshapePass::All | ColshapePass::Only(_) => 0,
-            ColshapePass::Newest => self.shapes.len().saturating_sub(1),
+        // In the order of the shapes, as the budget holds back the later crossings.
+        let walked: Vec<usize> = match pass {
+            ColshapePass::All => self.walked_by(collider, scope, pos),
+            ColshapePass::Newest => (self.shapes.len().saturating_sub(1)..self.shapes.len()).collect(),
+            ColshapePass::Only(id) => self.shapes.iter().position(|s| s.id == id).into_iter().collect(),
         };
-        for shape in &mut self.shapes[first..] {
-            if matches!(pass, ColshapePass::Only(id) if id != shape.id) {
-                continue;
-            }
+        // A check of every shape walks each once, and every shape the collider is in or announced in is among them: it
+        // builds the list anew. Any other check walks at most one shape and keeps the rest of the list.
+        let anew = pass == ColshapePass::All;
+        let mut held = if anew {
+            Vec::new()
+        } else {
+            self.held.remove(&collider).unwrap_or_default()
+        };
+        for i in walked {
+            let shape = &mut self.shapes[i];
             let inside = live && shape.scope == scope && shape.form.contains(pos);
             shape.inside.set(collider, inside);
             if shape.announced.contains(collider) != inside && self.crossings.len() - before < budget {
@@ -328,8 +387,37 @@ impl Colshapes {
                     entered: inside,
                 });
             }
+            if !anew {
+                held.retain(|&id| id != shape.id);
+            }
+            if inside || shape.announced.contains(collider) {
+                held.push(shape.id);
+            }
+        }
+        if held.is_empty() {
+            self.held.remove(&collider);
+        } else {
+            self.held.insert(collider, held);
         }
         self.crossings.len() - before
+    }
+
+    // The indices of the shapes a check of `collider` at `pos` in `scope` walks, ascending: those whose ground rectangle
+    // holds the point, the wide ones and those that hold the collider now.
+    fn walked_by(&mut self, collider: Collider, scope: WorldScope, pos: [f32; 3]) -> Vec<usize> {
+        if crate::grid::walking_all() {
+            return (0..self.shapes.len()).collect();
+        }
+        let index = self.index.get_or_insert_with(|| ShapeIndex::of(&self.shapes));
+        let mut walked = Vec::new();
+        index.grid.near(scope, pos, 0.0, &mut walked);
+        walked.extend_from_slice(&index.wide);
+        if let Some(ids) = self.held.get(&collider) {
+            walked.extend(ids.iter().filter_map(|id| index.at.get(id)).map(|&i| i as u32));
+        }
+        walked.sort_unstable();
+        walked.dedup();
+        walked.into_iter().map(|i| i as usize).collect()
     }
 
     /// Takes a departed player out of everything without an event: its id will name another one.
@@ -339,6 +427,7 @@ impl Colshapes {
             shape.announced.set(Collider::Player(id), false);
             shape.shown_to.remove(id);
         }
+        self.held.remove(&Collider::Player(id));
     }
 
     /// Takes a removed vehicle out of everything without an event.
@@ -347,6 +436,7 @@ impl Colshapes {
             shape.inside.set(Collider::Vehicle(id), false);
             shape.announced.set(Collider::Vehicle(id), false);
         }
+        self.held.remove(&Collider::Vehicle(id));
     }
 
     pub(crate) fn drain_crossings(&mut self) -> Vec<ColshapeCrossing> {
@@ -486,6 +576,25 @@ mod tests {
     }
 
     #[test]
+    fn a_collider_out_of_every_shape_is_held_by_none() {
+        let mut shapes = Colshapes::new();
+        let form = ColshapeForm::Sphere {
+            center: AT,
+            radius: 5.0,
+        };
+        let scope = WorldScope::default();
+        let ids: Vec<u32> = (0..3).map(|_| shapes.add(form, scope).expect("room")).collect();
+        let player = Collider::Player(0);
+        shapes.update(ColshapePass::All, player, AT, scope, true, usize::MAX);
+        assert_eq!(shapes.held.get(&player), Some(&ids), "each shape it is in, once");
+        shapes.update(ColshapePass::All, player, at(500.0, 0.0, 0.0), scope, true, usize::MAX);
+        assert!(
+            !shapes.held.contains_key(&player),
+            "a later check far away walks none of them"
+        );
+    }
+
+    #[test]
     fn a_pass_over_the_newest_leaves_the_others_alone() {
         let mut shapes = Colshapes::new();
         let form = ColshapeForm::Sphere {
@@ -607,5 +716,87 @@ mod tests {
             assert!(shapes.add(form, WorldScope::default()).is_some());
         }
         assert!(shapes.add(form, WorldScope::default()).is_none());
+    }
+
+    #[test]
+    fn a_check_through_the_grid_crosses_as_a_walk_over_every_shape_does() {
+        let mut seed = 11u64;
+        let mut unit = move || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let mut through_grid = Colshapes::new();
+        let mut walking = Colshapes::new();
+        let scopes = [
+            WorldScope::default(),
+            WorldScope {
+                virtual_world: 1,
+                interior: 0,
+            },
+        ];
+        let mut colliders: Vec<(Collider, [f32; 3], usize)> = (0..30u32)
+            .map(|i| {
+                let collider = if i % 3 == 0 {
+                    Collider::Vehicle(i)
+                } else {
+                    Collider::Player(i)
+                };
+                (collider, [0.0; 3], 0)
+            })
+            .collect();
+        for step in 0..400 {
+            let roll = unit();
+            if roll < 0.05 || through_grid.len() < 5 {
+                let center = [(unit() - 0.5) * 2000.0, (unit() - 0.5) * 2000.0, 10.0];
+                let size = if unit() < 0.1 { 3000.0 } else { 5.0 + unit() * 200.0 };
+                let form = match step % 3 {
+                    0 => ColshapeForm::Sphere { center, radius: size },
+                    1 => ColshapeForm::Cylinder {
+                        base: center,
+                        radius: size,
+                        height: 50.0,
+                    },
+                    _ => ColshapeForm::Box {
+                        min: center,
+                        max: [center[0] + size, center[1] + size, center[2] + 40.0],
+                    },
+                };
+                let scope = scopes[usize::from(unit() < 0.3)];
+                assert_eq!(through_grid.add(form, scope), walking.add(form, scope));
+            } else if roll < 0.08 {
+                let id = through_grid.shapes[(unit() * through_grid.len() as f32) as usize % through_grid.len()].id;
+                assert_eq!(through_grid.remove(id), walking.remove(id));
+            } else if roll < 0.1 {
+                let id = through_grid.shapes[(unit() * through_grid.len() as f32) as usize % through_grid.len()].id;
+                let form = ColshapeForm::Sphere {
+                    center: [(unit() - 0.5) * 2000.0, (unit() - 0.5) * 2000.0, 10.0],
+                    radius: 100.0,
+                };
+                assert_eq!(through_grid.set_form(id, form), walking.set_form(id, form));
+            }
+            for (collider, pos, scope) in &mut colliders {
+                *pos = if unit() < 0.05 {
+                    [(unit() - 0.5) * 2000.0, (unit() - 0.5) * 2000.0, 10.0 + unit() * 40.0]
+                } else {
+                    [pos[0] + (unit() - 0.5) * 80.0, pos[1] + (unit() - 0.5) * 80.0, pos[2]]
+                };
+                if unit() < 0.02 {
+                    *scope = 1 - *scope;
+                }
+                let live = unit() > 0.05;
+                let budget = if unit() < 0.2 { 1 } else { usize::MAX };
+                let pass = if unit() < 0.1 {
+                    ColshapePass::Newest
+                } else {
+                    ColshapePass::All
+                };
+                let a = through_grid.update(pass, *collider, *pos, scopes[*scope], live, budget);
+                crate::grid::walk_all(true);
+                let b = walking.update(pass, *collider, *pos, scopes[*scope], live, budget);
+                crate::grid::walk_all(false);
+                assert_eq!(a, b, "step {step}");
+                assert_eq!(through_grid.drain_crossings(), walking.drain_crossings(), "step {step}");
+            }
+        }
     }
 }

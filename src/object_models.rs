@@ -1,13 +1,15 @@
 //! Object model ids `create_object` accepts: every model of the supported game build that the client can place in
 //! the world, each with its reach: how far from the model's origin its collision box goes, in meters (rounded up), the
-//! radius of its collision sphere (rounded up), whether the game breaks it and whether it can take another size.
+//! radius of its collision sphere (rounded up), whether the game breaks it, whether it can take another size, whether it
+//! is drawn only between hours of the day and whether the game has physical properties for it.
 
 use std::sync::LazyLock;
 
 use crate::protocol::MAX_OBJECT_RADIUS;
 
-// One model a line, ascending: `<id> <reach> <radius>`, then ` b` for a model the game breaks and ` f` for one that
-// keeps its size.
+// One model a line, ascending: `<id> <reach> <radius>`, then ` b` for a model the game breaks, ` f` for one that keeps
+// its size, ` t` for one the game draws only between hours of the day (ADR 0104) and ` p` for one with an entry in the
+// game's physical properties (ADR 0109).
 const OBJECT_MODELS_DATA: &str = include_str!("object_models.txt");
 
 struct ObjectModel {
@@ -16,6 +18,8 @@ struct ObjectModel {
     radius: f32,
     breakable: bool,
     fixed_size: bool,
+    timed: bool,
+    physical: bool,
 }
 
 static OBJECT_MODELS: LazyLock<Vec<ObjectModel>> = LazyLock::new(|| {
@@ -26,15 +30,19 @@ static OBJECT_MODELS: LazyLock<Vec<ObjectModel>> = LazyLock::new(|| {
             let mut next = || {
                 fields
                     .next()
-                    .expect("object_models.txt: `<id> <reach> <radius> [b] [f]`")
+                    .expect("object_models.txt: `<id> <reach> <radius> [b] [f] [t] [p]`")
             };
             let id = next().parse().expect("object_models.txt: model id");
             let reach = next().parse().expect("object_models.txt: reach");
             let radius = next().parse().expect("object_models.txt: radius");
             let flags: Vec<&str> = fields.collect();
+            let known = ["b", "f", "t", "p"];
             assert!(
-                matches!(flags.as_slice(), [] | ["b"] | ["f"] | ["b", "f"]),
-                "object_models.txt: `b`, then `f`, may follow the radius"
+                flags
+                    .windows(2)
+                    .all(|w| known.iter().position(|k| *k == w[0]) < known.iter().position(|k| *k == w[1]))
+                    && flags.iter().all(|f| known.contains(f)),
+                "object_models.txt: `b`, then `f`, then `t`, then `p` may follow the radius"
             );
             ObjectModel {
                 id,
@@ -42,6 +50,8 @@ static OBJECT_MODELS: LazyLock<Vec<ObjectModel>> = LazyLock::new(|| {
                 radius,
                 breakable: flags.contains(&"b"),
                 fixed_size: flags.contains(&"f"),
+                timed: flags.contains(&"t"),
+                physical: flags.contains(&"p"),
             }
         })
         .collect()
@@ -55,6 +65,17 @@ fn object_model(model: u16) -> Option<&'static ObjectModel> {
 /// True if `model` is an object model the client can create.
 pub(crate) fn is_object_model(model: u16) -> bool {
     model_reach(model).is_some()
+}
+
+/// True if the game draws the objects of `model` only between hours of the day, which a resource may change (ADR 0104).
+pub(crate) fn is_time_model(model: u16) -> bool {
+    object_model(model).is_some_and(|m| m.timed)
+}
+
+/// True if the game has physical properties for `model`, which a resource may change (ADR 0109): the game moves the
+/// objects of its map of such a model.
+pub(crate) fn is_physical_model(model: u16) -> bool {
+    object_model(model).is_some_and(|m| m.physical)
 }
 
 /// How far from its origin a placed object of `model` reaches, in meters, whatever its rotation. None for a model that is
@@ -180,6 +201,30 @@ mod tests {
         assert!(scale_fits(7047, 3.0));
         assert!(!scale_fits(7047, 3.3));
         assert!(!scale_fits(784, 1.0));
+    }
+
+    #[test]
+    fn neon_and_night_props_are_timed_and_a_slab_is_not() {
+        assert_eq!(OBJECT_MODELS.iter().filter(|m| m.timed).count(), 150);
+        // A park lamp lit from 22 to 7, the neon of a burger bar and a ceiling fan by day.
+        assert!(is_time_model(5465));
+        assert!(is_time_model(7943));
+        assert!(is_time_model(1661));
+        assert!(!is_time_model(3095));
+        assert!(!is_time_model(784));
+    }
+
+    #[test]
+    fn barrels_lamps_and_crates_have_physical_properties() {
+        assert_eq!(OBJECT_MODELS.iter().filter(|m| m.physical).count(), 812);
+        // Barrels, a street lamp and a slab the game keeps in place.
+        assert!(is_physical_model(1218));
+        assert!(is_physical_model(1225));
+        assert!(is_physical_model(1226));
+        assert!(is_physical_model(3095));
+        // A park lamp the game never moves.
+        assert!(!is_physical_model(5465));
+        assert!(!is_physical_model(784));
     }
 
     #[test]

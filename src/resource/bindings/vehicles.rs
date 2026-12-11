@@ -139,6 +139,16 @@ pub(super) fn install(
         })?,
     )?;
 
+    // dlmp.set_vehicle_model(vehicle, model) -> true | nil, err  (same vehicle, ADR 0105)
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "set_vehicle_model",
+        lua.create_function(move |lua, (v, model): (AnyUserData, u16)| {
+            let vid = handles::vehicle_arg(&v)?;
+            actions::act(lua, &ctx, |api| api.set_vehicle_model(vid, model))
+        })?,
+    )?;
+
     // dlmp.set_vehicle_colors(vehicle, color1, color2) -> true | nil, err
     let ctx = dispatch.clone();
     dlmp.set(
@@ -146,6 +156,17 @@ pub(super) fn install(
         lua.create_function(move |lua, (v, color1, color2): (AnyUserData, u8, u8)| {
             let vid = handles::vehicle_arg(&v)?;
             actions::act(lua, &ctx, |api| api.set_vehicle_colors(vid, [color1, color2]))
+        })?,
+    )?;
+
+    // dlmp.set_vehicle_variant(vehicle, {extra?, extra?}) -> true | nil, err  (extras from 1, {} for none)
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "set_vehicle_variant",
+        lua.create_function(move |lua, (v, extras): (AnyUserData, Vec<u8>)| {
+            let vid = handles::vehicle_arg(&v)?;
+            let variant = args::parse_variant(&extras)?;
+            actions::act(lua, &ctx, |api| api.set_vehicle_variant(vid, variant))
         })?,
     )?;
 
@@ -299,11 +320,11 @@ pub(super) fn install(
         })?,
     )?;
 
-    // dlmp.set_vehicle_dirt(vehicle, level) -> true | nil, err  (0..15; nil = stop setting it)
+    // dlmp.set_vehicle_dirt(vehicle, level) -> true | nil, err  (0..15)
     let ctx = dispatch.clone();
     dlmp.set(
         "set_vehicle_dirt",
-        lua.create_function(move |lua, (v, level): (AnyUserData, Option<u8>)| {
+        lua.create_function(move |lua, (v, level): (AnyUserData, u8)| {
             let vid = handles::vehicle_arg(&v)?;
             actions::act(lua, &ctx, |api| api.set_vehicle_dirt(vid, level))
         })?,
@@ -329,27 +350,84 @@ pub(super) fn install(
         })?,
     )?;
 
-    // dlmp.set_vehicle_handling(vehicle, property, value) -> true | nil, err  (value nil = the model's own; abs takes a
-    // boolean, every other property a number)
+    // dlmp.set_vehicle_handling(vehicle, property, value) -> true | nil, err  (value nil = the model's; abs and the
+    // steering flags take a boolean, drive_type "fwd" / "rwd" / "awd", every other property a number);
+    // dlmp.set_vehicle_handling(vehicle, profile) -> true | nil, err  (every property at once, the ones not in the table
+    // back to the model's; nil = all of them)
     let ctx = dispatch.clone();
     dlmp.set(
         "set_vehicle_handling",
-        lua.create_function(move |lua, (v, property, value): (AnyUserData, String, Value)| {
+        lua.create_function(move |lua, (v, property, value): (AnyUserData, Value, Value)| {
             let vid = handles::vehicle_arg(&v)?;
-            let Some(index) = crate::sdk::vehicle_handling_property(&property) else {
-                return actions::fail(lua, &format!("unknown handling property {property:?}"));
-            };
-            let abs = index == crate::protocol::HANDLING_ABS;
-            let value = match value {
-                Value::Nil => None,
-                Value::Boolean(on) if abs => Some(if on { 1.0 } else { 0.0 }),
-                Value::Integer(i) if !abs => Some(i as f32),
-                Value::Number(n) if !abs => Some(n as f32),
-                _ if abs => return actions::fail(lua, "abs takes a boolean or nil"),
-                _ => return actions::fail(lua, &format!("{property} takes a number or nil")),
-            };
-            actions::act(lua, &ctx, |api| api.set_vehicle_handling(vid, index, value))
+            match property {
+                Value::String(name) => {
+                    let name = name.to_str()?;
+                    let Some(index) = crate::sdk::vehicle_handling_property(&name) else {
+                        return actions::fail(lua, &format!("unknown handling property {:?}", &*name));
+                    };
+                    match handling_value(index, value) {
+                        Ok(value) => actions::act(lua, &ctx, |api| api.set_vehicle_handling(vid, index, value)),
+                        Err(e) => actions::fail(lua, &e),
+                    }
+                }
+                Value::Table(t) => match handling_profile(&t) {
+                    Ok(profile) => actions::act(lua, &ctx, |api| api.set_vehicle_handling_profile(vid, profile)),
+                    Err(e) => actions::fail(lua, &e),
+                },
+                Value::Nil => actions::act(lua, &ctx, |api| {
+                    api.set_vehicle_handling_profile(vid, crate::sdk::HandlingProfile::default())
+                }),
+                _ => Err(mlua::Error::RuntimeError(
+                    "expected a handling property name, a profile table or nil".into(),
+                )),
+            }
         })?,
+    )?;
+
+    // dlmp.set_model_handling(model, profile) -> true | nil, err  (every vehicle of the model, in place of this
+    // resource's earlier profile for it; the latest profile of a model applies); dlmp.reset_model_handling(model) -> true
+    // (this resource's profile goes, the one set before applies again). A stop resets every profile the resource set.
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "set_model_handling",
+        lua.create_function(move |lua, (model, t): (u16, Table)| {
+            let profile = match handling_profile(&t) {
+                Ok(profile) => profile,
+                Err(e) => return actions::fail(lua, &e),
+            };
+            let owner = crate::sdk::HandlingOwner(id.0);
+            let result = actions::act(lua, &ctx, |api| api.set_model_handling(model, profile, owner))?;
+            if matches!(result.0, Value::Boolean(true)) {
+                let mut reg = reg.borrow_mut();
+                if !reg.handling_writers.contains(&id) {
+                    reg.handling_writers.push(id);
+                }
+            }
+            Ok(result)
+        })?,
+    )?;
+
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "reset_model_handling",
+        lua.create_function(move |lua, model: u16| {
+            let owner = crate::sdk::HandlingOwner(id.0);
+            actions::act(lua, &ctx, |api| Ok(api.reset_model_handling(model, owner)))
+        })?,
+    )?;
+
+    // dlmp.model_handling(model) -> handling | nil, err  (vehicle:handling() of a vehicle of the model with nothing set
+    // on it: the model's latest profile over the game's values)
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "model_handling",
+        lua.create_function(
+            move |lua, model: u16| match dispatch::read(&ctx, |api| api.model_handling(model))? {
+                Some(values) => Ok((Value::Table(handles::handling_table(lua, &values)?), Value::Nil)),
+                None => actions::fail(lua, &format!("model {model} is not a vehicle model")),
+            },
+        )?,
     )?;
 
     // dlmp.vehicle_component_slot(component) -> slot | nil  (the part's kind, 0..16)
@@ -359,15 +437,34 @@ pub(super) fn install(
     )?;
 
     // dlmp.vehicle_compatible_components(model) -> { component, ... }  (every part the model takes)
+    let ctx = dispatch.clone();
     dlmp.set(
         "vehicle_compatible_components",
-        lua.create_function(|_, model: u16| Ok(crate::sdk::vehicle_compatible_components(model)))?,
+        lua.create_function(move |_, model: u16| {
+            if !crate::protocol::resource_model_number_ok(model) {
+                return Ok(crate::sdk::vehicle_compatible_components(model));
+            }
+            dispatch::read(&ctx, |api| api.vehicle_model_components(model))
+        })?,
     )?;
 
     // dlmp.vehicle_paintjobs(model) -> count
+    let ctx = dispatch.clone();
     dlmp.set(
         "vehicle_paintjobs",
-        lua.create_function(|_, model: u16| Ok(crate::sdk::vehicle_paintjobs(model)))?,
+        lua.create_function(move |_, model: u16| {
+            if !crate::protocol::resource_model_number_ok(model) {
+                return Ok(crate::sdk::vehicle_paintjobs(model));
+            }
+            dispatch::read(&ctx, |api| api.vehicle_model_paintjobs(model))
+        })?,
+    )?;
+
+    // dlmp.vehicle_extras(model) -> count
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "vehicle_extras",
+        lua.create_function(move |_, model: u16| dispatch::read(&ctx, |api| api.vehicle_model_extras(model)))?,
     )?;
 
     // dlmp.repair_vehicle(vehicle) -> true | nil, err  (full health, no damage)
@@ -480,4 +577,58 @@ pub(super) fn install(
         })?,
     )?;
     Ok(())
+}
+
+// The value of handling property `index` from Lua: nil for the model's; abs and the steering flags take a boolean,
+// drive_type "fwd" / "rwd" / "awd", every other property a number. The facade checks the range.
+fn handling_value(index: usize, value: Value) -> Result<Option<f32>, String> {
+    let name = crate::sdk::vehicle_handling_properties()[index];
+    Ok(match crate::sdk::vehicle_handling_kind(index) {
+        _ if value.is_nil() => None,
+        crate::sdk::HandlingKind::Boolean => match value {
+            Value::Boolean(on) => Some(if on { 1.0 } else { 0.0 }),
+            _ => return Err(format!("{name} takes a boolean or nil")),
+        },
+        crate::sdk::HandlingKind::DriveType => {
+            let drive = value
+                .as_str()
+                .and_then(|s| crate::sdk::VEHICLE_DRIVE_TYPES.iter().position(|&d| d == &*s));
+            match drive {
+                Some(drive) => Some(drive as f32),
+                None => return Err("drive_type takes \"fwd\", \"rwd\", \"awd\" or nil".into()),
+            }
+        }
+        crate::sdk::HandlingKind::Number => {
+            let n = match value {
+                Value::Integer(i) => i as f64,
+                Value::Number(n) => n,
+                _ => return Err(format!("{name} takes a number or nil")),
+            };
+            // In f64: rounded to f32 first, 1000.00001 or 4.00000001 would pass as 1000 or 4. The bounds are taken as
+            // the decimals they were written as: 0.1f32 widened is 0.10000000149, above a Lua 0.1.
+            let decimal = |b: f32| b.to_string().parse::<f64>().unwrap_or(f64::from(b));
+            let (lo, hi) = crate::protocol::HANDLING_RANGES[index];
+            if !(decimal(lo)..=decimal(hi)).contains(&n) || crate::protocol::handling_whole(index) && n.fract() != 0.0 {
+                return Err(format!("handling {name} value {n} out of range"));
+            }
+            Some(n as f32)
+        }
+    })
+}
+
+// A handling profile from a table of property names and values: an unknown name or a value of the wrong kind refuses
+// the whole table.
+fn handling_profile(t: &Table) -> Result<crate::sdk::HandlingProfile, String> {
+    let mut profile = crate::sdk::HandlingProfile::default();
+    for pair in t.pairs::<Value, Value>() {
+        let (key, value) = pair.map_err(|e| e.to_string())?;
+        let Some(name) = key.as_str() else {
+            return Err("a handling profile is keyed by property names".into());
+        };
+        let Some(index) = crate::sdk::vehicle_handling_property(&name) else {
+            return Err(format!("unknown handling property {:?}", &*name));
+        };
+        profile[index] = handling_value(index, value)?;
+    }
+    Ok(profile)
 }

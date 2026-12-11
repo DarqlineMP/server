@@ -238,6 +238,9 @@ pub const MAX_STUDIO_ATTRS: usize = 32;
 
 pub const MAX_STUDIO_SEARCH_MODELS: usize = 64;
 
+/// Entities of one `select_group` action.
+pub const MAX_STUDIO_GROUP: usize = 128;
+
 pub const MAX_STUDIO_ROWS_PARTS: u8 = 8;
 
 pub const MAX_STUDIO_FORM_PARTS: u8 = 48;
@@ -381,7 +384,7 @@ const STUDIO_ITEM_NOTE: u8 = 10;
 const STUDIO_ITEM_LINK: u8 = 11;
 
 /// `StudioAction.action`, in the order of the specification's table.
-pub const STUDIO_ACTIONS: [&str; 22] = [
+pub const STUDIO_ACTIONS: [&str; 25] = [
     "undo",
     "redo",
     "save",
@@ -404,6 +407,9 @@ pub const STUDIO_ACTIONS: [&str; 22] = [
     "pick_begin",
     "block",
     "play",
+    "reload_models",
+    "place_area",
+    "select_group",
 ];
 
 pub const STUDIO_SELECT: u8 = 4;
@@ -441,6 +447,12 @@ pub const STUDIO_PICK_BEGIN: u8 = 19;
 pub const STUDIO_BLOCK: u8 = 20;
 
 pub const STUDIO_PLAY: u8 = 21;
+
+pub const STUDIO_RELOAD_MODELS: u8 = 22;
+
+pub const STUDIO_PLACE_AREA: u8 = 23;
+
+pub const STUDIO_SELECT_GROUP: u8 = 24;
 
 /// A `block` action's value: what it does with the block.
 pub const STUDIO_BLOCK_OPS: [&str; 3] = ["remove", "up", "down"];
@@ -1301,6 +1313,52 @@ impl StudioModels {
     }
 }
 
+/// The entities of a `select_group` action, held in place: of one `EntityEdit.kind`, each once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StudioEntities {
+    kind: u8,
+    count: u8,
+    ids: [u32; MAX_STUDIO_GROUP],
+}
+
+impl Default for StudioEntities {
+    fn default() -> Self {
+        Self {
+            kind: 0,
+            count: 0,
+            ids: [0; MAX_STUDIO_GROUP],
+        }
+    }
+}
+
+impl StudioEntities {
+    /// None past `MAX_STUDIO_GROUP`, with an id of 0 or one that repeats.
+    pub fn new(kind: u8, ids: &[u32]) -> Option<Self> {
+        if ids.len() > MAX_STUDIO_GROUP || ids.iter().enumerate().any(|(i, id)| *id == 0 || ids[..i].contains(id)) {
+            return None;
+        }
+        let mut out = Self {
+            kind,
+            ..Self::default()
+        };
+        out.ids[..ids.len()].copy_from_slice(ids);
+        out.count = ids.len() as u8;
+        Some(out)
+    }
+
+    pub fn kind(&self) -> u8 {
+        self.kind
+    }
+
+    pub fn as_slice(&self) -> &[u32] {
+        &self.ids[..usize::from(self.count)]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0 && self.kind == 0
+    }
+}
+
 /// Whether an action uses exactly the fields it is sent with (docs/protocol/editor.md §StudioAction): the others empty.
 #[allow(clippy::too_many_arguments)]
 fn studio_action_shape_ok(
@@ -1310,6 +1368,7 @@ fn studio_action_shape_ok(
     key: &str,
     value: &StudioValue,
     models: &StudioModels,
+    entities: &StudioEntities,
     pos: [f32; 3],
     rot: [f32; 3],
 ) -> bool {
@@ -1321,6 +1380,7 @@ fn studio_action_shape_ok(
     let simple = |target_ok: bool| target_ok && key.is_empty() && none && rev == 0;
     pose_zero_unless(action, pose_zero)
         && (action == STUDIO_SEARCH || no_models)
+        && (action == STUDIO_SELECT_GROUP || entities.is_empty())
         && match action {
             0..=3 | STUDIO_PICK_CANCEL | STUDIO_PLAY => simple(no_target),
             STUDIO_SELECT | STUDIO_DUPLICATE | STUDIO_DELETE | STUDIO_ATTACH_BEGIN | STUDIO_PICK | STUDIO_DETACH => {
@@ -1365,7 +1425,19 @@ fn studio_action_shape_ok(
                     && pos_in_world(pos)
                     && rot.iter().all(|v| v.abs() <= 3600.0)
             }
+            // A rectangle on the ground: `pos` its min corner, `rot` its max corner, the third of each 0.
+            STUDIO_PLACE_AREA => {
+                no_target
+                    && studio_catalog_source(key).is_some()
+                    && none
+                    && rev == 0
+                    && pos[2] == 0.0
+                    && rot[2] == 0.0
+                    && gang_zone_area_ok([pos[0], pos[1]], [rot[0], rot[1]])
+            }
+            STUDIO_SELECT_GROUP => simple(no_target) && entities.kind == EDIT_KIND_GANG_ZONE && entities.count > 0,
             STUDIO_REPLACE => row && studio_catalog_source(key).is_some() && none && rev == 0,
+            STUDIO_RELOAD_MODELS => no_target && super::resource_name_str_ok(key) && none && rev == 0,
             STUDIO_SETTING => {
                 no_target
                     && rev == 0
@@ -1381,9 +1453,9 @@ fn studio_action_shape_ok(
         }
 }
 
-/// Only `place` carries a pose.
+/// Only `place` and `place_area` carry a pose.
 fn pose_zero_unless(action: u8, pose_zero: bool) -> bool {
-    action == STUDIO_PLACE || pose_zero
+    action == STUDIO_PLACE || action == STUDIO_PLACE_AREA || pose_zero
 }
 
 fn put_str8(b: &mut Writer, text: &str) {
@@ -1479,9 +1551,29 @@ impl Inbound {
             ids.push(r.u16()?);
         }
         let models = StudioModels::new(&ids)?;
+        let entity_kind = r.u8()?;
+        let count = usize::from(r.u8()?);
+        if count > MAX_STUDIO_GROUP {
+            return None;
+        }
+        let mut ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            ids.push(r.u32()?);
+        }
+        let entities = StudioEntities::new(entity_kind, &ids)?;
         let pos = r.vec3()?;
         let rot = r.vec3()?;
-        if !studio_action_shape_ok(action, rev, target.as_str(), key.as_str(), &value, &models, pos, rot) {
+        if !studio_action_shape_ok(
+            action,
+            rev,
+            target.as_str(),
+            key.as_str(),
+            &value,
+            &models,
+            &entities,
+            pos,
+            rot,
+        ) {
             return None;
         }
         r.finish(Inbound::StudioAction {
@@ -1492,6 +1584,7 @@ impl Inbound {
             key,
             value,
             models,
+            entities,
             pos,
             rot,
         })
@@ -1506,6 +1599,7 @@ impl Inbound {
             ref key,
             ref value,
             ref models,
+            ref entities,
             pos,
             rot,
         } = *self
@@ -1535,6 +1629,11 @@ impl Inbound {
         }
         b.u8(models.count);
         for id in models.as_slice() {
+            b.put(*id);
+        }
+        b.u8(entities.kind);
+        b.u8(entities.count);
+        for id in entities.as_slice() {
             b.put(*id);
         }
         b.vec3(&pos);

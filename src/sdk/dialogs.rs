@@ -603,8 +603,9 @@ impl ServerApi<'_> {
     }
 
     /// Announces a resource run's client files and models to every client; newcomers get them on connect. A run of the
-    /// same name is replaced. Refused when the models of the running resources leave too few model numbers, or their
-    /// client files too little of the server's limits.
+    /// same name is replaced. Refused when the models of the running resources leave too few model numbers, their client
+    /// files too little of the server's limits, or one of them replaces a game model a model of the run replaces (see
+    /// `replaced_already`) or retextures or replaces what the run retextures or replaces (see `retexture_conflict`).
     pub fn add_client_resource(&mut self, res: Arc<ClientResource>) -> Result<Vec<Send>, ApiError> {
         self.roster
             .resource_models_fit(&res)
@@ -615,15 +616,71 @@ impl ServerApi<'_> {
         Ok(out)
     }
 
-    /// Takes a resource's client files and models back: the objects of its models go first, whichever resource made
-    /// them, then its open views close with the files.
+    /// Puts `res`, a running resource's client files with its models compiled again (ADR 0074), in place of the running
+    /// ones and announces the renewed manifest; model numbers, objects, vehicles and wearers stay, and clients change the
+    /// look of what stands. An entity texture names a material of a model by its name, so it stays on that material.
+    pub fn reload_client_resource(&mut self, res: Arc<ClientResource>) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .reload_client_resource(res)
+            .map_err(ApiError::InvalidPrimitive)
+    }
+
+    /// Takes a resource's client files and models back: the objects and vehicles of its models go first and the players
+    /// and actors wearing its ped models change to their bases, whichever resource made or dressed them, and the draw
+    /// distances of its models end, then its open views close with the files.
     pub fn remove_client_resource(&mut self, name: &str) -> Vec<Send> {
         let mut out = Vec::new();
+        self.roster.rebase_armed_spawns(name);
+        let (players, actors) = self.roster.wearers_of_resource_peds(name);
+        for (id, base) in players {
+            let variant = self.roster.player_summary(id).map_or(1, |p| p.variant.max(1));
+            out.extend(self.roster.set_skin_critical(id, u32::from(base), variant));
+        }
+        for (id, base) in actors {
+            out.extend(
+                self.roster
+                    .edit_actor(id, |spec| spec.model = u32::from(base))
+                    .unwrap_or_default(),
+            );
+        }
+        // Its clothing items come off, whichever resource put them on (ADR 0086).
+        let (players, actors) = self.roster.wearers_of_resource_items(name);
+        for (id, outfit) in players {
+            out.extend(self.roster.set_clothes_critical(id, outfit));
+        }
+        for (id, outfit) in actors {
+            out.extend(
+                self.roster
+                    .edit_actor(id, |spec| spec.clothes = outfit)
+                    .unwrap_or_default(),
+            );
+        }
+        out.extend(self.roster.resend_outfits_with_items_critical(name));
         for id in self.roster.objects_of_resource_models(name) {
             out.extend(self.roster.remove_object(id).unwrap_or_default());
         }
+        for id in self.roster.vehicles_of_resource_models(name) {
+            out.extend(self.roster.remove_vehicle(id).unwrap_or_default());
+        }
+        // A draw distance of one of its models ends with the model, whichever resource set it (ADR 0085).
+        let numbers = self.roster.resource_model_numbers(name);
+        out.extend(self.roster.reset_model_draw_distances(&numbers));
+        // So do its hours (ADR 0104).
+        out.extend(self.roster.drop_model_hours(&numbers));
         out.extend(self.roster.remove_client_resource(name));
         out
+    }
+
+    /// A game model that a model of `res` replaces and a model of another running resource replaces too (ADR 0081): the
+    /// number, the name of the model of `res`, and the resource and model that replace it already.
+    pub fn replaced_already(&self, res: &ClientResource) -> Option<(u16, String, String, String)> {
+        self.roster.replaced_already(res)
+    }
+
+    /// Why `res` cannot run beside the running resources' textures and replacements (ADR 0082), naming both; None when
+    /// it can.
+    pub fn retexture_conflict(&self, res: &ClientResource) -> Option<String> {
+        self.roster.retexture_conflict(res)
     }
 
     /// The model number that model `model` of the running resource `resource` holds (ADR 0074).

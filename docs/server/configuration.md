@@ -36,7 +36,8 @@ variable.
   or 18 database, or a MySQL or MariaDB server; see [Storage on PostgreSQL](#storage-on-postgresql) and
   [Storage on MySQL and MariaDB](#storage-on-mysql-and-mariadb).
 - `[metrics] log_interval_seconds` writes the [performance report](README.md#performance-report) to the log at that
-  interval; 0 turns it off.
+  interval; 0 turns it off. `[metrics] slow_lua_call_ms` logs a warning for every call into a resource's Lua that
+  takes longer than that many milliseconds (50 by default, 0..1000; 0 turns it off).
 
 [ADR 0050](../adr/0050-server-config-file.md) explains the design of the file.
 

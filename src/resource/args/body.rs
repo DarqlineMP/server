@@ -1,10 +1,56 @@
-//! Arguments of the body: animations, special actions, stats, world bounds and sound positions.
+//! Arguments of the body: animations, special actions, stats, world bounds and sounds.
 
-use mlua::Table;
+use mlua::{AnyUserData, Table, Value};
 
-use crate::sdk::{AnimationParams, PlayerStat, PlayerView, SpecialAction, WorldBounds};
+use crate::protocol::DEFAULT_AUDIO_STREAM_DISTANCE;
+use crate::resource::handles::sound_entity_arg;
+use crate::sdk::{AnimationParams, PlayerStat, PlayerView, SoundParams, SoundPlace, SpecialAction, WorldBounds};
 
-use super::{opt, req};
+use super::{opt, opt_player, parse_scope, req};
+
+/// `play_sound(sound, x, y, z)`, `play_sound(sound, entity)` or `play_sound(sound)`: a point, a player, vehicle, object
+/// or actor, or no place.
+pub(crate) fn parse_sound_place(at: Value, y: Option<f32>, z: Option<f32>) -> mlua::Result<SoundPlace> {
+    match at {
+        Value::UserData(ud) if y.is_none() && z.is_none() => Ok(SoundPlace::Entity(sound_entity_arg(&ud)?)),
+        Value::UserData(_) => Err(mlua::Error::RuntimeError("an entity takes no y or z".into())),
+        Value::Nil => Ok(parse_sound_pos(None, y, z)?.map_or(SoundPlace::Interface, SoundPlace::Point)),
+        Value::Integer(x) => {
+            Ok(parse_sound_pos(Some(x as f32), y, z)?.map_or(SoundPlace::Interface, SoundPlace::Point))
+        }
+        Value::Number(x) => Ok(parse_sound_pos(Some(x as f32), y, z)?.map_or(SoundPlace::Interface, SoundPlace::Point)),
+        _ => Err(mlua::Error::RuntimeError(
+            "expected x, y and z or a player, vehicle, object or actor handle".into(),
+        )),
+    }
+}
+
+/// `{url, volume = 1, distance = 50, x, y, z, attach_to?, player?, virtual_world?, interior?}`; `x, y, z` is the
+/// offset (default 0) from `attach_to`, a player, vehicle, object or actor; `player` is the only one who hears it.
+pub(crate) fn parse_sound(t: &Table) -> mlua::Result<SoundParams> {
+    let attach = t
+        .get::<Option<AnyUserData>>("attach_to")?
+        .map(|ud| sound_entity_arg(&ud))
+        .transpose()?;
+    let pos = if attach.is_some() {
+        [
+            opt::<f32>(t, "x", 0.0)?,
+            opt::<f32>(t, "y", 0.0)?,
+            opt::<f32>(t, "z", 0.0)?,
+        ]
+    } else {
+        [req::<f32>(t, "x")?, req::<f32>(t, "y")?, req::<f32>(t, "z")?]
+    };
+    Ok(SoundParams {
+        url: req::<String>(t, "url")?,
+        volume: opt::<f32>(t, "volume", 1.0)?,
+        distance: opt::<f32>(t, "distance", DEFAULT_AUDIO_STREAM_DISTANCE)?,
+        pos,
+        attach,
+        scope: parse_scope(t)?,
+        viewer: opt_player(t, "player")?,
+    })
+}
 
 /// The point of a sound: all of `x, y, z` or none of them.
 pub(crate) fn parse_sound_pos(x: Option<f32>, y: Option<f32>, z: Option<f32>) -> mlua::Result<Option<[f32; 3]>> {

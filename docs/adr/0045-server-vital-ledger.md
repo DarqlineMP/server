@@ -179,7 +179,7 @@ checked without a collision world.
 
 ### Trust in fields
 
-- Trusted: the ledger's health and armor, the health revision, `alive` / `death_epoch`, the moment of death, the killer
+- Trusted: the ledger's health and armor, the health revision, `alive` and the life generation, the moment of death, the killer
   from the last damage, grants.
 - A damage report: attacker, weapon and order only after correlation; the body part from a whitelist, with no effect on
   the floor; "before", "after" and the loss within the floor and the ledger; the revision echo no newer than the last

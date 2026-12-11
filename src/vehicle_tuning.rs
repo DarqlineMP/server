@@ -1,7 +1,8 @@
 //! The game's vehicle tuning catalogue, as the target game build loads it (carmods.dat), measured on that build:
 //! the kind of each part and the other part of its pair, the wheel parts, each vehicle model's class and
 //! own part list, and each model's paintjob count. The client checks a part against the same data before it puts it
-//! on, so both sides apply one rule.
+//! on, so both sides apply one rule. A resource vehicle model (ADR 0079) takes its base's parts where it has the frames
+//! they go on, and has paintjobs of its own.
 
 use crate::protocol::{MAX_VEHICLE_COMPONENT, MIN_VEHICLE_COMPONENT};
 
@@ -75,6 +76,59 @@ pub(crate) fn nitro_charges(component: u16) -> u8 {
 /// Whether `vehicle_model` is a taxi (it has a taxi light).
 pub(crate) fn is_taxi(vehicle_model: u16) -> bool {
     TAXIS.contains(&vehicle_model)
+}
+
+/// The frames of a vehicle model part `component` goes on: the tuning point it is mounted on (both points for a part
+/// that comes in a left and right pair) or the frame it replaces. Empty for a part that needs none: nitro, hydraulics
+/// and the stereo change how the vehicle drives and sounds, the wheels replace frames every model has, and a part that
+/// replaces a `misc_*` frame goes on a base whose frames the model must carry.
+pub(crate) fn part_frames(component: u16) -> &'static [&'static str] {
+    match component_slot(component) {
+        Some(0) => &["ug_bonnet"],
+        Some(1) => &["ug_bonnet_left", "ug_bonnet_right"],
+        Some(2) => &["ug_spoiler"],
+        Some(3) => &["ug_wing_left", "ug_wing_right"],
+        Some(4) => &["ug_frontbullbar"],
+        Some(5) => &["ug_backbullbar"],
+        Some(6) => &["ug_lights"],
+        Some(7) => &["ug_roof"],
+        Some(13) => &["exhaust_ok"],
+        Some(14) => &["bump_front"],
+        Some(15) => &["bump_rear"],
+        _ => &[],
+    }
+}
+
+/// The tuning a resource vehicle model carries of its own (ADR 0079): how many paintjobs it has and the frames parts
+/// go on.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct ModelTuning {
+    pub paintjobs: u8,
+    pub frames: Vec<String>,
+}
+
+impl ModelTuning {
+    /// Whether a vehicle of this model on base `base` takes part `component`: its base takes it, and the model has the
+    /// frames it goes on.
+    pub(crate) fn fits(&self, base: u16, component: u16) -> bool {
+        fits(base, component)
+            && part_frames(component)
+                .iter()
+                .all(|f| self.frames.iter().any(|own| own == f))
+    }
+
+    /// Every part a vehicle of this model on base `base` takes.
+    pub(crate) fn compatible_components(&self, base: u16) -> Vec<u16> {
+        (MIN_VEHICLE_COMPONENT..=MAX_VEHICLE_COMPONENT)
+            .filter(|&c| self.fits(base, c))
+            .collect()
+    }
+
+    /// The extras of the model: its frames `extra1` .. `extra6`, counted as the game counts them.
+    pub(crate) fn extra_count(&self) -> u8 {
+        const EXTRAS: [&str; 6] = ["extra1", "extra2", "extra3", "extra4", "extra5", "extra6"];
+        EXTRAS.iter().filter(|&&e| self.frames.iter().any(|f| f == e)).count() as u8
+    }
 }
 
 // Each part's kind and the other part of its pair, indexed by `id - MIN_VEHICLE_COMPONENT`.
@@ -555,5 +609,29 @@ mod tests {
             (3, 1, 2, 0)
         );
         assert!(is_taxi(420) && is_taxi(438) && !is_taxi(400));
+    }
+
+    #[test]
+    fn a_resource_model_takes_a_part_of_its_base_where_it_has_its_frames() {
+        let bare = ModelTuning::default();
+        let points = ModelTuning {
+            paintjobs: 0,
+            frames: ["chassis", "ug_spoiler", "ug_wing_left", "bump_front"]
+                .map(String::from)
+                .to_vec(),
+        };
+        // The Elegy's 1146 spoiler goes on `ug_spoiler`.
+        assert!(points.fits(562, 1146) && !bare.fits(562, 1146));
+        // A part its base does not take never fits.
+        assert!(!points.fits(400, 1146));
+        // Side skirts come in pairs: both points.
+        assert_eq!(part_frames(1036), ["ug_wing_left", "ug_wing_right"]);
+        assert!(!points.fits(562, 1036));
+        // Nitro and wheels need no frame of their own.
+        assert!(bare.fits(562, 1010) && bare.fits(562, 1073));
+        // The Elegy's 1171 front bumper replaces `bump_front`.
+        assert!(points.fits(562, 1171) && !bare.fits(562, 1171));
+        assert!(points.compatible_components(562).contains(&1146));
+        assert!(!bare.compatible_components(562).contains(&1146));
     }
 }

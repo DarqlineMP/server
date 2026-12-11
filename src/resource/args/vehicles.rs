@@ -2,12 +2,12 @@
 
 use mlua::{Lua, Table};
 
-use crate::sdk::{VehicleDamage, VehicleDoor, VehicleSpec, Winch, WorldScope};
+use crate::sdk::{VehicleDamage, VehicleDoor, VehicleSpec, VehicleVariant, Winch, WorldScope};
 
 use super::{opt, req};
 
-/// create_vehicle options: `{model, x, y, z, heading = 0, color1 = 0, color2 = 0, virtual_world?, interior?}`.
-/// `heading` is in degrees; a scope field makes it a scoped vehicle.
+/// create_vehicle options: `{model, x, y, z, heading = 0, color1 = 0, color2 = 0, clockwise = true, variant?, dirt?,
+/// virtual_world?, interior?}`. `heading` is in degrees; a scope field makes it a scoped vehicle.
 pub(crate) fn parse_vehicle(t: &Table) -> mlua::Result<(VehicleSpec, Option<WorldScope>)> {
     let spec = VehicleSpec {
         model: req::<u16>(t, "model")?,
@@ -15,6 +15,11 @@ pub(crate) fn parse_vehicle(t: &Table) -> mlua::Result<(VehicleSpec, Option<Worl
         heading: opt::<f32>(t, "heading", 0.0)?,
         colors: [opt::<u8>(t, "color1", 0)?, opt::<u8>(t, "color2", 0)?],
         clockwise: opt::<bool>(t, "clockwise", true)?,
+        variant: t
+            .get::<Option<Vec<u8>>>("variant")?
+            .map(|extras| parse_variant(&extras))
+            .transpose()?,
+        dirt: t.get::<Option<u8>>("dirt")?,
     };
     let scoped = t.contains_key("virtual_world")? || t.contains_key("interior")?;
     let scope = if scoped {
@@ -26,6 +31,22 @@ pub(crate) fn parse_vehicle(t: &Table) -> mlua::Result<(VehicleSpec, Option<Worl
         None
     };
     Ok((spec, scope))
+}
+
+/// A variant as Lua gives it: the numbers of at most two extras, 1 for `extra1`; an empty list shows none. Whether the
+/// model has them is the facade's check.
+pub(crate) fn parse_variant(extras: &[u8]) -> mlua::Result<VehicleVariant> {
+    if extras.len() > 2 {
+        return Err(mlua::Error::RuntimeError("a vehicle shows at most two extras".into()));
+    }
+    let mut variant = [None; 2];
+    for (slot, &extra) in variant.iter_mut().zip(extras) {
+        if extra == 0 {
+            return Err(mlua::Error::RuntimeError("extras are numbered from 1".into()));
+        }
+        *slot = Some(extra - 1);
+    }
+    Ok(variant)
 }
 
 /// set_vehicle_damage_status table: `{panels = {7}, doors = {6}, lights = {4}, wheels = {4}}`, each

@@ -221,60 +221,119 @@ fn the_password_proof_binds_the_key_server_and_connection() {
     assert!(!password_proof_ok(&key, &server, &[0x5B; BINDING_LEN], &proof));
 }
 
+// The motion and the owner's echoes of a frame.
+fn frame_bytes(f: &Frame) -> Vec<u8> {
+    let mut w = Writer::default();
+    f.encode_motion(&mut w);
+    f.encode_echo(&mut w);
+    w.finish()
+}
+
+fn frame_decoded(b: &[u8]) -> Option<Frame> {
+    let mut r = Reader::new(b);
+    let f = Frame::read_motion(&mut r)?.read_echo(&mut r)?;
+    r.finish(f)
+}
+
 #[test]
 fn frame_roundtrips_and_rejects_short() {
     let f = frame();
-    let mut w = Writer::default();
-    f.encode_into(&mut w);
-    let b = w.finish();
-    assert_eq!(b.len(), Frame::SIZE);
-    assert_eq!(Frame::decode(&b), Some(f));
-    assert_eq!(Frame::decode(&b[..Frame::SIZE - 1]), None); // too short
+    let b = frame_bytes(&f);
+    assert_eq!(b.len(), Frame::MOTION_SIZE + Frame::JETPACK_SIZE + Frame::ECHO_SIZE);
+    assert_eq!(frame_decoded(&b), Some(f));
+    assert_eq!(frame_decoded(&b[..b.len() - 1]), None); // too short
 }
 
 #[test]
-fn frame_decode_rejects_non_finite() {
-    let mut f = frame();
-    f.pos[1] = f32::NAN;
-    let mut w = Writer::default();
-    f.encode_into(&mut w);
-    assert_eq!(Frame::decode(&w.finish()), None); // NaN rejected
-    f.pos[1] = f32::INFINITY;
-    let mut w = Writer::default();
-    f.encode_into(&mut w);
-    assert_eq!(Frame::decode(&w.finish()), None); // Inf rejected
-    let mut f = frame();
-    f.jet_angle = f32::NAN;
-    let mut w = Writer::default();
-    f.encode_into(&mut w);
-    assert_eq!(Frame::decode(&w.finish()), None, "the jetpack controls are guarded too");
-}
-
-#[test]
-fn frame_decode_rejects_angles_out_of_bounds() {
-    let encoded = |f: Frame| {
-        let mut w = Writer::default();
-        f.encode_into(&mut w);
-        w.finish()
+fn a_frame_without_jetpack_controls_carries_no_jetpack_block() {
+    let f = Frame {
+        special_action: SPECIAL_ACTION_NONE,
+        jet_thrust: 0,
+        jet_stop: false,
+        jet_strafe: 0.0,
+        jet_angle: 0.0,
+        ..frame()
     };
-    for yaw in [-180.0, 180.0] {
-        let f = Frame {
-            yaw,
-            cam_yaw: std::f32::consts::PI,
-            ..frame()
-        };
-        assert_eq!(Frame::decode(&encoded(f)), Some(f), "the bounds themselves are valid");
+    let b = frame_bytes(&f);
+    assert_eq!(b.len(), Frame::MOTION_SIZE + Frame::ECHO_SIZE);
+    assert_eq!(frame_decoded(&b), Some(f));
+}
+
+#[test]
+fn a_frame_flags_bit_outside_the_defined_ones_drops_it() {
+    let b = frame_bytes(&frame());
+    let flags_at = 9 + 2 + 2;
+    for bit in [0x40, 0x80] {
+        let mut bad = b.clone();
+        bad[flags_at] |= bit;
+        assert_eq!(frame_decoded(&bad), None, "bit {bit:#x}");
     }
-    for yaw in [180.01, -180.01, 1e10, -1e30, f32::MAX] {
-        assert_eq!(Frame::decode(&encoded(Frame { yaw, ..frame() })), None, "yaw {yaw}");
+}
+
+#[test]
+fn frame_fields_travel_in_their_fixed_point_steps() {
+    let f = Frame {
+        pos: [6650.1234, -200.0003, 3999.999],
+        yaw: 123.0,
+        cam: [0.1, -1.0, 1.0],
+        vel: [0.123, -9.0, 9.0],
+        hp: 0.001,
+        armor: 2000.0,
+        cam_yaw: -3.0,
+        jet_strafe: 3.0,
+        jet_angle: -1.5,
+        ..frame()
+    };
+    let d = frame_decoded(&frame_bytes(&f)).expect("decodes");
+    let near = |a: f32, b: f32, step: f32| (a - b).abs() <= step / 2.0;
+    for i in 0..3 {
+        assert!(near(d.pos[i], f.pos[i], 1.0 / POSITION_SCALE), "pos {i}: {}", d.pos[i]);
     }
-    for cam_yaw in [3.15, -3.15, 1e30] {
-        assert_eq!(
-            Frame::decode(&encoded(Frame { cam_yaw, ..frame() })),
-            None,
-            "cam_yaw {cam_yaw}"
-        );
+    assert!(near(d.yaw, 123.0, TURN_DEGREES / 65536.0));
+    assert!(near(d.cam[0], 0.1, 1.0 / UNIT_SCALE));
+    assert_eq!(d.cam[1], -1.0);
+    assert_eq!(d.cam[2], 32767.0 / UNIT_SCALE, "saturates below 1");
+    assert!(near(d.vel[0], 0.123, 1.0 / VELOCITY_SCALE));
+    assert_eq!([d.vel[1], d.vel[2]], [-8.0, 32767.0 / VELOCITY_SCALE], "saturates");
+    assert_eq!(d.hp, 1.0 / VITAL_SCALE, "a sliver of health stays above 0");
+    assert_eq!(d.armor, 65535.0 / VITAL_SCALE, "saturates");
+    assert!(near(d.cam_yaw, -3.0, TURN_RADIANS / 65536.0));
+    assert_eq!([d.jet_strafe, d.jet_angle], [3.0, -1.5]);
+    assert_eq!(
+        frame_bytes(&d),
+        frame_bytes(&f),
+        "a decoded frame encodes to the same bytes"
+    );
+}
+
+#[test]
+fn frame_headings_wrap_into_their_bounds() {
+    let f = Frame {
+        yaw: 180.0,
+        cam_yaw: std::f32::consts::PI,
+        ..frame()
+    };
+    let d = frame_decoded(&frame_bytes(&f)).expect("decodes");
+    assert_eq!(d.yaw, -180.0, "a half turn is -180");
+    assert_eq!(d.cam_yaw, -std::f32::consts::PI);
+    for (yaw, wrapped) in [(540.0, -180.0), (-190.0, 170.0), (f32::NAN, 0.0), (f32::INFINITY, 0.0)] {
+        let d = frame_decoded(&frame_bytes(&Frame { yaw, ..frame() })).expect("decodes");
+        assert!((d.yaw - wrapped).abs() < 0.01, "yaw {yaw} -> {}", d.yaw);
     }
+}
+
+#[test]
+fn a_frame_with_nan_travels_as_zero() {
+    let f = Frame {
+        pos: [f32::NAN, 1.0, 2.0],
+        vel: [f32::INFINITY, f32::NEG_INFINITY, f32::NAN],
+        hp: f32::NAN,
+        ..frame()
+    };
+    let d = frame_decoded(&frame_bytes(&f)).expect("decodes");
+    assert_eq!(d.pos, [0.0, 1.0, 2.0]);
+    assert_eq!(d.vel, [32767.0 / VELOCITY_SCALE, -8.0, 0.0]);
+    assert_eq!(d.hp, 0.0);
 }
 
 #[test]
@@ -757,15 +816,30 @@ fn outbound_roundtrips() {
             id: 1,
             player_token: 0x99,
             seq: 12,
-            frame: frame(),
-            skin: 9,
-            variant: 4321,
-            walk_style: 127,
-            fight_style: 6,
-            headless: true,
-            damage_group: 7,
+            frame: Frame {
+                weapon_rev: 0,
+                special_rev: 0,
+                aim_target: NO_AIM_TARGET,
+                physics_rev: 0,
+                vital_rev: 0,
+                damage_seq: 0,
+                ..frame()
+            },
+        },
+        Outbound::PlayerTraits {
+            id: 1,
+            player_token: 0x99,
+            event_id: 5,
+            traits: PlayerTraits {
+                skin: 9,
+                variant: 4321,
+                walk_style: 127,
+                fight_style: 6,
+                headless: true,
+                damage_group: 7,
+                gravity: 0.004,
+            },
             relation: Relation { rev: 9, teammate: true },
-            gravity: 0.004,
         },
         Outbound::ChatMessage {
             id: 3,
@@ -870,7 +944,6 @@ fn outbound_roundtrips() {
             components: tuned_components(),
             paintjob: 2,
             plate: *b"DLMP 133",
-            dirt: 7,
             flags: VEHICLE_TUNING_TAXI_LIGHT,
             nitro: 9,
         },
@@ -880,7 +953,6 @@ fn outbound_roundtrips() {
             components: [0; VEHICLE_COMPONENT_SLOTS],
             paintjob: TUNING_UNSET,
             plate: [0; VEHICLE_PLATE_LEN],
-            dirt: TUNING_UNSET,
             flags: 0,
             nitro: 0,
         },
@@ -1021,44 +1093,46 @@ fn body_physics_packets_decode_only_what_the_client_may_apply() {
 
 #[test]
 fn remote_sync_layout() {
+    let f = Frame {
+        jet_thrust: 0,
+        jet_stop: false,
+        jet_strafe: 0.0,
+        jet_angle: 0.0,
+        ..frame()
+    };
     let bytes = Outbound::RemotePlayerSync {
         id: 2,
         player_token: 0x77,
         seq: 8,
-        frame: frame(),
-        skin: 7,
-        variant: 555,
-        walk_style: 127,
-        fight_style: 16,
-        headless: true,
-        damage_group: 0x0102_0304,
-        relation: Relation { rev: 9, teammate: true },
-        gravity: 0.004,
+        frame: f,
     }
     .encode();
     assert_eq!(bytes[0], PKT_REMOTE_PLAYER_SYNC);
     assert_eq!(u32::from_le_bytes(bytes[1..5].try_into().unwrap()), 2); // id
     assert_eq!(u32::from_le_bytes(bytes[5..9].try_into().unwrap()), 0x77); // player_token
     assert_eq!(u32::from_le_bytes(bytes[9..13].try_into().unwrap()), 8); // seq
-    let tail = 13 + Frame::SIZE;
-    assert_eq!(u32::from_le_bytes(bytes[tail..tail + 4].try_into().unwrap()), 7); // skin
-    // variant (u16) after the skin: the name rides in PlayerNametag
-    assert_eq!(u16::from_le_bytes(bytes[tail + 4..tail + 6].try_into().unwrap()), 555);
-    // walk_style (u8) appended after variant
-    assert_eq!(bytes[tail + 6], 127);
-    // fight_style (u8) appended after walk_style
-    assert_eq!(bytes[tail + 7], 16);
-    // headless (u8) appended after fight_style
-    assert_eq!(bytes[tail + 8], 1);
-    // damage_group (u32) appended after headless
+    assert_eq!(bytes.len(), 13 + Frame::MOTION_SIZE, "no echoes, no jetpack block");
+    assert_eq!(bytes.len(), 52);
+    let decoded = Outbound::decode(&bytes);
+    let relayed = Frame {
+        weapon_rev: 0,
+        special_rev: 0,
+        aim_target: NO_AIM_TARGET,
+        physics_rev: 0,
+        vital_rev: 0,
+        damage_seq: 0,
+        ..f
+    };
     assert_eq!(
-        u32::from_le_bytes(bytes[tail + 9..tail + 13].try_into().unwrap()),
-        0x0102_0304
+        decoded,
+        Some(Outbound::RemotePlayerSync {
+            id: 2,
+            player_token: 0x77,
+            seq: 8,
+            frame: relayed
+        }),
+        "the echoes stay at their defaults"
     );
-    // gravity (f32) appended after the relation
-    let at = tail + 13 + 5; // the relation: u32 rev, u8 teammate
-    assert_eq!(f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()), 0.004);
-    assert_eq!(at + 4, bytes.len());
 }
 
 #[test]
@@ -1133,21 +1207,19 @@ fn vehicle_tuning_decodes_strictly() {
         components: tuned_components(),
         paintjob: 0,
         plate: *b"AB12 C3D",
-        dirt: 15,
         flags: 0,
         nitro: MAX_VEHICLE_NITRO,
     }
     .encode();
     assert!(Outbound::decode(&tuning).is_some());
     assert_eq!(Outbound::decode(&tuning[..tuning.len() - 1]), None, "short");
-    // The fields start after id + event_id + vehicle_id; the plate, dirt, flags and nitro follow the paintjob.
+    // The fields start after id + event_id + vehicle_id; the plate, flags and nitro follow the paintjob.
     let comp = 9;
     let paintjob = comp + VEHICLE_COMPONENT_SLOTS * 2;
-    let (plate, dirt, flags, nitro) = (
+    let (plate, flags, nitro) = (
         paintjob + 1,
         paintjob + 1 + VEHICLE_PLATE_LEN,
         paintjob + 2 + VEHICLE_PLATE_LEN,
-        paintjob + 3 + VEHICLE_PLATE_LEN,
     );
     let broken = |at: usize, byte: u8| {
         let mut b = tuning.clone();
@@ -1162,7 +1234,6 @@ fn vehicle_tuning_decodes_strictly() {
     );
     assert_eq!(broken(plate, b'a'), None, "a lowercase plate character");
     assert_eq!(broken(plate, 0), None, "a plate half unset");
-    assert_eq!(broken(dirt, MAX_VEHICLE_DIRT + 1), None, "dirt past the levels");
     assert_eq!(broken(flags, 0x02), None, "an unknown flag");
     assert_eq!(
         broken(nitro, MAX_VEHICLE_NITRO + 1),
@@ -1170,7 +1241,6 @@ fn vehicle_tuning_decodes_strictly() {
         "nitro past the most charges"
     );
     assert!(broken(paintjob, TUNING_UNSET).is_some());
-    assert!(broken(dirt, TUNING_UNSET).is_some());
 }
 
 #[test]
@@ -1232,13 +1302,13 @@ fn ui_theme_decodes_strictly() {
         theme: UiTheme::default(),
     };
     let bytes = good.encode();
-    assert_eq!(bytes.len(), 118);
+    assert_eq!(bytes.len(), 119);
     assert_eq!(Outbound::decode(&bytes), Some(good));
-    assert_eq!(Outbound::decode(&bytes[..117]), None, "short");
+    assert_eq!(Outbound::decode(&bytes[..118]), None, "short");
     // id, event_id @1, widgets @5, game_hud @7, game_hud_core @9, font @11, size @12, rows @13, styles @14..=17,
     // unit @18, voice place @19, width @20, opacity @24, glow @28, eleven colors @32, eleven places @76, eleven scales @87, the radar's shape @98, frame @99, gradient @100, frame colors @101,
     // the money's face @109, when the HUD shows @110, its arrangement @111, the radar's zoom @112, zoom out @113,
-    // rotation @114, text lengths from @115.
+    // rotation @114, the ping column @115, text lengths from @116.
     let broken = |at: usize, b: &[u8]| {
         let mut v = bytes.clone();
         v[at..at + b.len()].copy_from_slice(b);
@@ -1253,6 +1323,7 @@ fn ui_theme_decodes_strictly() {
     assert_eq!(broken(112, &[201]), None, "radar zoom too far");
     assert_eq!(broken(113, &[2]), None, "radar zoom out not a flag");
     assert_eq!(broken(114, &[2]), None, "unknown radar rotation");
+    assert_eq!(broken(115, &[2]), None, "ping column not a flag");
     assert_eq!(broken(99, &[9]), None, "radar frame too wide");
     assert_eq!(broken(100, &[5]), None, "unknown radar gradient");
     assert_eq!(broken(105, &0x0100_0000u32.to_le_bytes()), None, "bad frame color");
@@ -1287,6 +1358,34 @@ fn ui_theme_decodes_strictly() {
 }
 
 #[test]
+fn player_list_ping_carries_one_datagram_of_rows_and_decodes_strictly() {
+    let full = Outbound::PlayerListPing {
+        rows: (0..PLAYER_LIST_PING_MAX_ROWS as u32)
+            .map(|id| (id, KEEPALIVE_NO_RTT))
+            .collect(),
+    };
+    let bytes = full.encode();
+    assert!(bytes.len() <= RELIABLE_BUNDLE_MAX_LEN, "one game datagram");
+    assert_eq!(bytes.len(), 2 + 6 * PLAYER_LIST_PING_MAX_ROWS);
+    assert_eq!(full.event_id(), None, "unreliable");
+    assert_eq!(Outbound::decode(&bytes), Some(full));
+
+    let one = Outbound::PlayerListPing { rows: vec![(7, 42)] }.encode();
+    assert_eq!(one, [0xBE, 1, 7, 0, 0, 0, 42, 0]);
+    let with = |edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut v = one.clone();
+        edit(&mut v);
+        Outbound::decode(&v)
+    };
+    assert_eq!(with(&|v| v[1] = 0), None, "no rows");
+    assert_eq!(with(&|v| v[1] = 2), None, "fewer rows than the count");
+    assert_eq!(with(&|v| v.push(0)), None, "bytes past the rows");
+    let mut over = vec![0xBE, PLAYER_LIST_PING_MAX_ROWS as u8 + 1];
+    over.resize(2 + 6 * (PLAYER_LIST_PING_MAX_ROWS + 1), 0);
+    assert_eq!(Outbound::decode(&over), None, "more rows than a datagram holds");
+}
+
+#[test]
 fn the_labels_of_a_theme_take_their_length_and_decode_strictly() {
     let theme = UiTheme {
         label: fixed_label("Vic"),
@@ -1297,25 +1396,25 @@ fn the_labels_of_a_theme_take_their_length_and_decode_strictly() {
     let good = Outbound::UiTheme { event_id: 1, theme };
     let bytes = good.encode();
     assert_eq!(Outbound::decode(&bytes), Some(good));
-    assert_eq!(bytes.len(), 118 + 3 + 4 + "Сервер".len());
+    assert_eq!(bytes.len(), 119 + 3 + 4 + "Сервер".len());
 
-    // The first text's length is at 115, after the fixed part and the id.
+    // The first text's length is at 116, after the fixed part and the id.
     let with = |edit: &dyn Fn(&mut Vec<u8>)| {
         let mut v = bytes.clone();
         edit(&mut v);
         Outbound::decode(&v)
     };
     assert_eq!(with(&|v| v.truncate(v.len() - 1)), None, "a text cut short");
-    assert_eq!(with(&|v| v.truncate(115)), None, "no texts");
+    assert_eq!(with(&|v| v.truncate(116)), None, "no texts");
     assert_eq!(with(&|v| v.push(0)), None, "bytes past the texts");
     assert_eq!(
-        with(&|v| v[115] = UI_LABEL_LEN as u8),
+        with(&|v| v[116] = UI_LABEL_LEN as u8),
         None,
         "a length with no room for the NUL"
     );
-    assert_eq!(with(&|v| v[116] = b'\n'), None, "a line break");
-    assert_eq!(with(&|v| v[116] = 0), None, "a NUL inside the text");
-    assert_eq!(with(&|v| v[116] = 0xFF), None, "not UTF-8");
+    assert_eq!(with(&|v| v[117] = b'\n'), None, "a line break");
+    assert_eq!(with(&|v| v[117] = 0), None, "a NUL inside the text");
+    assert_eq!(with(&|v| v[117] = 0xFF), None, "not UTF-8");
 }
 
 fn fixed_label(text: &str) -> [u8; UI_LABEL_LEN] {
@@ -1642,8 +1741,9 @@ fn weapon_properties_decode_strictly() {
     values[WEAPON_PROPERTY_DAMAGE] = 60.0;
     values[4] = 0.2;
     values[5] = 0.6;
-    values[12] = 1.0;
-    let mask = 1 | 1 << 4 | 1 << 5 | 1 << 12;
+    values[11] = 0.5;
+    values[13] = 1.0;
+    let mask = 1 | 1 << 4 | 1 << 5 | 1 << 11 | 1 << 13;
     let pkt = Outbound::WeaponProperties {
         event_id: 3,
         weapon: 24,
@@ -1654,7 +1754,7 @@ fn weapon_properties_decode_strictly() {
         following: 0,
     };
     let bytes = pkt.encode();
-    assert_eq!(bytes.len(), 68);
+    assert_eq!(bytes.len(), 72);
     assert_eq!(Outbound::decode(&bytes), Some(pkt));
     assert_eq!(Outbound::decode(&bytes[..bytes.len() - 1]), None, "short");
     // id, event_id @1, weapon @5, skill @6, mask @7, values @9.
@@ -1673,9 +1773,14 @@ fn weapon_properties_decode_strictly() {
         "an unknown property"
     );
     assert_eq!(
-        broken(value(12), &0.5f32.to_le_bytes()),
+        broken(value(13), &0.5f32.to_le_bytes()),
         None,
         "a flag other than 0 / 1"
+    );
+    assert_eq!(
+        broken(value(11), &5.5f32.to_le_bytes()),
+        None,
+        "an anim breakout time past 5 s"
     );
     assert_eq!(
         broken(7, &(mask | 1u16 << WEAPON_PROPERTY_HEAVY).to_le_bytes()),
@@ -1755,6 +1860,35 @@ fn vehicle_handling_decodes_strictly() {
         broken(value(1), &5.0f32.to_le_bytes()),
         None,
         "a value of a property not set"
+    );
+    assert_eq!(
+        broken(value(HANDLING_DRIVE_TYPE), &3.0f32.to_le_bytes()),
+        None,
+        "a drive type past all wheels"
+    );
+    assert_eq!(
+        broken(value(HANDLING_STEER_REAR_WHEELS), &0.5f32.to_le_bytes()),
+        None,
+        "half a steering flag"
+    );
+    assert_eq!(
+        broken(value(HANDLING_SUSPENSION_LOWER), &0.295f32.to_le_bytes()),
+        None,
+        "limits closer than 0.01"
+    );
+    let mask = |m: u32| m.to_le_bytes();
+    let (tuned, _) = tuned_handling();
+    let with_force = {
+        let mut b = handling.clone();
+        b[9..13].copy_from_slice(&mask(tuned | 1 << HANDLING_SUSPENSION_FORCE));
+        b[value(HANDLING_SUSPENSION_FORCE)..value(HANDLING_SUSPENSION_FORCE) + 4]
+            .copy_from_slice(&0.005f32.to_le_bytes());
+        b
+    };
+    assert_eq!(
+        Outbound::decode(&with_force),
+        None,
+        "a suspension force below 0.01 with a limit"
     );
     assert!(handling_value_ok(17, 0.1) && !handling_value_ok(17, 0.0) && !handling_value_ok(HANDLING_PROPERTIES, 1.0));
 }
@@ -1875,6 +2009,8 @@ fn a_sound_decodes_only_when_a_client_plays_it_and_its_point_is_in_the_world() {
         event_id: 1,
         sound: 1057,
         pos: Some([10.0, 20.0, 30.0]),
+        attach_kind: 0,
+        attach_id: 0,
     }
     .encode();
     assert!(Outbound::decode(&packet).is_some());
@@ -1897,6 +2033,96 @@ fn a_sound_decodes_only_when_a_client_plays_it_and_its_point_is_in_the_world() {
         SOUNDS.windows(2).all(|w| w[0] < w[1]),
         "sound_ok searches a sorted list"
     );
+}
+
+#[test]
+fn only_a_world_sound_follows_an_entity_of_a_known_kind() {
+    let on = |sound: u16, attach_kind: u8| {
+        Outbound::PlaySound {
+            event_id: 1,
+            sound,
+            pos: None,
+            attach_kind,
+            attach_id: 7,
+        }
+        .encode()
+    };
+    for kind in [ATTACH_PLAYER, ATTACH_VEHICLE, ATTACH_OBJECT, ATTACH_ACTOR] {
+        assert!(Outbound::decode(&on(1130, kind)).is_some(), "kind {kind}");
+    }
+    assert_eq!(Outbound::decode(&on(1130, 5)), None, "an unknown kind");
+    assert_eq!(Outbound::decode(&on(1057, ATTACH_VEHICLE)), None, "an interface sound");
+    assert_eq!(Outbound::decode(&on(1185, ATTACH_VEHICLE)), None, "a music track");
+    // pos at 8, attach_kind at 20, attach_id at 21.
+    let mut with_point = on(1130, ATTACH_VEHICLE);
+    with_point[7] = 1;
+    with_point[8..12].copy_from_slice(&10.0f32.to_le_bytes());
+    assert_eq!(Outbound::decode(&with_point), None, "a point and an entity");
+    let mut stray_id = on(1130, ATTACH_NONE);
+    stray_id[21..25].copy_from_slice(&7u32.to_le_bytes());
+    assert_eq!(Outbound::decode(&stray_id), None, "an id without an entity");
+    assert!(WORLD_SOUNDS.windows(2).all(|w| w[0] < w[1]));
+    assert!(WORLD_SOUNDS.iter().all(|&s| sound_ok(s)));
+}
+
+#[test]
+fn a_placed_sound_decodes_only_within_its_limits() {
+    let mut url = Box::new([0u8; AUDIO_STREAM_URL_LEN]);
+    url[..24].copy_from_slice(b"http://example.com/a.mp3");
+    let shown = |pos: [f32; 3], attach_kind: u8| {
+        Outbound::SoundState {
+            event_id: 1,
+            sound_id: 3,
+            active: true,
+            volume: 0.5,
+            pos,
+            distance: 50.0,
+            attach_kind,
+            attach_id: if attach_kind == ATTACH_NONE { 0 } else { 7 },
+            url: url.clone(),
+        }
+        .encode()
+    };
+    assert!(Outbound::decode(&shown([10.0, 20.0, 30.0], ATTACH_NONE)).is_some());
+    assert!(Outbound::decode(&shown([0.0, 0.0, 1.0], ATTACH_ACTOR)).is_some());
+    assert_eq!(
+        Outbound::decode(&shown([1.0e6, 0.0, 0.0], ATTACH_NONE)),
+        None,
+        "outside the world"
+    );
+    assert_eq!(
+        Outbound::decode(&shown([60.0, 0.0, 0.0], ATTACH_VEHICLE)),
+        None,
+        "an offset too far"
+    );
+    assert_eq!(Outbound::decode(&shown([0.0; 3], 5)), None, "an unknown kind");
+    // volume at 10, distance at 26, url at 35.
+    let packet = shown([10.0, 20.0, 30.0], ATTACH_NONE);
+    for volume in [-0.1f32, 1.1, f32::NAN] {
+        let mut p = packet.clone();
+        p[10..14].copy_from_slice(&volume.to_le_bytes());
+        assert_eq!(Outbound::decode(&p), None, "volume {volume}");
+    }
+    for distance in [0.0f32, 500.5, f32::NAN] {
+        let mut p = packet.clone();
+        p[26..30].copy_from_slice(&distance.to_le_bytes());
+        assert_eq!(Outbound::decode(&p), None, "distance {distance}");
+    }
+    let mut file = packet.clone();
+    file[35..39].copy_from_slice(b"file");
+    assert_eq!(Outbound::decode(&file), None);
+    let hidden = Outbound::SoundState {
+        event_id: 1,
+        sound_id: 3,
+        active: false,
+        volume: 0.0,
+        pos: [0.0; 3],
+        distance: 0.0,
+        attach_kind: ATTACH_NONE,
+        attach_id: 0,
+        url: Box::new([0; AUDIO_STREAM_URL_LEN]),
+    };
+    assert_eq!(Outbound::decode(&hidden.encode()), Some(hidden));
 }
 
 #[test]
@@ -2007,6 +2233,113 @@ fn the_steer_bound_has_the_bits_the_client_checks_against() {
 }
 
 #[test]
+fn a_studio_reload_of_models_names_a_resource_and_nothing_else() {
+    let reload = |target: &str, key: &str, value: StudioValue, rev: u32| Inbound::StudioAction {
+        event_id: 1,
+        action: STUDIO_RELOAD_MODELS,
+        rev,
+        target: StudioText::new(target).unwrap(),
+        key: StudioText::new(key).unwrap(),
+        value,
+        models: StudioModels::default(),
+        entities: StudioEntities::default(),
+        pos: [0.0; 3],
+        rot: [0.0; 3],
+    };
+    let ok = reload("", "model_showcase", StudioValue::None, 0);
+    assert_eq!(Inbound::decode(&ok.encode()), Some(ok));
+    for bad in [
+        reload("", "", StudioValue::None, 0),
+        reload("", "Props", StudioValue::None, 0),
+        reload("", "a.b", StudioValue::None, 0),
+        reload("", &"x".repeat(32), StudioValue::None, 0),
+        reload("o1", "props", StudioValue::None, 0),
+        reload("", "props", StudioValue::Toggle(true), 0),
+        reload("", "props", StudioValue::None, 3),
+    ] {
+        assert_eq!(Inbound::decode(&bad.encode()), None);
+    }
+}
+
+#[test]
+fn a_studio_area_is_a_rectangle_on_the_ground_within_the_world() {
+    let area = |key: &str, pos: [f32; 3], rot: [f32; 3]| Inbound::StudioAction {
+        event_id: 1,
+        action: STUDIO_PLACE_AREA,
+        rev: 0,
+        target: StudioText::new("").unwrap(),
+        key: StudioText::new(key).unwrap(),
+        value: StudioValue::None,
+        models: StudioModels::default(),
+        entities: StudioEntities::default(),
+        pos,
+        rot,
+    };
+    let ok = area("logic:gang_zone", [100.0, -200.0, 0.0], [150.0, -100.0, 0.0]);
+    assert_eq!(Inbound::decode(&ok.encode()), Some(ok));
+    for bad in [
+        area("gang_zone", [100.0, -200.0, 0.0], [150.0, -100.0, 0.0]),
+        area("logic:gang_zone", [150.0, -200.0, 0.0], [150.0, -100.0, 0.0]),
+        area("logic:gang_zone", [100.0, -100.0, 0.0], [150.0, -200.0, 0.0]),
+        area("logic:gang_zone", [100.0, -200.0, 5.0], [150.0, -100.0, 0.0]),
+        area("logic:gang_zone", [100.0, -200.0, 0.0], [150.0, -100.0, 5.0]),
+        area("logic:gang_zone", [-7000.0, -200.0, 0.0], [150.0, -100.0, 0.0]),
+        area("logic:gang_zone", [100.0, -200.0, 0.0], [f32::NAN, -100.0, 0.0]),
+    ] {
+        assert_eq!(Inbound::decode(&bad.encode()), None);
+    }
+}
+
+#[test]
+fn a_studio_group_selects_distinct_zones_and_nothing_else() {
+    let group = |key: &str, value: StudioValue, kind: u8, ids: &[u32]| Inbound::StudioAction {
+        event_id: 1,
+        action: STUDIO_SELECT_GROUP,
+        rev: 0,
+        target: StudioText::new("").unwrap(),
+        key: StudioText::new(key).unwrap(),
+        value,
+        models: StudioModels::default(),
+        entities: StudioEntities::new(kind, ids).unwrap(),
+        pos: [0.0; 3],
+        rot: [0.0; 3],
+    };
+    let all: Vec<u32> = (1..=MAX_STUDIO_GROUP as u32).collect();
+    for ok in [
+        group("", StudioValue::None, EDIT_KIND_GANG_ZONE, &[3, 7]),
+        group("", StudioValue::None, EDIT_KIND_GANG_ZONE, &all),
+    ] {
+        let bytes = ok.encode();
+        assert!(bytes.len() <= RELIABLE_BUNDLE_MAX_LEN, "fits a datagram");
+        assert_eq!(Inbound::decode(&bytes), Some(ok));
+    }
+    for bad in [
+        group("", StudioValue::None, EDIT_KIND_GANG_ZONE, &[]),
+        group("", StudioValue::None, EDIT_KIND_OBJECT, &[3]),
+        group("color", StudioValue::None, EDIT_KIND_GANG_ZONE, &[3]),
+        group("", StudioValue::Number(1.0), EDIT_KIND_GANG_ZONE, &[3]),
+    ] {
+        assert_eq!(Inbound::decode(&bad.encode()), None);
+    }
+    assert!(
+        StudioEntities::new(EDIT_KIND_GANG_ZONE, &[3, 3]).is_none(),
+        "an id repeats"
+    );
+    assert!(
+        StudioEntities::new(EDIT_KIND_GANG_ZONE, &[0]).is_none(),
+        "no entity has id 0"
+    );
+    let too_many: Vec<u32> = (1..=MAX_STUDIO_GROUP as u32 + 1).collect();
+    assert!(StudioEntities::new(EDIT_KIND_GANG_ZONE, &too_many).is_none());
+    // Entities on any other action.
+    let mut undo = group("", StudioValue::None, EDIT_KIND_GANG_ZONE, &[3]);
+    if let Inbound::StudioAction { action, .. } = &mut undo {
+        *action = 0; // undo
+    }
+    assert_eq!(Inbound::decode(&undo.encode()), None);
+}
+
+#[test]
 fn a_studio_setting_takes_its_own_kind_of_value() {
     let setting = |key: &str, value: StudioValue| Inbound::StudioAction {
         event_id: 1,
@@ -2016,6 +2349,7 @@ fn a_studio_setting_takes_its_own_kind_of_value() {
         key: StudioText::new(key).unwrap(),
         value,
         models: StudioModels::default(),
+        entities: StudioEntities::default(),
         pos: [0.0; 3],
         rot: [0.0; 3],
     };
@@ -2033,5 +2367,509 @@ fn a_studio_setting_takes_its_own_kind_of_value() {
         setting("speed", StudioValue::Number(1.0)),
     ] {
         assert_eq!(Inbound::decode(&bad.encode()), None);
+    }
+}
+
+#[test]
+fn resource_texture_entries_take_names_of_their_own_length_and_nothing_after_them() {
+    let longest = format!("newall4-1_{}", "x".repeat(53));
+    let mut body = Vec::new();
+    put_resource_texture_entry(&mut body, 1225, 4, "redallu");
+    put_resource_texture_entry(&mut body, 6908, 5, &longest);
+    let field = |bytes: &[u8]| {
+        let mut f = [0u8; RESOURCE_TEXTURES_BODY_LEN];
+        f[..bytes.len()].copy_from_slice(bytes);
+        f
+    };
+    assert_eq!(
+        resource_texture_entries(2, &field(&body)),
+        Some(vec![(1225, 4, "redallu".to_string()), (6908, 5, longest.clone())])
+    );
+    // One entry fewer leaves the second as bytes after the last.
+    assert_eq!(resource_texture_entries(1, &field(&body)), None);
+    let mut junk = field(&body);
+    junk[body.len()] = 1;
+    assert_eq!(resource_texture_entries(2, &junk), None);
+    let mut upper = body.clone();
+    upper[5] = b'R';
+    assert_eq!(resource_texture_entries(2, &field(&upper)), None);
+    let mut empty = Vec::new();
+    put_resource_texture_entry(&mut empty, 1225, 4, "");
+    assert_eq!(resource_texture_entries(1, &field(&empty)), None);
+    let mut long = Vec::new();
+    put_resource_texture_entry(&mut long, 1225, 4, &"x".repeat(TEXTURE_NAME_LEN));
+    assert_eq!(resource_texture_entries(1, &field(&long)), None);
+    // An entry whose name would run past the body.
+    assert_eq!(resource_texture_entries(1, &[0xC9, 0x04, 0, 0, 9, b'a']), None);
+    // A pattern, of one model or of every model of the game.
+    let mut patterns = Vec::new();
+    put_resource_texture_entry(&mut patterns, 1225, 4, "red*");
+    put_resource_texture_entry(&mut patterns, 0, 5, "road?_*");
+    assert_eq!(
+        resource_texture_entries(2, &field(&patterns)),
+        Some(vec![(1225, 4, "red*".to_string()), (0, 5, "road?_*".to_string())])
+    );
+    let mut bracket = Vec::new();
+    put_resource_texture_entry(&mut bracket, 0, 5, "road[1]");
+    assert_eq!(resource_texture_entries(1, &field(&bracket)), None);
+}
+
+#[test]
+fn a_resource_effect_entry_of_every_model_names_a_pattern_and_one_of_no_model_names_nothing() {
+    let entry = |model: u16, texture: &str| ResourceEffectEntry {
+        effect: 3,
+        model,
+        texture: texture.to_string(),
+        properties: EFFECT_TINT,
+        values: EffectValues::default(),
+        overlay: None,
+    };
+    let parse = |e: &ResourceEffectEntry| {
+        let mut body = Vec::new();
+        put_resource_effect_entry(&mut body, e);
+        let mut f = [0u8; RESOURCE_EFFECTS_BODY_LEN];
+        f[..body.len()].copy_from_slice(&body);
+        resource_effect_entries(1, &f)
+    };
+    for ok in [entry(0, ""), entry(0, "*"), entry(0, "road?_*"), entry(1225, "red*")] {
+        assert_eq!(parse(&ok), Some(vec![ok.clone()]), "{ok:?}");
+    }
+    for bad in [entry(1225, ""), entry(0, "Road*"), entry(0, "road[1]")] {
+        assert_eq!(parse(&bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn a_resource_effect_entry_carries_its_overlay_and_an_overlay_out_of_range_or_without_its_bit_is_rejected() {
+    let sticker = |overlay: Option<EffectOverlay>| ResourceEffectEntry {
+        effect: 4,
+        model: 955,
+        texture: "cj_sprunk_dirty".to_string(),
+        properties: EFFECT_TINT | if overlay.is_some() { EFFECT_OVERLAY } else { 0 },
+        values: EffectValues::default(),
+        overlay,
+    };
+    let body = |entries: &[ResourceEffectEntry]| {
+        let mut body = Vec::new();
+        for e in entries {
+            put_resource_effect_entry(&mut body, e);
+        }
+        let mut f = [0u8; RESOURCE_EFFECTS_BODY_LEN];
+        f[..body.len()].copy_from_slice(&body);
+        f
+    };
+    let overlay = EffectOverlay {
+        image: 9,
+        rect: [0.3, 0.3, 0.4, 0.4],
+        tint: [0.6, 0.6, 0.6],
+    };
+    let mut after = sticker(None);
+    after.effect = 5;
+    let ok = [sticker(Some(overlay)), after];
+    assert_eq!(
+        resource_effect_entry_len("cj_sprunk_dirty", true),
+        resource_effect_entry_len("cj_sprunk_dirty", false) + EFFECT_OVERLAY_LEN
+    );
+    // The entry after an overlay starts where the overlay's entry ends.
+    assert_eq!(resource_effect_entries(2, &body(&ok)), Some(ok.to_vec()));
+    for bad in [
+        EffectOverlay { image: 0, ..overlay },
+        EffectOverlay {
+            rect: [-0.1, 0.0, 0.5, 0.5],
+            ..overlay
+        },
+        EffectOverlay {
+            rect: [0.0, 0.0, 0.0, 0.5],
+            ..overlay
+        },
+        EffectOverlay {
+            rect: [0.0, 0.0, 0.5, 1.5],
+            ..overlay
+        },
+        EffectOverlay {
+            tint: [1.5, 0.0, 0.0],
+            ..overlay
+        },
+        EffectOverlay {
+            tint: [f32::NAN, 0.0, 0.0],
+            ..overlay
+        },
+    ] {
+        assert_eq!(
+            resource_effect_entries(1, &body(&[sticker(Some(bad))])),
+            None,
+            "{bad:?}"
+        );
+    }
+    // An overlay without its property bit reads as the name length and the name, which then do not parse.
+    let mut unmarked = sticker(Some(overlay));
+    unmarked.properties = EFFECT_TINT;
+    assert_eq!(resource_effect_entries(1, &body(&[unmarked])), None);
+}
+
+// A car on the road: every block field at its default.
+fn car_state() -> VehicleState {
+    VehicleState {
+        pos: [2452.0, -1676.0, 13.5],
+        rot: [0.0, 0.0, 0.5, 0.75],
+        move_speed: [0.25, -0.5, 0.125],
+        turn_speed: [0.0, 0.0, 0.0625],
+        raw_steer: 1.0,
+        steer: 0.25,
+        gas: -1.0,
+        brake: 1.0,
+        flags: 0,
+        health: 650.5,
+        epoch: 2,
+        doors: [0; 6],
+        lean: 0.0,
+        lean_angle: 0.0,
+        pedal: 0.0,
+        hop: 0.0,
+        yaw: 0.0,
+        pitch: 0.0,
+        roll: 0.0,
+        throttle: 0.0,
+        rotor: 0.0,
+        part: 0,
+        gear: 0,
+        health_rev: 3,
+        turret_yaw: 0.0,
+        turret_pitch: 0.0,
+        rail: 0.0,
+        rail_speed: 0.0,
+        track: 0,
+        rope: 0.0,
+        siren_rev: 4,
+        nitro: 1.0,
+        hydraulics: 0,
+        hydraulic_axes: [0; 2],
+        pose_rev: 5,
+        wheels: 0x8F,
+    }
+}
+
+fn relayed_state_bytes(state: VehicleState) -> Vec<u8> {
+    Outbound::RemoteVehicleFrame {
+        source_id: 1,
+        source_token: 2,
+        seq: 3,
+        vehicle_id: 4,
+        state,
+    }
+    .encode()
+}
+
+#[test]
+fn a_car_frame_carries_the_core_alone() {
+    let state = car_state();
+    let relay = relayed_state_bytes(state);
+    assert_eq!(relay.len(), 17 + VehicleState::CORE_SIZE);
+    assert_eq!(relay.len(), 59);
+    let relayed = VehicleState {
+        health_rev: 0,
+        siren_rev: 0,
+        pose_rev: 0,
+        wheels: 0,
+        ..state
+    };
+    assert!(
+        matches!(Outbound::decode(&relay), Some(Outbound::RemoteVehicleFrame { state, .. }) if state == relayed),
+        "the controller's echoes are not relayed"
+    );
+    let own = Inbound::VehicleFrame {
+        seq: 1,
+        vehicle_id: 4,
+        state,
+    }
+    .encode();
+    assert_eq!(own.len(), 9 + VehicleState::CORE_SIZE + VehicleState::ECHO_SIZE);
+    assert_eq!(
+        Inbound::decode(&own),
+        Some(Inbound::VehicleFrame {
+            seq: 1,
+            vehicle_id: 4,
+            state
+        })
+    );
+}
+
+#[test]
+fn each_vehicle_block_travels_only_with_a_field_off_its_default() {
+    let core = relayed_state_bytes(car_state()).len();
+    let cases: [(&str, VehicleState, usize); 10] = [
+        (
+            "doors",
+            VehicleState {
+                doors: [0, 0, 255, 0, 0, 0],
+                ..car_state()
+            },
+            6,
+        ),
+        (
+            "bike",
+            VehicleState {
+                lean_angle: 0.5,
+                ..car_state()
+            },
+            4,
+        ),
+        (
+            "pedal",
+            VehicleState {
+                hop: 12.5,
+                ..car_state()
+            },
+            4,
+        ),
+        (
+            "flight",
+            VehicleState {
+                gear: 255,
+                ..car_state()
+            },
+            11,
+        ),
+        (
+            "part",
+            VehicleState {
+                part: 5000,
+                ..car_state()
+            },
+            2,
+        ),
+        (
+            "turret",
+            VehicleState {
+                turret_yaw: -1.25,
+                ..car_state()
+            },
+            4,
+        ),
+        (
+            "train",
+            VehicleState {
+                track: 3,
+                ..car_state()
+            },
+            7,
+        ),
+        (
+            "rope",
+            VehicleState {
+                rope: 0.5,
+                ..car_state()
+            },
+            2,
+        ),
+        (
+            "nitro",
+            VehicleState {
+                nitro: -0.5,
+                ..car_state()
+            },
+            2,
+        ),
+        (
+            "hydraulics",
+            VehicleState {
+                hydraulic_axes: [0, -128],
+                ..car_state()
+            },
+            6,
+        ),
+    ];
+    for (name, state, size) in cases {
+        let bytes = relayed_state_bytes(state);
+        assert_eq!(bytes.len(), core + size, "{name}");
+        let Some(Outbound::RemoteVehicleFrame { state: decoded, .. }) = Outbound::decode(&bytes) else {
+            panic!("{name} decodes");
+        };
+        let echoes = VehicleState {
+            health_rev: 0,
+            siren_rev: 0,
+            pose_rev: 0,
+            wheels: 0,
+            ..state
+        };
+        assert_eq!(decoded, echoes, "{name}");
+    }
+}
+
+#[test]
+fn a_vehicle_block_bit_outside_the_defined_ones_drops_the_frame() {
+    let bytes = relayed_state_bytes(car_state());
+    let blocks_at = bytes.len() - 2;
+    for bit in 10..16 {
+        let mut bad = bytes.clone();
+        bad[blocks_at..].copy_from_slice(&(1u16 << bit).to_le_bytes());
+        assert_eq!(Outbound::decode(&bad), None, "bit {bit}");
+    }
+}
+
+#[test]
+fn vehicle_fields_travel_in_their_fixed_point_steps() {
+    let state = VehicleState {
+        pos: [-6650.0, 6649.999, -199.9],
+        rot: [0.3, -0.3, 0.6, 1.0],
+        move_speed: [5.0, -0.001, 9.0],
+        raw_steer: 0.3,
+        gas: -2.0,
+        brake: 0.5,
+        ..car_state()
+    };
+    let Some(Outbound::RemoteVehicleFrame { state: d, .. }) = Outbound::decode(&relayed_state_bytes(state)) else {
+        panic!("decodes");
+    };
+    let near = |a: f32, b: f32, step: f32| (a - b).abs() <= step / 2.0 + f32::EPSILON;
+    for i in 0..3 {
+        assert!(near(d.pos[i], state.pos[i], 1.0 / POSITION_SCALE), "pos {i}");
+    }
+    assert!(near(d.rot[0], 0.3, 1.0 / UNIT_SCALE));
+    assert_eq!(d.rot[3], 32767.0 / UNIT_SCALE, "saturates below 1");
+    assert_eq!(d.move_speed[2], 32767.0 / VELOCITY_SCALE, "saturates");
+    assert!(near(d.raw_steer, 0.3, 1.0 / INPUT_SCALE));
+    assert_eq!(d.gas, -128.0 / INPUT_SCALE, "saturates");
+    assert!(near(d.brake, 0.5, 1.0 / BRAKE_SCALE));
+    let nan_rail = VehicleState {
+        rail: f32::NAN,
+        ..car_state()
+    };
+    assert_eq!(
+        Outbound::decode(&relayed_state_bytes(nan_rail)),
+        None,
+        "a non-finite rail drops the frame"
+    );
+    let mut nan_health = relayed_state_bytes(car_state());
+    nan_health[17 + 9 + 8 + 6 + 6 + 1 + 2 + 1 + 1 + 1..][..4].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert_eq!(
+        Outbound::decode(&nan_health),
+        None,
+        "a non-finite health drops the frame"
+    );
+}
+
+fn relayed_state(state: VehicleState) -> VehicleState {
+    let Some(Outbound::RemoteVehicleFrame { state, .. }) = Outbound::decode(&relayed_state_bytes(state)) else {
+        panic!("decodes");
+    };
+    state
+}
+
+#[test]
+fn a_state_at_its_bounds_passes_after_rounding() {
+    use std::f32::consts::FRAC_PI_2;
+    // The first component rounds up to 5, which puts the length past 5 on the wire.
+    let move_speed = [4.99992, 0.0281, 0.0];
+    let len = |v: [f32; 3]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    assert!(len(move_speed) <= VEHICLE_MAX_MOVE_SPEED);
+    let state = VehicleState {
+        move_speed,
+        steer: FRAC_PI_2,
+        lean_angle: -FRAC_PI_2,
+        turret_pitch: FRAC_PI_2,
+        ..car_state()
+    };
+    assert!(vehicle_state_ok(&state));
+    let d = relayed_state(state);
+    assert!(d.steer > FRAC_PI_2 && d.lean_angle < -FRAC_PI_2 && d.turret_pitch > FRAC_PI_2);
+    assert!(len(d.move_speed) > VEHICLE_MAX_MOVE_SPEED);
+    assert!(vehicle_state_ok(&d), "a state within the bounds passes after the trip");
+    let past = VehicleState {
+        steer: FRAC_PI_2 + 1.0 / RADIAN_SCALE,
+        ..car_state()
+    };
+    assert!(!vehicle_state_ok(&relayed_state(past)), "a step past the bound fails");
+}
+
+#[test]
+fn a_nitro_charge_lit_this_step_still_burns_on_the_wire() {
+    // The game lights a charge at -0.000001, under half a step.
+    let lit = relayed_state(VehicleState {
+        nitro: -0.000001,
+        ..car_state()
+    });
+    assert_eq!(lit.nitro, -1.0 / UNIT_SCALE);
+    let refilling = relayed_state(VehicleState {
+        nitro: 0.000001,
+        ..car_state()
+    });
+    assert_eq!(refilling.nitro, 0.0);
+}
+
+#[test]
+fn a_screen_camera_decodes_only_when_placed_within_its_limits_or_taken_back_whole() {
+    let camera = |screen: u16, pos: [f32; 3], look_at: [f32; 3], fov: f32| Outbound::ScreenCamera {
+        event_id: 1,
+        screen,
+        active: true,
+        pos,
+        look_at,
+        fov,
+    };
+    let taken = |pos: [f32; 3], fov: f32| Outbound::ScreenCamera {
+        event_id: 1,
+        screen: 7,
+        active: false,
+        pos,
+        look_at: [0.0; 3],
+        fov,
+    };
+    let (at, ahead) = ([1.0, 2.0, 3.0], [1.0, 3.0, 3.0]);
+    for ok in [
+        camera(7, at, ahead, MIN_SCREEN_CAMERA_FOV),
+        camera(65535, at, ahead, MAX_SCREEN_CAMERA_FOV),
+        camera(7, [MAX_CAMERA_COORD; 3], [-MAX_CAMERA_COORD; 3], 70.0),
+        taken([0.0; 3], 0.0),
+    ] {
+        assert_eq!(Outbound::decode(&ok.encode()), Some(ok.clone()));
+    }
+    for bad in [
+        camera(0, at, ahead, 70.0),
+        camera(7, at, ahead, MIN_SCREEN_CAMERA_FOV - 0.01),
+        camera(7, at, ahead, MAX_SCREEN_CAMERA_FOV + 0.01),
+        camera(7, at, ahead, f32::NAN),
+        camera(7, at, at, 70.0),
+        camera(7, [f32::INFINITY, 0.0, 0.0], ahead, 70.0),
+        camera(7, at, [0.0, MAX_CAMERA_COORD * 2.0, 0.0], 70.0),
+        taken(at, 0.0),
+        taken([0.0; 3], 70.0),
+        taken([-0.0, 0.0, 0.0], 0.0),
+    ] {
+        assert_eq!(Outbound::decode(&bad.encode()), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn a_shown_extra_is_one_of_six_or_none() {
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/fixtures/protocol/vehicle_sync.bin");
+    let mut bytes = std::fs::read(fixture).expect("fixture");
+    let last = bytes.len() - 2;
+    for (extra, shown) in [
+        (VEHICLE_MAX_EXTRA, Some(Some(VEHICLE_MAX_EXTRA))),
+        (VEHICLE_NO_EXTRA, Some(None)),
+    ] {
+        bytes[last] = extra;
+        let variant = match Outbound::decode(&bytes) {
+            Some(Outbound::VehicleSync { variant, .. }) => Some(variant[1]),
+            _ => None,
+        };
+        assert_eq!(variant, shown, "extra {extra}");
+    }
+    bytes[last] = VEHICLE_MAX_EXTRA + 1;
+    assert_eq!(Outbound::decode(&bytes), None);
+}
+
+#[test]
+fn a_dirt_level_past_the_dirtiest_drops_the_packet() {
+    for name in ["vehicle_sync", "vehicle_dirt"] {
+        let fixture = format!("{}/docs/fixtures/protocol/{name}.bin", env!("CARGO_MANIFEST_DIR"));
+        let mut bytes = std::fs::read(fixture).expect("fixture");
+        let last = bytes.len() - 1;
+        bytes[last] = MAX_VEHICLE_DIRT;
+        assert!(Outbound::decode(&bytes).is_some(), "{name}");
+        bytes[last] = MAX_VEHICLE_DIRT + 1;
+        assert_eq!(Outbound::decode(&bytes), None, "{name}");
+        assert_eq!(Outbound::decode(&bytes[..last]), None, "{name} short");
     }
 }

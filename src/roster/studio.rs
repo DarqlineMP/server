@@ -2,19 +2,24 @@
 //! See docs/protocol/editor.md §The Studio.
 
 use super::*;
-use crate::event::{StudioAction, StudioValueArg};
+use crate::event::{EditEntity, StudioAction, StudioValueArg};
 use crate::protocol::{
     MAX_STUDIO_ATTRS, STUDIO_ACTION_KEY_LEN, STUDIO_ACTIONS, STUDIO_ANSWER_KEY_LEN, STUDIO_ANSWER_TEXT_LEN,
     STUDIO_ATTACH_BEGIN, STUDIO_BLOCK, STUDIO_BLOCK_OPS, STUDIO_DELETE, STUDIO_DETACH, STUDIO_DUPLICATE,
     STUDIO_FORM_ATTACH, STUDIO_FORM_ATTRS, STUDIO_FORM_DELETE, STUDIO_FORM_DETACH, STUDIO_FORM_DUPLICATE,
     STUDIO_FORM_REPLACE, STUDIO_ID_LEN, STUDIO_OPEN, STUDIO_PICK, STUDIO_PICK_BEGIN, STUDIO_PICK_CANCEL,
-    STUDIO_PICKING, STUDIO_PLACE, STUDIO_REF_GO, STUDIO_REMOVE_ATTR, STUDIO_REPLACE, STUDIO_ROWS, STUDIO_SET_ATTR,
-    STUDIO_SET_FIELD, STUDIO_SETTING, StudioFieldValue, StudioFormHead, StudioItem, StudioModels, StudioRow,
+    STUDIO_PICKING, STUDIO_PLACE, STUDIO_PLACE_AREA, STUDIO_REF_GO, STUDIO_RELOAD_MODELS, STUDIO_REMOVE_ATTR,
+    STUDIO_REPLACE, STUDIO_ROWS, STUDIO_SELECT_GROUP, STUDIO_SET_ATTR, STUDIO_SET_FIELD, STUDIO_SETTING,
+    STUDIO_SOURCE_MODEL, StudioEntities, StudioFieldValue, StudioFormHead, StudioItem, StudioModels, StudioRow,
     StudioRowsHead, StudioRowsPart, StudioState, StudioText, StudioValue, studio_catalog_source, studio_text_ok,
 };
 
 /// What the core answers a field edit made on an older form with.
 pub(crate) const STUDIO_STALE: &str = "the map changed meanwhile; try again";
+
+/// What the core answers a `select_group` naming a zone the player is not shown with: the client's tool pairs every
+/// group it proposes with one answer.
+pub(crate) const STUDIO_NOT_SHOWN: &str = "a zone is not on your map";
 
 /// What a field takes, as its form said. A pick sets a reference; here it takes only none, where it may be cleared.
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +72,7 @@ pub(crate) struct StudioActionIn {
     pub(crate) key: StudioText<STUDIO_ACTION_KEY_LEN>,
     pub(crate) value: StudioValue,
     pub(crate) models: StudioModels,
+    pub(crate) entities: StudioEntities,
     pub(crate) pos: [f32; 3],
     pub(crate) rot: [f32; 3],
 }
@@ -201,10 +207,13 @@ impl StudioCheck {
                 value = StudioValueArg::Text(STUDIO_BLOCK_OPS[op].to_string());
                 flags & (1 << op) != 0
             }
-            STUDIO_PLACE => studio_catalog_source(key).is_some_and(|s| self.sources & s != 0),
+            STUDIO_PLACE | STUDIO_PLACE_AREA => studio_catalog_source(key).is_some_and(|s| self.sources & s != 0),
+            // The roster checks its entities: it knows what is shown to whom.
+            STUDIO_SELECT_GROUP => true,
             STUDIO_REPLACE => {
                 on_form(STUDIO_FORM_REPLACE) && studio_catalog_source(key).is_some_and(|s| self.sources & s != 0)
             }
+            STUDIO_RELOAD_MODELS => self.sources & STUDIO_SOURCE_MODEL != 0,
             _ => true,
         };
         Ok(ok.then(|| StudioAction {
@@ -213,6 +222,7 @@ impl StudioCheck {
             key: key.to_string(),
             value,
             models: a.models.as_slice().to_vec(),
+            entities: Vec::new(),
             pos: a.pos,
             rot: a.rot,
         }))
@@ -408,6 +418,29 @@ impl Roster {
             return (None, Vec::new());
         };
         match check.check(&action) {
+            Ok(Some(mut input)) if action.action == STUDIO_SELECT_GROUP => {
+                // Every zone shown to this player, so visible to it and in its scope, as an EntityEdit selection.
+                let scope = c.player.scope;
+                for &id in action.entities.as_slice() {
+                    // The shown set first: it is a lookup, the world's zones a scan.
+                    let shown = c.shown_elements.has_gang_zone(id)
+                        && self
+                            .world_elements
+                            .gang_zone_for(id, player)
+                            .is_some_and(|(spec, _)| spec.scope == scope);
+                    if !shown {
+                        let packet = c.reliable.enqueue(now, |event_id| Outbound::StudioAnswer {
+                            event_id,
+                            key: STUDIO_ACTIONS[usize::from(STUDIO_SELECT_GROUP)].to_string(),
+                            ok: false,
+                            text: STUDIO_NOT_SHOWN.to_string(),
+                        });
+                        return (None, packet.map(|packet| Send::one(addr, packet)).into_iter().collect());
+                    }
+                    input.entities.push(EditEntity::GangZone(crate::ids::GangZoneId(id)));
+                }
+                (Some((player, input)), Vec::new())
+            }
             Ok(input) => (input.map(|input| (player, input)), Vec::new()),
             Err(key) => {
                 let packet = c.reliable.enqueue(now, |event_id| Outbound::StudioAnswer {

@@ -37,14 +37,15 @@ Bits 9..15 are unused; the server keeps only bits 0..8 (`player:keys()`).
 ### Player streaming
 
 A player is shown to another player only when both are in the same world scope (`virtual_world` + `interior`, as for
-pickups and vehicles) and within distance. The scope itself is not on the wire. The server is the authority: it keeps a
-per-recipient set of shown players; the client only creates and removes the copy of a player. Decision:
+pickups and vehicles), within distance and among the nearest. The scope itself is not on the wire. The server is the
+authority: it keeps a per-recipient set of shown players; the client only creates and removes the copy of a player.
+Decisions: [ADR 0035](../adr/0035-player-streaming-by-world-scope.md),
 [ADR 0035](../adr/0035-player-streaming-by-world-scope.md).
 
 - **Distance** is measured from the recipient's stream center (its body, or its camera while the camera is not its own,
   see [SetCamera](#setcamera-0x73)) to the server's position of the player: shown within 420 m, hidden 40 m beyond that.
-  This covers the longest hitscan ray (400 m): a shot does not go to a player the shooter is not shown to. A weapon range
-  set by the gamemode extends the show distance to the ray of that range (range × 3) + 20 m.
+  This covers the longest hitscan ray (400 m): within the cap below, a shot does not go to a player the shooter is not
+  shown to. A weapon range set by the gamemode extends the show distance to the ray of that range (range × 3) + 20 m.
 - **A seated player** is shown exactly when its vehicle is shown ([VehicleSync](vehicles.md#vehiclesync-0x36), 200 m;
   the recipient's own vehicle is always shown), not by its own distance. Shots from a vehicle do not reach past the
   vehicle's radius. Showing and hiding a vehicle that has other players inside, together with those players, is one
@@ -52,23 +53,39 @@ per-recipient set of shown players; the client only creates and removes the copy
   together once the queue has room; a show that lacks room waits as a whole and goes after the hides not yet sent.
 - **A spectate target** (`SetCamera mode = 2`) is shown at any distance; the occupants of a spectated vehicle
   (`mode = 4`) come with it, as with any shown vehicle.
+- **At most 200 players** are shown to a recipient: its spectate target and the players seated in a vehicle it is shown,
+  at any number, then the nearest of the others within distance, up to 200 in all. A shown player counts as nearer, at
+  0.8 of its distance, so two players at about the same distance do not take turns. A player past the cap is hidden as
+  by distance. Being shown is then not mutual: shots and thrown weapons reach only the players their attacker is shown
+  to ([RemoteWeaponShot](combat.md#remoteweaponshot-0x0a)), so a player hurts only the players it is shown to.
+- **Frame rate by distance and view.** A recipient gets every `RemotePlayerSync` and `RemoteVehicleFrame` of a player
+  or vehicle within 100 m of its stream center that its camera may show; of any other, at most one every 200 ms. The
+  view is a cone 75° to each side of the `cam` of the recipient's latest `PlayerSync`, from a point 15 m behind its
+  body or the RC it drives ([VehicleRemote](vehicles.md#vehicleremote-0x4c)); a recipient under a camera not its own
+  ([SetCamera](#setcamera-0x73)), a dead one, a respawned one before its first frame of the new life and one that has
+  sent no `cam` yet get frames by distance alone. A frame that is not held back goes at once: the first after a show,
+  and the first after the subject comes into view or within 100 m. A frame with an edge the recipient replays (a key
+  change, a weapon switch, a reload, a pause, a spawn) goes to every recipient, and the 200 ms count again from it. A
+  recipient keeps a paced copy moving on its last frame between frames and does not count the subject as silent before
+  several such intervals pass. The frames for one recipient travel together
+  ([Packets](connection.md#session-datagrams)).
 - A label or a blip attached to a player is shown only while the player is shown.
 - The resource events `player_stream_in(player, for_player)` and `player_stream_out(player, for_player)` fire on every
   change of the set, scope changes included: they report the server's decision, not the creation of a copy on the
-  client. A disconnect does not fire them (`player_disconnect` does). Inside a resource callback, world changes and
-  entities created or destroyed are streamed together, before the callback's next other action or after it returns
-  ([ADR 0056](../adr/0056-one-streaming-pass-per-resource-callback.md)); a world change still hides the player from
+  client. A disconnect does not fire them (`player_disconnect` does). Inside a resource callback, world changes, joins
+  and entities created or destroyed are streamed together, before the callback's next other action or after it returns
+  ([ADR 0035](../adr/0035-player-streaming-by-world-scope.md)); a world change still hides the player from
   its observers at once, so a player moved to another world and back fires `player_stream_out` and then
   `player_stream_in`.
-- Packets about a subject go only to recipients it is shown to: `RemotePlayerSync`, `RemoteWeaponShot`,
+- Packets about a subject go only to recipients it is shown to: `RemotePlayerSync`, `PlayerTraits`, `RemoteWeaponShot`,
   `RemoteProjectileCreate`, `RemoteSatchelDetonate`, `PlayerWasted`, `PlayerSpawned`. `RemoteStealthKill` also goes to
-  both participants; `PlayerSkills` and the animation packets also go to the subject itself. `PlayerLeave` goes to
+  both participants; `PlayerSkills`, `PlayerClothes` and the animation packets also go to the subject itself. `PlayerLeave` goes to
   everyone; `ChatMessage` goes to everyone or to the recipients the gamemode picked (`send_chat`), regardless of
   streaming.
 - **Show** (on entering range, or a scope change of either side) is a snapshot on the
-  [reliable event lane](README.md#reliable-event-lane): `PlayerSkills`, `PlayerNametag`, and the current
-  `ApplyAnimation` with `elapsed_ms`, if one is playing. The client creates the copy on the next `RemotePlayerSync`; a
-  dead subject appears as a corpse.
+  [reliable event lane](README.md#reliable-event-lane): `PlayerTraits`, `PlayerSkills`, `PlayerNametag`, `PlayerClothes`,
+  and the current `ApplyAnimation` with `elapsed_ms`, if one is playing. The client creates the copy on the next
+  `RemotePlayerSync` once it has the traits; a dead subject appears as a corpse.
 - **Hide** is [PlayerStreamOut](#playerstreamout-0x45). Death and respawn of the subject while it is hidden do not go to
   the recipient: a new show always builds the copy anew from a living frame.
 - Show and hide are droppable events: when the queue is full, the streaming reconcile (every 1 s) repeats them. Relays
@@ -83,10 +100,11 @@ per-recipient set of shown players; the client only creates and removes the copy
 
 ### PlayerSync (0x03)
 
-Client → Server, unreliable. The owner's movement, input and observed state. The payload after `seq` is the **Frame**,
-a fixed 102-byte structure; [RemotePlayerSync](#remoteplayersync-0x04) carries the same Frame layout. Inside the Frame,
-the input is `keys` plus the `ducked` pose. The name of a player is never in a frame: it rides
-[PlayerNametag](ui.md#playernametag-0x74).
+Client → Server, unreliable. The owner's movement, input and observed state. The payload after `seq` is the **Frame**:
+its **motion**, which [RemotePlayerSync](#remoteplayersync-0x04) carries too, then the owner's **echoes**, which only
+the server reads. Numbers are [fixed point](README.md#fixed-point-fields). Inside the Frame, the input is `keys` plus the
+`ducked` pose. The name of a player is never in a frame: it rides [PlayerNametag](ui.md#playernametag-0x74), and what
+the server sets of a player rides [PlayerTraits](#playertraits-0xc7).
 
 The owner sends a frame at once when any of these change, and otherwise as a heartbeat every 100 ms; changes are
 sampled about every 16 ms:
@@ -101,49 +119,44 @@ sampled about every 16 ms:
 ```
 [u8  packet_id = 0x03]
 [u32 seq]               // monotonic per connection; stale and out-of-order frames are dropped
-[f32 x]                 // ─┐ Frame (102 bytes): world position
-[f32 y]
-[f32 z]
-[f32 yaw]               // body heading, degrees, -180..180
-[u16 keys]              // the keys bitmask, see "The keys bitmask"
-[u8  ducked]            // 1 crouched (a pose, not a key)
-[f32 cam_x]             // aim direction, unit world vector
-[f32 cam_y]
-[f32 cam_z]
-[f32 vel_x]             // body velocity, world units per physics step (50 steps per second)
-[f32 vel_y]
-[f32 vel_z]
-[f32 shift_x]           // animation-driven displacement in the body's frame: x strafe
-[f32 shift_y]           //                                                     y forward
-[u8  move_state]        // actual speed band: 0 unset, 1 still, 4 walk, 5 jog, 6 run, 7 sprint
-[u8  on_ground]         // 1 standing on ground, 0 in the air (jump, step off, fall)
-[f32 hp]                // the owner's health as its game shows it
-[f32 armor]             // the owner's armor as its game shows it
-[u8  alive]             // 1 alive, 0 dead
-[u16 death_epoch]       // life generation within the connection; the relay carries the server's
-[u8  weapon]            // held weapon type (0 = unarmed)
-[u8  state]             // weapon state: 0 ready, 1 firing, 2 reloading, 3 out of ammo, 4 melee hit landing
-[u16 clip]              // rounds in the clip
-[u16 total]             // total rounds of the held weapon
-[f32 cam_yaw]           // the sender's camera orientation for movement controls, radians, -π..π
-[u16 weapon_rev]        // last applied inventory revision
-[u8  parachute_stage]   // 0 none, 1 skydive, 2 open, 3 canopy
-[u8  paused]            // 1 while the sender's game menu is open
-[u8  on_fire]           // 1 while the sender's body burns
-[u8  special_action]    // 0 none, 1 jetpack, 2 hands up, 3 phone, 4..7 dance styles 1..4, 8 carry
-[u16 special_rev]       // last taken SetSpecialAction revision
-[i8  jet_thrust]        // ─┐ jetpack controls after the sender's input step, 0 without a jetpack:
-[u8  jet_stop]          //  │ thrust -1 down / 0 / 1 up, stop,
-[f32 jet_strafe]        //  │ strafe -3..3,
-[f32 jet_angle]         // ─┘ thrust angle, radians
-[u16 aim_target]        // player id under the sender's aim, 0xFFFF none (Client → Server only)
-[u16 physics_rev]       // last applied SetVelocity / SetGravity revision (Client → Server only)
-[u16 vital_rev]         // revision of the last health / armor command taken (Client → Server only)
-[u32 damage_seq]        // seq of the last DamageReport sent (Client → Server only)
+[i24 x]                 // ─┐ motion (39 bytes + 6 with the jetpack block): world position, 1/1024 m
+[i24 y]                 //  │
+[i24 z]                 //  │
+[u16 yaw]               //  │ body heading, turn in degrees, -180..<180
+[u16 keys]              //  │ the keys bitmask, see "The keys bitmask"
+[u8  flags]             //  │ bit0 ducked (crouched, a pose, not a key), bit1 on_ground (standing on ground, not in the
+                        //  │ air), bit2 alive, bit3 paused (the sender's game menu is open), bit4 on_fire (the
+                        //  │ sender's body burns), bit5 the jetpack block follows; bits 6..7 are 0
+[i16 cam_x]             //  │ aim direction, unit world vector, 1/32768
+[i16 cam_y]             //  │
+[i16 cam_z]             //  │
+[i16 vel_x]             //  │ body velocity, world units per physics step (50 steps per second), 1/4096
+[i16 vel_y]             //  │
+[i16 vel_z]             //  │
+[u8  pose]              //  │ bits 0..2 move_state: actual speed band, 0 unset, 1 still, 4 walk, 5 jog, 6 run, 7 sprint;
+                        //  │ bits 3..5 state: weapon state, 0 ready, 1 firing, 2 reloading, 3 out of ammo, 4 melee hit
+                        //  │ landing; bits 6..7 parachute_stage: 0 none, 1 skydive, 2 open, 3 canopy
+[u16 hp]                //  │ the owner's health as its game shows it, 1/64
+[u16 armor]             //  │ the owner's armor as its game shows it, 1/64
+[u8  weapon]            //  │ held weapon type (0 = unarmed)
+[u16 clip]              //  │ rounds in the clip
+[u16 total]             //  │ total rounds of the held weapon
+[u16 cam_yaw]           //  │ the sender's camera orientation for movement controls, turn in radians, -π..<π
+[u8  special_action]    //  │ 0 none, 1 jetpack, 2 hands up, 3 phone, 4..7 dance styles 1..4, 8 carry
+[i8  jet_thrust]        //  │ ─┐ jetpack block, only with flags bit5: the controls after the sender's input step:
+[u8  jet_stop]          //  │  │ thrust -1 down / 0 / 1 up, stop,
+[i16 jet_strafe]        //  │  │ strafe -3..3, 1/8192,
+[i16 jet_angle]         // ─┘ ─┘ thrust angle, radians, 1/8192
+[u16 weapon_rev]        // ─┐ echoes (14 bytes): last applied inventory revision
+[u16 special_rev]       //  │ last taken SetSpecialAction revision
+[u16 aim_target]        //  │ player id under the sender's aim, 0xFFFF none
+[u16 physics_rev]       //  │ last applied SetVelocity / SetGravity revision
+[u16 vital_rev]         //  │ revision of the last health / armor command taken
+[u32 damage_seq]        // ─┘ seq of the last DamageReport sent
 ```
 
-Total: 107 bytes (1 + 4 seq + Frame 102). The sender is identified by its game connection; there is no player id in
-the packet.
+Total: 58 bytes, 64 with the jetpack block. The sender is identified by its game connection; there is no player id in
+the packet. The sender writes the jetpack block while a jetpack control is not 0.
 
 Example: [`player_sync.bin`](../fixtures/protocol/player_sync.bin).
 
@@ -155,15 +168,15 @@ Example: [`player_sync.bin`](../fixtures/protocol/player_sync.bin).
 - The server applies and relays a frame only if `seq` is newer than the last accepted one from this connection (serial
   number arithmetic on the wrapping u32). A duplicate or overtaken frame is dropped whole, so it cannot roll back
   `paused`, the position or the life state.
-- A non-finite float, `yaw` outside `-180..=180` or `cam_yaw` outside `-π..=π` fails decoding
-  ([strict decoding](README.md#strict-decoding)). The owner wraps both angles into these ranges before sending.
-- A frame is dropped if its position is outside the world (|x|, |y| ≤ 6650, z in `-200..=4000`), `parachute_stage > 3`,
-  `special_action > 8` or `jet_thrust` outside `-1..=1`.
+- A `flags` bit past bit5 or a `jet_stop` other than 0 or 1 fails decoding
+  ([strict decoding](README.md#strict-decoding)).
+- A frame is dropped if its position is outside the world (|x|, |y| ≤ 6650, z in `-200..=4000`), `special_action > 8`
+  or `jet_thrust` outside `-1..=1`.
 - The server takes the position and the pose (heading, `move_state`, crouch) only from the frame of a living player
   (alive both on the server and in the frame). A living player's position is held to what the body could have covered
   since the previous frame (the movement check, see `physics_rev` below).
 - While the player has world bounds ([SetWorldBounds](#setworldbounds-0x94)), an on-foot position beyond an edge counts
-  as on the edge, without velocity outward through that edge and without `shift`, before the movement check and every
+  as on the edge, without velocity outward through that edge, before the movement check and every
   other reader. A seated player's frame is not touched: the vehicle is held by its driver's bounds
   ([VehicleFrame](vehicles.md#vehicleframe-0x3a)). A teleport or new bounds that leave the body outside start the
   movement check from the edge.
@@ -177,18 +190,17 @@ carries.
 | Field | Relay value |
 |-------|-------------|
 | `x`, `y`, `z` | The owner's, after world bounds, freeze and the movement check. While the server holds the player dead: the server's last position of the player. |
-| `yaw`, `ducked`, `move_state`, `on_ground`, `shift`, `cam_yaw`, `parachute_stage`, `weapon_rev`, `special_rev` | The owner's. |
+| `yaw`, `ducked`, `move_state`, `on_ground`, `cam_yaw`, `parachute_stage` | The owner's. |
 | `keys` | The owner's; 0 while paused or frozen; the fire bit is cleared for a weapon that uses ammo when the server's inventory has none. |
 | `cam` | Normalized by the server. |
 | `vel` | The owner's, capped to a length of 5 units per step (250 m/s). |
 | `hp`, `armor` | The server's ledger, not the owner's values. |
-| `alive`, `death_epoch` | The server's life state and generation. |
+| `alive` | The server's life state. |
 | `weapon`, `clip`, `total` | From the server's inventory: the frame's weapon if it is in the inventory (or 0), otherwise the last confirmed one; `clip` and `total` from the inventory. |
 | `state` | The owner's; a value above 4 becomes 0. |
 | `paused`, `on_fire`, `special_action` | The server's value. |
 | `jet_*` | With the jetpack: the owner's, `jet_strafe` clamped to ±3 and `jet_angle` to ±1.5; otherwise 0. |
-| `aim_target` | Always `0xFFFF`. |
-| `physics_rev`, `vital_rev`, `damage_seq` | Always 0. |
+| echoes | Not relayed. |
 
 **Position, velocity and `on_ground`.** A receiver writes `vel` into the copy once per new packet and lets the game's
 physics move it. The position error is corrected gradually on top of the physics, not overwritten; a large 3D error
@@ -201,13 +213,11 @@ its real vertical speed instead of waiting for the copy's own gravity.
 `move_state` is the sender's actual speed band, including fatigue (sprint drops to run while the sprint key is held):
 the receiver gates the copy's sprint by `move_state`, not by the sprint key, and the copy does not tire on its own.
 
-**`shift`.** Carried but not applied by receivers. The strafe component `x` cannot be derived from `keys` while armed;
-on foot without a weapon `x` is about 0 and `y` is the forward motion.
-
-**`cam` and `cam_yaw`.** `cam` is the sender's aim direction; the copy aims along it. `cam_yaw` is the orientation of
-the sender's camera that the game's on-foot movement is relative to (movement direction = stick angle − camera
-orientation). A receiver moves the copy relative to the sender's `cam_yaw`, not its own camera; otherwise the copy
-would walk sideways.
+**`cam` and `cam_yaw`.** `cam` is the sender's aim direction, the front of the camera its game shows, on foot and
+seated; the copy aims along it, and the server paces the frames the sender gets by it
+([Player streaming](#player-streaming)). `cam_yaw` is the orientation of the sender's camera that the game's on-foot
+movement is relative to (movement direction = stick angle − camera orientation). A receiver moves the copy relative to
+the sender's `cam_yaw`, not its own camera; otherwise the copy would walk sideways.
 
 **`hp` and `armor`.** The owner reports the health and armor its game shows; damage to the owner is applied by the
 owner's game. The server clamps them to `0..=200`, lowers its own ledger by them
@@ -220,17 +230,15 @@ commit and the copy would collapse without its death.
 **`vital_rev` and `damage_seq`.** The owner captures them together with `hp` and `armor`: `vital_rev` is the revision
 of the last health / armor command it took (applied, or dropped because the player was dead), `damage_seq` is the seq of
 the last [DamageReport](combat.md#damagereport-0x0b) it sent. With them the server takes the frame in the client's
-order (see [Health accounting and death](combat.md#health-accounting-and-death)). The relay carries 0.
+order (see [Health accounting and death](combat.md#health-accounting-and-death)).
 
-**`alive` and `death_epoch`.** These are the life state, not the death and respawn edges: the edges ride the reliable
-events [DeathReport](#deathreport-0x1b), [PlayerWasted](#playerwasted-0x1c) and [PlayerSpawned](#playerspawned-0x1d)
+**`alive`.** The life state, not the death and respawn edges: the edges ride the reliable events
+[DeathReport](#deathreport-0x1b), [PlayerWasted](#playerwasted-0x1c) and [PlayerSpawned](#playerspawned-0x1d)
 ([ADR 0017](../adr/0017-lifecycle-reliable-events.md)). `alive` serves late joiners and recovery (a new receiver learns
 that a player is already dead and shows it as a static corpse) and tells receivers to stop replaying the copy's input. A
-fresh death is played by `PlayerWasted`, a new copy is built by `PlayerSpawned`. `death_epoch` is the life generation
-within the connection, incremented on respawn and independent of `player_token`; it serves correlation, not ordering.
-The owner can report its own death but cannot revive itself: the server stamps its own `alive` and `death_epoch` into
-the relay, and revival is server-gated through [RespawnPlayer](#respawnplayer-0x0d)
-([ADR 0045](../adr/0045-server-vital-ledger.md)). Reordering is closed by `seq`.
+fresh death is played by `PlayerWasted`, a new copy is built by `PlayerSpawned`. The owner can report its own death but
+cannot revive itself: the server stamps its own `alive` into the relay, and revival is server-gated through
+[RespawnPlayer](#respawnplayer-0x0d) ([ADR 0045](../adr/0045-server-vital-ledger.md)). Reordering is closed by `seq`.
 
 **`weapon`, `state`, `clip`, `total`.** The owner reports the held weapon, its state and its ammo. A receiver equips the
 copy with that weapon when the type changes and mirrors `state`, `clip` and `total` every tick, so the copy reloads in
@@ -243,7 +251,6 @@ last weapon command it applied successfully, in reliable lane order; the value o
 advance it. The server reconciles its inventory with the frame's observation only when the echo equals its current
 revision: the armed weapon only within the inventory, ammo only downward. A frame that overtook an in-flight change is
 ignored, so a frame cannot lower the inventory early, and a client cannot grant itself weapons or ammo through a frame.
-Receivers do not use it.
 
 **Ammo of continuous weapons.** The flamethrower, the spray can and the fire extinguisher with fire held spend at least
 10 rounds per second of holding from the server's inventory, whatever the frame shows.
@@ -293,14 +300,14 @@ the copy of the previous life until the next `RemotePlayerSync`.
 shown to the sender and no farther than 10 m + the target's speed × 0.5 s from the sender's camera ray, and the sender
 is alive, not paused and not frozen; otherwise there is no target and the frame still stands. The server remembers the
 target with its token. `player:target()` reads it, and on reading the target (same token, alive, shown) and the sender
-(alive, not paused, not frozen) are checked again. The relay carries `0xFFFF`.
+(alive, not paused, not frozen) are checked again.
 
 **`physics_rev`.** The revision of the last [SetVelocity](#setvelocity-0x90) / [SetGravity](#setgravity-0x91) the
-client applied (or dropped by its own rules), in reliable lane order. The relay carries 0.
+client applied (or dropped by its own rules), in reliable lane order.
 
 - The server accepts an echo only if it is newer than the previous one and not newer than the last revision sent, and
   then takes, in order, what the commands up to it change: the throw allowance and the gravity of the movement check,
-  and `RemotePlayerSync.gravity`.
+  and `PlayerTraits.gravity`.
 - A throw was applied at some moment between its sending and an upper bound: the echo, or without one, the
   [ClientAck](connection.md#clientack-0x0e) of its event + 1 s (the client's apply window; the ack only bounds delivery
   from above). A throw sets the body's velocity rather than adding to it, and the client applies throws in order, so
@@ -339,73 +346,60 @@ client applied (or dropped by its own rules), in reliable lane order. The relay 
 ### RemotePlayerSync (0x04)
 
 Server → Client, unreliable. The server relays a player's frame to the players it is shown to
-([Player streaming](#player-streaming)), adding the server-owned appearance and styles.
+([Player streaming](#player-streaming)): the motion of [PlayerSync](#playersync-0x03) with the relay values, without the
+owner's echoes.
 
 ```
 [u8  packet_id = 0x04]
 [u32 player_id]
 [u32 player_token]     // the sender's generation: guards against a reused player_id
 [u32 seq]              // relayed from PlayerSync; the receiver drops stale and out-of-order frames
-[f32 x]                // ─┐ Frame (102 bytes), with the relay values of PlayerSync
-[f32 y]
-[f32 z]
-[f32 yaw]
-[u16 keys]
-[u8  ducked]
-[f32 cam_x]
-[f32 cam_y]
-[f32 cam_z]
-[f32 vel_x]
-[f32 vel_y]
-[f32 vel_z]
-[f32 shift_x]
-[f32 shift_y]
-[u8  move_state]
-[u8  on_ground]
-[f32 hp]               // the server's ledger
-[f32 armor]            // the server's ledger
-[u8  alive]            // the server's life state
-[u16 death_epoch]      // the server's life generation
-[u8  weapon]           // from the server's inventory
-[u8  state]
-[u16 clip]             // from the server's inventory
-[u16 total]            // from the server's inventory
-[f32 cam_yaw]
-[u16 weapon_rev]       // not used by receivers
-[u8  parachute_stage]
-[u8  paused]           // the server's value
-[u8  on_fire]          // the server's value
-[u8  special_action]   // the server's value
-[u16 special_rev]      // not used by receivers
-[i8  jet_thrust]       // ─┐ 0 without a jetpack
-[u8  jet_stop]         //  │
-[f32 jet_strafe]       //  │
-[f32 jet_angle]        // ─┘
-[u16 aim_target]       // always 0xFFFF
-[u16 physics_rev]      // always 0
-[u16 vital_rev]        // always 0
-[u32 damage_seq]       // always 0 ─┘
-[u32 skin]             // the player's model id, set by the server
+[motion]               // 39 bytes, 45 with the jetpack block: as in PlayerSync, with the relay values
+```
+
+Total: 52 bytes, 58 with the jetpack block. The receiver is generation-aware (see
+[Sequence and generation](README.md#sequence-and-generation)). The receiver builds the copy on the first frame once it
+has the [PlayerTraits](#playertraits-0xc7) of the same generation; a frame that came first only updates the stored state.
+For what a receiver does with each motion field, see [PlayerSync](#playersync-0x03).
+
+Example: [`remote_player_sync.bin`](../fixtures/protocol/remote_player_sync.bin).
+
+### PlayerTraits (0xC7)
+
+Server → Client, reliable event lane. What the server sets of a player shown to the recipient and the copy shows besides
+the frame, with the player's relation to the recipient ([ADR 0117](../adr/0117-lean-frames.md)). A show sends it first in
+its snapshot ([Player streaming](#player-streaming)), and every change of a field sends it to the players the subject is
+shown to.
+
+```
+[u8  packet_id = 0xC7]
+[u32 player_id]
+[u32 player_token]     // the subject's generation
+[u32 event_id]         // position in the per-recipient reliable stream
+[u32 skin]             // the player's model id, see SetSkin
 [u16 variant]          // appearance variation, see SetSkin
 [u8  walk_style]       // walking style, see SetWalkingStyle (0 = default)
 [u8  fight_style]      // fighting style, see SetFightingStyle
 [u8  headless]         // 1 head hidden, see SetHeadless
-[u32 damage_group]     // the sender's damage group
+[u32 damage_group]     // the subject's damage group
+[f32 gravity]          // the subject's body gravity, see SetGravity
 [u32 relation_rev]     // revision of the relation
-[u8  teammate]         // 1: the sender is a teammate of THIS recipient
-[f32 gravity]          // the sender's body gravity, see SetGravity
+[u8  teammate]         // 1: the subject is a teammate of THIS recipient
 ```
 
-Total: 137 bytes (`1 + 4 + 4 + 4 + 102 + 4 + 2 + 1 + 1 + 1 + 4 + 5 + 4`). The server adds the authoritative
-`player_id`, the generation `player_token`, the relayed `seq`, `skin`, `variant` and the stored `walk_style`,
-`fight_style`, `headless`, `damage_group` with the relation ([Damage groups and
-relations](combat.md#damage-groups-and-relations)) and `gravity`, so copies and late joiners converge on these without a
-broadcast. There is no name in the frame: it rides the `PlayerNametag` of the show and of every rename. A `gravity`
-outside `|g| <= 0.1` or non-finite fails decoding. The receiver is generation-aware (see
-[Sequence and generation](README.md#sequence-and-generation)). For what a receiver does with each Frame field, see
-[PlayerSync](#playersync-0x03).
+Total: 35 bytes. A `gravity` outside `|g| <= 0.1` or non-finite fails decoding. The fields are those of the subject's own
+`SetSkin`, `SetWalkingStyle`, `SetFightingStyle`, `SetHeadless` and `SetGravity`, which the client checks the same way
+before applying them to the copy; `damage_group` and the relation: see [Damage groups and
+relations](combat.md#damage-groups-and-relations).
 
-Example: [`remote_player_sync.bin`](../fixtures/protocol/remote_player_sync.bin).
+- The server sends the traits after the change, with the next streaming pass. A change of a player's damage group also
+  sends the player the traits of every player shown to it: their relation to it changed.
+- A recipient keeps the traits of the generation `player_token` until that generation leaves or is hidden
+  ([PlayerStreamOut](#playerstreamout-0x45)); the next show sends them again. A copy whose traits have not arrived yet is
+  not built; a copy that has one keeps its look until they arrive.
+- A full queue delays the traits for that recipient to a later pass; the pass sends the current ones.
+
+Example: [`player_traits.bin`](../fixtures/protocol/player_traits.bin).
 
 ### PlayerStreamOut (0x45)
 
@@ -425,13 +419,14 @@ Total: 21 bytes. The recipient removes the copy and the subject's state as on [P
 but without a tombstone:
 
 - A `RemotePlayerSync` of the same generation with `seq <= last_seq` (signed comparison, survives wrap) is a late frame
-  and is dropped; a newer one means a show and creates the copy anew. A frame of an older generation is dropped.
+  and is dropped; a newer one means a show and creates the copy anew once the show's `PlayerTraits` arrive. A frame of an
+  older generation is dropped.
 - `PlayerStreamOut` is ignored if a newer generation of `id` has already been accepted.
 - If a frame of the same generation newer than `last_seq` has already been accepted (frames of the next show overtook
   the hide on the reliable lane), the generation stays live, but the copy is rebuilt from a living frame: death and
   respawn during the hide have not reached the recipient.
-- In both cases the hide at once discards everything pending for the subject (death pose, animations, projectiles,
-  stealth kill); the snapshot of the next show follows it on the lane.
+- In both cases the hide at once discards everything pending for the subject (traits, death pose, animations,
+  projectiles, stealth kill); the snapshot of the next show follows it on the lane.
 - Shots and volleys are not on the lane, so their boundary is `last_shot_order`: stored ones with `order` up to it are
   discarded and the `order` mark is raised to it (a late shot of the previous show is dropped); newer ones belong to the
   next show and stay. A shot of the previous show that overtook the hide itself is applied before it, on the copy of
@@ -461,9 +456,8 @@ Example: [`respawn_request.bin`](../fixtures/protocol/respawn_request.bin).
 
 Server → Client, unreliable. A respawn grant with the spawn point, sent to one player when it passes the respawn policy
 (eligibility and timing are server configuration), as the answer to its `RespawnRequest`. On receipt the client revives
-its player at the point and sends `alive = 1` again, but the server owns the life state: it stamps `alive` and
-`death_epoch` into the relay, and the new generation commits with the grant and the client's first confirming
-`alive = 1` frame. A client cannot fake a respawn through `PlayerSync`; a death stays reported by the victim.
+its player at the point and sends `alive = 1` again, but the server owns the life state: it stamps `alive` into the
+relay, and the new life commits with the grant and the client's first confirming `alive = 1` frame. A client cannot fake a respawn through `PlayerSync`; a death stays reported by the victim.
 
 ```
 [u8  packet_id = 0x0D]
@@ -574,22 +568,59 @@ id or token.
 ```
 [u8  packet_id = 0x20]
 [u32 event_id]         // position in the per-recipient reliable stream
-[u32 model]            // player model id, from the server's catalog of allowed skins
+[u32 model]            // player model id: a skin of the server's catalog or a resource ped model
 [u16 variant]          // appearance variation, >= 1
 ```
 
 Total: 11 bytes.
 
 - The server validates `model` against its catalog of allowed skins (regular characters and special story characters
-  share one numeric pool) and requires `variant >= 1`; `variant` has no per-model range and is opaque. The client
-  checks `model` against the same catalog before applying it.
+  share one numeric pool) or its running resource ped models ([Ped model files](resources.md#ped-model-files)), and
+  requires `variant >= 1`; `variant` has no per-model range and is opaque. The client checks `model` against the same
+  catalog, or wears a resource ped model as that section describes, before applying it.
 - The same `model` and `variant` give the same look on every client. A `variant` of 0 would let each client pick its
   own random variation, so it is never sent.
-- Model 0 is the default player character with its default clothes; the client ignores `variant` for it (its look comes
-  from the clothing system, which is not synced).
-- The other players see the new look through `RemotePlayerSync` (`skin`, `variant`).
+- Model 0 is the player character; the client ignores `variant` for it. It wears the player's outfit,
+  [PlayerClothes](#playerclothes-0xb7), kept across skin changes.
+- The players it is shown to get the new look in [PlayerTraits](#playertraits-0xc7). When a resource whose ped model a
+  player wears stops, the base reaches them on the critical lane edge before the run's `ResourceRemove`.
 
 Example: [`set_skin.bin`](../fixtures/protocol/set_skin.bin).
+
+### PlayerClothes (0xB7)
+
+Server → Client, reliable event lane. The outfit of a player, the recipient itself or a player shown to it
+([Player streaming](#player-streaming)): what the player character (skin 0) wears in each body slot
+([ADR 0086](../adr/0086-cj-clothing.md)). A show sends it, and so does every change, to the player and to the players it
+is shown to.
+
+```
+[u8  packet_id = 0xB7]
+[u32 player_id]
+[u32 player_token]     // the subject's generation
+[u32 event_id]         // position in the per-recipient reliable stream
+[u16 items[17]]        // the item in each body slot, 0 for none
+```
+
+Total: 47 bytes. The slots, in order: `torso`, `hair`, `legs`, `shoes`, `tattoo_left_upper_arm`, `tattoo_left_lower_arm`,
+`tattoo_right_upper_arm`, `tattoo_right_lower_arm`, `tattoo_back`, `tattoo_left_chest`, `tattoo_right_chest`,
+`tattoo_stomach`, `tattoo_lower_back`, `necklace`, `watch`, `glasses`, `hat`.
+
+- An item is a game item, numbered 1..327 in the order of the [clothing catalog](../catalog/clothing.md), or a resource
+  item, 1024..2047, as [ResourceClothes](resources.md#resourceclothes-0xb8) announces it. The decoder rejects any other
+  number; the client shows the slot's item of the default outfit for a game item of another slot.
+- A player is in the default outfit until a `PlayerClothes` says otherwise: `vest` (3), `player_face` (69),
+  `jeansdenim` (110) and `sneakerbincblk` (159), nothing in the other slots.
+- The client dresses the copy when its skin is 0 and keeps the outfit while it wears another skin. A resource item it
+  has not announced or could not load shows as the slot's item of the default outfit until it has loaded.
+- When a resource stops, the server takes its items off first: every player wearing one gets a `PlayerClothes` with
+  the default of that slot, and every client whose last outfit of a player it shows, or has yet to hide, holds an item
+  of the resource gets that player's current outfit, before the run's
+  [ResourceRemove](resources.md#resourceremove-0x97), whatever the queue.
+- A client dresses a copy again when a resource item it wears is gone: its slot shows the default until the item is
+  announced and loaded again.
+
+Example: [`player_clothes.bin`](../fixtures/protocol/player_clothes.bin).
 
 ### SetMoney (0x28)
 
@@ -732,7 +763,7 @@ the point's `area` and reconciles streaming. The gamemode sets the point and `sk
 (usually the point from the spawn policy, [ADR 0012](../adr/0012-server-owned-spawn-policy.md)). The gamemode API takes
 the heading of a spawn point in degrees; `SpawnPlayer`, `RespawnPlayer` and `PlayerSpawned` carry it in radians. The
 packet goes only to the spawning player; the other clients create its copy from the normal `RemotePlayerSync` after
-its first `PlayerSync`.
+its first `PlayerSync`, with the `PlayerTraits` of its show.
 
 Example: [`spawn_player.bin`](../fixtures/protocol/spawn_player.bin).
 
@@ -758,8 +789,11 @@ The gamemode triggers it (`apply_animation`); there is no Client → Server pack
 
 Total: 94 bytes. A non-finite `delta` fails decoding.
 
-- **Authority.** The server owns the trigger; the client only applies. The server checks only the form (it has no
-  catalog of animations); a client silently ignores an unknown `lib` / `name`. The server API refuses `apply` and
+- **Authority.** The server owns the trigger; the client only applies. For a block of the game the server checks only
+  the form (it has no catalog of the game's animations); a `lib` of the form `<resource>.<block>` names a block of a
+  running resource ([ResourceAnimations](resources.md#resourceanimations-0xbb)), and the server checks that the block
+  and its clip `name` exist (letter case ignored). A client silently ignores an unknown `lib` / `name`, and a block of a
+  resource it could not load; one still loading waits until it loads. The server API refuses `apply` and
   `clear` for a player that has not spawned (`PlayerNotSpawned`) or is dead (`PlayerNotAlive`).
 - **Stored state.** The server keeps the current animation per player (start time, speed, parameters). A show of the
   subject ([Player streaming](#player-streaming)) carries a replay stamped with `elapsed_ms`, and the receiver advances
@@ -778,7 +812,8 @@ Total: 94 bytes. A non-finite `delta` fails decoding.
 - **Client behavior.**
   - A non-freeze replay with `elapsed_ms >= time` (for `time > 0`) is dropped (it expired between the server building
     the replay and its delivery).
-  - An animation whose data is not loaded yet waits in a per-player slot (latest wins, about 5 s to load).
+  - An animation whose data is not loaded yet waits in a per-player slot (latest wins): about 5 s for a game block to
+    stream in, and for a resource block until the block loads or fails.
   - An animation for a known player whose copy does not exist yet waits in the slot until the copy appears.
   - Movement cancels an interruptable non-freeze animation on every client the same way: on the subject's own client by
     its live input, on copies by the replayed frame keys. `freeze` and `dont_interrupt` hold until `ClearAnimations`.
@@ -815,10 +850,10 @@ The client sets its player's walk, run and sprint animations to `style` while th
 ```
 
 Total: 6 bytes. Stored state: the server keeps the value per player (it survives respawn; a new connection starts at 0)
-and stamps it into `RemotePlayerSync.walk_style`, so copies and late joiners converge without a broadcast. Valid ids:
+and sends it to the players it is shown to in [PlayerTraits](#playertraits-0xc7). Valid ids:
 `0`, `54..70` (player and weapon gaits) and `118..138` (walking styles, including 127 blind man). The server refuses
 others, and the client applies the same allowlist: it drops a `SetWalkingStyle` outside it on decode and skips such a
-`RemotePlayerSync.walk_style` on apply. A style whose animations are not loaded is silently ignored.
+`PlayerTraits.walk_style` on apply. A style whose animations are not loaded is silently ignored.
 
 Example: [`set_walking_style.bin`](../fixtures/protocol/set_walking_style.bin).
 
@@ -826,7 +861,7 @@ Example: [`set_walking_style.bin`](../fixtures/protocol/set_walking_style.bin).
 
 Server → Client, reliable event lane. The fighting style of the recipient's own player: the combo set of unarmed and
 brass-knuckle attacks. The same model as `SetWalkingStyle`: stored state (survives respawn and a skin change; a new
-connection starts at 15), stamped into `RemotePlayerSync.fight_style`. A change takes effect from the next combo.
+connection starts at 15), sent to observers in `PlayerTraits.fight_style`. A change takes effect from the next combo.
 
 ```
 [u8  packet_id = 0x56]
@@ -836,14 +871,14 @@ connection starts at 15), stamped into `RemotePlayerSync.fight_style`. A change 
 
 Total: 6 bytes. Valid values: `4` normal, `5` boxing, `6` kung fu, `7` knee-head, `15` grab-kick (default), `16` elbow;
 `8..14` are the combo sets of melee weapons, not styles. The server refuses others, and the client applies the same
-allowlist: it drops a `SetFightingStyle` outside it on decode and skips such a `RemotePlayerSync.fight_style` on apply.
+allowlist: it drops a `SetFightingStyle` outside it on decode and skips such a `PlayerTraits.fight_style` on apply.
 
 Example: [`set_fighting_style.bin`](../fixtures/protocol/set_fighting_style.bin).
 
 ### SetHeadless (0x57)
 
 Server → Client, reliable event lane. Hides the head of the recipient's own player. The same model as
-`SetFightingStyle`: stored state, stamped into `RemotePlayerSync.headless`.
+`SetFightingStyle`: stored state, sent to observers in `PlayerTraits.headless`.
 
 ```
 [u8  packet_id = 0x57]
@@ -999,13 +1034,13 @@ observers see the result in its frames.
 [f32 vel_x]            // ─┐ units per step (m/s / 50); |vel| <= 2.0 (100 m/s), finite,
 [f32 vel_y]            //  │ otherwise the packet fails decoding
 [f32 vel_z]            // ─┘
-[u16 life]             // the life generation (the frames' death_epoch) the throw is for
+[u16 life]             // the life the throw is for: the player's respawns within the connection
 [u16 rev]              // the player's physics revision; the client returns it in Frame.physics_rev
 ```
 
 Total: 21 bytes. The server sends it only to a living spawned player on foot whose new life is confirmed. The client
-drops it if its player is dead or seated; if `life` differs from its current `death_epoch` (a retransmission that caught
-up with a respawn); if a `TeleportPlayer` was delivered after it while it was not yet applied (the teleport stops the
+drops it if its player is dead or seated; if `life` differs from its own count of its respawns (a retransmission that
+caught up with a respawn); if a `TeleportPlayer` was delivered after it while it was not yet applied (the teleport stops the
 body; the cancel takes effect before the teleport); and if it has not applied it within 1 s of receipt (after that the
 server may already count it as applied, see `physics_rev` in [PlayerSync](#playersync-0x03)). The game limits the rise
 of a player in the air to 0.25 units per step (12.5 m/s).
@@ -1014,10 +1049,13 @@ Example: [`set_velocity.bin`](../fixtures/protocol/set_velocity.bin).
 
 ### SetGravity (0x91)
 
-Server → Client, reliable event lane. The body gravity of the recipient's own player. Stored state, stamped into
-`RemotePlayerSync.gravity`: the copy falls with the same gravity on every observer. It applies only to the player's
-body; vehicles and other physics use the game's gravity. It survives death and respawn; a new connection starts at
-0.008 (the game's gravity).
+Server → Client, reliable event lane. The gravity the recipient's own body falls by: the body's own gravity if the
+gamemode set one, otherwise the gravity of the player's world scope ([WorldGravity](world.md#worldgravity-0xbd)). The
+server sends it again when the body's own gravity changes and, for a body without one, when the gravity of its scope
+changes or the player moves to a scope with another gravity; while 32 commands await their echo, the change waits for a
+later streaming pass. Stored state, sent to observers in `PlayerTraits.gravity` once the owner applied it (the echo of
+`physics_rev`): the copy falls with the same gravity on every observer. It applies only to the player's body; vehicles and other physics fall with the gravity of their scope.
+It survives death and respawn; a new connection starts at 0.008 (the game's gravity).
 
 ```
 [u8  packet_id = 0x91]
@@ -1089,23 +1127,28 @@ Example: [`set_world_bounds.bin`](../fixtures/protocol/set_world_bounds.bin), [`
 
 Server → Client, reliable event lane. The recipient's client plays one of the game's own sounds; nobody else hears it.
 A command: the server stores nothing. The sound is one of the ids in the [sound catalog](../catalog/sounds.md); any
-other id fails decoding. With a point, a world sound comes from that point; without one it plays as an interface sound.
-Interface sounds and music tracks ignore the point. A music track plays until one of the stop sounds, and the client
-stops it when the session ends.
+other id fails decoding. With a point, a world sound comes from that point; on an entity, it moves with that entity and
+stops when the entity is removed; with neither, it plays as an interface sound. Interface sounds and music tracks
+ignore the point. A music track plays until one of the stop sounds, and the client stops it when the session ends.
 
 ```
 [u8  packet_id = 0xA4]
 [u32 event_id]         // position in the per-recipient reliable stream
 [u16 sound]            // an id of the sound catalog, otherwise the packet fails decoding
-[u8  positional]       // 1 at pos, 0 an interface sound; > 1 fails decoding
+[u8  positional]       // 1 at pos, 0 no point; > 1 fails decoding
 [f32 pos_x]            // ─┐ with positional = 1: finite and within the world bounds;
 [f32 pos_y]            //  │ with positional = 0: zeros; otherwise the packet fails decoding
 [f32 pos_z]            // ─┘
+[u8  attach_kind]      // 0 none, 1 player, 2 vehicle, 3 object, 4 actor
+[u32 attach_id]        // player_id, vehicle_id, object_id or actor_id; 0 when attach_kind is 0
 ```
 
-Total: 20 bytes. World bounds: |x|, |y| ≤ 6650 and z from −200 to 4000.
+Total: 25 bytes. World bounds: |x|, |y| ≤ 6650 and z from −200 to 4000. The decoder rejects an `attach_kind` above 4, an
+`attach_id` other than 0 without an entity, and an entity together with a point or with a sound that is not a world
+sound of the catalog. The client plays the sound once it has the entity, and nothing if it has not had it within a
+second.
 
-Example: [`play_sound.bin`](../fixtures/protocol/play_sound.bin), [`play_sound_interface.bin`](../fixtures/protocol/play_sound_interface.bin).
+Example: [`play_sound.bin`](../fixtures/protocol/play_sound.bin), [`play_sound_interface.bin`](../fixtures/protocol/play_sound_interface.bin), [`play_sound_on_vehicle.bin`](../fixtures/protocol/play_sound_on_vehicle.bin).
 
 ### AudioStreamPlay (0xA5)
 
@@ -1164,6 +1207,45 @@ the packet. The end of a session stops the stream as well.
 Total: 5 bytes.
 
 Example: [`audio_stream_stop.bin`](../fixtures/protocol/audio_stream_stop.bin).
+
+### SoundState (0xC0)
+
+An audio stream placed in the world, shown or hidden. Server → Client, reliable event lane, per player, with the same
+`active` contract as [Label3D](world.md#label3d-0x66). A sound is shown while the recipient is spawned, in its scope and
+within its `distance` of the recipient's stream center, and among the 4 nearest; a shown one counts as nearer (0.8 of its
+distance) and stays until 10 m past its distance, so a player at about the same distance from two sounds does not stop and
+start them. A sound on an entity takes the entity's scope and place and is shown only while the entity is streamed to the
+recipient, or is the recipient itself; its place is the entity's with the offset turned the way the entity faces: a
+player or actor by its heading, a vehicle or object by its full rotation. Hides do not wait for queue room; shows leave 32 slots of the send queue free.
+A sound never changes: the server only shows and hides it.
+
+```
+[u8  packet_id = 0xC0]
+[u32 event_id]
+[u32 sound_id]         // monotonic, never reused
+[u8  active]
+[f32 volume]           // 0..1
+[f32 x, y, z]          // position; when attached, the offset from the entity's origin
+[f32 distance]         // meters, above 0, at most 500
+[u8  attach_kind]      // 0 none, 1 player, 2 vehicle, 3 object, 4 actor
+[u32 attach_id]
+[u8  url[256]]         // UTF-8, zero-padded, at most 255 bytes of text
+```
+
+Total: 291 bytes. With `active = 1` the decoder rejects a volume or distance out of range, a non-finite position, a
+position outside the world bounds without an entity, an offset above 50 on any axis with one, an `attach_kind` above 4
+and a URL that breaks the rules of [AudioStreamPlay](#audiostreamplay-0xa5).
+
+- The client fetches and plays the stream as it does that of [AudioStreamPlay](#audiostreamplay-0xa5), under the same
+  consent of its player, and reports nothing back. The command stream and up to 4 sounds play at once.
+- The level falls from full at the sound's position to silence at `distance`. The offset turns with the entity; while
+  the entity is not on the client, the sound is silent.
+- A hidden sound stops. A sound shown again starts its stream anew: a file from its start, a live stream from where its
+  host is.
+- The server removes a sound when its resource stops, when the entity it is on is removed and when the only player who
+  hears it leaves. A new connection is shown the current sounds again.
+
+Example: [`sound_state.bin`](../fixtures/protocol/sound_state.bin), [`sound_state_hide.bin`](../fixtures/protocol/sound_state_hide.bin).
 
 ### ScopeChanged (0x5D)
 

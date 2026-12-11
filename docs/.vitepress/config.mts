@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { defineConfig, type DefaultTheme } from 'vitepress'
-import { DOCS_DIR, REPOSITORY, markdownRules } from './markdown'
+import { DOCS_DIR, REPOSITORY, headingId, markdownRules } from './markdown'
 import { parseStub, searchSections } from './stub'
 
 const api = parseStub()
@@ -21,7 +21,10 @@ const decisions = readdirSync(path.join(DOCS_DIR, 'adr'))
 
 const guide: DefaultTheme.SidebarItem[] = [
   { text: 'Get started', items: ['/start/', '/start/first-resource'].map(page) },
-  { text: 'Server', items: ['/server/', '/server/configuration', '/server/remote-console'].map(page) },
+  {
+    text: 'Server',
+    items: ['/server/', '/server/configuration', '/server/remote-console', '/server/listing'].map(page),
+  },
   {
     text: 'Scripting',
     items: [
@@ -52,9 +55,12 @@ const guide: DefaultTheme.SidebarItem[] = [
       '/catalog/vehicles',
       '/catalog/skins',
       '/catalog/weapons',
+      '/catalog/clothing',
       '/catalog/walking-styles',
       '/catalog/sounds',
       '/catalog/animations',
+      '/catalog/textures',
+      '/catalog/surfaces',
     ].map(page),
   },
   {
@@ -66,6 +72,7 @@ const guide: DefaultTheme.SidebarItem[] = [
       '/migration/mta',
       '/migration/example',
       '/migration/map-import',
+      '/migration/model-import',
     ].map(page),
   },
 ]
@@ -121,7 +128,7 @@ export default defineConfig({
     ['link', { rel: 'preload', href: '/fonts/exo2-regular.ttf', as: 'font', type: 'font/ttf', crossorigin: '' }],
     ['meta', { name: 'theme-color', content: '#04050b' }],
   ],
-  markdown: { config: markdownRules },
+  markdown: { config: markdownRules, anchor: { slugify: headingId } },
   // The local search index is one chunk of about 600 kB that loads only when the search opens.
   vite: { build: { chunkSizeWarningLimit: 1024 } },
   themeConfig: {

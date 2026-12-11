@@ -48,18 +48,20 @@ pub(crate) struct AssertionOutcome {
 }
 
 impl Roster {
-    /// Registers `addr` in PreAuth with the verified `credential` of its Hello, deciding by `deadline`; returns (id,
-    /// token). None when full or without OS randomness. The caller checked that `addr` holds nothing yet.
+    /// Registers `addr` in PreAuth with the verified `credential` of its Hello and the `binding` of its handshake,
+    /// deciding by `deadline`; returns (id, token). None when full or without OS randomness. The caller checked that
+    /// `addr` holds nothing yet.
     pub(crate) fn register_pending(
         &mut self,
         addr: SocketAddr,
         name: [u8; NAME_LEN],
         credential: Option<[u8; CREDENTIAL_KEY_LEN]>,
+        binding: [u8; crate::protocol::BINDING_LEN],
         deadline: Instant,
     ) -> Option<(u32, u32)> {
         debug_assert!(!self.is_registered(addr), "{addr} already holds a slot");
         let (id, token, secret) = self.reserve_slot()?;
-        let mut client = self.new_client(id, token, secret, name);
+        let mut client = self.new_client(addr, id, token, secret, name, binding);
         client.conn.credential = credential;
         self.pending.insert(
             addr,
@@ -118,6 +120,7 @@ impl Roster {
         let p = self.pending.remove(&addr)?;
         let name = p.client.player.name;
         self.clients.insert(addr, p.client);
+        self.note_join(addr);
         Some((addr, name))
     }
 
@@ -153,14 +156,15 @@ impl Roster {
         Some((id, token))
     }
 
-    /// Ends the pending connections that went quiet or whose decision is overdue: (addr, why).
-    pub(crate) fn prune_pending(&mut self) -> Vec<(SocketAddr, PendingEnd)> {
+    /// Ends the pending connections that went quiet or whose decision is overdue: (addr, why). One whose packets `waiting`
+    /// names is not quiet.
+    pub(crate) fn prune_pending(&mut self, waiting: impl Fn(&SocketAddr) -> bool) -> Vec<(SocketAddr, PendingEnd)> {
         let now = self.now;
         let ended: Vec<_> = self
             .pending
             .iter()
             .filter_map(|(&addr, p)| {
-                if now.duration_since(p.client.conn.last_seen) > CLIENT_TIMEOUT {
+                if now.duration_since(p.client.conn.last_seen) > CLIENT_TIMEOUT && !waiting(&addr) {
                     Some((addr, PendingEnd::Timeout))
                 } else if now >= p.deadline {
                     Some((addr, PendingEnd::AuthTimeout))
@@ -237,12 +241,12 @@ impl Roster {
     }
 
     // Keepalives keep a pending client's link checked like any other.
-    pub(super) fn pending_keepalives(&mut self) -> Vec<Send> {
+    pub(super) fn pending_keepalives(&mut self, nonces: &mut impl Iterator<Item = Option<u32>>) -> Vec<Send> {
         let now = self.now;
         self.pending
             .iter_mut()
             .map(|(&addr, p)| {
-                let nonce = getrandom::u32().ok();
+                let nonce = nonces.next().flatten();
                 p.client.conn.keepalive = nonce.map(|n| (n, now));
                 Send::one(
                     addr,

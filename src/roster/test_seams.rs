@@ -24,7 +24,7 @@ impl Roster {
         for &(ago, pos, rot) in path {
             history.push(Pose { pos, rot }, now.checked_sub(ago).expect("uptime"));
         }
-        if let (Some(v), Some(&(_, pos, rot))) = (self.vehicles.iter_mut().find(|v| v.id == id), path.last()) {
+        if let (Some(v), Some(&(_, pos, rot))) = (self.vehicles.get_mut(id), path.last()) {
             (v.pos, v.rot) = (pos, rot);
         }
     }
@@ -68,7 +68,7 @@ impl Roster {
 
     #[cfg(test)]
     pub(crate) fn vehicle_mover_pos_for_test(&self, id: u32) -> [f32; 3] {
-        self.vehicles.iter().find(|v| v.id == id).expect("vehicle").mover.pos()
+        self.vehicles.get(id).expect("vehicle").mover.pos()
     }
 
     #[cfg(test)]
@@ -98,7 +98,7 @@ impl Roster {
     #[cfg(test)]
     pub(crate) fn drive_vehicle_for_test(&mut self, id: u32, speed: f32) {
         let now = self.now;
-        let v = self.vehicles.iter_mut().find(|v| v.id == id).expect("vehicle");
+        let v = self.vehicles.get_mut(id).expect("vehicle");
         let span = Duration::from_millis(400);
         let from = [v.pos[0] - speed * span.as_secs_f32(), v.pos[1], v.pos[2]];
         v.path.clear();
@@ -106,6 +106,11 @@ impl Roster {
             .push(from, now.checked_sub(span).expect("backdate within the clock range"));
         v.path.push(v.pos, now);
         v.moved_at = Some(now);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_outfits_for_test(&self, addr: &SocketAddr) -> usize {
+        self.clients[addr].player.held_clothes.len()
     }
 
     #[cfg(test)]
@@ -121,7 +126,7 @@ impl Roster {
     /// Spends no time waiting on the vehicle's budget: its burst alone decides the next frame.
     #[cfg(test)]
     pub(crate) fn enable_vehicle_burst_for_test(&mut self, id: u32) {
-        let v = self.vehicles.iter_mut().find(|v| v.id == id).expect("vehicle");
+        let v = self.vehicles.get_mut(id).expect("vehicle");
         v.mover.place(v.pos, self.now);
     }
 
@@ -149,7 +154,7 @@ impl Roster {
     #[cfg(test)]
     pub(crate) fn burn_vehicle_for_test(&mut self, id: u32) {
         let now = self.now;
-        if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == id) {
+        if let Some(v) = self.vehicles.get_mut(id) {
             v.put_health(v.health.min(VEHICLE_BURN_HEALTH - 1.0), now);
         }
     }
@@ -157,7 +162,7 @@ impl Roster {
     /// Puts vehicle `id`'s part at `part`, so a test need not move it there at the game's pace.
     #[cfg(test)]
     pub(crate) fn put_vehicle_part(&mut self, id: u32, part: u16) {
-        if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == id) {
+        if let Some(v) = self.vehicles.get_mut(id) {
             v.part = part;
             v.part_target = part;
         }
@@ -196,7 +201,7 @@ impl Roster {
     #[cfg(test)]
     pub(crate) fn keep_vehicle_streamed(&mut self, player_id: u32, vehicle_id: u32) {
         if let Some(c) = self.clients.by_id_mut(player_id) {
-            c.player.streamed_vehicles.insert(vehicle_id);
+            self.viewers.show_vehicle(&mut c.player, vehicle_id);
         }
     }
 

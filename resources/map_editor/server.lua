@@ -363,10 +363,10 @@ local function show_mark(session, record)
         return dlmp.create_blip(spec)
     end
     spec.text = record.text
-    return dlmp.create_marker(spec)
+    return dlmp.create_objective_marker(spec)
 end
 
-local DESTROY_MARK = { label = dlmp.destroy_label, blip = dlmp.destroy_blip, marker = dlmp.destroy_marker }
+local DESTROY_MARK = { label = dlmp.destroy_label, blip = dlmp.destroy_blip, marker = dlmp.destroy_objective_marker }
 
 -- A zone has nothing in the world: the player sees it on the radar and edits it on the map. Its copy is shown to the
 -- player alone.
@@ -715,6 +715,7 @@ local function place_record(session, record)
         rz = record.rot[3],
         stream_distance = record.stream_distance,
         scale = not (record.point or record.mark) and record.scale or nil,
+        collision = record.collision,
     }
     if parent then
         spec.attach_to = parent.handle
@@ -881,6 +882,7 @@ local function restore_tree(session, snapshot)
 end
 
 local function select_record(session, record)
+    session.group = nil
     local before = session.selected
     session.selected = record
     if record then
@@ -1101,6 +1103,16 @@ end
 -- refuses leaves the old one.
 local function set_params(session, record, params)
     local keys = PARAMS[kind_of(record)]
+    -- A zone takes its look in place: it keeps its id, which the zone map's selection names.
+    if record.gang_zone and record.handle then
+        local ok, err = record.handle:set_color(params.color, params.alpha)
+        if ok then
+            for _, key in ipairs(keys) do
+                record[key] = params[key]
+            end
+        end
+        return ok, err
+    end
     local before = params_of(record)
     local selected = session.selected == record
     unplace_record(session, record)
@@ -1129,6 +1141,11 @@ local function touches_checkpoint(session, step)
 end
 
 local function push_undo(session, step)
+    -- A step of a group goes into the group's step.
+    if session.collecting then
+        session.collecting[#session.collecting + 1] = step
+        return
+    end
     session.undo[#session.undo + 1] = step
     if #session.undo > MAX_UNDO then
         table.remove(session.undo, 1)
@@ -1143,7 +1160,7 @@ local function push_undo(session, step)
 end
 
 local function look_of(record)
-    return { scale = record.scale or 1, materials = record.materials or {} }
+    return { scale = record.scale or 1, collision = record.collision ~= false, materials = record.materials or {} }
 end
 
 local function slot_look(materials, slot)
@@ -1154,8 +1171,8 @@ local function slot_look(materials, slot)
     end
 end
 
--- The object's size and slots as `look` says, on its copy in place: what hangs on it stays. One the server refuses
--- leaves the rest as it was set.
+-- The object's size, collision and slots as `look` says, on its copy in place: what hangs on it stays. One the server
+-- refuses leaves the rest as it was set.
 local function apply_look(record, look)
     local handle = record.handle
     if not handle then
@@ -1167,6 +1184,18 @@ local function apply_look(record, look)
             return nil, err
         end
         record.scale = look.scale ~= 1 and look.scale or nil
+    end
+    if (record.collision ~= false) ~= look.collision then
+        local ok, err = handle:set_collision(look.collision)
+        if not ok then
+            return nil, err
+        end
+        -- Kept only when off: on is the default.
+        if look.collision then
+            record.collision = nil
+        else
+            record.collision = false
+        end
     end
     local before = record.materials or {}
     for slot = 0, MAX_MATERIAL_SLOT do
@@ -1264,6 +1293,24 @@ local function run_step(session, step, direction)
         end
     elseif step.kind == "logic" then
         logic.apply(session, step, direction)
+    elseif step.kind == "group" then
+        -- All of its steps or none: those already run go back when one fails.
+        local steps = step.steps
+        local first, last, by = 1, #steps, 1
+        if direction == "undo" then
+            first, last, by = #steps, 1, -1
+        end
+        local back = direction == "undo" and "redo" or "undo"
+        for i = first, last, by do
+            local why = run_step(session, steps[i], direction)
+            if why then
+                for j = i - by, first, -by do
+                    run_step(session, steps[j], back)
+                end
+                ok, err = false, why
+                break
+            end
+        end
     elseif (step.kind == "add") == (direction == "redo") then
         ok, err = restore_tree(session, step.snapshot)
         if ok then
@@ -1287,6 +1334,20 @@ local function run_step(session, step, direction)
     if touches_checkpoint(session, step) then
         refresh_checkpoints(session, true)
     end
+end
+
+-- The steps a group edit collected go back, and the map's saved state and revision with them: a refused edit, or one
+-- the script's time limit cut off, leaves the map as it was.
+local function roll_back_collected(session)
+    local open = session.collecting
+    if not open then
+        return
+    end
+    session.collecting = nil
+    for i = #open, 1, -1 do
+        run_step(session, open[i], "undo")
+    end
+    session.dirty, session.draft_dirty, session.doc_rev = open.dirty, open.draft_dirty, open.rev
 end
 
 -- A step the server refuses stays where it was, and the player is told why.
@@ -1525,6 +1586,9 @@ local function document_of(session)
                 spawn = record.spawn,
                 name = record.name,
             }
+            if record.collision == false then
+                entry.collision = false
+            end
             if record.parent then
                 entry.parent = record.parent
             else
@@ -1632,6 +1696,7 @@ local function load_document(session, doc)
             stream_distance = entry.stream_distance,
             scale = entry.scale,
             materials = entry.materials,
+            collision = entry.collision,
             spawn = entry.spawn,
             name = entity_name(entry.name),
         }
@@ -1695,7 +1760,7 @@ local function load_document(session, doc)
                     record[key] = entry[key]
                 end
             end
-            -- The file may hold what `create_marker` drops; the record keeps what is shown.
+            -- The file may hold what `create_objective_marker` drops; the record keeps what is shown.
             if mark == "marker" then
                 record.text = strip_controls(record.text):match("^%s*(.-)%s*$")
             end
@@ -2314,6 +2379,7 @@ local studio = {
         checkpoint = "Checkpoint",
         building_removal = "Removal",
         effect = "Effect",
+        object = "Object",
     },
     ATTRS = 32, -- attributes of one entity
 }
@@ -3184,7 +3250,7 @@ end
 function studio.look_set(session, record, change)
     return function(value)
         local before = look_of(record)
-        local after = { scale = before.scale, materials = {} }
+        local after = { scale = before.scale, collision = before.collision, materials = {} }
         for i, look in ipairs(before.materials) do
             after.materials[i] = look
         end
@@ -3218,8 +3284,8 @@ local function with_slot(materials, slot, look)
     return out
 end
 
--- An object's size and the look of the slot the form edits; the slot to edit is the session's, not the map's. A resource
--- model keeps its size.
+-- An object's size, its collision and the look of the slot the form edits; the slot to edit is the session's, not the
+-- map's. A resource model keeps its size.
 function studio.look_fields(session, record, number, add)
     local slot = session.look_slot or 0
     local current = slot_look(record.materials or {}, slot) or {}
@@ -3287,6 +3353,16 @@ function studio.look_fields(session, record, number, add)
         end)
     )
     field.int = true
+    add({
+        group = studio.TITLES.object,
+        name = "collision",
+        label = "Collision",
+        type = "flag",
+        value = record.collision ~= false,
+        set = studio.look_set(session, record, function(after, value)
+            after.collision = value
+        end),
+    })
 end
 
 -- A field as `dlmp.studio_form` takes it: within its limits, whatever an older document holds.
@@ -3324,6 +3400,10 @@ function studio.form(session)
     local found = session.logic_selected and logic.find(session, session.logic_selected)
     if found then
         return logic.form(session, found, session.doc_rev)
+    end
+    local group = studio.group_records(session)
+    if group then
+        return studio.group_form(session, group)
     end
     local record = session.selected
     if not record then
@@ -3432,21 +3512,30 @@ function studio.set_field(session, args)
     if found then
         return logic.set_field(session, found, args.key, args.value)
     end
+    if studio.group_records(session) and session.group.id == args.id then
+        return studio.group_apply(session, function(record)
+            return studio.set_record_field(session, record, args.key, args.value)
+        end)
+    end
     local record = studio.target(session, args.id)
     if not record then
         return "select it first"
     end
+    return studio.set_record_field(session, record, args.key, args.value)
+end
+
+-- Why `value` was not set on the record's field `key`, or nothing.
+function studio.set_record_field(session, record, key, value)
     local field
     for _, candidate in ipairs(studio.fields(session, record)) do
-        if candidate.name == args.key then
+        if candidate.name == key then
             field = candidate
             break
         end
     end
     if not field then
-        return "it has no " .. args.key
+        return "it has no " .. key
     end
-    local value = args.value
     if field.type == "number" then
         if type(value) ~= "number" then
             return "a number"
@@ -3500,42 +3589,60 @@ end
 
 -- What reads as a number is a number, as in the form: a mode compares `order` and `team` as numbers.
 function studio.set_attr(session, args)
+    if studio.group_records(session) and session.group.id == args.id then
+        return studio.group_apply(session, function(record)
+            return studio.set_record_attr(session, record, args.key, args.value)
+        end)
+    end
     local record = studio.target(session, args.id)
     if not record or kind_of(record) == "object" then
         return "select something that has attributes"
     end
-    if not args.key:match("^[%a_][%w_]*$") then
+    return studio.set_record_attr(session, record, args.key, args.value)
+end
+
+-- Why the attribute `key` of the record was not set to `value`, or nothing.
+function studio.set_record_attr(session, record, key, value)
+    if not key:match("^[%a_][%w_]*$") then
         return "a name is letters, digits and _, not first a digit"
     end
-    local text = strip_controls(args.value or ""):match("^%s*(.-)%s*$")
+    local text = strip_controls(value or ""):match("^%s*(.-)%s*$")
     if text == "" then
         return "a value"
     end
     local attrs = {}
     local count = 0
-    for key, value in pairs(record.attrs or {}) do
-        attrs[key] = value
+    for k, v in pairs(record.attrs or {}) do
+        attrs[k] = v
         count = count + 1
     end
-    if attrs[args.key] == nil and count >= studio.ATTRS then
+    if attrs[key] == nil and count >= studio.ATTRS then
         return "at most " .. studio.ATTRS .. " attributes"
     end
     local number = tonumber(text)
     -- `1e999` reads as infinity, which no document holds.
-    attrs[args.key] = number and math.abs(number) < math.huge and number or text
+    attrs[key] = number and math.abs(number) < math.huge and number or text
     push_undo(session, { kind = "attrs", id = record.id, before = record.attrs, after = attrs })
     record.attrs = attrs
 end
 
 function studio.remove_attr(session, args)
-    local record = studio.target(session, args.id)
-    if not record or not (record.attrs and record.attrs[args.key] ~= nil) then
-        return "it has no " .. args.key
+    if studio.group_records(session) and session.group.id == args.id then
+        return studio.group_apply(session, function(record)
+            return studio.remove_record_attr(session, record, args.key)
+        end)
+    end
+    return studio.remove_record_attr(session, studio.target(session, args.id), args.key)
+end
+
+function studio.remove_record_attr(session, record, key)
+    if not record or not (record.attrs and record.attrs[key] ~= nil) then
+        return "it has no " .. key
     end
     local attrs = {}
-    for key, value in pairs(record.attrs) do
-        if key ~= args.key then
-            attrs[key] = value
+    for k, v in pairs(record.attrs) do
+        if k ~= key then
+            attrs[k] = v
         end
     end
     push_undo(session, { kind = "attrs", id = record.id, before = record.attrs, after = attrs })
@@ -3595,6 +3702,172 @@ function studio.place(session, args)
         return why
     end
     return nil, "Placed " .. record.id
+end
+
+-- A new zone on the rectangle the player drew on the zone map.
+function studio.place_area(session, args)
+    if session.attaching then
+        return "pick the parent first, or cancel it"
+    end
+    if args.key ~= "logic:gang_zone" then
+        return "this map has no area of " .. args.key
+    end
+    local why = add_new(session, {
+        gang_zone = true,
+        min = { args.min_x, args.min_y },
+        max = { args.max_x, args.max_y },
+        color = WHITE,
+        alpha = DEFAULT_ZONE_ALPHA,
+    })
+    if why then
+        return why
+    end
+    return nil, "Placed " .. session.selected.id
+end
+
+-- Several zones of this map the zone map selected together: the inspector edits what they share, each edit one step of
+-- the undo for all of them. One zone is a plain selection.
+function studio.select_group(session, args)
+    local records = {}
+    for _, entity in ipairs(args.entities) do
+        local record = session.by_handle[tostring(entity)]
+        if not (record and record.gang_zone and session.records[record.id] == record) then
+            return "only zones of this map"
+        end
+        records[#records + 1] = record
+    end
+    if #records == 1 then
+        select_record(session, records[1])
+        return
+    end
+    select_record(session, nil)
+    session.logic_selected = nil
+    session.group = { id = studio.group_id(session), records = records }
+end
+
+-- Every group, and a group that lost a zone, gets an id of its own: an edit from the form before names the old one and
+-- is refused.
+function studio.group_id(session)
+    local id
+    repeat
+        session.group_seq = session.group_seq + 1
+        id = "group_" .. session.group_seq
+    until not session.records[id]
+    return id
+end
+
+-- The group's records still in the map; the group ends with fewer than two.
+function studio.group_records(session)
+    local group = session.group
+    if not group then
+        return nil
+    end
+    local alive = {}
+    -- Only zones of the interior the session shows are on the zone map.
+    for _, record in ipairs(group.records) do
+        if session.records[record.id] == record and (record.interior or 0) == session.interior then
+            alive[#alive + 1] = record
+        end
+    end
+    if #alive < 2 then
+        session.group = nil
+        return nil
+    end
+    if #alive < #group.records then
+        group.id = studio.group_id(session)
+    end
+    group.records = alive
+    return alive
+end
+
+-- `apply(record)` on every record of the group as one step of the undo: on all of them or on none, and the first
+-- refusal says why.
+function studio.group_apply(session, apply)
+    local records = studio.group_records(session)
+    if not records then
+        return "select the zones again"
+    end
+    session.collecting = { dirty = session.dirty, draft_dirty = session.draft_dirty, rev = session.doc_rev }
+    -- An error goes on once the steps taken are back; the time limit's skips this, and the next event rolls them back.
+    local ran, why = pcall(function()
+        for _, record in ipairs(records) do
+            local refused = apply(record)
+            if refused then
+                return record.id .. ": " .. refused
+            end
+        end
+    end)
+    if not ran or why then
+        roll_back_collected(session)
+        if not ran then
+            error(why, 0)
+        end
+        return why
+    end
+    local steps = {}
+    for i, step in ipairs(session.collecting) do
+        steps[i] = step
+    end
+    session.collecting = nil
+    if #steps > 0 then
+        push_undo(session, { kind = "group", steps = steps })
+    end
+end
+
+-- The inspector of a group: the parameters of its kind, as the first record has them, and the attributes all of them
+-- hold alike.
+function studio.group_form(session, records)
+    local first = records[1]
+    local kind = kind_of(first)
+    local fields = {}
+    for _, field in ipairs(studio.fields(session, first)) do
+        if one_of(PARAMS[kind], field.name) then
+            fields[#fields + 1] = studio.wire_field(field)
+            for i = 2, #records do
+                if records[i][field.name] ~= first[field.name] then
+                    -- A value typed equal to the one shown would change nothing on the field: the note says why.
+                    fields[#fields + 1] = {
+                        type = "note",
+                        group = field.group,
+                        text = field.label
+                            .. " differs among them; it shows "
+                            .. first.id
+                            .. "'s, Enter sets it on all",
+                    }
+                    break
+                end
+            end
+        end
+    end
+    local attrs = {}
+    for key, value in pairs(first.attrs or {}) do
+        local shared = true
+        for i = 2, #records do
+            if (records[i].attrs or {})[key] ~= value then
+                shared = false
+                break
+            end
+        end
+        local text = fit(strip_controls(tostring(value)), 64)
+        if shared and type(key) == "string" and #key <= 32 and key:match("^[%a_][%w_]*$") and text ~= "" then
+            attrs[#attrs + 1] = { key = key, value = text }
+        end
+    end
+    table.sort(attrs, function(a, b)
+        return a.key < b.key
+    end)
+    for i = #attrs, studio.ATTRS + 1, -1 do
+        attrs[i] = nil
+    end
+    return {
+        rev = session.doc_rev,
+        id = session.group.id,
+        title = #records .. " " .. studio.GROUPS[kind]:lower(),
+        kind = shown_kind(first),
+        attributes = true,
+        fields = fields,
+        attrs = attrs,
+    }
 end
 
 -- Another model of the same catalog, where the entity stands, its parameters as they are.
@@ -3713,6 +3986,10 @@ function studio.action(session, name, args)
         studio.search(session, args.text or "", args.models)
     elseif name == "place" then
         return "place", studio.place(session, args)
+    elseif name == "place_area" then
+        return "place_area", studio.place_area(session, args)
+    elseif name == "select_group" then
+        return "select_group", studio.select_group(session, args)
     elseif name == "set_field" then
         return args.key, studio.set_field(session, args)
     elseif name == "set_attr" then
@@ -3964,7 +4241,8 @@ function studio.play(session)
     local x, y, z, front_x, front_y, front_z = player:edit_camera()
     local kit = kit_of(player)
     kit.camera = x and { x = x, y = y, z = z, front_x = front_x, front_y = front_y, front_z = front_z }
-    session.attaching, session.picking = nil, nil
+    -- The zone map that showed a group closes with the session.
+    session.attaching, session.picking, session.group = nil, nil, nil
     session.playing = { kit = kit, start = start }
     dlmp.end_edit(player)
     clear_preview(session)
@@ -4063,6 +4341,7 @@ local function open_session(player, map)
         worn = {},
         play_log = {}, -- the last play's firings and reports, `Map:start_scenario`'s `on_trace`
         next_number = 0,
+        group_seq = 0,
         grid = DEFAULT_GRID,
         angle = DEFAULT_ANGLE,
         dirty = false,
@@ -4106,8 +4385,18 @@ end)
 
 -- The session's events ---------------------------------------------------------------------------------------------
 
-dlmp.add_event_handler("entity_select", dlmp.resource_root, function(player, entity, mode)
+-- The player's session for an event that may edit the map. A group edit cut off by the script's time limit leaves its
+-- collection open: the next event rolls it back first, so the map is as it was and its own step goes to the undo.
+local function session_for(player)
     local session = sessions[player:id()]
+    if session then
+        roll_back_collected(session)
+    end
+    return session
+end
+
+dlmp.add_event_handler("entity_select", dlmp.resource_root, function(player, entity, mode)
+    local session = session_for(player)
     if not session then
         return
     end
@@ -4128,6 +4417,7 @@ dlmp.add_event_handler("entity_select", dlmp.resource_root, function(player, ent
         end
     else
         local before = session.selected
+        session.group = nil
         session.selected = record
         if record then
             session.logic_selected = nil
@@ -4144,7 +4434,7 @@ dlmp.add_event_handler("entity_select", dlmp.resource_root, function(player, ent
 end)
 
 dlmp.add_event_handler("entity_edit", dlmp.resource_root, function(player, entity, x, y, z, rx, ry, rz)
-    local session = sessions[player:id()]
+    local session = session_for(player)
     local record = session and session.by_handle[tostring(entity)]
     if not record or tostring(entity) ~= tostring(record.handle) then
         return
@@ -4173,10 +4463,35 @@ dlmp.add_event_handler("entity_edit", dlmp.resource_root, function(player, entit
     push_studio(session)
 end)
 
+-- The server reads the models of a running resource again and the scene keeps standing: what changed answers later.
+local function reload_models(session, resource)
+    local function answer(ok, text)
+        if sessions[session.id] == session then
+            dlmp.studio_answer(session.player, "reload_models", ok, fit(strip_controls(text), 160))
+        end
+    end
+    local ok, err = dlmp.reload_models(resource, function(changed, why)
+        if not changed then
+            answer(false, why)
+        elseif #changed == 0 then
+            answer(true, "no model of " .. resource .. " changed")
+        else
+            answer(true, "reloaded " .. table.concat(changed, ", "))
+        end
+    end)
+    if not ok then
+        answer(false, err)
+    end
+end
+
 -- The answer goes after what the action changed: the client shows the server's value, or why there is none.
 dlmp.add_event_handler("studio_action", dlmp.resource_root, function(player, name, args)
-    local session = sessions[player:id()]
+    local session = session_for(player)
     if not session or not session.started or session.playing or session.returning then
+        return
+    end
+    if name == "reload_models" then
+        reload_models(session, args.key)
         return
     end
     local key, why, note = studio.action(session, name, args)
@@ -4238,7 +4553,7 @@ dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
 end)
 
 dlmp.add_event_handler("player_action", dlmp.root, function(player, name, pressed)
-    local session = sessions[player:id()]
+    local session = session_for(player)
     -- Before the start the document is still empty: saving it would wipe the map.
     if not session or not session.started or not pressed then
         return

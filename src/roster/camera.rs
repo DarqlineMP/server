@@ -154,11 +154,7 @@ impl Roster {
                 target: CameraTarget::Vehicle(target),
                 ..
             } => {
-                let v = self
-                    .vehicles
-                    .iter()
-                    .find(|v| v.id == target)
-                    .ok_or(CameraError::TargetNotFound)?;
+                let v = self.vehicles.get(target).ok_or(CameraError::TargetNotFound)?;
                 if v.scope != scope {
                     return Err(CameraError::TargetInOtherWorld);
                 }

@@ -180,6 +180,8 @@ fn map_xml_objects_and_removals_become_a_map() {
     assert_eq!(gate["scale"].as_float(), Some(2.0));
     assert_eq!(floats(gate.get("rot")), [30.0, -20.0, 270.0]);
     assert!(!objects[1].contains_key("interior"));
+    assert!(!gate.contains_key("collision"), "collision stays on by default");
+    assert_eq!(objects[1]["collision"].as_bool(), Some(false));
     assert!(!objects[2].contains_key("scale"), "a scale by axis is dropped");
 
     let removals = removals(&document);
@@ -196,7 +198,6 @@ fn map_xml_objects_and_removals_become_a_map() {
     assert_eq!(skipped("vehicles"), [12]);
     assert_eq!(skipped("<marker>"), [13]);
     assert_eq!(changed("transparency"), [5]);
-    assert_eq!(changed("collision"), [5]);
     assert_eq!(changed("double-sided"), [5]);
     assert_eq!(changed("virtual world"), [5]);
     assert_eq!(changed("by axis"), [8]);

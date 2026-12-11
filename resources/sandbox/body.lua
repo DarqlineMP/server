@@ -47,7 +47,8 @@ dlmp.add_command_handler("launch", function(player, up, forward)
     return true
 end)
 
--- /gravity [value] sets the caller's gravity (0.008 the game's own, -0.1..0.1); no value gives the game's back.
+-- /gravity [value] sets the gravity of the caller's body (0.008 the game's own, -0.1..0.1); no value makes it follow
+-- its world's again.
 dlmp.add_command_handler("gravity", function(player, value)
     local ok, err = player:set_gravity(tonumber(value))
     player:send_message(ok and ("gravity: " .. player:gravity()) or ("gravity: " .. tostring(err)))

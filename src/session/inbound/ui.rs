@@ -17,7 +17,7 @@ use crate::protocol::{
     CHAT_LEN, DIALOG_FORM_VALUES_LEN, DIALOG_INPUT, DIALOG_INPUT_LEN, DIALOG_LIST, DIALOG_NO_ITEM, DIALOG_TABLE,
     MENU_INPUT_HOVER, Outbound, VIEW_FIELDS_LEN, VIEW_NAME_LEN,
 };
-use crate::roster::{EditInput, Flood, StudioActionIn};
+use crate::roster::{EditInput, Flood, MAX_PLAYERS, StudioActionIn};
 use crate::session::{Send, Session};
 use crate::text::{name_str, sanitize_chat};
 
@@ -248,6 +248,24 @@ impl Session {
         }
         if let Err(e) = self.roster.accept_waypoint(from, active, pos) {
             debug!(%from, active, ?e, "PlayerWaypoint dropped");
+        }
+        Ok(sends)
+    }
+
+    pub(super) fn player_list_shown(&mut self, from: SocketAddr, event_id: u32, rows: u16) -> Handled {
+        let Some(delivery) = self.roster.accept_command(from, event_id) else {
+            return Err(Dropped::NoSession);
+        };
+        let sends = vec![Send::one(from, Outbound::ServerAck { ack: delivery.ack })];
+        // Any state of a connected player, with no flood budget: it only sets a number, and the pings it asks for
+        // go with the keepalive, at most one datagram a second however often the list opens.
+        if !delivery.deliver {
+            return Ok(sends);
+        }
+        if usize::from(rows) >= MAX_PLAYERS {
+            debug!(%from, rows, "PlayerListShown dropped: more rows than other players");
+        } else {
+            self.roster.set_list_rows_shown(from, rows);
         }
         Ok(sends)
     }

@@ -1,0 +1,141 @@
+name = "model_showcase"
+type = "gamemode"
+
+[server]
+scripts = ["server.lua"]
+
+# An object with a collision file of its own.
+[models.ramp]
+mesh = "models/ramp.glb"
+collision = "models/ramp.col"
+base = 3095
+
+# A wooden wall behind a chain-link fence, whose glb materials collide as surfaces of the game: bullets pass the fence
+# and throw wood chips from the wall.
+[models.target]
+mesh = "models/target.glb"
+base = 3095
+surfaces = { planks = "wood_solid", chain_link = "metal_chain_fence" }
+
+# An object with a broken look, pieces and turning blades.
+[models.windmill]
+mesh = "models/windmill.glb"
+base = 3095
+
+# An object drawn only at night.
+[models.lantern]
+mesh = "models/lantern.glb"
+base = 3095
+hours = [20, 6]
+
+# A sphere with three coarser levels of detail, drawn from 20, 40 and 80 m; without lod_distances the server derives
+# them from the model's size.
+[models.globe]
+mesh = "models/globe.glb"
+base = 3095
+lod_distances = [20.0, 40.0, 80.0]
+
+# Stands in for the game's explosive barrel wherever the game shows it.
+[models.drum]
+mesh = "models/drum.glb"
+base = 3095
+replaces = 1225
+
+# A vehicle that plays as the game's car 451, with one paintjob. Its chassis has two coarser levels of detail, drawn
+# from 25 and 50 m.
+[models.roadster]
+mesh = "models/roadster.glb"
+base = 451
+paintjobs = ["models/roadster_stripes.png"]
+lod_distances = [25.0, 50.0]
+
+# A skin on the game's ped bones that plays as skin 22. Its two coarser levels of detail draw from distances the
+# server derives from its size.
+[models.courier]
+mesh = "models/courier.glb"
+base = 22
+
+# Every yellow fire hydrant of the game in magenta checks.
+[textures.hydrant]
+model = 1211
+texture = "firehydrant_yell"
+image = "textures/hydrant.png"
+
+# Every cardboard box of the game, whatever its model: without `model` a texture names the textures of every model of
+# the game and of the map's buildings, and the pattern `cardbox*` each texture whose name starts with `cardbox`. A
+# texture of one model, such as the hydrants' above, comes before it, and the effects of the boxes 1220 and 1221 draw
+# over it.
+[textures.parcels]
+texture = "cardbox*"
+image = "textures/parcels.png"
+
+# A jacket one actor wears in place of the courier's own.
+[images.red_jacket]
+file = "images/red_jacket.png"
+
+# A round sticker the overlays below draw over textures of the game; its clear pixels show the texture.
+[images.sticker]
+file = "images/sticker.png"
+
+# Four stickers, two by two: one in the middle of each advert of the van's texture of adverts.
+[images.advert_stickers]
+file = "images/advert_stickers.png"
+
+# Every gun box of the game (model 1271): its planks move like a conveyor belt, half a texture a second.
+[effects.belt]
+model = 1271
+texture = "crate_b"
+scroll = [0.0, 0.5]
+
+# Cardboard boxes 1220 in blue and boxes 1221 half see-through. Both models draw the texture cardboxes_128: an effect
+# names its game model. A tint multiplies the brown of the cardboard: blue needs more than 1 of it.
+[effects.blue_boxes]
+model = 1220
+texture = "cardboxes_128"
+tint = [0.4, 0.8, 3.0, 1.0]
+
+[effects.ghost_boxes]
+model = 1221
+texture = "cardboxes_128"
+opacity = 0.35
+
+# The hydrants glow over the checks the resource draws on them.
+[effects.hydrant_glow]
+model = 1211
+texture = "firehydrant_yell"
+glow = { color = [1.0, 0.2, 1.0], strength = 3.0 }
+
+# Effects scripts put on one entity: the gun box at the end of the row and the courier in the red jacket.
+[effects.pulse]
+tint = [1.0, 0.8, 0.8, 1.0]
+glow = { color = [1.0, 0.1, 0.1], strength = 2.0 }
+
+[effects.ghost]
+opacity = 0.3
+
+[effects.fast_belt]
+scroll = [0.5, 0.0]
+uv_scale = 2.0
+
+# The sticker over the middle of the front of every Sprunk machine 955 of the game, the front darker around it. `rect`
+# is the part of the texture the image covers: x, y, width and height as shares of the texture, which the image
+# stretches to. The machine's texture is twice as tall as it is wide, so a square on it is 0.4 of its width and 0.2 of
+# its height.
+[effects.sprunk_sticker]
+model = 955
+texture = "cj_sprunk_dirty"
+overlay = { image = "sticker", rect = [0.3, 0.4, 0.4, 0.2], tint = [0.5, 0.5, 0.5] }
+
+# A sticker over the advert of the one van server.lua puts it on, the advert blue around it. The van's texture of adverts
+# holds four adverts, two by two, and a van shows one of them: the image covers the whole texture, with a sticker in the
+# middle of each quarter.
+[effects.van_sticker]
+overlay = { image = "advert_stickers", tint = [0.4, 0.6, 1.0] }
+
+# Dusk over the whole map for the players `/dusk` shows it to: `*` names every texture of every model and of the map's
+# buildings, and `players = "chosen"` shows it to nobody until a script does. The effects of one model above come before
+# it.
+[effects.dusk]
+texture = "*"
+tint = [0.45, 0.5, 0.85, 1.0]
+players = "chosen"

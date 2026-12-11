@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// What the core answers a `select_group` naming an entity of another resource with.
+const STUDIO_FOREIGN: &str = "only zones of this map";
+
 impl ResourceHost {
     /// Dispatches one event: exact element, or an ancestor of the source for propagating handlers; ordered by priority then
     /// registration. The handler set is snapshotted first, so callbacks may register/remove freely.
@@ -64,7 +67,7 @@ impl ResourceHost {
         for (rid, func) in matched {
             let Some(entry) = self.entry_of(rid) else { continue };
             set_context(&entry.lua, Some(event), Some(source));
-            let guard = entry.watchdog.arm();
+            let guard = entry.watchdog.arm(Call::new(CallKind::Event, event, &func));
             let result = args(rid, &entry.lua).and_then(|a| func.call::<MultiValue>(a));
             // A handler that caught the guard's error itself (`pcall`) still ran past its time.
             let result = match result {
@@ -245,6 +248,7 @@ impl ResourceHost {
             PendingEnd::AuthTimeout => "auth_timeout",
             PendingEnd::Kicked => "kicked",
             PendingEnd::Error => "error",
+            PendingEnd::Replaced => "replaced",
         };
         let _ = self.dispatch_event_in(Some(rid), "player_auth_disconnect", ElementId::Root, false, |_, lua| {
             (
@@ -271,7 +275,9 @@ impl ResourceHost {
             return;
         };
         set_context(&vm.lua, None, None);
-        let guard = vm.watchdog.arm();
+        let guard = vm
+            .watchdog
+            .arm(Call::new(CallKind::Callback, "web_auth", &entry.callback));
         let args = match &event.result {
             Ok((provider, subject)) => (provider.as_str(), subject.as_str()).into_lua_multi(&vm.lua),
             Err(reason) => (Value::Nil, *reason).into_lua_multi(&vm.lua),
@@ -927,7 +933,7 @@ impl ResourceHost {
         let mut all = MultiValue::new();
         all.push_back(Value::UserData(handle));
         all.extend(args);
-        let guard = host.watchdog.arm();
+        let guard = host.watchdog.arm(Call::new(CallKind::Callback, "view", &func));
         let result = func.call::<Value>(all);
         drop(guard);
         if let Err(e) = result {
@@ -962,7 +968,7 @@ impl ResourceHost {
             }
             None => None,
         };
-        let guard = host.watchdog.arm();
+        let guard = host.watchdog.arm(Call::new(CallKind::Callback, "dialog", &entry.func));
         let result = entry.func.call::<Value>((
             self.player_handle(response.player),
             u32::from(response.button) + 1,
@@ -1030,31 +1036,7 @@ impl ResourceHost {
                 owner: Some(owner),
             },
         };
-        let handle = |lua: &Lua, entity: EditEntity| -> mlua::Result<Value> {
-            match entity {
-                EditEntity::Object(o) => LuaObject {
-                    id: o,
-                    ctx: self.dispatch.clone(),
-                }
-                .into_lua(lua),
-                EditEntity::Vehicle(v) => self.vehicle_handle(v).into_lua(lua),
-                EditEntity::Pickup(p) => LuaPickup {
-                    id: p,
-                    ctx: self.dispatch.clone(),
-                }
-                .into_lua(lua),
-                EditEntity::GangZone(z) => LuaGangZone {
-                    id: z,
-                    ctx: self.dispatch.clone(),
-                }
-                .into_lua(lua),
-                EditEntity::Colshape(c) => LuaColshape {
-                    id: c,
-                    ctx: self.dispatch.clone(),
-                }
-                .into_lua(lua),
-            }
-        };
+        let handle = |lua: &Lua, entity: EditEntity| self.edit_entity_handle(lua, entity);
         let player = || self.player_handle(event.player);
         let _ = match event.kind {
             EditEventKind::Select(entity) => self.dispatch_event_with("entity_select", on(entity), false, |lua| {
@@ -1144,19 +1126,59 @@ impl ResourceHost {
         };
     }
 
+    /// The Lua handle of an entity an edit session works on.
+    fn edit_entity_handle(&self, lua: &Lua, entity: EditEntity) -> mlua::Result<Value> {
+        match entity {
+            EditEntity::Object(o) => LuaObject {
+                id: o,
+                ctx: self.dispatch.clone(),
+            }
+            .into_lua(lua),
+            EditEntity::Vehicle(v) => self.vehicle_handle(v).into_lua(lua),
+            EditEntity::Pickup(p) => LuaPickup {
+                id: p,
+                ctx: self.dispatch.clone(),
+            }
+            .into_lua(lua),
+            EditEntity::GangZone(z) => LuaGangZone {
+                id: z,
+                ctx: self.dispatch.clone(),
+            }
+            .into_lua(lua),
+            EditEntity::Colshape(c) => LuaColshape {
+                id: c,
+                ctx: self.dispatch.clone(),
+            }
+            .into_lua(lua),
+        }
+    }
+
     /// What the player of an edit session did in its Studio -> `studio_action(player, name, args)` of the resource that
-    /// opened the session. See docs/protocol/editor.md §StudioAction.
+    /// opened the session. A `select_group` naming an entity of another resource is refused whole, unheard by the
+    /// resource. See docs/protocol/editor.md §StudioAction.
     pub fn dispatch_studio_event(&self, event: &StudioEvent) {
-        let owner = self
-            .registries
-            .borrow()
-            .edit_sessions
-            .iter()
-            .find(|(_, p)| *p == event.player)
-            .map(|(r, _)| *r);
+        let (owner, foreign) = {
+            let reg = self.registries.borrow();
+            let owner = reg
+                .edit_sessions
+                .iter()
+                .find(|(_, p)| *p == event.player)
+                .map(|(r, _)| *r);
+            let foreign = owner.is_some_and(|owner| !event.action.entities.iter().all(|e| reg.owned.owns(owner, *e)));
+            (owner, foreign)
+        };
         let Some(owner) = owner else {
             return;
         };
+        if foreign {
+            // The client's tool keeps a group until it hears; the resource's selection stays as it was.
+            let _ = dispatch::access(&self.dispatch, |api, sends| {
+                if let Ok(packets) = api.studio_answer(event.player, event.action.action, false, STUDIO_FOREIGN) {
+                    sends.extend(packets);
+                }
+            });
+            return;
+        }
         let a = &event.action;
         // The player's own edits, field values among them: no other resource hears them, not even on the root.
         let source = ElementId::ResourceRoot(owner);
@@ -1183,6 +1205,20 @@ impl ResourceHost {
                     args.set("models", lua.create_sequence_from(a.models.iter().copied())?)?;
                 }
                 "setting" | "set_field" | "set_attr" | "block" => args.set("value", value)?,
+                "select_group" => {
+                    let entities = lua.create_table()?;
+                    for (i, entity) in a.entities.iter().enumerate() {
+                        entities.raw_set(i + 1, self.edit_entity_handle(lua, *entity)?)?;
+                    }
+                    args.set("entities", entities)?;
+                }
+                // A rectangle on the ground: `pos` holds its min corner, `rot` its max corner.
+                "place_area" => {
+                    args.set("min_x", a.pos[0])?;
+                    args.set("min_y", a.pos[1])?;
+                    args.set("max_x", a.rot[0])?;
+                    args.set("max_y", a.rot[1])?;
+                }
                 "place" => {
                     for (name, v) in ["x", "y", "z", "rx", "ry", "rz"]
                         .iter()
@@ -1228,7 +1264,7 @@ impl ResourceHost {
         };
         set_context(&host.lua, None, None);
         let player = self.player_handle(event.player);
-        let guard = host.watchdog.arm();
+        let guard = host.watchdog.arm(Call::new(CallKind::Callback, "menu", &func));
         let result = match &event.kind {
             MenuEventKind::Hover(name) | MenuEventKind::Select(name) => func.call::<Value>((player, name.clone())),
             MenuEventKind::Close => func.call::<Value>(player),
@@ -1266,7 +1302,7 @@ impl ResourceHost {
             OfferAnswer::Decline => "decline",
             OfferAnswer::Timeout => "timeout",
         };
-        let guard = host.watchdog.arm();
+        let guard = host.watchdog.arm(Call::new(CallKind::Callback, "offer", &func));
         let result = func.call::<Value>((player, answer));
         drop(guard);
         if let Err(e) = result {
@@ -1296,6 +1332,35 @@ impl ResourceHost {
                 self.player_handle(event.player),
                 LuaCheckpoint {
                     id: event.checkpoint,
+                    ctx: self.dispatch.clone(),
+                },
+            )
+                .into_lua_multi(lua)
+        });
+    }
+
+    /// `world_marker_enter(player, marker)` / `world_marker_leave(player, marker)`; the marker is parented to its creator's
+    /// resource_root. Dropped when an earlier handler of the pass removed the marker.
+    pub fn dispatch_world_marker_event(&self, event: &WorldMarkerEvent) {
+        let exists = dispatch::read(&self.dispatch, |api| api.world_marker(event.marker).is_some());
+        if !matches!(exists, Ok(true)) {
+            return;
+        }
+        let owner = self.registries.borrow().owned.owner_of(event.marker);
+        let source = ElementId::WorldMarker {
+            id: event.marker.0,
+            owner,
+        };
+        let name = if event.entered {
+            "world_marker_enter"
+        } else {
+            "world_marker_leave"
+        };
+        let _ = self.dispatch_event_with(name, source, false, |lua| {
+            (
+                self.player_handle(event.player),
+                LuaWorldMarker {
+                    id: event.marker,
                     ctx: self.dispatch.clone(),
                 },
             )
@@ -1402,7 +1467,7 @@ impl ResourceHost {
         for (rid, func) in matched {
             let Some(entry) = self.entry_of(rid) else { continue };
             set_context(&entry.lua, None, None);
-            let guard = entry.watchdog.arm();
+            let guard = entry.watchdog.arm(Call::new(CallKind::Command, name, &func));
             let result = func.call::<Value>((self.player_handle(id), mlua::Variadic::from_iter(args.iter().cloned())));
             drop(guard);
             if let Some(entry) = self.entry_of(rid) {
@@ -1439,7 +1504,7 @@ impl ResourceHost {
         let args: Vec<String> = parts.map(str::to_string).collect();
         set_context(&entry.lua, None, None);
         self.dispatch.borrow_mut().console_output = Some(String::new());
-        let guard = entry.watchdog.arm();
+        let guard = entry.watchdog.arm(Call::new(CallKind::Console, name, &func));
         let result = func.call::<Value>(mlua::Variadic::from_iter(args));
         drop(guard);
         let output = self.dispatch.borrow_mut().console_output.take().unwrap_or_default();

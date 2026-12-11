@@ -1,49 +1,66 @@
 //! The I/O of the game connection (ADR 0066) on the game's UDP port. A thread of its own reads the socket: it answers
-//! handshakes, opens the datagrams of established connections and hands the server loop their hellos, their game
-//! packets and their ends. The loop's answers are sealed and sent from its own thread. Voice frames go to the relay
-//! (`voice`) instead, through a queue of their own. A server query on the same port goes to the loop once it is well
-//! formed and within its limits.
+//! handshakes, opens and decodes the datagrams of established connections and hands the server loop their hellos, their
+//! game packets and their ends through the loop's inbox (`inbox`). The loop hands its datagrams to the senders
+//! (`sender`, ADR 0112), threads that seal and send them, each for its share of the connections. Voice frames go to the
+//! relay (`voice`) instead, through a queue of their own. A server query on the same port goes to the loop once it is
+//! well formed and within its limits.
 
-use std::collections::HashMap;
+mod inbox;
+mod sender;
+
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use dlmp_game::{
     BINDING_LEN, CloseCode, Frame, MAX_UDP_PAYLOAD, Opener, RESEND, Request, Responder, Sealer, close_payload,
     parse_close,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::Semaphore;
+use tracing::warn;
 
 use crate::handshake::IpBudget;
 use crate::identity::Identity;
-use crate::protocol::{NONCE_LEN, QUERY_MAGIC, QUERY_PACKET_ID, read_query_request};
+use crate::perf::Histogram;
+use crate::protocol::{
+    Inbound, NONCE_LEN, Outbound, PROTOCOL_VERSION, QUERY_MAGIC, QUERY_PACKET_ID, read_query_request,
+};
 use crate::query::QueryLimit;
 use crate::rate_limit::Shares;
 use crate::session::{Carriage, Datagram};
 use crate::tcp::peer_key;
-use crate::voice::Routes;
+use crate::voice::RouteChange;
+
+use inbox::{Inbox, Taken};
+use sender::{Job, Plain, SenderShared, sender_of};
 
 mod voice;
 pub use voice::VoiceStats;
-use voice::{VOICE_QUEUE, VOICE_QUEUED_PER_CONNECTION, VoiceIn, VoiceShared};
+use voice::{RelayIn, VOICE_QUEUE, VOICE_QUEUED_PER_CONNECTION, VoiceIn, VoiceShared};
 
-/// Game packets of all connections that may wait in the loop's queue; past it a packet is dropped.
+/// Unreliable game packets other than frames, of all connections, that may wait in the loop's inbox; past it such a
+/// packet is dropped.
 const QUEUED_DATAGRAMS: usize = 4096;
-/// Inputs one connection may have waiting in the loop's queue; past it its datagrams are dropped, so no connection takes
-/// the queue from the others.
+/// Unreliable game packets other than frames one connection may have waiting; past it they are dropped, so no
+/// connection takes the inbox from the others.
 const QUEUED_PER_CONNECTION: usize = 64;
-/// Server queries that may wait in the loop's queue together; past it a query is dropped, so queries never take the
+/// Server queries that may wait in the loop's inbox together; past it a query is dropped, so queries never take the
 /// room of the game traffic.
 const QUEUED_QUERIES: usize = 64;
+/// What sealing adds to a game packet: the packet number, the frame byte and the tag.
+const SEALED_OVERHEAD: usize = 25;
 /// How often the reader looks for connections past their time when the socket is quiet.
 const SWEEP: Duration = Duration::from_millis(100);
-/// How long the game packets of one send may wait in all for room in the socket's send buffer, where a full one
-/// refuses them (Windows): longer than the link takes to free a datagram's room, short against a step.
-const GAME_SEND_WAIT: Duration = Duration::from_millis(5);
+/// The most senders a server runs, however many cores it may use.
+const MAX_SENDERS: usize = 4;
+/// The hand-offs a sender may have waiting; past them the loop waits for the sender, so a sender that cannot keep up
+/// slows the loop down instead of holding ever more datagrams.
+const QUEUED_HANDOFFS: usize = 4096;
+/// How long `Hub::shutdown` waits in all for the senders to send the closes.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 /// Handshakes one IPv4 address or IPv6 /64 may make the server do at once, before `Limits::handshakes_per_sec`. Each
 /// costs two key agreements and a signature.
 const HANDSHAKE_BURST: f32 = 10.0;
@@ -72,17 +89,21 @@ pub struct Limits {
     pub linger: Duration,
     /// Handshakes one IP may make the server do per second, after a burst of `HANDSHAKE_BURST`; loopback has no limit.
     pub handshakes_per_sec: f32,
-    /// Game packets of all connections that may wait for the loop together.
+    /// Unreliable game packets other than frames, of all connections, that may wait for the loop together.
     pub queued_datagrams: usize,
     /// This machine (loopback) gets the per-IP limits too.
     pub limit_local: bool,
+    /// The threads that seal and send the loop's datagrams, each for its share of the connections; at least one.
+    pub senders: usize,
 }
 
 impl Limits {
     /// The limits for a server whose sessions allow `max_connections_per_ip` per address, a few more in their
     /// handshake, and `attempts_per_minute` connection attempts per address: every attempt is one handshake, so twice
-    /// as many handshakes leave room for a client that starts over.
+    /// as many handshakes leave room for a client that starts over. The senders take the cores the process may use
+    /// beyond the loop's and the reader's, up to `MAX_SENDERS`.
     pub fn server(max_connections_per_ip: usize, attempts_per_minute: u32, limit_local: bool) -> Limits {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
         Limits {
             connections: crate::roster::MAX_PLAYERS + 100,
             connections_per_ip: max_connections_per_ip + 4,
@@ -92,38 +113,41 @@ impl Limits {
             handshakes_per_sec: 2.0 * attempts_per_minute as f32 / 60.0,
             queued_datagrams: QUEUED_DATAGRAMS,
             limit_local,
+            senders: cores.saturating_sub(2).clamp(1, MAX_SENDERS),
         }
     }
 }
 
 /// What the listener hands to the server loop.
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "nearly every input is a packet: a box would only add an allocation"
+)]
 pub enum Input {
-    /// A connection completed its handshake and sent its hello. `binding` names the connection to the proofs the hello
-    /// carries.
+    /// A connection completed its handshake and sent a hello of the server's protocol revision, and the loop admitted
+    /// its join (`Hub::admit_joins`). `binding` names the connection to the proofs the hello carries.
     Hello {
         from: SocketAddr,
         binding: [u8; BINDING_LEN],
         bytes: Vec<u8>,
     },
-    /// A game packet of a connection past its hello. `queued` is its place in the connection's share of the queue and
-    /// `room` in the share of all game packets, given back when the input is dropped.
-    Datagram {
+    /// A game packet of a connection past its hello, `len` bytes on the wire. `repeats`: as many more of the same came
+    /// right after it (acknowledgements only; see `inbox`).
+    Packet {
         from: SocketAddr,
-        bytes: Bytes,
-        queued: OwnedSemaphorePermit,
-        room: OwnedSemaphorePermit,
+        packet: Inbound,
+        len: usize,
+        repeats: u32,
     },
-    /// The client closed a connection past its hello, or the loop did not answer its hello in time. Its address takes
-    /// no new connection until the loop calls `Hub::release` for it.
+    /// The client closed a connection the loop heard of or whose join waits, or the loop did not answer its hello in
+    /// time. Its address takes no new connection until the loop calls `Hub::release` for it.
     Closed { from: SocketAddr },
-    /// A well-formed server query within the query limits, `len` bytes long. `queued` is its place in the queries'
-    /// share of the queue.
+    /// A well-formed server query within the query limits, `len` bytes long.
     Query {
         from: SocketAddr,
         nonce: [u8; NONCE_LEN],
         len: usize,
-        queued: OwnedSemaphorePermit,
     },
 }
 
@@ -134,8 +158,79 @@ pub struct Wire {
     pub in_datagrams: u64,
     pub out_bytes: u64,
     pub out_datagrams: u64,
-    /// (address, bytes, datagrams) of the game packets and voice frames sent to each connection.
-    pub out_by_peer: Vec<(SocketAddr, u64, u64)>,
+    /// What each connection was sent of game packets and voice frames.
+    pub out_by_peer: Vec<(SocketAddr, PeerWire)>,
+    /// What the connections that left the listener since were sent, together: they are no longer in `out_by_peer`.
+    pub out_gone: PeerWire,
+}
+
+/// The datagrams of game packets and voice frames sent to one connection, and their bytes on the wire.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PeerWire {
+    pub bytes: u64,
+    pub datagrams: u64,
+    /// Of them, the datagrams of frames.
+    pub frame_datagrams: u64,
+    /// The game packets they carried, as the loop handed them over, and their bytes.
+    pub packets: u64,
+    pub packet_bytes: u64,
+}
+
+impl PeerWire {
+    fn add(&mut self, other: &PeerWire) {
+        self.bytes += other.bytes;
+        self.datagrams += other.datagrams;
+        self.frame_datagrams += other.frame_datagrams;
+        self.packets += other.packets;
+        self.packet_bytes += other.packet_bytes;
+    }
+}
+
+/// What the senders did since the last call.
+#[derive(Default)]
+pub struct SendStats {
+    pub senders: usize,
+    /// The time the busiest sender spent on the loop's datagrams.
+    pub busy_max: Duration,
+    /// From each hand-off of the loop to its datagrams leaving, in microseconds.
+    pub lag: Histogram,
+}
+
+// What one thread put on the wire and took from it since the last `Hub::take_wire`: the reader, the voice relay and each
+// sender count apart, so none waits for another to count.
+#[derive(Default)]
+struct Counts {
+    in_bytes: u64,
+    in_datagrams: u64,
+    out_bytes: u64,
+    out_datagrams: u64,
+    by_peer: HashMap<SocketAddr, PeerWire>,
+    // What the connections that left were sent, together.
+    gone: PeerWire,
+}
+
+impl Counts {
+    // Moves what `addr` was sent into `gone`.
+    fn forget(&mut self, addr: &SocketAddr) {
+        if let Some(peer) = self.by_peer.remove(addr) {
+            self.gone.add(&peer);
+        }
+    }
+}
+
+/// The sending side of a connection. The table holds it, and the senders and the voice relay seal with it outside the
+/// table's lock.
+struct Link {
+    sealer: Sealer,
+    // Whether the connection is past the loop's answer to its hello and not closing: only then does a packet of the loop
+    // go to it. It changes with the connection's state, under the table's lock.
+    open: AtomicBool,
+}
+
+impl Link {
+    fn is_open(&self) -> bool {
+        self.open.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,8 +249,7 @@ enum State {
 }
 
 struct Connection {
-    // Shared with the voice relay, which seals its copies outside the table's lock.
-    sealer: Arc<Sealer>,
+    link: Arc<Link>,
     opener: Opener,
     binding: [u8; BINDING_LEN],
     state: State,
@@ -166,7 +260,6 @@ struct Connection {
     answer: Vec<u8>,
     // When the answer last left.
     answered: Instant,
-    queued: Arc<Semaphore>,
     // Its share of the relay's queue.
     voice_queued: Arc<Semaphore>,
 }
@@ -176,18 +269,30 @@ impl Connection {
     fn heard(&self) -> bool {
         !matches!(self.state, State::Handshaken)
     }
+
+    // The loop answered the hello with `hello`: the connection takes the loop's packets from now on.
+    fn answer(&mut self, hello: Vec<u8>, now: Instant) {
+        self.state = State::Answered(hello);
+        self.since = now;
+        self.answered = now;
+        self.link.open.store(true, Ordering::Relaxed);
+    }
+
+    // The connection closes: it takes no more packets of the loop.
+    fn begin_closing(&mut self, reply: Option<Vec<u8>>, released: bool, now: Instant) {
+        self.state = State::Closing { reply, released };
+        self.since = now;
+        self.link.open.store(false, Ordering::Relaxed);
+    }
 }
 
 struct Table {
     connections: HashMap<SocketAddr, Connection>,
     by_ip: HashMap<IpAddr, usize>,
-    wire: Wire,
-    out_by_peer: HashMap<SocketAddr, (u64, u64)>,
 }
 
 impl Table {
     fn remove(&mut self, addr: SocketAddr) {
-        self.out_by_peer.remove(&addr);
         if self.connections.remove(&addr).is_some()
             && let Some(count) = self.by_ip.get_mut(&peer_key(addr.ip()))
         {
@@ -201,49 +306,100 @@ impl Table {
 
 struct Shared {
     table: Mutex<Table>,
+    inbox: Inbox,
     limits: Limits,
     dropped: AtomicU64,
+    shed: AtomicU64,
     // Game packets the socket refused: after one, voice yields the socket for a while.
     refusals: AtomicU64,
+    // The bytes of the frame datagrams the senders took room for and have not handed to the socket yet: a sender that
+    // measures the room counts them as taken.
+    frames_unsent: AtomicUsize,
     stop: AtomicBool,
     // The log said once that connections from this machine skip the limits per address.
     warned_local: AtomicBool,
     voice: VoiceShared,
+    // What the reader put on the wire and took from it.
+    reader_wire: Mutex<Counts>,
+    senders: Vec<SenderShared>,
+}
+
+impl Shared {
+    // Drops what the voice relay and the senders counted for the addresses in `gone`, whose connections left the table:
+    // the counts stay bounded without reports, and a new connection of an address starts its own.
+    fn forget_wire(&self, gone: &[SocketAddr]) {
+        if gone.is_empty() {
+            return;
+        }
+        let mut voice = self.voice.wire.lock().expect("the relay's counts");
+        for addr in gone {
+            voice.forget(addr);
+        }
+        drop(voice);
+        for addr in gone {
+            let sender = &self.senders[sender_of(*addr, self.senders.len())];
+            sender.counts.lock().expect("the sender's counts").forget(addr);
+        }
+    }
 }
 
 /// The server loop's end of the listener.
 pub struct Hub {
-    inputs: mpsc::Receiver<Input>,
     shared: Arc<Shared>,
     socket: UdpSocket,
+    // What the loop took from the inbox and has not handled yet.
+    batch: VecDeque<Input>,
+    // Wakes the voice relay when the routes change.
+    relay: std::sync::mpsc::SyncSender<RelayIn>,
+    // The job queue of each sender.
+    jobs: Vec<std::sync::mpsc::SyncSender<Job>>,
+    // The frames since the last flush, for each sender's connections.
+    frames: Vec<Vec<Plain>>,
+    // The busy time of each sender the load and the report last took, in nanoseconds.
+    busy_for_load: Vec<u64>,
+    busy_for_report: Vec<u64>,
 }
 
 /// Starts the listener on the game `socket` for the holder of `identity`.
 pub fn listen(identity: &Identity, socket: UdpSocket, limits: Limits) -> Result<Hub, String> {
-    socket
-        .set_read_timeout(Some(SWEEP))
-        .map_err(|e| format!("the game socket: {e}"))?;
-    crate::udp_send::never_wait(&socket).map_err(|e| format!("the game socket: {e}"))?;
-    let reader = socket.try_clone().map_err(|e| format!("the game socket: {e}"))?;
-    let relay = socket.try_clone().map_err(|e| format!("the game socket: {e}"))?;
-    // Game packets and queries have shares of their own; the rest is room for one hello and one close of every
-    // connection the table can hold, so the reader never waits to hand them over.
-    let (tx, rx) = mpsc::channel(limits.queued_datagrams + QUEUED_QUERIES + 2 * limits.connections);
+    let error = |e: io::Error| format!("the game socket: {e}");
+    socket.set_read_timeout(Some(SWEEP)).map_err(error)?;
+    crate::udp_io::never_wait(&socket).map_err(error)?;
+    let reader = socket.try_clone().map_err(error)?;
+    let relay = socket.try_clone().map_err(error)?;
     let (voice_tx, voice_rx) = std::sync::mpsc::sync_channel(VOICE_QUEUE);
+    let senders = limits.senders.max(1);
     let shared = Arc::new(Shared {
         table: Mutex::new(Table {
             connections: HashMap::new(),
             by_ip: HashMap::new(),
-            wire: Wire::default(),
-            out_by_peer: HashMap::new(),
+        }),
+        inbox: Inbox::new(inbox::Shares {
+            unreliable: limits.queued_datagrams,
+            unreliable_per_connection: QUEUED_PER_CONNECTION,
+            queries: QUEUED_QUERIES,
         }),
         limits,
         dropped: AtomicU64::new(0),
+        shed: AtomicU64::new(0),
         refusals: AtomicU64::new(0),
+        frames_unsent: AtomicUsize::new(0),
         stop: AtomicBool::new(false),
         warned_local: AtomicBool::new(false),
         voice: VoiceShared::default(),
+        reader_wire: Mutex::new(Counts::default()),
+        senders: (0..senders).map(|_| SenderShared::default()).collect(),
     });
+    let mut jobs = Vec::with_capacity(senders);
+    for index in 0..senders {
+        let (tx, rx) = std::sync::mpsc::sync_channel(QUEUED_HANDOFFS);
+        let sender = sender::Sender::new(index, shared.clone(), socket.try_clone().map_err(error)?, rx);
+        std::thread::Builder::new()
+            .name(format!("game-send-{index}"))
+            .spawn(move || sender.run())
+            .map_err(|e| format!("the game socket's sender: {e}"))?;
+        jobs.push(tx);
+    }
     let relay_shared = shared.clone();
     std::thread::Builder::new()
         .name("voice-relay".into())
@@ -252,7 +408,6 @@ pub fn listen(identity: &Identity, socket: UdpSocket, limits: Limits) -> Result<
     let read = Reader {
         socket: reader,
         shared: shared.clone(),
-        inputs: tx,
         responder: identity.game_responder(Instant::now()),
         inits: {
             let mut inits = IpBudget::new(HANDSHAKE_BURST, limits.handshakes_per_sec);
@@ -261,25 +416,54 @@ pub fn listen(identity: &Identity, socket: UdpSocket, limits: Limits) -> Result<
         },
         cookies: Shares::new(COOKIE_SHARES, COOKIE_SHARE, COOKIES_PER_SEC, Instant::now()),
         queries: QueryLimit::new(),
-        queued_queries: Arc::new(Semaphore::new(QUEUED_QUERIES)),
-        queued_datagrams: Arc::new(Semaphore::new(limits.queued_datagrams)),
-        voice: voice_tx,
+        voice: voice_tx.clone(),
     };
     std::thread::Builder::new()
         .name("game-reader".into())
         .spawn(move || read.run())
         .map_err(|e| format!("the game socket's reader: {e}"))?;
     Ok(Hub {
-        inputs: rx,
         shared,
         socket,
+        batch: VecDeque::new(),
+        relay: voice_tx,
+        jobs,
+        frames: (0..senders).map(|_| Vec::new()).collect(),
+        busy_for_load: vec![0; senders],
+        busy_for_report: vec![0; senders],
     })
 }
 
 impl Hub {
-    /// What a connection brought next.
+    /// What a connection brought next; None once the reader stopped. Cancel safe: what was taken from the inbox waits in
+    /// the hub for the next call.
     pub async fn recv(&mut self) -> Option<Input> {
-        self.inputs.recv().await
+        loop {
+            if let Some(input) = self.batch.pop_front() {
+                return Some(input);
+            }
+            match self.shared.inbox.take(&mut self.batch) {
+                Taken::Some => {}
+                Taken::Empty => self.shared.inbox.changed().await,
+                Taken::Closed => return None,
+            }
+        }
+    }
+
+    /// Lets in at most `count` of the joins waiting in line, oldest first, until the next call.
+    pub fn admit_joins(&self, count: usize) {
+        self.shared.inbox.admit(count);
+    }
+
+    /// The connections whose packets wait for the loop, in the inbox or already taken from it: their acknowledgements may
+    /// be among them.
+    pub fn waiting(&self) -> HashSet<SocketAddr> {
+        let mut waiting = self.shared.inbox.waiting();
+        waiting.extend(self.batch.iter().filter_map(|input| match input {
+            Input::Packet { from, .. } => Some(*from),
+            _ => None,
+        }));
+        waiting
     }
 
     /// The address the listener is bound to.
@@ -287,51 +471,69 @@ impl Hub {
         self.socket.local_addr()
     }
 
-    /// Seals `datagrams` for their connections and sends them, calling `sent` for each game packet that left. An
-    /// address without a connection past its hello is skipped: its connection is gone, or the packet raced its hello.
-    pub fn deliver(&self, datagrams: &[Datagram], sent: impl FnMut(SocketAddr, usize)) {
-        let mut out: Vec<(Vec<u8>, SocketAddr, Option<usize>)> = Vec::new();
-        {
-            let mut table = self.shared.table.lock().expect("the game connection table");
-            let now = Instant::now();
-            for datagram in datagrams {
-                for &to in &datagram.to {
-                    let Some(connection) = table.connections.get_mut(&to) else {
-                        continue;
-                    };
-                    match datagram.carriage {
-                        Carriage::Datagram => {
-                            if !matches!(connection.state, State::Answered(_) | State::Open) {
-                                continue;
-                            }
-                            match connection.sealer.seal(Frame::Packet, &datagram.bytes) {
-                                Some(sealed) => out.push((sealed, to, Some(datagram.bytes.len()))),
-                                None => {
-                                    self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                        Carriage::Hello => {
-                            if connection.state != State::Asked {
-                                continue;
-                            }
-                            if let Some(sealed) = connection.sealer.seal(Frame::Hello, &datagram.bytes) {
-                                out.push((sealed, to, Some(datagram.bytes.len())));
-                            }
-                            connection.state = State::Answered(datagram.bytes.clone());
-                            connection.since = now;
-                            connection.answered = now;
-                        }
-                        Carriage::Close(code) => {
-                            if let Some(sealed) = close(connection, code, &datagram.bytes, now) {
-                                out.push((sealed, to, Some(datagram.bytes.len())));
-                            }
-                        }
-                    }
-                }
+    /// Hands `datagrams` to the senders of their connections and returns how many it handed, one per recipient. Frames
+    /// (`Carriage::Frame`) wait for the next `flush_frames`, which counts them; every other datagram leaves at once. A
+    /// sender drops a game packet to an address without a connection past its hello: its connection is gone, or the
+    /// packet raced its hello. A close drops the frames that wait for its address, so a new connection from the address
+    /// never gets them. Waits for a sender that has `QUEUED_HANDOFFS` waiting.
+    pub fn deliver(&mut self, datagrams: Vec<Datagram>) -> u64 {
+        let handed = Instant::now();
+        let mut jobs: Vec<Vec<Plain>> = (0..self.jobs.len()).map(|_| Vec::new()).collect();
+        let mut count = 0;
+        let mut closed = Vec::new();
+        for datagram in datagrams {
+            if matches!(datagram.carriage, Carriage::Close(_)) {
+                closed.extend_from_slice(&datagram.to);
+            }
+            let into = if datagram.carriage.is_frame() {
+                &mut self.frames
+            } else {
+                count += datagram.to.len() as u64;
+                &mut jobs
+            };
+            split(datagram.bytes, datagram.to, datagram.carriage, into);
+        }
+        for to in closed {
+            self.forget_frames(to);
+        }
+        for (jobs, datagrams) in self.jobs.iter().zip(jobs) {
+            if !datagrams.is_empty() {
+                // A sender that stopped has stopped the listener: the loop hears of it from `recv`.
+                let _ = jobs.send(Job::Send { datagrams, handed });
             }
         }
-        self.send(&out, sent);
+        count
+    }
+
+    /// Hands each sender the frames since the last flush, or only the flush when it holds frames that did not fit its
+    /// last datagrams (ADR 0112); returns the frames handed, one per viewer, or None when no sender had frames to send.
+    /// A sender that has not started on its last flush gets none: its frames wait here for the next one, so a sender
+    /// that falls behind holds one flush at most.
+    pub fn flush_frames(&mut self) -> Option<u64> {
+        let handed = Instant::now();
+        let mut flushed = None;
+        for ((frames, jobs), sender) in self.frames.iter_mut().zip(&self.jobs).zip(&self.shared.senders) {
+            if frames.is_empty() && !sender.waiting.load(Ordering::Relaxed) {
+                continue;
+            }
+            if sender.flush_queued.load(Ordering::Relaxed) {
+                continue;
+            }
+            *flushed.get_or_insert(0) += frames.iter().map(|frame| frame.to.len() as u64).sum::<u64>();
+            let frames = std::mem::take(frames);
+            sender.flush_queued.store(true, Ordering::Relaxed);
+            let _ = jobs.send(Job::Flush { frames, handed });
+        }
+        flushed
+    }
+
+    // Drops the frames that wait here for `to`; its sender drops those it holds when it closes or releases the address.
+    fn forget_frames(&mut self, to: SocketAddr) {
+        let frames = &mut self.frames[sender_of(to, self.jobs.len())];
+        for frame in frames.iter_mut() {
+            frame.to.retain(|&waiting| waiting != to);
+        }
+        frames.retain(|frame| !frame.to.is_empty());
     }
 
     /// Whether the connection of `from` still waits for the loop's answer to its hello: a hello that waited in the queue
@@ -342,36 +544,30 @@ impl Hub {
     }
 
     /// Lets the address of a connection whose `Closed` the loop has handled take a new connection once its close
-    /// lingered. Called after the step of that `Closed`, so whatever the step sent for the old session never reaches a
-    /// new connection.
-    pub fn release(&self, from: SocketAddr) {
-        let mut table = self.shared.table.lock().expect("the game connection table");
-        if let Some(Connection {
-            state: State::Closing { released, .. },
-            ..
-        }) = table.connections.get_mut(&from)
-        {
-            *released = true;
-        }
+    /// lingered, and drops the frames that wait for it. Called after the step of that `Closed`: its sender releases the
+    /// address after everything handed to it before, so nothing sent for the old session reaches a new connection.
+    pub fn release(&mut self, from: SocketAddr) {
+        self.forget_frames(from);
+        let _ = self.jobs[sender_of(from, self.jobs.len())].send(Job::Release(from));
     }
 
-    /// Closes the connection of `to` with `code` and no reason; nothing when it is gone.
-    pub fn close(&self, to: SocketAddr, code: CloseCode) {
-        let sealed = {
-            let mut table = self.shared.table.lock().expect("the game connection table");
-            let Some(connection) = table.connections.get_mut(&to) else {
-                return;
-            };
-            close(connection, code, &[], Instant::now())
-        };
-        if let Some(sealed) = sealed {
-            self.send(&[(sealed, to, None)], |_, _| {});
-        }
+    /// Closes the connection of `to` with `code` and no reason, after what was handed to its sender before; nothing
+    /// when it is gone. The frames that wait for it are dropped.
+    pub fn close(&mut self, to: SocketAddr, code: CloseCode) {
+        self.forget_frames(to);
+        let datagrams = vec![Plain {
+            bytes: Arc::new(Vec::new()),
+            to: vec![to],
+            carriage: Carriage::Close(code),
+            counted: false,
+        }];
+        let handed = Instant::now();
+        let _ = self.jobs[sender_of(to, self.jobs.len())].send(Job::Send { datagrams, handed });
     }
 
     /// Sends the answer to a server query, if the socket takes it now.
     pub fn answer_query(&self, to: SocketAddr, answer: &[u8]) -> bool {
-        crate::udp_send::send_one(&self.socket, answer, to)
+        crate::udp_io::send_one(&self.socket, answer, to)
     }
 
     /// Game packets that did not leave since the last call: the socket refused them, or they were too large.
@@ -379,9 +575,41 @@ impl Hub {
         self.shared.dropped.swap(0, Ordering::Relaxed)
     }
 
-    /// The routes the voice relay follows from now on.
-    pub fn publish_voice(&self, routes: Routes) {
-        *self.shared.voice.routes.write().expect("the voice routes") = Arc::new(routes);
+    /// Frames shed since the last call: the socket's send buffer had no room for them past its reserve.
+    pub fn take_shed(&self) -> u64 {
+        self.shared.shed.swap(0, Ordering::Relaxed)
+    }
+
+    /// Game packets the inbox dropped for a full share since the last call.
+    pub fn take_in_dropped(&self) -> u64 {
+        self.shared.inbox.take_dropped()
+    }
+
+    /// Applies the voice plane's route changes, in order, and wakes the relay for the frames it holds.
+    pub fn publish_voice(&self, changes: Vec<RouteChange>) {
+        if changes.is_empty() {
+            return;
+        }
+        self.shared.voice.apply(changes);
+        // A full queue keeps the relay busy: the speaker's next frame or the sweep releases what it holds.
+        let _ = self.relay.try_send(RelayIn::Routes);
+    }
+
+    /// The (player id, token) of every speaker whose frames the relay holds for listeners, since the last call.
+    pub fn take_voice_waiting(&self) -> Vec<(u32, u32)> {
+        self.shared
+            .voice
+            .waiting
+            .lock()
+            .expect("the voice waiting set")
+            .drain()
+            .collect()
+    }
+
+    /// Notified when the relay holds the frames of a speaker without listeners: the loop takes `take_voice_waiting` and
+    /// picks their listeners.
+    pub fn voice_asks(&self) -> Arc<tokio::sync::Notify> {
+        self.shared.voice.asks.clone()
     }
 
     /// The (player id, token) of every speaker whose frames the relay took since the last call.
@@ -402,67 +630,100 @@ impl Hub {
 
     /// The traffic of the game port since the last call.
     pub fn take_wire(&self) -> Wire {
-        let mut table = self.shared.table.lock().expect("the game connection table");
-        let mut wire = std::mem::take(&mut table.wire);
-        wire.out_by_peer = table
-            .out_by_peer
-            .drain()
-            .map(|(addr, (bytes, datagrams))| (addr, bytes, datagrams))
-            .collect();
+        let mut wire = Wire::default();
+        let mut peers: HashMap<SocketAddr, PeerWire> = HashMap::new();
+        let senders = self.shared.senders.iter().map(|sender| &sender.counts);
+        for counts in [&self.shared.reader_wire, &self.shared.voice.wire]
+            .into_iter()
+            .chain(senders)
+        {
+            let counts = std::mem::take(&mut *counts.lock().expect("the wire counts"));
+            wire.in_bytes += counts.in_bytes;
+            wire.in_datagrams += counts.in_datagrams;
+            wire.out_bytes += counts.out_bytes;
+            wire.out_datagrams += counts.out_datagrams;
+            for (addr, peer) in &counts.by_peer {
+                peers.entry(*addr).or_default().add(peer);
+            }
+            wire.out_gone.add(&counts.gone);
+        }
+        wire.out_by_peer = peers.into_iter().collect();
         wire
     }
 
-    /// Closes every connection the loop heard of with `shutdown`.
-    pub fn shutdown(&self) {
-        let out: Vec<(Vec<u8>, SocketAddr, Option<usize>)> = {
-            let mut table = self.shared.table.lock().expect("the game connection table");
-            let now = Instant::now();
-            table
-                .connections
-                .iter_mut()
-                .filter(|(_, connection)| connection.heard())
-                .filter_map(|(&to, connection)| Some((close(connection, CloseCode::Shutdown, &[], now)?, to, None)))
-                .collect()
-        };
-        self.send(&out, |_, _| {});
+    /// The time the busiest sender spent on the loop's datagrams since the last call: the loop's load counts it.
+    pub fn take_send_busy(&mut self) -> Duration {
+        Duration::from_nanos(take_busy(&self.shared.senders, &mut self.busy_for_load))
     }
 
-    // Sends `out` on the game socket; `sent` hears of each game packet that left, with its payload's length.
-    fn send(&self, out: &[(Vec<u8>, SocketAddr, Option<usize>)], mut sent: impl FnMut(SocketAddr, usize)) {
-        if out.is_empty() {
-            return;
+    /// What the senders did since the last call, for the performance report.
+    pub fn take_send_stats(&mut self) -> SendStats {
+        let busy_max = Duration::from_nanos(take_busy(&self.shared.senders, &mut self.busy_for_report));
+        let mut lag = Histogram::default();
+        for sender in &self.shared.senders {
+            lag.merge(&std::mem::take(&mut *sender.lag.lock().expect("the senders' lag")));
         }
-        let datagrams: Vec<(&[u8], SocketAddr)> = out.iter().map(|(bytes, to, _)| (bytes.as_slice(), *to)).collect();
-        let mut left = vec![false; out.len()];
-        // A refusal stops voice at once, so the room that frees while a game packet waits is the game packets'.
-        crate::udp_send::send_all_waiting(
-            &self.socket,
-            &datagrams,
-            GAME_SEND_WAIT,
-            || {
-                self.shared.refusals.fetch_add(1, Ordering::Relaxed);
-            },
-            |i| left[i] = true,
-        );
-        let mut table = self.shared.table.lock().expect("the game connection table");
-        for ((bytes, to, payload), left) in out.iter().zip(left) {
-            if !left {
-                self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-                // Where the send did not tell of it (Linux), the drop stops voice too.
-                if cfg!(target_os = "linux") {
-                    self.shared.refusals.fetch_add(1, Ordering::Relaxed);
+        SendStats {
+            senders: self.shared.senders.len(),
+            busy_max,
+            lag,
+        }
+    }
+
+    /// Closes every connection the loop heard of with `shutdown`, after what was handed to the senders before, and waits
+    /// for the senders to send the closes, `SHUTDOWN_WAIT` at most in all: a sender whose queue stays full that long
+    /// closes nothing.
+    pub fn shutdown(&mut self) {
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
+        let mut done = Vec::new();
+        for jobs in &self.jobs {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut job = Job::Shutdown(tx);
+            loop {
+                match jobs.try_send(job) {
+                    Ok(()) => {
+                        done.push(rx);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TrySendError::Full(back)) if Instant::now() < deadline => {
+                        job = back;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
                 }
-                continue;
-            }
-            table.wire.out_bytes += bytes.len() as u64;
-            table.wire.out_datagrams += 1;
-            if let Some(len) = *payload {
-                let peer = table.out_by_peer.entry(*to).or_default();
-                peer.0 += bytes.len() as u64;
-                peer.1 += 1;
-                sent(*to, len);
             }
         }
+        for done in done {
+            let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    /// Waits until every sender has handled what was handed to it before.
+    #[cfg(test)]
+    fn settle(&self) {
+        for jobs in &self.jobs {
+            let (tx, rx) = std::sync::mpsc::channel();
+            jobs.send(Job::Settled(tx)).expect("the sender runs");
+            rx.recv_timeout(Duration::from_secs(5)).expect("the sender settles");
+        }
+    }
+
+    /// Whether frames wait here or in a sender for the next flush.
+    #[cfg(test)]
+    fn frames_waiting(&self) -> bool {
+        self.settle();
+        self.frames.iter().any(|frames| !frames.is_empty())
+            || self
+                .shared
+                .senders
+                .iter()
+                .any(|sender| sender.waiting.load(Ordering::Relaxed))
+    }
+
+    /// The frames held here for the next flush, one per viewer.
+    #[cfg(test)]
+    pub(crate) fn frames_held(&self) -> usize {
+        self.frames.iter().flatten().map(|frame| frame.to.len()).sum()
     }
 }
 
@@ -472,6 +733,54 @@ impl Drop for Hub {
     }
 }
 
+// Puts one datagram in the jobs of its recipients' senders, `to` split among them in order.
+fn split(bytes: Vec<u8>, to: Vec<SocketAddr>, carriage: Carriage, jobs: &mut [Vec<Plain>]) {
+    let Some(&first) = to.first() else {
+        return;
+    };
+    let senders = jobs.len();
+    let bytes = Arc::new(bytes);
+    let sender = sender_of(first, senders);
+    if to.iter().all(|&addr| sender_of(addr, senders) == sender) {
+        jobs[sender].push(Plain {
+            bytes,
+            to,
+            carriage,
+            counted: true,
+        });
+        return;
+    }
+    let mut parts: Vec<Vec<SocketAddr>> = vec![Vec::new(); senders];
+    for addr in to {
+        parts[sender_of(addr, senders)].push(addr);
+    }
+    for (job, to) in jobs.iter_mut().zip(parts) {
+        if !to.is_empty() {
+            job.push(Plain {
+                bytes: bytes.clone(),
+                to,
+                carriage,
+                counted: true,
+            });
+        }
+    }
+}
+
+// The most busy time one of `senders` added since `seen`, which takes their times now.
+fn take_busy(senders: &[SenderShared], seen: &mut [u64]) -> u64 {
+    senders
+        .iter()
+        .zip(seen)
+        .map(|(sender, seen)| {
+            let busy = sender.busy.load(Ordering::Relaxed);
+            let added = busy.saturating_sub(*seen);
+            *seen = busy;
+            added
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 // Closes `connection` from this end with `code` and `reason`: the sealed close to send, None when it was closing
 // already. The loop knows of this end, so its address needs no release.
 fn close(connection: &mut Connection, code: CloseCode, reason: &[u8], now: Instant) -> Option<Vec<u8>> {
@@ -479,12 +788,18 @@ fn close(connection: &mut Connection, code: CloseCode, reason: &[u8], now: Insta
         return None;
     }
     let payload = close_payload(code, reason);
-    let sealed = connection.sealer.seal(Frame::Close, &payload);
-    connection.state = State::Closing {
-        reply: Some(payload),
-        released: true,
-    };
-    connection.since = now;
+    let sealed = connection.link.sealer.seal(Frame::Close, &payload);
+    connection.begin_closing(Some(payload), true, now);
+    sealed
+}
+
+// Closes a connection the loop heard of from this end, without the loop asking: the loop hears of its end and releases
+// the address.
+fn end_heard(connection: &mut Connection, code: CloseCode, now: Instant) -> Option<Vec<u8>> {
+    let sealed = close(connection, code, &[], now);
+    if let State::Closing { released, .. } = &mut connection.state {
+        *released = false;
+    }
     sealed
 }
 
@@ -496,14 +811,22 @@ fn is_query(datagram: &[u8]) -> bool {
 struct Reader {
     socket: UdpSocket,
     shared: Arc<Shared>,
-    inputs: mpsc::Sender<Input>,
     responder: Responder,
     inits: IpBudget,
     cookies: Shares,
     queries: QueryLimit,
-    queued_queries: Arc<Semaphore>,
-    queued_datagrams: Arc<Semaphore>,
-    voice: std::sync::mpsc::SyncSender<VoiceIn>,
+    voice: std::sync::mpsc::SyncSender<RelayIn>,
+}
+
+// Tells the loop the reader or a sender stopped, also when it panicked: the loop then stops instead of waiting for
+// nothing. The reader stops with it, so the inbox runs dry and the loop hears of it however busy the port is.
+struct Stopped(Arc<Shared>);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        self.0.stop.store(true, Ordering::Relaxed);
+        self.0.inbox.close();
+    }
 }
 
 // What a datagram from the address of a connection leaves to the handshake.
@@ -518,62 +841,52 @@ enum Next {
 
 impl Reader {
     fn run(mut self) {
+        let _stopped = Stopped(self.shared.clone());
         // One byte more than a datagram may have, so a longer one shows as too long.
-        let mut buf = [0u8; MAX_UDP_PAYLOAD + 1];
+        let mut batch = crate::udp_io::RecvBatch::new(MAX_UDP_PAYLOAD + 1);
         let mut swept = Instant::now();
-        while !self.shared.stop.load(Ordering::Relaxed) && !self.inputs.is_closed() {
-            // A timeout, or an error a peer caused (a reset on Windows), only means nothing to read now.
-            if crate::udp_send::wait_readable(&self.socket, SWEEP)
-                && let Ok((len, from)) = self.socket.recv_from(&mut buf)
-                && !self.datagram(&buf[..len], from)
-            {
-                return;
+        while !self.shared.stop.load(Ordering::Relaxed) {
+            if crate::udp_io::wait_readable(&self.socket, SWEEP) && batch.recv(&self.socket) > 0 {
+                let (mut bytes, mut datagrams) = (0, 0);
+                for (datagram, from) in batch.datagrams() {
+                    if self.datagram(datagram, from) {
+                        bytes += datagram.len() as u64;
+                        datagrams += 1;
+                    }
+                }
+                let mut wire = self.shared.reader_wire.lock().expect("the reader's counts");
+                wire.in_bytes += bytes;
+                wire.in_datagrams += datagrams;
             }
             if swept.elapsed() >= SWEEP {
                 swept = Instant::now();
-                if !self.sweep(swept) {
-                    return;
-                }
+                self.sweep(swept);
             }
         }
     }
 
-    // Handles one datagram; false once the loop is gone.
+    // One datagram; true when it counts for the port's traffic: it is no server query, and not too long.
     fn datagram(&mut self, datagram: &[u8], from: SocketAddr) -> bool {
         if is_query(datagram) {
             self.query(datagram, from);
-            return true;
+            return false;
         }
         if datagram.len() > MAX_UDP_PAYLOAD {
-            return true;
+            return false;
         }
         let now = Instant::now();
         let mut out = Vec::new();
-        let mut input = None;
-        let mut voice = None;
+        let mut found = None;
         let next = {
             let mut table = self.shared.table.lock().expect("the game connection table");
-            table.wire.in_bytes += datagram.len() as u64;
-            table.wire.in_datagrams += 1;
             match table.connections.get_mut(&from) {
-                Some(connection) => {
-                    match established(connection, datagram, from, now, &self.queued_datagrams, &mut out) {
-                        Outcome::Nothing => Next::Done,
-                        Outcome::Input(found) => {
-                            input = Some(found);
-                            Next::Done
-                        }
-                        Outcome::Voice(frame) => {
-                            voice = Some(frame);
-                            Next::Done
-                        }
-                        Outcome::VoiceOverShare => {
-                            self.shared.voice.counters.dropped_queue.fetch_add(1, Ordering::Relaxed);
-                            Next::Done
-                        }
-                        Outcome::NotOurs => Next::Restart,
+                Some(connection) => match established(connection, datagram, from, now, &self.shared.inbox, &mut out) {
+                    Outcome::NotOurs => Next::Restart,
+                    outcome => {
+                        found = Some(outcome);
+                        Next::Done
                     }
-                }
+                },
                 None => Next::Handshake,
             }
         };
@@ -581,38 +894,39 @@ impl Reader {
             self.handshake(datagram, from, now, matches!(next, Next::Restart), &mut out);
         }
         self.reply(&out, from);
-        // A frame without a route takes no place in the queue. A full queue drops the frame: voice is lost before the
-        // game traffic waits for it.
-        if let Some(frame) = voice
-            && self.shared.voice.admits(&frame)
-            && self.voice.try_send(frame).is_err()
-        {
-            self.shared.voice.counters.dropped_queue.fetch_add(1, Ordering::Relaxed);
+        let inbox = &self.shared.inbox;
+        match found {
+            Some(Outcome::Hello { binding, bytes }) => {
+                inbox.push_hello(from, binding, bytes);
+            }
+            Some(Outcome::Packet { packet, len }) => {
+                inbox.push(from, packet, len);
+            }
+            Some(Outcome::Malformed) => warn!(%from, "dropped malformed packet"),
+            Some(Outcome::Closed) => inbox.push_closed(from),
+            // A frame without a route takes no place in the queue. A full queue drops the frame: voice is lost before
+            // the game traffic waits for it.
+            Some(Outcome::Voice(frame)) => {
+                if self.shared.voice.admits(&frame) && self.voice.try_send(RelayIn::Frame(frame)).is_err() {
+                    self.shared.voice.counters.dropped_queue.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Some(Outcome::VoiceOverShare) => {
+                self.shared.voice.counters.dropped_queue.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(Outcome::Nothing | Outcome::NotOurs) | None => {}
         }
-        match input {
-            // A game packet holds a place of the packets' share and a hello or a close has room of its own (see
-            // `listen`), so this send never waits for the loop.
-            Some(input) => self.inputs.blocking_send(input).is_ok(),
-            None => true,
-        }
+        true
     }
 
-    // A server query: checked and charged before it takes a place in the queries' share of the queue. Anything else is
-    // dropped without a word, as a full queue drops it.
+    // A server query: checked and charged before it takes a place in the queries' share of the inbox. Anything else is
+    // dropped without a word, as a full share drops it.
     fn query(&mut self, datagram: &[u8], from: SocketAddr) {
         let Some(nonce) = read_query_request(datagram) else {
             return;
         };
-        let Ok(queued) = self.queued_queries.clone().try_acquire_owned() else {
-            return;
-        };
         if self.queries.allow(from.ip(), Instant::now()) {
-            let _ = self.inputs.try_send(Input::Query {
-                from,
-                nonce,
-                len: datagram.len(),
-                queued,
-            });
+            self.shared.inbox.push_query(from, nonce, datagram.len());
         }
     }
 
@@ -669,7 +983,10 @@ impl Reader {
                 table.connections.insert(
                     from,
                     Connection {
-                        sealer: Arc::new(connection.sealer),
+                        link: Arc::new(Link {
+                            sealer: connection.sealer,
+                            open: AtomicBool::new(false),
+                        }),
                         opener: connection.opener,
                         binding: connection.binding,
                         state: State::Handshaken,
@@ -677,7 +994,6 @@ impl Reader {
                         first,
                         answer,
                         answered: now,
-                        queued: Arc::new(Semaphore::new(QUEUED_PER_CONNECTION)),
                         voice_queued: Arc::new(Semaphore::new(VOICE_QUEUED_PER_CONNECTION)),
                     },
                 );
@@ -726,56 +1042,56 @@ impl Reader {
             || table.connections.values().any(|c| c.state == State::Handshaken)
     }
 
-    // Ends what overstayed: a handshake without a hello, a hello the loop did not answer, a close that lingered.
-    fn sweep(&self, now: Instant) -> bool {
+    // Ends what overstayed: a handshake without a hello, a hello the loop did not answer or a join whose client stopped
+    // asking, a close that lingered; and a connection whose key is nearly spent (ADR 0066).
+    fn sweep(&self, now: Instant) {
         let limits = self.shared.limits;
         let mut out = Vec::new();
         let mut closed = Vec::new();
+        let mut gone = Vec::new();
         {
             let mut table = self.shared.table.lock().expect("the game connection table");
-            let mut gone = Vec::new();
             for (&addr, connection) in table.connections.iter_mut() {
                 let age = now.saturating_duration_since(connection.since);
                 match &connection.state {
                     State::Handshaken if age >= limits.hello => gone.push(addr),
                     State::Asked if age >= limits.answer => {
-                        if let Some(sealed) = close(connection, CloseCode::Busy, &[], now) {
-                            out.push((sealed, addr));
-                        }
-                        // The loop heard of it, so it hears of its end and releases the address.
-                        if let State::Closing { released, .. } = &mut connection.state {
-                            *released = false;
-                        }
+                        out.extend(end_heard(connection, CloseCode::Busy, now).map(|sealed| (sealed, addr)));
+                        closed.push(addr);
+                    }
+                    State::Asked | State::Answered(_) | State::Open if connection.link.sealer.spent() => {
+                        out.extend(end_heard(connection, CloseCode::KeyLimit, now).map(|sealed| (sealed, addr)));
                         closed.push(addr);
                     }
                     State::Closing { released: true, .. } if age >= limits.linger => gone.push(addr),
                     _ => {}
                 }
             }
-            for addr in gone {
+            for &addr in &gone {
                 table.remove(addr);
             }
         }
         for (sealed, to) in &out {
-            crate::udp_send::send_one(&self.socket, sealed, *to);
+            crate::udp_io::send_one(&self.socket, sealed, *to);
         }
-        closed
-            .into_iter()
-            .all(|from| self.inputs.blocking_send(Input::Closed { from }).is_ok())
+        for from in closed {
+            self.shared.inbox.push_closed(from);
+        }
+        self.shared.forget_wire(&gone);
     }
 
     fn reply(&self, out: &[Vec<u8>], to: SocketAddr) {
         let (mut bytes, mut datagrams) = (0, 0);
         for datagram in out {
-            if crate::udp_send::send_one(&self.socket, datagram, to) {
+            if crate::udp_io::send_one(&self.socket, datagram, to) {
                 bytes += datagram.len() as u64;
                 datagrams += 1;
             }
         }
         if datagrams > 0 {
-            let mut table = self.shared.table.lock().expect("the game connection table");
-            table.wire.out_bytes += bytes;
-            table.wire.out_datagrams += datagrams;
+            let mut wire = self.shared.reader_wire.lock().expect("the reader's counts");
+            wire.out_bytes += bytes;
+            wire.out_datagrams += datagrams;
         }
     }
 }
@@ -806,10 +1122,26 @@ fn make_room(table: &mut Table, from: SocketAddr, limits: Limits) -> bool {
 }
 
 // What a datagram of a connection did.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "nearly every outcome is a packet: a box would only add an allocation"
+)]
 enum Outcome {
     Nothing,
-    /// It brings this for the loop.
-    Input(Input),
+    /// The connection's hello, of the server's revision: its join goes in line.
+    Hello {
+        binding: [u8; BINDING_LEN],
+        bytes: Vec<u8>,
+    },
+    /// A game packet for the loop, `len` bytes on the wire.
+    Packet {
+        packet: Inbound,
+        len: usize,
+    },
+    /// A packet frame that holds no game packet.
+    Malformed,
+    /// The client closed a connection the loop hears of.
+    Closed,
     /// It brings this voice frame for the relay.
     Voice(VoiceIn),
     /// A voice frame over the connection's share of the relay's queue.
@@ -824,7 +1156,7 @@ fn established(
     datagram: &[u8],
     from: SocketAddr,
     now: Instant,
-    queued_datagrams: &Arc<Semaphore>,
+    inbox: &Inbox,
     out: &mut Vec<Vec<u8>>,
 ) -> Outcome {
     let Some((frame, payload)) = connection.opener.open(datagram) else {
@@ -837,7 +1169,7 @@ fn established(
     if let State::Closing { reply, .. } = &connection.state {
         if frame != Frame::Close
             && let Some(reply) = reply
-            && let Some(sealed) = connection.sealer.seal(Frame::Close, reply)
+            && let Some(sealed) = connection.link.sealer.seal(Frame::Close, reply)
         {
             out.push(sealed);
         }
@@ -846,19 +1178,48 @@ fn established(
     match frame {
         Frame::Hello => match &connection.state {
             State::Handshaken => {
+                // Another revision or no hello at all is closed here, before it waits in line for an answer it could
+                // not read.
+                let code = match Inbound::decode(&payload) {
+                    Some(Inbound::ClientHello { version, .. }) if version == PROTOCOL_VERSION => None,
+                    Some(Inbound::ClientHello { .. }) => Some(CloseCode::Version),
+                    _ => Some(CloseCode::ProtocolError),
+                };
+                if let Some(code) = code {
+                    out.extend(close(connection, code, &[], now));
+                    return Outcome::Nothing;
+                }
                 connection.state = State::Asked;
                 connection.since = now;
                 connection.answer = Vec::new();
-                Outcome::Input(Input::Hello {
-                    from,
+                Outcome::Hello {
                     binding: connection.binding,
                     bytes: payload,
-                })
+                }
+            }
+            // A join waiting in line: the client is still there, and hears how many are ahead of it, at most every half
+            // `RESEND`.
+            State::Asked => {
+                if let Some(ahead) = inbox.ahead(from) {
+                    connection.since = now;
+                    if now.saturating_duration_since(connection.answered) >= RESEND / 2 {
+                        let ahead = u16::try_from(ahead).unwrap_or(u16::MAX);
+                        if let Some(sealed) = connection
+                            .link
+                            .sealer
+                            .seal(Frame::Hello, &Outbound::JoinQueued { ahead }.encode())
+                        {
+                            connection.answered = now;
+                            out.push(sealed);
+                        }
+                    }
+                }
+                Outcome::Nothing
             }
             // A client that did not get the answer asks again every `RESEND`; more often gets nothing.
             State::Answered(hello) => {
                 if now.saturating_duration_since(connection.answered) >= RESEND / 2
-                    && let Some(sealed) = connection.sealer.seal(Frame::Hello, hello)
+                    && let Some(sealed) = connection.link.sealer.seal(Frame::Hello, hello)
                 {
                     connection.answered = now;
                     out.push(sealed);
@@ -873,20 +1234,16 @@ fn established(
                 State::Open => {}
                 _ => return Outcome::Nothing,
             }
-            // Over its share or the share of all game packets the datagram is dropped, as a congested link would lose it.
-            let Ok(queued) = connection.queued.clone().try_acquire_owned() else {
-                return Outcome::Nothing;
-            };
-            let Ok(room) = queued_datagrams.clone().try_acquire_owned() else {
-                return Outcome::Nothing;
-            };
-            Outcome::Input(Input::Datagram {
-                from,
-                bytes: Bytes::from(payload),
-                queued,
-                room,
-            })
+            match Inbound::decode(&payload) {
+                Some(packet) => Outcome::Packet {
+                    packet,
+                    len: payload.len(),
+                },
+                None => Outcome::Malformed,
+            }
         }
+        // Only the server packs packets.
+        Frame::Packets => Outcome::Malformed,
         Frame::Voice => {
             match connection.state {
                 State::Answered(_) => connection.state = State::Open,
@@ -910,16 +1267,8 @@ fn established(
             let heard = connection.heard();
             // A connection the loop never heard of lingers too, so its place is not free at once: the per-address
             // limit then bounds how fast one address can make the server do handshakes.
-            connection.state = State::Closing {
-                reply: None,
-                released: !heard,
-            };
-            connection.since = now;
-            if heard {
-                Outcome::Input(Input::Closed { from })
-            } else {
-                Outcome::Nothing
-            }
+            connection.begin_closing(None, !heard, now);
+            if heard { Outcome::Closed } else { Outcome::Nothing }
         }
     }
 }

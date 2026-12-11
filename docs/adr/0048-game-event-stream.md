@@ -1,6 +1,7 @@
 # Resources receive game events as one stream, in the order the server committed them
 
-Status: Accepted (2026-11-06)
+Status: Accepted (2026-11-06); a session replaced by a rejoin of the same device leaves with the reason `replaced`
+([ADR 0111](0111-rejoin-replaces-the-session-of-the-same-device.md))
 
 ## Context
 
@@ -45,7 +46,7 @@ machinery inside the core.
   - A connect is raised once per new player, when it joins (as a guest or accepted by the auth resource). A repeated
     `ClientHello` raises nothing; a refused connection raises nothing, since there is no player. The same join raises
     `player_connect`, the start of the gamemode's pre-spawn flow ([ADR 0023](0023-prespawn-sdk-seam.md)).
-  - A disconnect is raised by every removal path with its reason: `quit`, `timeout`, `kicked` or `overflow`
+  - A disconnect is raised by every removal path with its reason: `quit`, `timeout`, `kicked`, `overflow` or `replaced`
     ([Disconnect](../protocol/connection.md#disconnect)); resources get `player_disconnect(player, reason)`. The
     operator's kick reason is logged at the call, not carried in the event.
 - **Events are SDK types.** Event payloads address players by `PlayerId` like the rest of the server SDK; the roster

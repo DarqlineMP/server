@@ -1,4 +1,4 @@
-//! `dlmp` bindings: garages, pickups, objects, actors and effects.
+//! `dlmp` bindings: garages, pickups, objects, actors, effects and sounds.
 
 use super::*;
 
@@ -161,6 +161,35 @@ pub(super) fn install(
                 Err(msg) => fail(lua, &msg),
             }
         })?,
+    )?;
+
+    // dlmp.create_sound({url, x, y, z, attach_to?, volume?, distance?, player?, ...}) -> sound | nil, err
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "create_sound",
+        lua.create_function(move |lua, t: Table| {
+            let params = args::parse_sound(&t)?;
+            let result = dispatch::access_deferred(&ctx, |api, sends| {
+                api.add_sound(params)
+                    .map(|(sid, v)| {
+                        sends.extend(v);
+                        sid
+                    })
+                    .map_err(|e| e.to_string())
+            })?;
+            created(lua, &reg, id, result, |sid| LuaSound {
+                id: sid,
+                ctx: ctx.clone(),
+            })
+        })?,
+    )?;
+
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "destroy_sound",
+        lua.create_function(move |lua, s: AnyUserData| destroy_owned(lua, &ctx, &reg, handles::sound_arg(&s)?))?,
     )?;
 
     // dlmp.destroy_effect(effect) -> true | nil, err

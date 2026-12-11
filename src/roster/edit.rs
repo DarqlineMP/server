@@ -195,7 +195,7 @@ impl Roster {
             Some(Some(EditTarget::Object(object))) if !self.objects.contains(object) => {
                 return Err(EditError::ObjectNotFound);
             }
-            Some(Some(EditTarget::Vehicle(vehicle))) if !self.vehicles.iter().any(|v| v.id == vehicle) => {
+            Some(Some(EditTarget::Vehicle(vehicle))) if self.vehicles.get(vehicle).is_none() => {
                 return Err(EditError::VehicleNotFound);
             }
             Some(Some(EditTarget::Pickup(pickup))) if !self.pickups.iter().any(|p| p.id == pickup) => {
@@ -295,9 +295,8 @@ impl Roster {
             EDIT_KIND_VEHICLE => {
                 // Streamed to this player in its scope; a train, a wreck, a vehicle with someone in it or one in use
                 // without a seat (a driven RC, a towed trailer, a winched load) is not edited.
-                let vehicle = self.vehicles.iter().find(|v| {
-                    v.id == id
-                        && c.player.streamed_vehicles.contains(&id)
+                let vehicle = self.vehicles.get(id).filter(|v| {
+                    c.player.streamed_vehicles.contains(&id)
                         && v.scope == c.player.scope
                         && v.train.is_none()
                         && !v.wrecked
@@ -426,7 +425,7 @@ impl Roster {
     /// copy goes away. Only to that player and only for a vehicle streamed to it: other copies and the revision stay, so a
     /// refused proposal moves nothing anywhere.
     pub(crate) fn resend_vehicle_pose(&mut self, player: u32, id: u32) -> Option<Send> {
-        let v = *self.vehicles.iter().find(|v| v.id == id)?;
+        let v = *self.vehicles.get(id)?;
         let now = self.now;
         let (&addr, c) = self.clients.entry_by_id_mut(player)?;
         if !c.player.streamed_vehicles.contains(&id) {

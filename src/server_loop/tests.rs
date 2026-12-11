@@ -13,11 +13,14 @@ use tracing_subscriber::layer::SubscriberExt;
 use crate::config::ServerConfig;
 use crate::control::listener::{self, Limits as ControlLimits};
 use crate::control::{Operator, OperatorCall, Output as ControlOutput};
+use crate::operator::OperatorStatus;
 use crate::resource::ResourceHost;
 use crate::session::Session;
 
 use super::console::{Audit, audit_command, installed_dir};
-use super::{Parts, ServerLoop};
+use super::{
+    FRAME_SHARE_MAX, JOIN_SLOW_TICKS, JOINS_PER_TICK, Load, Pace, Parts, SHED_AFTER, ServerLoop, TAKE_BACK_AFTER,
+};
 
 #[test]
 fn the_audit_trail_keeps_a_line_whole_but_never_a_password() {
@@ -304,6 +307,64 @@ async fn a_reload_whose_folder_is_broken_leaves_the_resource_running() {
 }
 
 #[tokio::test]
+async fn models_reload_off_the_loop_for_the_console_and_for_a_script() {
+    let root = crate::test_support::TempDir::new("console-models");
+    let dir = root.0.join("props");
+    std::fs::create_dir_all(&dir).expect("make resource dir");
+    std::fs::write(
+        dir.join("resource.toml"),
+        "name = \"props\"\ntype = \"gamemode\"\n\n[server]\nscripts = [\"s.lua\"]\n\n\
+         [models.crate]\nmesh = \"crate.glb\"\nbase = 3095\n",
+    )
+    .expect("write manifest");
+    std::fs::write(
+        dir.join("s.lua"),
+        r#"
+        dlmp.add_console_command("remodel", function()
+            dlmp.reload_models("props", function(changed, why)
+                ended = changed and ("changed " .. table.concat(changed, ",")) or why
+            end)
+        end)
+        dlmp.add_console_command("ended", function() print(tostring(ended)) end)
+        "#,
+    )
+    .expect("write script");
+    std::fs::write(dir.join("crate.glb"), crate::resource_models::sample_glb()).expect("write model");
+    let (mut server, _) = server(Vec::new()).await;
+    server.resources_dir = root.0.clone();
+    server.console_line("resource start props");
+    let done = server.loaded_rx.recv().await.expect("read");
+    server.loaded(done);
+    let id = server.resources.resource_id("props").expect("running");
+
+    server.console_line("resource reload_models props");
+    assert_eq!(server.loading, ["props"]);
+    server.console_line("resource reload_models props");
+    assert_eq!(server.loading, ["props"], "a second line begins nothing");
+    let done = server.loaded_rx.recv().await.expect("read");
+    server.loaded(done);
+    assert!(server.loading.is_empty());
+    assert_eq!(
+        server.resources.resource_id("props"),
+        Some(id),
+        "the resource keeps running"
+    );
+
+    std::fs::write(
+        dir.join("crate.glb"),
+        crate::resource_models::textured_glb("Wood", &crate::resource_models::images::encode_png(1, 1, &[9; 4])),
+    )
+    .expect("edit model");
+    server.console_line("remodel");
+    assert_eq!(server.loading, ["props"], "the script's reload began after its step");
+    let done = server.loaded_rx.recv().await.expect("read");
+    server.loaded(done);
+    let answer = server.run_console_line("ended").expect("an answer");
+    assert_eq!(answer.text.trim(), "changed crate");
+    assert_eq!(server.resources.resource_id("props"), Some(id));
+}
+
+#[tokio::test]
 async fn a_remote_start_is_answered_and_audited_when_the_resource_starts() {
     let log = AuditLog::default();
     let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(log.clone()));
@@ -367,6 +428,19 @@ async fn a_shutdown_line_on_the_local_console_ends_the_loop() {
 }
 
 #[tokio::test]
+async fn perf_memory_measures_the_live_lua_memory_and_leaves_the_window_open() {
+    let (mut server, _) = server(Vec::new()).await;
+    server.step(crate::perf::StepKind::Packet, |_| {});
+    let memory = server.run_console_line("perf memory").expect("an answer");
+    assert_eq!(memory.status, OperatorStatus::Success);
+    assert!(memory.text.starts_with("perf memory lua_live_kib="), "{}", memory.text);
+    let report = server.run_console_line("perf").expect("an answer");
+    assert!(report.text.contains("perf step kind=packet n=1 "), "{}", report.text);
+    let wrong = server.run_console_line("perf memory now").expect("an answer");
+    assert_eq!(wrong.status, OperatorStatus::Usage);
+}
+
+#[tokio::test]
 async fn a_storage_step_hands_over_at_most_its_share_of_answers() {
     let (mut server, _) = server(Vec::new()).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -384,4 +458,119 @@ async fn a_storage_step_hands_over_at_most_its_share_of_answers() {
         100 - crate::storage::MAX_ANSWERS_PER_STEP,
         "the rest wait in order"
     );
+}
+
+#[tokio::test]
+async fn frames_wait_past_their_step_for_the_next_flush() {
+    let (mut server, _) = server(Vec::new()).await;
+    let frame = crate::session::Send {
+        to: vec![SocketAddr::from(([127, 0, 0, 1], 9))],
+        packet: crate::protocol::Outbound::RemotePlayerSync {
+            id: 0,
+            player_token: 1,
+            seq: 1,
+            frame: crate::test_support::test_frame(),
+        },
+    };
+    let held = server.step(crate::perf::StepKind::Packet, |s| {
+        s.deliver(std::slice::from_ref(&frame));
+        // A later hand-off of the step, such as a script's answer to the packet, still goes before it.
+        s.deliver(&[]);
+        s.game.frames_held()
+    });
+    assert_eq!(held, 1, "the frame waits past its step");
+    server.step(crate::perf::StepKind::Packet, |s| {
+        s.deliver(std::slice::from_ref(&frame))
+    });
+    assert_eq!(server.game.frames_held(), 2, "with the frames of the next steps");
+    server.flush_frames();
+    assert_eq!(server.game.frames_held(), 0, "and leaves with them at the flush");
+
+    // A close of the address, by the server or by the client, drops the frames for it, so a new connection from it never
+    // gets them.
+    let kick = crate::session::Send::kick(frame.to[0], "bye");
+    server.step(crate::perf::StepKind::Packet, |s| {
+        s.deliver(std::slice::from_ref(&frame));
+        s.deliver(std::slice::from_ref(&kick));
+    });
+    assert_eq!(server.game.frames_held(), 0, "no frame waits for the kicked address");
+    server.step(crate::perf::StepKind::Packet, |s| {
+        s.deliver(std::slice::from_ref(&frame))
+    });
+    server.game_input(crate::transport::Input::Closed { from: frame.to[0] });
+    assert_eq!(server.game.frames_held(), 0, "no frame waits for the closed address");
+}
+
+// Runs `load` for `ticks` reliable ticks of 100 ms, each `busy` of it in steps; the pace after the last.
+fn run_load(load: &mut Load, at: &mut Instant, ticks: u32, busy: f32) -> Pace {
+    let tick = Duration::from_millis(100);
+    let mut pace = None;
+    for _ in 0..ticks {
+        load.busy(tick.mul_f32(busy));
+        *at += tick;
+        pace = Some(load.sample(*at));
+    }
+    pace.expect("a tick")
+}
+
+#[test]
+fn an_idle_loop_lets_joins_in_at_full_pace_and_every_frame_through() {
+    let mut at = Instant::now();
+    let mut load = Load::new(at);
+    let pace = run_load(&mut load, &mut at, 20, 0.2);
+    assert_eq!((pace.joins, pace.frame_share), (JOINS_PER_TICK, 1));
+    let pace = run_load(&mut load, &mut at, 20, 0.7);
+    assert!((1..JOINS_PER_TICK).contains(&pace.joins), "{}", pace.joins);
+    assert_eq!(pace.frame_share, 1);
+}
+
+#[test]
+fn a_loop_at_its_limit_sheds_frames_step_by_step_and_still_lets_joins_in() {
+    let mut at = Instant::now();
+    let mut load = Load::new(at);
+    let pace = run_load(&mut load, &mut at, 20, 1.0);
+    // The first ticks only bring the smoothed load up; then a share more every `SHED_AFTER`.
+    assert!(pace.frame_share > 2 && pace.frame_share <= 1 + 20 * 100 / SHED_AFTER.as_millis() as u32);
+    assert_eq!(pace.joins, 1);
+    let pace = run_load(&mut load, &mut at, 200, 1.0);
+    assert_eq!(pace.frame_share, FRAME_SHARE_MAX);
+    let joins: usize = (0..JOIN_SLOW_TICKS * 4)
+        .map(|_| run_load(&mut load, &mut at, 1, 1.0).joins)
+        .sum();
+    assert_eq!(
+        joins, 4,
+        "one join every {JOIN_SLOW_TICKS} ticks with nothing left to shed"
+    );
+}
+
+#[test]
+fn a_busy_sender_sheds_frames_and_slows_joins_while_the_loop_idles() {
+    let mut at = Instant::now();
+    let mut load = Load::new(at);
+    let tick = Duration::from_millis(100);
+    let mut pace = None;
+    for _ in 0..20 {
+        load.busy(tick.mul_f32(0.1));
+        load.send_busy(tick);
+        at += tick;
+        pace = Some(load.sample(at));
+    }
+    let pace = pace.expect("a tick");
+    assert!(pace.frame_share > 1, "{}", pace.frame_share);
+    assert_eq!(pace.joins, 1);
+}
+
+#[test]
+fn frames_come_back_only_when_the_load_leaves_room_for_them() {
+    let mut at = Instant::now();
+    let mut load = Load::new(at);
+    run_load(&mut load, &mut at, 30, 1.0);
+    let shed = run_load(&mut load, &mut at, 10, 0.8).frame_share;
+    // Busy enough that a share more would cross the limit: it stays.
+    let pace = run_load(&mut load, &mut at, 100, 0.8);
+    assert_eq!(pace.frame_share, shed);
+    let pace = run_load(&mut load, &mut at, 2 * TAKE_BACK_AFTER.as_millis() as u32 / 100, 0.1);
+    assert!(pace.frame_share < shed, "{} < {shed}", pace.frame_share);
+    let pace = run_load(&mut load, &mut at, 1000, 0.1);
+    assert_eq!(pace.frame_share, 1);
 }

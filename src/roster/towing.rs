@@ -193,7 +193,7 @@ impl Roster {
     /// Hitches `trailer_id` to `tractor_id` (checked by the caller), tells everyone the trailer is streamed to (`place`:
     /// every copy is put at the tow bar) and hands the trailer to the tractor's controller.
     pub(crate) fn hitch(&mut self, trailer_id: u32, tractor_id: u32, place: bool) -> Vec<Send> {
-        let Some(v) = self.vehicles.iter_mut().find(|v| v.id == trailer_id) else {
+        let Some(v) = self.vehicles.get_mut(trailer_id) else {
             return Vec::new();
         };
         v.towed_by = Some(tractor_id);
@@ -205,7 +205,7 @@ impl Roster {
     /// Unhitches `trailer_id` and tells everyone it is streamed to. Returns the tractor it left, None if it hung on
     /// nothing.
     pub(crate) fn unhitch(&mut self, trailer_id: u32) -> Option<Unhitched> {
-        let tractor = self.vehicles.iter_mut().find(|v| v.id == trailer_id)?.towed_by.take()?;
+        let tractor = self.vehicles.get_mut(trailer_id)?.towed_by.take()?;
         let mut out = self.trailer_to_streamed(trailer_id, None, false);
         self.reconcile_syncers(self.now, &mut out);
         Some((tractor, out))
@@ -355,7 +355,7 @@ impl Roster {
     /// Hangs `vehicle_id` on the winch of `heli_id` (checked by the caller), tells everyone the vehicle is streamed to
     /// and hands it to the helicopter's controller.
     pub(crate) fn lift(&mut self, vehicle_id: u32, heli_id: u32) -> Vec<Send> {
-        let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vehicle_id) else {
+        let Some(v) = self.vehicles.get_mut(vehicle_id) else {
             return Vec::new();
         };
         v.lifted_by = Some(heli_id);
@@ -367,12 +367,7 @@ impl Roster {
     /// Lets `vehicle_id` go from the winch carrying it and tells everyone it is streamed to. Returns the helicopter it
     /// left, None if nothing carried it.
     pub(crate) fn unlift(&mut self, vehicle_id: u32) -> Option<Unlifted> {
-        let heli = self
-            .vehicles
-            .iter_mut()
-            .find(|v| v.id == vehicle_id)?
-            .lifted_by
-            .take()?;
+        let heli = self.vehicles.get_mut(vehicle_id)?.lifted_by.take()?;
         let mut out = self.lift_to_streamed(vehicle_id, None);
         self.reconcile_syncers(self.now, &mut out);
         Some((heli, out))

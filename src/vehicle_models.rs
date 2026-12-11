@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::vehicles::VehicleVariant;
 use crate::weapons;
 
 /// Marks a model the server does not spawn: train carriages, which come with their engine.
@@ -39,6 +40,280 @@ const PASSENGER_SEATS: [u8; 212] = [
 fn seat_entry(model: u16) -> Option<u8> {
     let idx = usize::from(model.checked_sub(400)?);
     PASSENGER_SEATS.get(idx).copied().filter(|&n| n != NO)
+}
+
+/// Whether `model` is one of the game's vehicle models, `400..=611`.
+pub(crate) fn is_vehicle_model(model: u16) -> bool {
+    (400..=611).contains(&model)
+}
+
+/// The kind of a vehicle model: which frames its model has and how the game moves them. The remote-controlled models are
+/// of the kinds of their full-size likes (the RC Baron a plane, the RC Raider and Goblin helicopters, the others cars).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VehicleKind {
+    Car,
+    MonsterTruck,
+    Quad,
+    Helicopter,
+    Plane,
+    Boat,
+    Train,
+    Bike,
+    Bicycle,
+    Trailer,
+}
+
+/// The game's frame table of each vehicle model `400..=611` (0 car, 1 monster truck, 2 quad, 3 helicopter, 4 plane,
+/// 5 boat, 6 train, 9 bike, 10 bicycle, 11 trailer), measured on the target game build. Indexed by `model - 400`.
+const KINDS: [u8; 212] = [
+    0, 0, 0, 0, 0, 0, 1, 0, 0, 0, // 400
+    0, 0, 0, 0, 0, 0, 0, 3, 0, 0, // 410
+    0, 0, 0, 0, 0, 3, 0, 0, 0, 0, // 420
+    5, 0, 0, 0, 0, 11, 0, 0, 0, 0, // 430
+    0, 0, 0, 0, 1, 0, 5, 3, 9, 6, // 440
+    11, 0, 5, 5, 5, 0, 0, 0, 0, 0, // 450
+    4, 9, 9, 9, 4, 3, 0, 0, 9, 3, // 460
+    0, 2, 5, 5, 0, 0, 4, 0, 0, 0, // 470
+    0, 10, 0, 0, 5, 0, 0, 3, 3, 0, // 480
+    0, 0, 0, 5, 0, 0, 0, 3, 0, 0, // 490
+    0, 3, 0, 0, 0, 0, 0, 0, 0, 10, // 500
+    10, 4, 4, 4, 0, 0, 0, 0, 0, 4, // 510
+    4, 9, 9, 9, 0, 0, 0, 0, 0, 0, // 520
+    0, 0, 0, 0, 0, 0, 0, 6, 6, 4, // 530
+    0, 0, 0, 0, 0, 0, 0, 0, 3, 0, // 540
+    0, 0, 0, 4, 0, 0, 1, 1, 0, 0, // 550
+    0, 0, 0, 3, 0, 0, 0, 0, 0, 6, // 560
+    6, 0, 0, 1, 0, 0, 0, 4, 0, 0, // 570
+    0, 9, 0, 0, 11, 0, 9, 0, 0, 0, // 580
+    6, 11, 4, 4, 0, 5, 0, 0, 0, 0, // 590
+    0, 0, 0, 0, 0, 0, 11, 11, 11, 0, // 600
+    11, 11, // 610
+];
+
+/// The moving and special parts (`misc_*` frames) the mesh of each game vehicle model has among the frames of its kind,
+/// measured on the target game build: the game moves them, or fires, sprays, tows and hitches from them, and a model
+/// without one breaks that feature (a Rhino firing from no barrel throws itself into the air).
+const BASE_PARTS: &[(u16, &[&str])] = &[
+    (403, &["misc_a"]),
+    (406, &["misc_a"]),
+    (407, &["misc_a"]),
+    (412, &["misc_a", "misc_b"]),
+    (424, &["misc_a", "misc_b", "misc_c", "misc_d", "misc_e"]),
+    (432, &["misc_a", "misc_b", "misc_c"]),
+    (434, &["misc_a", "misc_b", "misc_c", "misc_d", "misc_e"]),
+    (435, &["misc_a"]),
+    (443, &["misc_a", "misc_b"]),
+    (450, &["misc_a"]),
+    (477, &["misc_a"]),
+    (485, &["misc_a", "misc_b"]),
+    (486, &["misc_a"]),
+    (495, &["misc_a", "misc_b"]),
+    (513, &["misc_a", "misc_b"]),
+    (514, &["misc_a"]),
+    (515, &["misc_a"]),
+    (519, &["misc_a"]),
+    (520, &["misc_a", "misc_b"]),
+    (524, &["misc_a", "misc_b"]),
+    (525, &["misc_a", "misc_b"]),
+    (530, &["misc_a"]),
+    (531, &["misc_a"]),
+    (532, &["misc_a", "misc_b", "misc_c", "misc_d"]),
+    (534, &["misc_a", "misc_b", "misc_c"]),
+    (535, &["misc_a", "misc_b"]),
+    (536, &["misc_a", "misc_b", "misc_c"]),
+    (539, &["misc_a", "misc_b"]),
+    (544, &["misc_a", "misc_b", "misc_c"]),
+    (552, &["misc_a"]),
+    (564, &["misc_a", "misc_b", "misc_c"]),
+    (566, &["misc_a", "misc_b"]),
+    (567, &["misc_a", "misc_b", "misc_c"]),
+    (568, &["misc_a", "misc_b", "misc_c", "misc_d", "misc_e"]),
+    (575, &["misc_a", "misc_b"]),
+    (576, &["misc_a", "misc_b"]),
+    (577, &["misc_a"]),
+    (582, &["misc_a"]),
+    (583, &["misc_b"]),
+    (584, &["misc_a"]),
+    (591, &["misc_a", "misc_b"]),
+    (592, &["misc_a", "misc_b"]),
+    (601, &["misc_a", "misc_b", "misc_c"]),
+    (603, &["misc_a"]),
+    (606, &["misc_a", "misc_b"]),
+    (607, &["misc_a", "misc_b"]),
+    (610, &["misc_b"]),
+    (611, &["misc_a"]),
+];
+
+/// The `misc_*` frames a resource vehicle model on base `model` must have.
+pub(crate) fn base_parts(model: u16) -> &'static [&'static str] {
+    BASE_PARTS
+        .iter()
+        .find(|(m, _)| *m == model)
+        .map_or(&[], |(_, parts)| parts)
+}
+
+/// The kind of vehicle model `model`; None for a model that is not a vehicle.
+pub(crate) fn vehicle_kind(model: u16) -> Option<VehicleKind> {
+    let k = KINDS.get(usize::from(model.checked_sub(400)?))?;
+    Some(match k {
+        0 => VehicleKind::Car,
+        1 => VehicleKind::MonsterTruck,
+        2 => VehicleKind::Quad,
+        3 => VehicleKind::Helicopter,
+        4 => VehicleKind::Plane,
+        5 => VehicleKind::Boat,
+        6 => VehicleKind::Train,
+        9 => VehicleKind::Bike,
+        10 => VehicleKind::Bicycle,
+        _ => VehicleKind::Trailer,
+    })
+}
+
+/// How many wheels of `model` its controller reports on the ground (`VehicleState.wheels`): two on a bike, none on a
+/// boat or a train (its wheels run on rails), four on every other vehicle (a helicopter's skids, a plane's landing gear
+/// and a trailer's wheels count as such).
+pub(crate) fn wheel_count(model: u16) -> usize {
+    match vehicle_kind(model) {
+        Some(VehicleKind::Bike | VehicleKind::Bicycle) => 2,
+        Some(VehicleKind::Boat | VehicleKind::Train) | None => 0,
+        Some(_) => 4,
+    }
+}
+
+/// The extras of each vehicle model `400..=611`, measured on the target game build: how many its mesh has, and its rules
+/// for choosing them (the `comprules` of the game's vehicle definitions). Indexed by `model - 400`.
+#[rustfmt::skip]
+const EXTRAS: [(u8, u32); 212] = [
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (1, 0x00000000), // 400
+    (0, 0x00000000), (0, 0x00000000), (3, 0x00000000), (1, 0x00000000), (0, 0x00000000), // 405
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (1, 0x00000000), (4, 0x00000000), // 410
+    (2, 0x00000000), (2, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 415
+    (0, 0x00001F10), (0, 0x00000000), (2, 0x00000000), (2, 0x00000000), (1, 0x00000000), // 420
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (2, 0x00003F10), (0, 0x00000000), // 425
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (2, 0x00001F10), (1, 0x00000000), // 430
+    (6, 0x00000000), (0, 0x00000000), (2, 0x00001F10), (0, 0x00001F10), (3, 0x00003210), // 435
+    (6, 0x00000000), (0, 0x00000000), (3, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 440
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00001012), // 445
+    (1, 0x00000000), (0, 0x00000000), (0, 0x00004FFF), (2, 0x00003F01), (0, 0x00004FFF), // 450
+    (3, 0x00004FFF), (4, 0x00000000), (6, 0x30123345), (0, 0x00000000), (1, 0x00000000), // 455
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 460
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 465
+    (3, 0x00000000), (0, 0x00000000), (3, 0x00003012), (0, 0x00000000), (0, 0x00000000), // 470
+    (0, 0x00002FF0), (0, 0x00000000), (1, 0x00000000), (3, 0x00000000), (0, 0x00000000), // 475
+    (0, 0x00002FF0), (0, 0x00000000), (1, 0x00000000), (2, 0x00000000), (1, 0x00000000), // 480
+    (3, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 485
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 490
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (4, 0x00000000), // 495
+    (2, 0x00000000), (0, 0x00000000), (6, 0x00004FFF), (6, 0x00004FFF), (6, 0x00004FFF), // 500
+    (0, 0x00000000), (1, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 505
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 510
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 515
+    (0, 0x00000000), (5, 0x3F341210), (5, 0x1F341210), (0, 0x00000000), (0, 0x00000000), // 520
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 525
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 530
+    (2, 0x00001F10), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 535
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (4, 0x00000000), (0, 0x00000000), // 540
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 545
+    (0, 0x00000000), (0, 0x00000000), (2, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 550
+    (1, 0x00000000), (3, 0x00000000), (2, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 555
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 560
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00002FF0), (0, 0x00000000), (0, 0x00000000), // 565
+    (0, 0x00000000), (2, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 570
+    (0, 0x00002FF0), (0, 0x00002FF0), (0, 0x00000000), (0, 0x00004FFF), (0, 0x00000000), // 575
+    (0, 0x00000000), (5, 0x3F341210), (0, 0x00000000), (2, 0x00000000), (0, 0x00000000), // 580
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 585
+    (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 590
+    (2, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 595
+    (2, 0x00000000), (4, 0x00000000), (0, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 600
+    (4, 0x00000000), (0, 0x00000000), (3, 0x00000000), (0, 0x00000000), (0, 0x00000000), // 605
+    (0, 0x00000000), (0, 0x00000000), // 610
+];
+
+/// The extras a vehicle of game model `model` can show: the frames `extra1` .. its mesh has, as the game counts them.
+pub(crate) fn extra_count(model: u16) -> u8 {
+    model
+        .checked_sub(400)
+        .and_then(|i| EXTRAS.get(usize::from(i)))
+        .map_or(0, |&(count, _)| count)
+}
+
+// A rule of `comprules`, for each of its two groups of three listed extras (4 bits each, 0xF = none): one of them, one
+// only in rain, one of them or none, any of the first five.
+const RULE_ONE: u32 = 1;
+const RULE_ONE_IN_RAIN: u32 = 2;
+const RULE_ONE_OR_NONE: u32 = 3;
+const RULE_ANY: u32 = 4;
+const NO_EXTRA: u32 = 0xF;
+
+/// The extras a new vehicle of game model `model` shows, picked as the game picks them for a vehicle it builds in dry
+/// weather. `count`: the extras the vehicle's own model has (a resource vehicle model's, ADR 0079); a pick past them shows
+/// none. `draw(n)` returns a number below `n` (0 for 0), each as likely.
+pub(crate) fn random_variant(model: u16, count: u8, draw: &mut impl FnMut(u32) -> u32) -> VehicleVariant {
+    let rules = model
+        .checked_sub(400)
+        .and_then(|i| EXTRAS.get(usize::from(i)))
+        .map_or(0, |&(_, rules)| rules);
+    let (rule_a, listed_a) = (rules >> 12 & 0xF, rules & 0xFFF);
+    let (rule_b, listed_b) = (rules >> 28, rules >> 16 & 0xFFF);
+    // Rain never counts: the server has no weather of its own.
+    let valid = |rule: u32| rule != 0 && rule != RULE_ONE_IN_RAIN;
+    // The extras of the model no valid rule lists; none when the first group may take any.
+    let unlisted = || -> Vec<u32> {
+        if valid(rule_a) && rule_a == RULE_ANY {
+            return Vec::new();
+        }
+        let listed = |group: u32| (0..3).map(move |i| group >> (4 * i) & 0xF);
+        let mut taken = Vec::new();
+        if valid(rule_a) {
+            taken.extend(listed(listed_a));
+        }
+        if valid(rule_b) {
+            taken.extend(listed(listed_b));
+        }
+        (0..u32::from(count)).filter(|e| !taken.contains(e)).collect()
+    };
+    let any_unlisted = |draw: &mut dyn FnMut(u32) -> u32| -> Option<u32> {
+        let free = unlisted();
+        (draw(3) < 2 && !free.is_empty()).then(|| free[draw(free.len() as u32) as usize])
+    };
+    let first = if valid(rule_a) {
+        choose(rule_a, listed_a, draw)
+    } else {
+        any_unlisted(draw)
+    };
+    let second = if valid(rule_b) {
+        choose(rule_b, listed_b, draw)
+    } else if valid(rule_a) {
+        any_unlisted(draw)
+    } else {
+        None
+    };
+    [first, second].map(|e| e.filter(|&e| e < u32::from(count)).map(|e| e as u8))
+}
+
+// One extra of a group by its rule, as the game draws it.
+fn choose(rule: u32, group: u32, draw: &mut dyn FnMut(u32) -> u32) -> Option<u32> {
+    // The game counts the listed extras up to the last one that is not 0.
+    let mut listed = 0;
+    let mut rest = group;
+    while rest != 0 {
+        listed += u32::from(rest & 0xF != NO_EXTRA);
+        rest >>= 4;
+    }
+    let nth = |n: u32| Some(group >> (4 * n) & 0xF);
+    match rule {
+        RULE_ONE | RULE_ONE_IN_RAIN => nth(draw(listed)),
+        RULE_ONE_OR_NONE => draw(listed + 1).checked_sub(1).and_then(nth),
+        RULE_ANY => Some(draw(5)),
+        _ => None,
+    }
+}
+
+/// Whether a resource vehicle model (ADR 0079) may take `model` as its base: any vehicle the server spawns. A train
+/// carriage comes with its engine, so a model takes one as its base only to replace it (ADR 0081). The vehicle keeps
+/// every feature the game ties to its base's model number.
+pub(crate) fn is_vehicle_base(model: u16) -> bool {
+    is_spawnable(model)
 }
 
 /// Whether the server spawns `model`: a vehicle model other than a train carriage.
@@ -308,6 +583,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_resource_vehicle_takes_any_spawned_vehicle_as_its_base() {
+        for base in [
+            451, 596, 407, 432, 525, 531, 514, 420, 530, 441, 520, 435, 522, 473, 538, 449, 481,
+        ] {
+            assert!(is_vehicle_base(base), "{base}");
+        }
+        for not_base in [569, 570, 590, 399, 612, 3095] {
+            assert!(!is_vehicle_base(not_base), "{not_base}");
+        }
+    }
+
+    #[test]
+    fn every_vehicle_model_has_its_kind() {
+        assert_eq!(vehicle_kind(451), Some(VehicleKind::Car));
+        assert_eq!(vehicle_kind(406), Some(VehicleKind::MonsterTruck));
+        assert_eq!(vehicle_kind(471), Some(VehicleKind::Quad));
+        assert_eq!(vehicle_kind(487), Some(VehicleKind::Helicopter));
+        assert_eq!(vehicle_kind(465), Some(VehicleKind::Helicopter));
+        assert_eq!(vehicle_kind(464), Some(VehicleKind::Plane));
+        assert_eq!(vehicle_kind(430), Some(VehicleKind::Boat));
+        assert_eq!(vehicle_kind(538), Some(VehicleKind::Train));
+        assert_eq!(vehicle_kind(522), Some(VehicleKind::Bike));
+        assert_eq!(vehicle_kind(509), Some(VehicleKind::Bicycle));
+        assert_eq!(vehicle_kind(435), Some(VehicleKind::Trailer));
+        assert_eq!(vehicle_kind(441), Some(VehicleKind::Car));
+        assert_eq!(vehicle_kind(399), None);
+        assert_eq!(vehicle_kind(612), None);
+    }
+
+    #[test]
     fn seat_table_covers_known_models() {
         assert_eq!(seat_count(400), 4); // landstalker
         assert_eq!(seat_count(411), 2); // infernus
@@ -371,5 +676,70 @@ mod tests {
         assert_eq!(guns(441), None, "the rc bandit only blows up");
         assert!(vehicle_weapon(425).unwrap().range > 0.0);
         assert!(has_turret(FIRETRUCK) && has_water_cannon(SWAT_VAN) && !has_water_cannon(RHINO));
+    }
+
+    // Draws the numbers of `script` in turn, each checked to be below the bound the pick asks for.
+    fn scripted(script: &[u32]) -> impl FnMut(u32) -> u32 + '_ {
+        let mut next = script.iter();
+        move |n| {
+            let v = *next.next().expect("a draw the script has");
+            assert!(v < n.max(1), "{v} drawn below {n}");
+            v
+        }
+    }
+
+    const MULE: u16 = 414;
+    const CADDY: u16 = 457;
+    const PCJ: u16 = 521;
+    const MESA: u16 = 502;
+    const TAXI: u16 = 420;
+
+    #[test]
+    fn a_model_without_rules_shows_one_of_its_extras_twice_in_three() {
+        assert_eq!(extra_count(MULE), 4);
+        assert_eq!(random_variant(MULE, 4, &mut scripted(&[1, 3])), [Some(3), None]);
+        assert_eq!(random_variant(MULE, 4, &mut scripted(&[2])), [None, None]);
+        // A resource vehicle model with fewer extras picks among its own.
+        assert_eq!(random_variant(MULE, 2, &mut scripted(&[0, 1])), [Some(1), None]);
+    }
+
+    #[test]
+    fn the_rules_pick_from_their_listed_extras() {
+        // The Caddy: one of extras 5, 4, 3 or none, and one of 2, 1 or none (the game counts a group's extras up to its
+        // last one that is not 0, so its 0 is never drawn).
+        assert_eq!(random_variant(CADDY, 6, &mut scripted(&[1, 2])), [Some(5), Some(1)]);
+        assert_eq!(random_variant(CADDY, 6, &mut scripted(&[0, 0])), [None, None]);
+        // The PCJ-600: always one of 0, 1, 2, and one of 4, 3 or none.
+        assert_eq!(random_variant(PCJ, 5, &mut scripted(&[2, 2])), [Some(2), Some(3)]);
+        assert_eq!(random_variant(PCJ, 5, &mut scripted(&[0, 0])), [Some(0), None]);
+        // A listed extra past a resource vehicle model's own shows none.
+        assert_eq!(random_variant(PCJ, 1, &mut scripted(&[2, 0])), [None, None]);
+        // Any of the first five, and nothing else beside it.
+        assert_eq!(random_variant(MESA, 6, &mut scripted(&[4, 0])), [Some(4), None]);
+        // Rules over a mesh without extras show nothing.
+        assert_eq!(extra_count(TAXI), 0);
+        assert_eq!(random_variant(TAXI, 0, &mut scripted(&[0, 0])), [None, None]);
+    }
+
+    #[test]
+    fn every_pick_is_an_extra_its_model_has() {
+        let mut seed = 0x2545_F491_u32;
+        let mut draw = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            if n == 0 { 0 } else { seed % n }
+        };
+        for model in 400..=611 {
+            let count = extra_count(model);
+            for _ in 0..64 {
+                let [first, second] = random_variant(model, count, &mut draw);
+                for e in [first, second].into_iter().flatten() {
+                    assert!(e < count, "model {model}: extra {e} of {count}");
+                }
+            }
+        }
+        // Trains have none.
+        assert!([449, 537, 538, 569, 570, 590].iter().all(|&m| extra_count(m) == 0));
     }
 }

@@ -499,3 +499,118 @@ fn set_spawn_point_binding_overrides_the_policy() {
     assert_eq!(sp.heading, 180.0);
     assert_eq!(sp.interior, 4, "a rejected point keeps the last one");
 }
+
+#[test]
+fn clothes_bindings_wear_remove_and_read_by_slot_name() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            dlmp.set_timer(50, 1, function()
+                local p = dlmp.get_player(0)
+                assert(p:clothes().torso == "vest")
+                assert(p:wear_clothes("tshirtwhite") == true)
+                assert(p:wear_clothes("cowboy") == true)
+                local ok, err = p:wear_clothes("no_such_look")
+                assert(ok == nil and err:find("no clothing item"), err)
+                local ok2, err2 = p:remove_clothes("feet")
+                assert(ok2 == nil and err2:find("no body slot"), err2)
+                local c = p:clothes()
+                probe(c.torso .. " " .. c.hat .. " " .. c.shoes)
+                assert(p:remove_clothes("hat") == true)
+                assert(p:remove_clothes("torso") == true)
+                c = p:clothes()
+                probe(tostring(c.hat) .. " " .. c.torso)
+            end)
+            "#,
+    );
+    let base = h.session.now();
+    h.tick_timers(base + Duration::from_millis(60));
+    assert_eq!(*log.borrow(), vec!["tshirtwhite cowboy sneakerbincblk", "nil vest"]);
+}
+
+#[test]
+fn texture_bindings_set_take_off_and_read_an_entity_s_textures() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let (image, file) = crate::resource_models::images::test_image(7);
+    let images = crate::resource_models::DeclaredImage {
+        name: "red".to_string(),
+        image,
+    };
+    let parts = crate::client_files::DeclaredParts {
+        images: vec![images],
+        image_files: vec![file],
+        ..Default::default()
+    };
+    let run = crate::client_files::ClientResource::with_parts("t", 1, Vec::new(), parts).unwrap();
+    h.session
+        .api()
+        .add_client_resource(std::sync::Arc::new(run))
+        .expect("fits");
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            dlmp.set_timer(50, 1, function()
+                local p = dlmp.get_player(0)
+                assert(p:set_texture("bfori_clothes", "red") == true)
+                local ok, err = p:set_texture("bfori_clothes", "blue")
+                assert(ok == nil and err:find("no image or screen of that name"), err)
+                local ok2, err2 = p:set_texture("paintjob", "red")
+                assert(ok2 == nil and err2:find("only a vehicle"), err2)
+                probe(p:textures().bfori_clothes)
+                assert(p:set_texture("bfori_clothes", nil) == true)
+                probe(tostring(next(p:textures())))
+            end)
+            "#,
+    );
+    let base = h.session.now();
+    h.tick_timers(base + Duration::from_millis(60));
+    assert_eq!(*log.borrow(), vec!["t.red", "nil"]);
+}
+
+#[test]
+fn animation_bindings_replace_restore_and_list_a_player_s_clips() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let block = crate::resource_animations::DeclaredBlock {
+        name: "walks".to_string(),
+        bytes: vec![7; 16],
+        clips: vec!["strut".to_string()],
+    };
+    let parts = crate::client_files::DeclaredParts {
+        animations: vec![block],
+        ..Default::default()
+    };
+    let run = crate::client_files::ClientResource::with_parts("t", 1, Vec::new(), parts).unwrap();
+    h.session
+        .api()
+        .add_client_resource(std::sync::Arc::new(run))
+        .expect("fits");
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            dlmp.set_timer(50, 1, function()
+                local p = dlmp.get_player(0)
+                assert(p:replace_animation("ped", "walk_civi", "t.walks/strut") == true)
+                local ok, err = p:replace_animation("ped", "walk_civi", "t.walks/none")
+                assert(ok == nil and err:find("no clip of that name"), err)
+                local ok2, err2 = p:restore_animation("ped")
+                assert(ok2 == nil and err2:find("a block and a clip"), err2)
+                probe(p:replaced_animations()["ped/walk_civi"])
+                assert(p:restore_animation() == true)
+                probe(tostring(next(p:replaced_animations())))
+            end)
+            "#,
+    );
+    let base = h.session.now();
+    h.tick_timers(base + Duration::from_millis(60));
+    assert_eq!(*log.borrow(), vec!["t.walks/strut", "nil"]);
+}

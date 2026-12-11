@@ -5,7 +5,7 @@ local markers = {}
 dlmp.add_command_handler("marker", function(player, arg)
     if arg == "off" then
         for _, marker in ipairs(markers) do
-            dlmp.destroy_marker(marker)
+            dlmp.destroy_objective_marker(marker)
         end
         markers = {}
         return true
@@ -23,7 +23,7 @@ dlmp.add_command_handler("marker", function(player, arg)
         local x, y, z = player:position()
         spec = { x = x + 40, y = y, z = z, icon = "flag", text = "Objective" }
     end
-    local marker, err = dlmp.create_marker(spec)
+    local marker, err = dlmp.create_objective_marker(spec)
     if marker then
         markers[#markers + 1] = marker
     end

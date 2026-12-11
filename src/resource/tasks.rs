@@ -6,6 +6,7 @@ use tracing::warn;
 
 use super::actions::{self, fail, ok_true};
 use super::dispatch::{self, SharedDispatch, Watchdog, WatchdogScope};
+use super::lua_time::{Call, CallKind};
 use super::registry::SharedRegistries;
 use super::{AUTH_FAILED_TEXT, ResourceId};
 use crate::sdk::PlayerId;
@@ -20,6 +21,8 @@ pub(crate) type PendingKey = (PlayerId, u32);
 pub(crate) struct TaskEntry {
     pub resource: ResourceId,
     pub thread: Thread,
+    /// The function the task runs: its place names the task in `perf`.
+    pub func: Function,
     pub ticket: u64,
     /// The waiting connection the task signs in: an error that ends the task turns the connection away, and the end of
     /// the connection without a decision drops the task.
@@ -109,9 +112,9 @@ pub(crate) fn install(
                 {
                     // The code before the first wait is part of the caller's callback.
                     let scope = owner.watchdog.arm_within();
-                    let mut call = MultiValue::from_vec(vec![Value::Function(f)]);
+                    let mut call = MultiValue::from_vec(vec![Value::Function(f.clone())]);
                     call.extend(args);
-                    run(lua, &owner, &scope, thread, call, pending);
+                    run(lua, &owner, &scope, thread, f, call, pending);
                 }
                 // Moving the hook back restarts its instruction count, so a loop of short tasks would never reach a
                 // check in the caller.
@@ -162,13 +165,15 @@ stack traceback:",
     message
 }
 
-/// Runs `thread` with `args` until it suspends or ends, within the deadline `scope` armed. A suspended task is kept
-/// with its ticket; one that failed or ran past the deadline is logged, and the connection it signs in is turned away.
+/// Runs `thread`, the task of `func`, with `args` until it suspends or ends, within the deadline `scope` armed. A
+/// suspended task is kept with its ticket; one that failed or ran past the deadline is logged, and the connection it
+/// signs in is turned away.
 pub(crate) fn run(
     lua: &Lua,
     owner: &Owner,
-    scope: &WatchdogScope,
+    scope: &WatchdogScope<'_>,
     thread: Thread,
+    func: Function,
     args: MultiValue,
     pending: Option<PendingKey>,
 ) {
@@ -202,6 +207,7 @@ pub(crate) fn run(
             Some(&Value::Integer(ticket)) if ticket > 0 => owner.registries.borrow_mut().tasks.push(TaskEntry {
                 resource: owner.resource,
                 thread,
+                func,
                 ticket: ticket as u64,
                 pending,
             }),
@@ -228,11 +234,12 @@ pub(crate) fn may_resume(owner: &Owner, task: &TaskEntry) -> bool {
     matches!(waits, Ok(Some(true)))
 }
 
-/// Resumes `task` with its answer, on a time limit of its own.
-pub(crate) fn resume(lua: &Lua, owner: &Owner, task: TaskEntry, answer: mlua::Result<MultiValue>) {
-    let scope = owner.watchdog.arm();
+/// Resumes `task` with the answer to its `waited` request (`storage`, `HTTP`), on a time limit of its own.
+pub(crate) fn resume(lua: &Lua, owner: &Owner, task: TaskEntry, answer: mlua::Result<MultiValue>, waited: &str) {
+    let func = task.func.clone();
+    let scope = owner.watchdog.arm(Call::new(CallKind::Task, waited, &func));
     match answer {
-        Ok(args) => run(lua, owner, &scope, task.thread, args, task.pending),
+        Ok(args) => run(lua, owner, &scope, task.thread, task.func, args, task.pending),
         Err(e) => failed(owner, task.pending, &e.to_string()),
     }
 }

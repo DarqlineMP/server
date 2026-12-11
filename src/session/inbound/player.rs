@@ -16,7 +16,7 @@ use crate::pickups::PickupBehavior;
 use crate::protocol::VEHICLE_MAX_MOVE_SPEED;
 use crate::protocol::{DEFAULT_DEATH_POSE, Frame, MAX_WEAPON_STATE, NO_AIM_TARGET, Outbound, is_death_pose};
 use crate::roster::PICKUP_TOUCH_RADIUS;
-use crate::roster::{Flood, TouchOutcome, frame_plausible};
+use crate::roster::{Flood, FrameSubject, TouchOutcome, frame_plausible};
 use crate::session::{Send, Session};
 use crate::vitals::RAISE_MARGIN;
 
@@ -60,16 +60,8 @@ impl Session {
         // server granted.
         let (
             sender_id,
-            skin,
-            variant,
-            walk_style,
-            fight_style,
-            headless,
-            gravity,
-            damage_group,
             player_token,
             auth_alive,
-            auth_epoch,
             just_spawned,
             pause_changed,
             weapon_switch,
@@ -78,6 +70,7 @@ impl Session {
             reload,
             aim_claim,
             suspicion,
+            relayed_count,
             mut frame,
         ) = {
             let Some(client) = self.roster.validate(from) else {
@@ -124,18 +117,11 @@ impl Session {
             relayed.on_fire = client.player.on_fire();
             client.player.relay_special_action(&mut relayed);
             (relayed.hp, relayed.armor) = client.player.vital();
+            client.player.relayed_frames = client.player.relayed_frames.wrapping_add(1);
             (
                 client.player.id,
-                client.player.skin,
-                client.player.variant,
-                client.player.walk_style,
-                client.player.fight_style,
-                client.player.headless,
-                client.player.gravity_live,
-                client.player.damage_group,
                 client.conn.token(),
                 outcome.alive,
-                outcome.epoch,
                 outcome.just_spawned,
                 outcome.pause_changed,
                 outcome.weapon_switch,
@@ -144,6 +130,7 @@ impl Session {
                 outcome.reload,
                 aim_claim,
                 suspicion,
+                client.player.relayed_frames,
                 relayed,
             )
         };
@@ -218,7 +205,6 @@ impl Session {
         );
 
         frame.alive = auth_alive;
-        frame.death_epoch = auth_epoch;
         // Death commits only on the DeathReport, so a frame may carry hp <= 0 while the server still holds the player alive.
         // Relaying alive with lethal hp would make remotes drop the puppet to 0 without a die task (the pose desync ADR 0017
         // fixes), so lethal hp is not relayed while server-alive.
@@ -227,30 +213,28 @@ impl Session {
         }
 
         // Relay verbatim to the players it is shown to, stamping the sender's generation (player_token) and seq so
-        // receivers can drop stale/out-of-order packets and never confuse a reused id with the old owner.
-        let others = self.roster.streamed_to(sender_id);
-        sends.extend(
-            self.roster
-                .split_by_relation(sender_id, others)
-                .into_iter()
-                .map(|(to, relation)| Send {
-                    to,
-                    packet: Outbound::RemotePlayerSync {
-                        id: sender_id,
-                        player_token,
-                        seq,
-                        frame,
-                        skin,
-                        variant,
-                        walk_style,
-                        fight_style,
-                        headless,
-                        damage_group,
-                        relation,
-                        gravity,
-                    },
-                }),
-        );
+        // receivers can drop stale/out-of-order packets and never confuse a reused id with the old owner. A viewer far
+        // away, or any while the loop is behind, gets only some of the frames that change nothing it replays as an edge.
+        let edge = just_spawned
+            || pause_changed.is_some()
+            || weapon_switch.is_some()
+            || key_release.is_some()
+            || key_change.is_some()
+            || reload.is_some();
+        let others = self
+            .roster
+            .frame_viewers(FrameSubject::Player(sender_id), None, frame.pos, relayed_count, edge);
+        if !others.is_empty() {
+            sends.push(Send {
+                to: others,
+                packet: Outbound::RemotePlayerSync {
+                    id: sender_id,
+                    player_token,
+                    seq,
+                    frame,
+                },
+            });
+        }
         Ok(sends)
     }
 

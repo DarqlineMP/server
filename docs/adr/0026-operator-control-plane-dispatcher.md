@@ -1,8 +1,7 @@
 # The operator console is a typed, socket-free dispatcher over the server facade
 
-Status: Accepted (2026-07-07); operators also reach the console remotely over the control channel
-([ADR 0062](0062-secure-control-channel.md)), and the dispatcher is a private module of the library
-([ADR 0063](0063-server-loop-in-the-library.md))
+Status: Accepted (2026-07-07); revised 2026-11-26: operators also reach the console over the control channel
+([ADR 0062](0062-secure-control-channel.md)), and the dispatcher is a private module of the library.
 
 ## Context
 

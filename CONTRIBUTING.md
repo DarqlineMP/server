@@ -42,6 +42,21 @@ Thank you for helping with the DarqlineMP server. Bug reports, fixes, documentat
   sh scripts/mysql-for-tests.sh stop mariadb 11.8
   ```
 
+- A change to the game connection (`game/`) or to how the server reads the network also runs the fuzz targets in
+  [`fuzz/`](fuzz/fuzz_targets) for a while each. They need Linux, stable Rust and
+  [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz); without a sanitizer they build on the stable toolchain:
+
+  ```sh
+  cargo install cargo-fuzz
+  cargo fuzz list
+  cargo fuzz run -s none session_datagram -- -max_total_time=600
+  ```
+
+  A crash is fixed together with a test that repeats it. The game connection's known-answer vectors,
+  [`docs/fixtures/protocol/game_connection.txt`](docs/fixtures/protocol/game_connection.txt), come from an
+  implementation of their own in [`scripts/game_connection_vectors.py`](scripts/game_connection_vectors.py)
+  (`uv run scripts/game_connection_vectors.py` writes them); `cargo test` checks the crate against them.
+
 - Write code comments and documentation in US English. A comment says what the code cannot: the reason for a
   non-obvious choice, an invariant, a trap. Update the documentation in `docs/` when behavior changes.
 - New dependencies need a reason; their licenses must pass `cargo deny check` ([`deny.toml`](deny.toml)).

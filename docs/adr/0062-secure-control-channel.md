@@ -1,38 +1,35 @@
 # A TLS control channel next to the game's UDP, pinned to the server identity
 
-Status: Accepted (2026-11-16); since [ADR 0066](0066-encrypted-game-connection.md) the game connection is encrypted too: `ServerHello` carries no
-signature, and the session secret no longer travels in clear
+Status: Accepted (2026-11-16); revised 2026-12-11: the game connection is encrypted too
+([ADR 0066](0066-encrypted-game-connection.md)), so `ServerHello` and the session secret travel inside it.
 
 ## Context
 
-Game traffic is not encrypted, so nothing secret can travel in a game packet: not a password or a one-time code a
-player types into a login form, and not an operator's console session. Web login
+The game protocol has no request-and-reply layer for secrets: not for a password or a one-time code a player types
+into a login form, and not for an operator's console session, which must not depend on a game connection at all. Web login
 ([ADR 0055](0055-web-auth-assertion.md)) solves the first for a server that runs its own HTTPS site, but a server that
 keeps accounts locally would need a site and a certificate just to take a password. The operator console
-([ADR 0026](0026-operator-control-plane-dispatcher.md)) had only its standard-input adapter. Voice chat
-([ADR 0051](0051-server-relayed-voice-chat.md)) will need a place to hand out its tickets.
+([ADR 0026](0026-operator-control-plane-dispatcher.md)) had only its standard-input adapter.
 
-All three need the same thing: an encrypted, authenticated connection to this server, without a certificate authority,
+Both need the same thing: an encrypted, authenticated connection to this server, without a certificate authority,
 that carries small requests and their answers.
 
 ## Decision
 
-- **A separate TCP connection with standard TLS 1.3.** The game's UDP protocol is unchanged apart from announcing the
-  port. The server uses a maintained TLS library and enables TLS 1.3 only; there is no plain-text mode, no fallback
+- **A separate TCP connection with standard TLS 1.3.** The game connection only announces the port. The server uses a maintained TLS library and enables TLS 1.3 only; there is no plain-text mode, no fallback
   and no cryptography of the project's own. The wire is in [Secure control channel](../protocol/control-channel.md).
 - **The certificate is the server identity.** The server presents a self-signed certificate over its Ed25519 identity
   key, the key the launcher already pins from the server list or remembers on first connect. A client completes the
   handshake only with the holder of the key it pinned. The channel therefore inherits the trust a player or an
   operator already has in the server, and adds no second key to manage.
-- **`ServerHello` announces the port.** `control_port` is signed with the rest of `ServerHello`. By default it is the
+- **`ServerHello` announces the port.** `control_port` travels inside the encrypted game connection. By default it is the
   game port's number and shares the TCP listener of the client files: a TLS connection and an HTTP request differ in
   their first byte. An operator who opened one port number for UDP and TCP opens nothing new.
 - **Two roles, one frame format.** A *player* channel is bound to a game connection: it presents that connection's
   player id and session secret inside TLS and, when the connection brought a credential
   ([ADR 0053](0053-server-scoped-credential-proof.md)), a signature by that credential over the TLS exporter value
-  of this very connection. The signature of `ServerHello` covers the credential the connection holds, so a client
-  that sent one never joins a connection that holds none or another, and never opens a channel where the server would
-  ask for no proof. An *operator* channel presents an operator's name and token and depends on no game connection. A
+  of this very connection. A game connection holds the credential its own `ClientHello` proved, so a client that sent
+  one knows the server asks for its proof. An *operator* channel presents an operator's name and token and depends on no game connection. A
   role reaches only its own consumer.
 - **Requests are typed per consumer.** A request names a consumer, that consumer's schema version and a request id;
   the reply carries a status and the consumer's body. The first consumers are `auth` (a login request for the
@@ -63,17 +60,16 @@ that carries small requests and their answers.
 
 ## Consequences
 
-- The wire revision changes: `ServerHello` grows by `control_port` to 155 bytes, and its signature also covers the
-  credential key the connection holds.
+- `ServerHello` carries `control_port`.
 - The server depends on `rustls` with the `ring` provider (through `tokio-rustls`), on `rcgen` for the
   certificate, and on `argon2` and `ring` for the auth resource's primitives. The frames, the pinned TLS setup and a blocking client live in a small crate of their own,
   `darqlinemp-control`, which the game client links too.
 - The identity key now also signs TLS handshakes. The messages are domain-separated: TLS signs under its own context
   string, the game protocol under `DarqlineMP ...\0` prefixes.
 - A player connection without a credential (a development client started without the launcher) binds its channel by
-  the session secret alone. That secret travels in clear over UDP, so for such a connection the channel is no
-  stronger against an attacker on the network path than the game session itself. A connection with a credential is:
-  the attacker cannot sign the exporter value.
+  the session secret alone, which travels only inside the game connection's encryption and the channel's, so the
+  binding is as strong as the game connection. A connection with a credential is stronger still: only the credential
+  can sign the exporter value.
 - A resource console command answers a remote operator with what it printed; the console's own commands now return
   their answer as text, and the local console logs that text.
 - A pinned key is now worth more, so replacing it must not strand the players who hold it. The server can rotate
@@ -83,8 +79,8 @@ that carries small requests and their answers.
 
 ## Alternatives considered
 
-- **Encrypting the game's UDP protocol.** A different project: it changes every packet and still needs a reliable
-  request and reply layer on top. Rejected for this purpose.
+- **Carrying the requests on the game connection.** It would need a reliable request and reply layer of its own, and
+  an operator console would need a game connection. Rejected.
 - **A separate TLS key, signed by the identity key.** Needed only for a TLS library without Ed25519. It adds a
   delegation statement and its own verification code on the client. Rejected: the chosen library signs with Ed25519.
 - **Raw public keys (RFC 7250) instead of a certificate.** The cleanest fit for a pinned key, but few TLS stacks

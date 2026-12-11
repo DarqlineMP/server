@@ -63,7 +63,7 @@ startup = ["accounts", "demo"]
 # The resource that decides who gets in (logins, accounts, whitelists). Until it accepts a connection, the other
 # resources do not see that player. Unset or empty lets everyone in as a guest. The name must be in
 # `[resources] startup`; while that resource is not running nobody gets in, and stopping it disconnects everyone. The
-# shipped `accounts` keeps one profile per launcher device and turns away a client started without the launcher.
+# shipped `accounts` keeps one profile per launcher installation and turns away a client started without the launcher.
 # Env: DARQLINEMP_AUTH_RESOURCE
 # resource = "accounts"
 
@@ -142,3 +142,8 @@ distance = 40
 # command `perf` prints the same report at any time.
 # Env: DARQLINEMP_METRICS_LOG_INTERVAL_SECONDS
 log_interval_seconds = 0
+# Milliseconds a call into a resource's Lua (an event handler, a timer, a command, an export and the like) may take
+# before the log warns about it, with the resource and the place in its code: 0..1000; 0 warns about none. Every call
+# counts in the report's `lua` lines either way.
+# Env: DARQLINEMP_METRICS_SLOW_LUA_CALL_MS
+slow_lua_call_ms = 50

@@ -1,11 +1,14 @@
-//! Handles of labels, blips, markers, gang zones, building removals, checkpoints and colshapes.
+//! Handles of labels, blips, objective markers, world markers, gang zones, building removals, checkpoints and colshapes.
 
 use mlua::{AnyUserData, MetaMethod, Table, UserData, UserDataMethods, Value};
 
 use crate::resource::actions;
 use crate::resource::args;
 use crate::resource::dispatch::{self, SharedDispatch};
-use crate::sdk::{BlipId, BuildingRemovalId, CheckpointId, ColshapeId, GangZoneId, LabelId, MarkerId, SeaLevelId};
+use crate::sdk::{
+    BlipId, BuildingRemovalId, CheckpointId, ColshapeId, GangZoneId, LabelId, MarkerId, SeaLevelId, WorldGravityId,
+    WorldMarkerId, WorldMarkerParams,
+};
 
 use super::players::{LuaPlayer, player_arg};
 use super::vehicles::LuaVehicle;
@@ -90,7 +93,7 @@ impl UserData for LuaBlip {
     }
 }
 
-/// `marker:id()`, `marker:set_text(text)`, `marker:set_color(rgb?)`, `marker:set_position(x, y, z)`; `nil, err` once gone.
+/// `objective_marker:id()`, `:set_text(text)`, `:set_color(rgb?)`, `:set_position(x, y, z)`; `nil, err` once gone.
 pub(crate) struct LuaMarker {
     pub id: MarkerId,
     pub ctx: SharedDispatch,
@@ -101,7 +104,9 @@ impl UserData for LuaMarker {
         methods.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
             Ok(other.borrow::<LuaMarker>().map(|o| o.id == this.id).unwrap_or(false))
         });
-        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(format!("marker:{}", this.id.0)));
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("objective_marker:{}", this.id.0))
+        });
         methods.add_method("id", |_, this, ()| Ok(this.id.0));
         methods.add_method("set_text", |lua, this, text: String| {
             actions::act(lua, &this.ctx, |api| api.set_marker_text(this.id, &text))
@@ -202,6 +207,70 @@ impl UserData for LuaCheckpoint {
                 )),
                 None => actions::fail(lua, &format!("checkpoint {} not found", this.id.0)),
             }
+        });
+    }
+}
+
+/// `world_marker:id()`, `:kind()`, `:players()`, `:set_position(x, y, z)`, `:set_size(size)`, `:set_color(rgb, alpha?)`,
+/// `:set_target(x, y, z)`; reads and writes are `nil, err` once gone.
+pub(crate) struct LuaWorldMarker {
+    pub id: WorldMarkerId,
+    pub ctx: SharedDispatch,
+}
+
+impl LuaWorldMarker {
+    fn edit(&self, lua: &mlua::Lua, edit: impl FnOnce(&mut WorldMarkerParams)) -> mlua::Result<(Value, Value)> {
+        actions::act(lua, &self.ctx, |api| api.edit_world_marker(self.id, edit))
+    }
+}
+
+impl UserData for LuaWorldMarker {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other
+                .borrow::<LuaWorldMarker>()
+                .map(|o| o.id == this.id)
+                .unwrap_or(false))
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("world_marker:{}", this.id.0))
+        });
+        methods.add_method("id", |_, this, ()| Ok(this.id.0));
+        methods.add_method("kind", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.world_marker(this.id))? {
+                Some(m) => Ok((
+                    Value::String(lua.create_string(args::world_marker_kind_name(m.kind))?),
+                    Value::Nil,
+                )),
+                None => actions::fail(lua, &format!("world marker {} not found", this.id.0)),
+            }
+        });
+        methods.add_method("players", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.world_marker_players(this.id))? {
+                Some(ids) => {
+                    let t = lua.create_table()?;
+                    for (i, id) in ids.into_iter().enumerate() {
+                        t.set(i + 1, LuaPlayer::new(id, &this.ctx))?;
+                    }
+                    Ok((Value::Table(t), Value::Nil))
+                }
+                None => actions::fail(lua, &format!("world marker {} not found", this.id.0)),
+            }
+        });
+        methods.add_method("set_position", |lua, this, (x, y, z): (f32, f32, f32)| {
+            this.edit(lua, |m| m.pos = [x, y, z])
+        });
+        methods.add_method("set_size", |lua, this, size: f32| this.edit(lua, |m| m.size = size));
+        methods.add_method("set_color", |lua, this, (color, alpha): (u32, Option<u8>)| {
+            this.edit(lua, |m| {
+                m.color = color;
+                if let Some(alpha) = alpha {
+                    m.alpha = alpha;
+                }
+            })
+        });
+        methods.add_method("set_target", |lua, this, (x, y, z): (f32, f32, f32)| {
+            this.edit(lua, |m| m.target = [x, y, z])
         });
     }
 }
@@ -318,10 +387,42 @@ pub(crate) fn sea_level_arg(ud: &AnyUserData) -> mlua::Result<SeaLevelId> {
         .map_err(|_| mlua::Error::RuntimeError("expected a sea level handle".into()))
 }
 
+/// `world_gravity:id()`. Destroyed by `dlmp.reset_world_gravity`.
+pub(crate) struct LuaWorldGravity {
+    pub id: WorldGravityId,
+}
+
+impl UserData for LuaWorldGravity {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other
+                .borrow::<LuaWorldGravity>()
+                .map(|o| o.id == this.id)
+                .unwrap_or(false))
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("world_gravity:{}", this.id.0))
+        });
+        methods.add_method("id", |_, this, ()| Ok(this.id.0));
+    }
+}
+
+pub(crate) fn world_gravity_arg(ud: &AnyUserData) -> mlua::Result<WorldGravityId> {
+    ud.borrow::<LuaWorldGravity>()
+        .map(|g| g.id)
+        .map_err(|_| mlua::Error::RuntimeError("expected a world gravity handle".into()))
+}
+
 pub(crate) fn building_removal_arg(ud: &AnyUserData) -> mlua::Result<BuildingRemovalId> {
     ud.borrow::<LuaBuildingRemoval>()
         .map(|r| r.id)
         .map_err(|_| mlua::Error::RuntimeError("expected a building removal handle".into()))
+}
+
+pub(crate) fn world_marker_arg(ud: &AnyUserData) -> mlua::Result<WorldMarkerId> {
+    ud.borrow::<LuaWorldMarker>()
+        .map(|m| m.id)
+        .map_err(|_| mlua::Error::RuntimeError("expected a world marker handle".into()))
 }
 
 pub(crate) fn checkpoint_arg(ud: &AnyUserData) -> mlua::Result<CheckpointId> {

@@ -11,32 +11,32 @@ deaths.
 
 A player's damage group is the id of its team while that team's friendly fire is off, and 0 otherwise. The client does
 not receive teams, their names or colors; the group is visible to everyone the player is shown to
-([`RemotePlayerSync`](player.md#remoteplayersync-0x04)), so the membership of such teams is not secret. Two different
+([`PlayerTraits`](player.md#playertraits-0xc7)), so the membership of such teams is not secret. Two different
 players with the same non-zero group are teammates: damage between them is refused before it applies (no hit reaction
 either), on the client's own player and on the remote players, and no `DamageReport` is sent.
 
-There is no dedicated packet: a team change broadcasts nothing, whatever the team's size. Instead the server stamps the
-relation "the sender is a teammate of THIS recipient" (`relation_rev`, `teammate`) into every
-[`RemotePlayerSync`](player.md#remoteplayersync-0x04), [`RemoteVehicleFrame`](vehicles.md#remotevehicleframe-0x3b),
-[`RemoteWeaponShot`](#remoteweaponshot-0x0a), [`RemoteVehicleShot`](vehicles.md#remotevehicleshot-0x48),
-[`RemoteProjectileCreate`](#remoteprojectilecreate-0x31) and [`RemoteSatchelDetonate`](#remotesatcheldetonate-0x33); when
-the recipients of one relay differ in relation, the relay goes out as two packets. [`CreateExplosion`](#createexplosion-0x5a)
-and [`CreateFire`](#createfire-0x5e) carry the relation of their creator to the recipient: a server-made effect has no
-creator frame that would deliver a team change made just before it. The revision is global, grows on every change of any
-group and is compared with wraparound past `u32::MAX` (like `seq`, see
-[Sequence and generation](README.md#sequence-and-generation)).
+The relation "the player is a teammate of THIS recipient" (`relation_rev`, `teammate`) reaches a recipient in
+[`PlayerTraits`](player.md#playertraits-0xc7) with every show and every change: a change of a player's group sends it to
+the players it is shown to, and the player gets the relation of every player shown to it. The server also stamps the
+relation of the sender into every [`RemoteWeaponShot`](#remoteweaponshot-0x0a),
+[`RemoteVehicleShot`](vehicles.md#remotevehicleshot-0x48), [`RemoteProjectileCreate`](#remoteprojectilecreate-0x31) and
+[`RemoteSatchelDetonate`](#remotesatcheldetonate-0x33); when the recipients of one relay differ in relation, the relay goes
+out as two packets. [`CreateExplosion`](#createexplosion-0x5a) and [`CreateFire`](#createfire-0x5e) carry the relation of
+their creator to the recipient: a server-made effect goes out at once, before the `PlayerTraits` of a team change made
+just before it. The revision is global, grows on every change of any group and is compared with wraparound past
+`u32::MAX` (like `seq`, see [Sequence and generation](README.md#sequence-and-generation)).
 
 - **A shot and a volley are judged by their own packet:** the stamp in that packet decides their damage; anything that
   arrives later does not change it.
 - **Everything else (melee, ramming, explosions and fire)** is judged by the value with the newest `relation_rev` for the
   same generation of the sender: a late packet does not roll it back, and neither does a packet of an older generation of
-  that id (`player_token` compared with wraparound past `u32::MAX`). Frames arrive at least every 100 ms (heartbeat), so
-  there is no silent sender with a stale relation: without a frame there are no new actions of it, and a new recipient
-  learns the relation from the first frame. A server effect with a creator updates this value itself.
+  that id (`player_token` compared with wraparound past `u32::MAX`). A new recipient learns the relation from the
+  `PlayerTraits` of the show, before the copy is built, and a change from the next one, whether the player sends frames
+  or not. A server effect with a creator updates this value itself.
 
 A hit from an action accepted before a change is judged by the old value: the victim may apply it, and the server then
 discards that report. A grenade in flight and a fire already burning are judged by the value at the moment of the hit;
-the discrepancy is at most one heartbeat.
+the discrepancy is at most the delivery of the `PlayerTraits`.
 
 ### Health accounting and death
 
@@ -113,10 +113,12 @@ event names a target only when the claim checks out:
 - a vehicle: the `epoch` matches, the vehicle is shown to the shooter and its center is no further than 40 m from
   `end`;
 - an object: shown to the shooter ([`ObjectState`](world.md#objectstate-0x8a)), not attached to a bone (bone-attached
-  copies have no collision), not broken before the window starts (a broken object counts only for the part of the window
-  before it broke, at the place and parent recorded when it broke; a restored one only from the moment it was restored),
+  copies have no collision), not broken or without collision before the window starts (such an object counts only for
+  the part of the window before it broke or lost its collision, at the place and parent recorded then; a restored one, or
+  one whose collision is on again, only from that moment),
   and `end` within the same window is no further than the model's reach (the far corner of its collision from the model
-  origin, a server table) times the object's `scale` + 0.5 m from the object's path, including the moves that ended or
+  origin, a server table; for a game model a running resource replaces, the larger of its reach and the replacement's)
+  times the object's `scale` + 0.5 m from the object's path, including the moves that ended or
   were replaced within this window (a teleport does not join the path). For an attached object the path is that of the
   root of its chain over the same part of the window, with the offsets along the chain summed and the root's own margin:
   a player — 4 m from its path, a vehicle — 40 m from its path. A teleport of the root restarts its path: the part of
@@ -841,13 +843,13 @@ of a hitscan weapon at a skill tier, set by the gamemode.
 [u32 event_id]          // position in the per-recipient S→C reliable stream
 [u8  weapon]            // 22..=34 or 38
 [u8  skill]             // tier: 0 poor, 1 std, 2 pro; poor and pro only for 22..=32
-[u16 mask]              // bit i = property i is set by the gamemode; bits 14..15 are 0
-[f32 values[14]]        // the value of a set property, 0 for an unset one
+[u16 mask]              // bit i = property i is set by the gamemode; bit 15 is 0
+[f32 values[15]]        // the value of a set property, 0 for an unset one
 [u16 rev]               // the properties revision this record belongs to
 [u8  following]         // how many records of the same revision follow: 0..=35, 0 for a change
 ```
 
-Total: 68 bytes. Authority: the server (the gamemode, `dlmp.set_weapon_property`); the client only applies it. The packet
+Total: 72 bytes. Authority: the server (the gamemode, `dlmp.set_weapon_property`); the client only applies it. The packet
 is the whole state of one record (weapon × tier). The server sends it to everyone on a change, and every record with at
 least one property set to a new connection right after `ServerHello`, all with the current revision and `following`
 counting down to 0; when the revision is not 0 and no record has a property set, a new connection gets one record
@@ -887,15 +889,22 @@ A cannon volley does not read weapon properties: the recipient does not check it
 | 0 | `damage`, per hit | 0..=1000, whole | 4–6 | `fire_loop_start` / `_end`, `fire_time`, s | 0..=5 / 0..=5 / 0..=2 |
 | 1 | `range`, m | 1..=350 | 7–9 | `crouch_fire_loop_start` / `_end`, `crouch_fire_time`, s | 0..=5 / 0..=5 / 0..=2 |
 | 2 | `accuracy` | 0.01..=100 | 10 | `move_speed`: the pace of walking while aiming (1 is the game's for most weapons, ~2 m/s) | 0..=2 |
-| 3 | `clip` | 1..=1000, whole | 11 | flag `move_and_aim`: the weapon stays aimed while moving | 0 / 1 |
-| | | | 12 | flag `move_and_fire`: firing while moving | 0 / 1 |
-| | | | 13 | flag `heavy`: no sprint and no jump; std tier only, applies to all tiers | 0 / 1 |
+| 3 | `clip` | 1..=1000, whole | 11 | `anim_breakout_time`, s: see below | 0..=5 |
+| | | | 12 | flag `move_and_aim`: the weapon stays aimed while moving | 0 / 1 |
+| | | | 13 | flag `move_and_fire`: firing while moving | 0 / 1 |
+| | | | 14 | flag `heavy`: no sprint and no jump; std tier only, applies to all tiers | 0 / 1 |
 
 The `move_speed` limit keeps aimed walking within the server's on-foot speed bound
 ([`PlayerSync`](player.md#playersync-0x03)): at 2, about 4 m/s. A flag is sent as 1 (on) or 0 (off); an unset flag is the
 game's.
 
-The client decoder rejects a packet with a weapon or tier without properties, a property bit ≥ 14, a value out of range
+`anim_breakout_time` is how far into a shot's fire animation a player can cut it short by moving off with neither aim
+nor fire held. Until the animation ends or passes this time, the player walks with the weapon raised; then the weapon
+lowers and the player breaks into a run. The game's 1.33 s for the Desert Eagle is longer than its 1.17 s fire
+animation, so the player walks until the animation ends; at 0 the player runs as soon as they move off. Every player
+sees the shooter the same way.
+
+The client decoder rejects a packet with a weapon or tier without properties, property bit 15, a value out of range
 (or NaN), a fractional `damage` / `clip`, a flag other than 0 / 1, `heavy` on a tier other than std, a non-zero value of
 an unset property, and a fire loop with both ends set and the end not after the start. The client applies the set
 properties over the game's values of the record and does not apply a record whose loop, with the game's values, does not

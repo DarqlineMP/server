@@ -33,8 +33,8 @@ pub fn before_packet(session: &mut Session, resources: &mut ResourceHost) -> Vec
 }
 
 /// Before a hello is answered: what earlier passes left waiting, then `player_connecting` for a new connection the core
-/// would admit. Returns the `Send`s and whether the hello may go on to `Session::client_hello`; a refused or closed
-/// connection never does, so it holds no slot.
+/// would admit, then the departure of the session it replaces (`Session::take_over`). Returns the `Send`s and whether the
+/// hello may go on to `Session::client_hello`; a refused or closed connection never does, so it holds no slot.
 pub fn admit(
     session: &mut Session,
     resources: &mut ResourceHost,
@@ -71,6 +71,13 @@ pub fn admit(
     if session.auth_required() && !resources.auth_running() {
         out.push(session.refuse_auth_unavailable(from, hello_name));
         return (out, false);
+    }
+    // The session this hello replaces leaves last, once nothing can refuse the hello any more; its `player_disconnect`
+    // goes before this connection takes a slot, which may be the one it frees. Behind a backlog over the pass limit the
+    // departure would hold that slot past `client_hello`: the holder stays, and the hello gets `name_taken`.
+    if !session.has_events() {
+        out.extend(session.take_over(hello, from));
+        deliver(session, resources, &mut out);
     }
     (out, true)
 }
@@ -118,6 +125,18 @@ pub fn after_storage(
 /// Hands HTTP answers to the callbacks and tasks waiting for them, as `after_storage` does.
 pub fn after_http(session: &mut Session, resources: &mut ResourceHost, done: Vec<crate::fetch::Done>) -> Vec<Send> {
     answers(session, resources, done, |host, done| host.deliver_http(vec![done]))
+}
+
+/// Hands the end of a model reload (ADR 0074) to the `dlmp.reload_models` call with `ticket`, as `after_storage` does.
+pub fn after_model_reload(
+    session: &mut Session,
+    resources: &mut ResourceHost,
+    ticket: u64,
+    result: Result<Vec<String>, String>,
+) -> Vec<Send> {
+    answers(session, resources, vec![result], |host, result| {
+        host.deliver_model_reload(ticket, result)
+    })
 }
 
 fn answers<A>(
@@ -444,6 +463,9 @@ fn route(session: &mut Session, resources: &mut ResourceHost, event: GameEvent, 
         GameEvent::Checkpoint(event) => {
             dispatch(session, resources, out, |host| host.dispatch_checkpoint_event(&event))
         }
+        GameEvent::WorldMarker(event) => {
+            dispatch(session, resources, out, |host| host.dispatch_world_marker_event(&event))
+        }
         GameEvent::Colshape(event) => dispatch(session, resources, out, |host| host.dispatch_colshape_event(&event)),
         GameEvent::ObjectMoveEnd(object) => {
             dispatch(session, resources, out, |host| host.dispatch_object_move_end(object));
@@ -458,6 +480,7 @@ fn disconnect_reason_str(reason: DisconnectReason) -> &'static str {
         DisconnectReason::Timeout => "timeout",
         DisconnectReason::Kicked => "kicked",
         DisconnectReason::Overflow => "overflow",
+        DisconnectReason::Replaced => "replaced",
     }
 }
 
@@ -471,7 +494,7 @@ mod tests {
     use super::*;
     use crate::ids::PlayerId;
     use crate::protocol::{Inbound, PROTOCOL_VERSION};
-    use crate::test_support::{Harness, addr, connect_as, name_field};
+    use crate::test_support::{Harness, addr, connect_as, hello_proving, name_field};
 
     fn press(session: &mut Session, a: SocketAddr, event_id: u32, action_id: u32) {
         session.handle(
@@ -556,6 +579,118 @@ mod tests {
         assert!(h.session.has_events(), "the chain waits for the next pass");
         after_packet(&mut h.session, &mut h.host);
         assert_eq!(log.borrow().len(), 2 * EVENTS_PER_PASS, "and goes on in it");
+    }
+
+    #[test]
+    fn a_rejoin_of_the_same_device_hears_its_old_session_leave_and_takes_its_slot_on_a_full_server() {
+        let mut h = Harness::new();
+        h.session.set_identity(crate::identity::Identity::from_seed([0x42; 32]));
+        h.session.set_max_players(1);
+        let log = start(
+            &mut h,
+            r#"
+            dlmp.add_event_handler("player_connecting", dlmp.root, function(name)
+                probe("connecting " .. name)
+            end)
+            dlmp.add_event_handler("player_connect", dlmp.root, function(p)
+                probe("connect " .. p:id() .. " " .. p:name())
+            end)
+            dlmp.add_event_handler("player_disconnect", dlmp.root, function(p, reason)
+                probe("disconnect " .. p:id() .. " " .. reason)
+            end)
+            "#,
+        );
+        let hello = hello_proving(&h.session, name_field("neo"), 0x33);
+        for from in [addr(1), addr(2)] {
+            let (_, admitted) = admit(&mut h.session, &mut h.host, &hello, from);
+            assert!(admitted);
+            h.session.client_hello(&hello, from);
+            after_packet(&mut h.session, &mut h.host);
+        }
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "connecting neo",
+                "connect 0 neo",
+                "connecting neo",
+                "disconnect 0 replaced",
+                "connect 0 neo"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rejoin_the_gamemode_refuses_leaves_the_old_session_in_place() {
+        let mut h = Harness::new();
+        h.session.set_identity(crate::identity::Identity::from_seed([0x42; 32]));
+        let log = start(
+            &mut h,
+            r#"
+            local seen = 0
+            dlmp.add_event_handler("player_connecting", dlmp.root, function()
+                seen = seen + 1
+                return seen == 1
+            end)
+            dlmp.add_event_handler("player_disconnect", dlmp.root, function(p, reason)
+                probe("disconnect " .. p:id() .. " " .. reason)
+            end)
+            "#,
+        );
+        let hello = hello_proving(&h.session, name_field("neo"), 0x33);
+        let (_, admitted) = admit(&mut h.session, &mut h.host, &hello, addr(1));
+        assert!(admitted);
+        h.session.client_hello(&hello, addr(1));
+        after_packet(&mut h.session, &mut h.host);
+
+        let (_, admitted) = admit(&mut h.session, &mut h.host, &hello, addr(2));
+        assert!(!admitted);
+        assert!(log.borrow().is_empty(), "nobody left");
+        assert_eq!(name_of(&mut h.session, 0), "neo");
+    }
+
+    #[test]
+    fn a_rejoin_behind_an_event_backlog_leaves_the_old_session_and_gets_name_taken() {
+        let mut h = Harness::new();
+        h.session.set_identity(crate::identity::Identity::from_seed([0x42; 32]));
+        h.session.set_max_players(1);
+        let log = start(
+            &mut h,
+            r#"
+            dlmp.add_event_handler("player_disconnect", dlmp.root, function(p, reason)
+                probe("disconnect " .. p:id() .. " " .. reason)
+            end)
+            dlmp.add_event_handler("vehicle_respawn", dlmp.root, function(v)
+                dlmp.respawn_vehicle(v)
+            end)
+            dlmp.set_timer(50, 1, function()
+                dlmp.respawn_vehicle(dlmp.create_vehicle({ model = 411, x = 0, y = 0, z = 3 }))
+            end)
+            "#,
+        );
+        let hello = hello_proving(&h.session, name_field("neo"), 0x33);
+        let (_, admitted) = admit(&mut h.session, &mut h.host, &hello, addr(1));
+        assert!(admitted);
+        h.session.client_hello(&hello, addr(1));
+        after_packet(&mut h.session, &mut h.host);
+        h.session.advance(Duration::from_millis(60));
+        after_timers(&mut h.session, &mut h.host);
+        assert!(h.session.has_events(), "the chain never ends");
+
+        let (_, admitted) = admit(&mut h.session, &mut h.host, &hello, addr(2));
+        assert!(admitted);
+        let answer = h.session.client_hello(&hello, addr(2));
+        assert!(
+            matches!(
+                answer.first().map(|s| &s.packet),
+                Some(crate::protocol::Outbound::ConnectReject {
+                    reason: crate::protocol::ConnectRefusal::NameTaken,
+                    ..
+                })
+            ),
+            "{answer:?}"
+        );
+        assert!(log.borrow().is_empty(), "nobody left");
+        assert_eq!(name_of(&mut h.session, 0), "neo");
     }
 
     #[test]

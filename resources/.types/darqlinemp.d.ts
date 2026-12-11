@@ -5,6 +5,10 @@
  * what its resource sends and proposes actions; the resource on the server decides what they do. The Lua side of the
  * same view is `dlmp.open_view` and `View` in `dlmp.lua`; the guide is `docs/guides/views.md`.
  *
+ * A page shown as a screen on surfaces in the world (`[screens]` in `resource.toml`) gets the snapshots of
+ * `dlmp.send_screen` through `on`, with revision 0, and the theme through `onTheme`. It gets no input, HUD or voice
+ * state; its `action` and `setInputRegions` go nowhere, and `secure` is rejected with `forbidden`.
+ *
  * Reference this file from a `tsconfig.json` (`"include": ["src", "../.types/darqlinemp.d.ts"]`) or from a plain
  * script with `/// <reference path="../.types/darqlinemp.d.ts" />` and `// @ts-check`.
  */

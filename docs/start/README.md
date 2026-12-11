@@ -30,7 +30,7 @@ or on Windows, in PowerShell:
 
 The server looks for `resources/` in its working directory, so start it from the repository root or from a folder with
 the same layout (see [Hosting](../server/README.md)). With the default configuration it starts the `demo` resource, a
-freeroam game mode, and logs `listening on` when it is ready for players.
+freeroam game mode, and the `accounts` library it uses, and logs `listening on` when it is ready for players.
 
 ## Connect to it
 
@@ -38,8 +38,8 @@ Players connect through the DarqlineMP launcher with **Direct connect** and `hos
 for a server on the same computer. A client can only connect to a server with the same protocol revision, so run the
 server release that matches your launcher.
 
-For players on other computers, open the game port for UDP and the client files port for TCP (both are the same number
-unless you configure otherwise).
+For players on other computers, open the game port for UDP and the client files and control ports for TCP (all three
+are one number unless you configure otherwise).
 
 ## Next steps
 

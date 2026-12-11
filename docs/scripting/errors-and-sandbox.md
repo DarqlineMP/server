@@ -73,8 +73,8 @@ that fails turns the connection away.
 
 The sandbox keeps a broken resource from taking the server down with it: a resource has no file, process or network
 access of its own, an endless loop ends with its callback, and a VM that keeps allocating hits its memory limit. It is
-not isolation from hostile code: a single library call is not interrupted, and every resource shares the server's
-process and memory, so a server runs only resources its operator trusts ([Server](../server/README.md)).
+not isolation from hostile code: every resource shares the server's process and memory, so a server runs only
+resources its operator trusts ([Server](../server/README.md)).
 
 ### One VM per resource
 
@@ -122,13 +122,19 @@ loads share one second. A task runs on the budget of the code that starts it unt
   longer runs its message handler: catching the error buys no time, also in a loop.
 - The caller's budget keeps running while an exported function it called runs on its own budget. A caller past its
   budget gets the error when the export returns, so a loop of export calls ends with the caller's budget too.
-- A single library call runs to its end: sorting a huge table is noticed only after it returns, and a pattern that
-  backtracks over a long string (`string.find`, `string.match`, `string.gsub`, `string.gmatch`) can hold the server
-  for as long as it takes.
+- The budget also stops the library functions whose work does not depend only on the size of their arguments:
+  `string.find`, `string.match`, `string.gmatch` and `string.gsub` with a pattern that backtracks, and
+  `table.insert`, `table.remove` and `table.move` with a length or a range far past the table's contents. To search
+  for a text a player typed, pass `plain` (`string.find(s, text, 1, true)`): as a pattern, it can raise an error or
+  spend the whole budget. Other library calls run to their end, which their arguments bound: sorting a huge table is
+  noticed only after it returns.
 - The error is handled like any other error of that callback ([Errors in callbacks](#errors-in-callbacks)); the VM
   goes on running.
 - A resource that has slow work to do splits it over timers; storage and HTTP requests run off the main loop by
   design, and a task that waits for one holds no time while it waits.
+- The server times every entry. The [performance report](../server/README.md#performance-report) shows the Lua time of
+  each resource and its slowest calls, and a call longer than `[metrics] slow_lua_call_ms` (50 ms by default) is
+  logged with the file and line of its function.
 
 ### Memory
 
@@ -136,6 +142,12 @@ Each VM may hold 256 MiB. An allocation past it raises `not enough memory` in th
 catches like any error; the VM goes on running, and what it holds stays held. One call that asks for more at once, such
 as `string.rep("x", 1 << 30)`, fails the same way without allocating. The limit is per VM: many resources together can
 still use more.
+
+Each VM runs Lua's incremental garbage collector with a pause of 150 instead of Lua's 200. Handles, such as players
+and vehicles, have finalizers, and Lua frees them a cycle later than other garbage; at the default pause, garbage made
+only of handles grows the heap without bound, and garbage made mostly of handles lets it level off far above what the
+resource keeps alive ([ADR 0122](../adr/0122-resource-vms-collect-garbage-at-a-pause-of-150.md)).
+`collectgarbage` changes the collector of the resource's own VM only.
 
 ### Threading and timing
 

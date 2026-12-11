@@ -520,10 +520,9 @@ impl Roster {
                 decline: content.decline,
             })
             .ok_or(OfferShowError::QueueFull)?;
-        c.offer = Some(OpenOffer {
-            id: offer_id,
-            until: now + Duration::from_millis(u64::from(duration_ms)),
-        });
+        let until = now + Duration::from_millis(u64::from(duration_ms));
+        c.offer = Some(OpenOffer { id: offer_id, until });
+        self.offer_deadlines.set(id, until);
         self.next_offer_id = offer_id.checked_add(1).unwrap_or(1);
         Ok((offer_id, Send::one(addr, packet)))
     }
@@ -595,7 +594,11 @@ impl Roster {
     /// Ends the offers whose time is up; returns what takes them off the screens.
     pub(crate) fn expire_offers(&mut self, now: Instant) -> Vec<Send> {
         let mut sends = Vec::new();
-        for (&addr, c) in self.clients.iter_mut() {
+        while let Some(player) = self.offer_deadlines.pop_due(now) {
+            // An offer answered or taken down before its time is no longer open.
+            let Some((&addr, c)) = self.clients.entry_by_id_mut(player) else {
+                continue;
+            };
             let Some(open) = c.offer.filter(|o| now >= o.until) else {
                 continue;
             };

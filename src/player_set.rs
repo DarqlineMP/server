@@ -30,6 +30,14 @@ impl PlayerSet {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.iter().all(|&w| w == 0)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
     /// The ids in `self` that are not in `other`.
     pub(crate) fn without(&self, other: &PlayerSet) -> PlayerSet {
         let mut left = *self;
@@ -37,6 +45,22 @@ impl PlayerSet {
             *word &= !other;
         }
         left
+    }
+
+    /// The ids in both `self` and `other`.
+    pub(crate) fn intersection(&self, other: &PlayerSet) -> PlayerSet {
+        let mut both = *self;
+        for (word, other) in both.0.iter_mut().zip(other.0) {
+            *word &= other;
+        }
+        both
+    }
+
+    /// Adds the ids of `other`.
+    pub(crate) fn extend(&mut self, other: &PlayerSet) {
+        for (word, other) in self.0.iter_mut().zip(other.0) {
+            *word |= other;
+        }
     }
 
     /// The ids, ascending. Takes a copy, so the set it came from can change while this runs.
@@ -80,6 +104,8 @@ mod tests {
         s.remove(63);
         s.remove(1);
         assert_eq!(s.iter().collect::<Vec<_>>(), vec![0, 64, last]);
+        assert_eq!(s.len(), 3);
+        assert!(!s.is_empty() && PlayerSet::default().is_empty());
     }
 
     #[test]

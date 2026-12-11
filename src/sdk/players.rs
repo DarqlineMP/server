@@ -62,6 +62,19 @@ pub(super) const ALLOWED_SPECIAL_SKINS: &[u32] = &[
 // and Las Venturas and a female paramedic.
 pub(super) const ALLOWED_DRESSED_SKINS: &[u32] = &[306, 307, 308, 309];
 
+/// Whether a resource ped model (ADR 0080) may take the skin `model` as its base: a plain ped skin of the game, not the
+/// player character (0), whose clothes are built from parts, nor a story character or a dressed skin, whose look the
+/// game puts together from other models.
+pub(crate) fn is_ped_base(model: u16) -> bool {
+    model != 0 && ALLOWED_SKINS.contains(&u32::from(model))
+}
+
+/// Whether a resource may retexture the skin `model` (ADR 0082): a skin the server accepts, not the player character
+/// (0), whose look the game builds from clothes.
+pub(crate) fn is_retexturable_skin(model: u16) -> bool {
+    model != 0 && is_allowed_skin(u32::from(model))
+}
+
 // A model id is an accepted skin if it is a normal validated ped, a validated special story character or a dressed
 // skin.
 pub(super) fn is_allowed_skin(model: u32) -> bool {
@@ -344,7 +357,7 @@ impl ServerApi<'_> {
     /// `RequestSpawn` pull. Validates the skin (catalog, non-zero variant) and the point. PreSpawn only
     /// (`PlayerAlreadySpawned` otherwise); `PlayerNotFound` if gone.
     pub fn spawn_player(&mut self, id: PlayerId, spawn: SpawnPoint, skin: u32, variant: u16) -> Result<(), ApiError> {
-        if !is_allowed_skin(skin) {
+        if !self.skin_ok(skin) {
             return Err(ApiError::InvalidSkin(skin));
         }
         if variant == 0 {
@@ -467,10 +480,23 @@ impl ServerApi<'_> {
         self.set_vital(id, Vital::Armor, value)
     }
 
-    /// Sets `{model, variant}`; others see it via `RemotePlayerSync`. `model` must be a validated normal or special skin;
-    /// `variant` must be non-zero (0 can't be synced deterministically). No per-model variant range.
+    /// The game skin whose rules apply to a ped wearing `model`: the base of a resource ped model (ADR 0080), `model`
+    /// itself for any other number.
+    pub fn ped_rules_skin(&self, model: u32) -> u32 {
+        self.roster.resource_ped_base(model).map_or(model, u32::from)
+    }
+
+    /// Whether players and actors may wear `model`: a validated skin of the game or a ped model of a running resource
+    /// (ADR 0080).
+    pub(super) fn skin_ok(&self, model: u32) -> bool {
+        is_allowed_skin(model) || self.roster.resource_ped_base(model).is_some()
+    }
+
+    /// Sets `{model, variant}`; others see it via `PlayerTraits`. `model` must be a validated normal or special skin
+    /// or a resource ped model; `variant` must be non-zero (0 can't be synced deterministically). No per-model variant
+    /// range; a resource ped model has no variations.
     pub fn set_skin(&mut self, id: PlayerId, model: u32, variant: u16) -> Result<Send, ApiError> {
-        if !is_allowed_skin(model) {
+        if !self.skin_ok(model) {
             return Err(ApiError::InvalidSkin(model));
         }
         if variant == 0 {

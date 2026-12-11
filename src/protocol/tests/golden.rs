@@ -12,27 +12,26 @@ fn audio_url(url: &str) -> Box<[u8; AUDIO_STREAM_URL_LEN]> {
     field
 }
 
-// The single canonical frame baked into the sync fixtures (other codecs' tests build the same value).
+// The single canonical frame baked into the sync fixtures (other codecs' tests build the same value). Every value sits on
+// its fixed-point step, so the fixtures decode back to it.
 fn canon_frame() -> Frame {
     Frame {
         pos: [1.5, -2.5, 3.5],
         yaw: 90.0,
         keys: 0x0155,
         ducked: true,
-        cam: [0.1, 0.2, 0.3],
+        cam: [0.5, -0.25, 0.75],
         vel: [1.0, 2.0, 2.0],
-        shift: [0.7, 0.8],
         move_state: 6,
         on_ground: true,
         hp: 75.0,
         armor: 50.0,
         alive: true,
-        death_epoch: 0,
         weapon: 30,
         state: 0,
         clip: 24,
         total: 287,
-        cam_yaw: 0.75,
+        cam_yaw: std::f32::consts::FRAC_PI_4,
         weapon_rev: 3,
         parachute_stage: 2,
         paused: true,
@@ -50,14 +49,28 @@ fn canon_frame() -> Frame {
     }
 }
 
-// The canonical vehicle state baked into the vehicle-frame fixtures (other codecs' tests build the same value).
+// The canonical frame as a relay carries it: the owner's echoes are not on the wire.
+fn canon_relayed_frame() -> Frame {
+    Frame {
+        weapon_rev: 0,
+        special_rev: 0,
+        aim_target: NO_AIM_TARGET,
+        physics_rev: 0,
+        vital_rev: 0,
+        damage_seq: 0,
+        ..canon_frame()
+    }
+}
+
+// The canonical vehicle state baked into the vehicle-frame fixtures (other codecs' tests build the same value). Every
+// block travels, and every value sits on its fixed-point step.
 fn canon_vehicle_state() -> VehicleState {
     VehicleState {
         pos: [2452.0, -1676.0, 13.5],
         rot: [0.0, 0.0, 0.5, 0.75],
         move_speed: [0.25, -0.5, 0.125],
         turn_speed: [0.0, 0.0, 0.0625],
-        raw_steer: -0.5,
+        raw_steer: -1.0,
         steer: 0.25,
         gas: 1.0,
         brake: 0.0,
@@ -88,6 +101,18 @@ fn canon_vehicle_state() -> VehicleState {
         hydraulics: 502,
         hydraulic_axes: [-128, 128],
         pose_rev: 0x0D0E,
+        wheels: 0x8B,
+    }
+}
+
+// The canonical vehicle state as a relay carries it: the controller's echoes are not on the wire.
+fn canon_relayed_vehicle_state() -> VehicleState {
+    VehicleState {
+        health_rev: 0,
+        siren_rev: 0,
+        pose_rev: 0,
+        wheels: 0,
+        ..canon_vehicle_state()
     }
 }
 
@@ -370,6 +395,7 @@ fn inbound_fixtures() -> Vec<(&'static str, Inbound)> {
                 key: StudioText::new("x").unwrap(),
                 value: StudioValue::Number(1.5),
                 models: StudioModels::default(),
+                entities: StudioEntities::default(),
                 pos: [0.0; 3],
                 rot: [0.0; 3],
             },
@@ -476,6 +502,7 @@ fn inbound_fixtures() -> Vec<(&'static str, Inbound)> {
                 pos: [1234.5, -1750.25],
             },
         ),
+        ("player_list_shown", Inbound::PlayerListShown { event_id: 42, rows: 23 }),
         (
             "water_applied",
             Inbound::WaterApplied {
@@ -561,9 +588,402 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 count: 2,
                 entries: {
                     let mut body = Vec::new();
-                    put_resource_model_entry(&mut body, 1194, 3095, 2);
-                    put_resource_model_entry(&mut body, 15065, 1271, 300);
+                    put_resource_model_entry(&mut body, 1194, 3095, 2, 1308);
+                    put_resource_model_entry(&mut body, 15065, 1271, 300, 0);
                     let mut f = [0u8; RESOURCE_MODELS_BODY_LEN];
+                    f[..body.len()].copy_from_slice(&body);
+                    Box::new(f)
+                },
+            },
+        ),
+        (
+            "resource_textures",
+            Outbound::ResourceTextures {
+                event_id: 5,
+                name: view_resource_name(),
+                generation: 3,
+                total: 30,
+                first: 26,
+                count: 4,
+                entries: {
+                    let mut body = Vec::new();
+                    put_resource_texture_entry(&mut body, 1225, 4, "redallu");
+                    put_resource_texture_entry(&mut body, 492, 5, "sabre92interior128");
+                    put_resource_texture_entry(&mut body, 2700, TEXTURE_SCREEN | 1, "cj_tv_screen");
+                    put_resource_texture_entry(&mut body, 0, 6, "road?_*");
+                    let mut f = [0u8; RESOURCE_TEXTURES_BODY_LEN];
+                    f[..body.len()].copy_from_slice(&body);
+                    Box::new(f)
+                },
+            },
+        ),
+        (
+            "resource_looks",
+            Outbound::ResourceLooks {
+                event_id: 5,
+                name: view_resource_name(),
+                generation: 3,
+                models: {
+                    let mut bits = [0u8; RESOURCE_LOOKS_BITS_LEN];
+                    bits[0] = 0b0000_0101;
+                    bits[16] = 0b1000_0000;
+                    Box::new(bits)
+                },
+                textures: {
+                    let mut bits = [0u8; RESOURCE_LOOKS_BITS_LEN];
+                    bits[3] = 0b0000_0010;
+                    Box::new(bits)
+                },
+                effects: {
+                    let mut bits = [0u8; RESOURCE_LOOKS_EFFECT_BITS_LEN];
+                    bits[1] = 0b0001_0000;
+                    Box::new(bits)
+                },
+            },
+        ),
+        (
+            "resource_effects",
+            Outbound::ResourceEffects {
+                event_id: 5,
+                name: view_resource_name(),
+                generation: 3,
+                total: 5,
+                first: 2,
+                count: 3,
+                entries: {
+                    let mut body = Vec::new();
+                    put_resource_effect_entry(
+                        &mut body,
+                        &ResourceEffectEntry {
+                            effect: 12,
+                            model: 0,
+                            texture: "*".into(),
+                            properties: EFFECT_TINT,
+                            values: EffectValues {
+                                tint: [0.5, 0.5, 0.75, 1.0],
+                                ..EffectValues::default()
+                            },
+                            overlay: None,
+                        },
+                    );
+                    put_resource_effect_entry(
+                        &mut body,
+                        &ResourceEffectEntry {
+                            effect: 11,
+                            model: 1225,
+                            texture: "redallu".into(),
+                            properties: EFFECT_TINT | EFFECT_GLOW | EFFECT_OVERLAY,
+                            values: EffectValues {
+                                tint: [1.0, 0.25, 0.25, 1.0],
+                                glow: [1.0, 0.5, 0.0],
+                                glow_strength: 4.0,
+                                ..EffectValues::default()
+                            },
+                            overlay: Some(EffectOverlay {
+                                image: 7,
+                                rect: [0.25, 0.125, 0.5, 0.75],
+                                tint: [0.5, 0.75, 1.0],
+                            }),
+                        },
+                    );
+                    put_resource_effect_entry(
+                        &mut body,
+                        &ResourceEffectEntry {
+                            effect: 65535,
+                            model: 0,
+                            texture: String::new(),
+                            properties: EFFECT_SCROLL | EFFECT_UV_SCALE,
+                            values: EffectValues {
+                                scroll: [0.0, -0.5],
+                                uv_scale: 2.0,
+                                ..EffectValues::default()
+                            },
+                            overlay: None,
+                        },
+                    );
+                    let mut f = [0u8; RESOURCE_EFFECTS_BODY_LEN];
+                    f[..body.len()].copy_from_slice(&body);
+                    Box::new(f)
+                },
+            },
+        ),
+        (
+            "effect_values",
+            Outbound::EffectValues {
+                event_id: 9,
+                effect: 11,
+                from: EffectValues {
+                    tint: [0.75, 0.375, 0.625, 1.0],
+                    glow: [1.0, 0.5, 0.0],
+                    glow_strength: 2.0,
+                    ..EffectValues::default()
+                },
+                to: EffectValues {
+                    tint: [0.5, 0.5, 1.0, 1.0],
+                    glow: [1.0, 0.5, 0.0],
+                    glow_strength: 0.0,
+                    ..EffectValues::default()
+                },
+                duration_ms: [1500, 0, 1500, 0, 0, 0, 0],
+                moves: [3, 0, 3, 0, 0, 0, 0],
+            },
+        ),
+        (
+            "resource_clothes",
+            Outbound::ResourceClothes {
+                event_id: 5,
+                name: view_resource_name(),
+                generation: 3,
+                total: 2,
+                first: 0,
+                count: 2,
+                entries: {
+                    let mut body = Vec::new();
+                    put_resource_clothing_entry(&mut body, 1024, 0, 6);
+                    put_resource_clothing_entry(&mut body, 1025, 16, 7);
+                    let mut f = [0u8; RESOURCE_CLOTHES_BODY_LEN];
+                    f[..body.len()].copy_from_slice(&body);
+                    Box::new(f)
+                },
+            },
+        ),
+        (
+            "resource_images",
+            Outbound::ResourceImages {
+                event_id: 5,
+                name: view_resource_name(),
+                generation: 3,
+                total: 258,
+                first: 256,
+                count: 2,
+                entries: {
+                    let mut body = Vec::new();
+                    put_resource_image_entry(&mut body, 7, 8);
+                    put_resource_image_entry(&mut body, 65535, 2047);
+                    let mut f = [0u8; RESOURCE_IMAGES_BODY_LEN];
+                    f[..body.len()].copy_from_slice(&body);
+                    Box::new(f)
+                },
+            },
+        ),
+        (
+            "resource_screens",
+            Outbound::ResourceScreens {
+                event_id: 5,
+                name: view_resource_name(),
+                generation: 3,
+                total: 12,
+                first: 10,
+                count: 2,
+                entries: {
+                    let mut body = Vec::new();
+                    put_resource_screen_entry(&mut body, 9, 512, 256, Some("screens/board.html"));
+                    put_resource_screen_entry(&mut body, 65534, 1024, 1024, None);
+                    let mut f = [0u8; RESOURCE_SCREENS_BODY_LEN];
+                    f[..body.len()].copy_from_slice(&body);
+                    Box::new(f)
+                },
+            },
+        ),
+        (
+            "screen_camera",
+            Outbound::ScreenCamera {
+                event_id: 10,
+                screen: 65534,
+                active: true,
+                pos: [1544.5, -1675.25, 13.5],
+                look_at: [1560.0, -1675.25, 10.0],
+                fov: 60.0,
+            },
+        ),
+        (
+            "screen_data",
+            Outbound::ScreenData {
+                event_id: 9,
+                screen: 9,
+                topic: {
+                    let mut t = [0u8; VIEW_NAME_LEN];
+                    t[..6].copy_from_slice(b"scores");
+                    t
+                },
+                part: 0,
+                parts: 1,
+                len: 16,
+                data: {
+                    let mut d = [0u8; VIEW_DATA_LEN];
+                    d[..16].copy_from_slice(br#"{"leader":"Ann"}"#);
+                    Box::new(d)
+                },
+            },
+        ),
+        (
+            "entity_textures",
+            Outbound::EntityTextures {
+                event_id: 6,
+                kind: ENTITY_VEHICLE,
+                id: 24,
+                player_token: 0,
+                count: 3,
+                entries: {
+                    let mut body = Vec::new();
+                    put_entity_texture_entry(&mut body, 7, TEXTURE_TARGET_PAINTJOB, "");
+                    put_entity_texture_entry(&mut body, 8, TEXTURE_TARGET_NAME, "sabre92interior128");
+                    put_entity_texture_entry(&mut body, 9, TEXTURE_TARGET_MATERIAL, "Seats");
+                    let mut f = [0u8; ENTITY_TEXTURES_BODY_LEN];
+                    f[..body.len()].copy_from_slice(&body);
+                    Box::new(f)
+                },
+            },
+        ),
+        (
+            "entity_textures_object",
+            Outbound::EntityTextures {
+                event_id: 6,
+                kind: ENTITY_OBJECT,
+                id: 77,
+                player_token: 0,
+                count: 1,
+                entries: {
+                    let mut body = Vec::new();
+                    put_entity_texture_entry(&mut body, 9, TEXTURE_TARGET_NAME, "cj_tv_screen");
+                    let mut f = [0u8; ENTITY_TEXTURES_BODY_LEN];
+                    f[..body.len()].copy_from_slice(&body);
+                    Box::new(f)
+                },
+            },
+        ),
+        (
+            "entity_effects",
+            Outbound::EntityEffects {
+                event_id: 6,
+                kind: ENTITY_ACTOR,
+                id: 3,
+                player_token: 0,
+                count: 2,
+                entries: {
+                    let mut body = Vec::new();
+                    put_entity_texture_entry(&mut body, 11, TEXTURE_TARGET_NAME, "bfori_clothes");
+                    put_entity_texture_entry(&mut body, 12, TEXTURE_TARGET_MATERIAL, "Glass");
+                    let mut f = [0u8; ENTITY_TEXTURES_BODY_LEN];
+                    f[..body.len()].copy_from_slice(&body);
+                    Box::new(f)
+                },
+            },
+        ),
+        (
+            "resource_animations",
+            Outbound::ResourceAnimations {
+                event_id: 7,
+                name: view_resource_name(),
+                generation: 3,
+                count: 2,
+                entries: {
+                    let mut body = Vec::new();
+                    put_resource_animation_entry(&mut body, 1, 4, "dances");
+                    put_resource_animation_entry(&mut body, 65535, 2047, "walk_styles");
+                    let mut f = [0u8; RESOURCE_ANIMATIONS_BODY_LEN];
+                    f[..body.len()].copy_from_slice(&body);
+                    Box::new(f)
+                },
+            },
+        ),
+        (
+            "animation_replacements",
+            Outbound::AnimationReplacements {
+                event_id: 8,
+                kind: ENTITY_PLAYER,
+                id: 3,
+                player_token: 9,
+                count: 2,
+                entries: {
+                    let mut body = Vec::new();
+                    put_animation_replacement_entry(&mut body, "ped", "walk_civi", 1, 0);
+                    put_animation_replacement_entry(&mut body, "ped", "IDLE_stance", 65535, 255);
+                    let mut f = [0u8; ANIMATION_REPLACEMENTS_BODY_LEN];
+                    f[..body.len()].copy_from_slice(&body);
+                    Box::new(f)
+                },
+            },
+        ),
+        (
+            "model_draw_distances",
+            Outbound::ModelDrawDistances {
+                event_id: 6,
+                count: 2,
+                entries: {
+                    let mut body = Vec::new();
+                    put_model_draw_distance_entry(&mut body, 3095, 600.0);
+                    put_model_draw_distance_entry(&mut body, 18_001, GAME_DRAW_DISTANCE);
+                    let mut f = [0u8; MODEL_DRAW_DISTANCES_BODY_LEN];
+                    f[..body.len()].copy_from_slice(&body);
+                    Box::new(f)
+                },
+            },
+        ),
+        (
+            "model_hours",
+            Outbound::ModelHours {
+                event_id: 6,
+                count: 2,
+                entries: {
+                    let mut body = Vec::new();
+                    put_model_hours_entry(&mut body, 5465, 0, 24);
+                    put_model_hours_entry(&mut body, 18_001, GAME_MODEL_HOURS, GAME_MODEL_HOURS);
+                    let mut f = [0u8; MODEL_HOURS_BODY_LEN];
+                    f[..body.len()].copy_from_slice(&body);
+                    Box::new(f)
+                },
+            },
+        ),
+        (
+            "model_physics",
+            Outbound::ModelPhysics {
+                event_id: 6,
+                count: 2,
+                entries: {
+                    let mut body = Vec::new();
+                    let mut barrel = ModelPhysics::default();
+                    barrel.values[MODEL_PHYSICS_MASS] = Some(20.0);
+                    barrel.values[4] = Some(80.0);
+                    put_model_physics_entry(&mut body, 1225, &barrel);
+                    let lamp = ModelPhysics {
+                        fixed: true,
+                        ..ModelPhysics::default()
+                    };
+                    put_model_physics_entry(&mut body, 1226, &lamp);
+                    let mut f = [0u8; MODEL_PHYSICS_BODY_LEN];
+                    f[..body.len()].copy_from_slice(&body);
+                    Box::new(f)
+                },
+            },
+        ),
+        (
+            "surface_properties",
+            Outbound::SurfaceProperties {
+                event_id: 7,
+                count: 3,
+                entries: {
+                    let mut body = Vec::new();
+                    // Icy tarmac, wood that bullets pass without a mark, a fence that holds them.
+                    let ice = SurfaceProperties {
+                        wet_grip: Some(-100),
+                        adhesion: Some(5),
+                        skidmarks: Some(0),
+                        ..SurfaceProperties::default()
+                    };
+                    put_surface_properties_entry(&mut body, 1, &ice);
+                    let ghost = SurfaceProperties {
+                        bullet_effect: Some(0),
+                        switches: [Some(true), Some(true), None, Some(false)],
+                        ..SurfaceProperties::default()
+                    };
+                    put_surface_properties_entry(&mut body, 43, &ghost);
+                    let fence = SurfaceProperties {
+                        switches: [Some(false), None, None, None],
+                        ..SurfaceProperties::default()
+                    };
+                    put_surface_properties_entry(&mut body, 55, &fence);
+                    let mut f = [0u8; SURFACE_PROPERTIES_BODY_LEN];
                     f[..body.len()].copy_from_slice(&body);
                     Box::new(f)
                 },
@@ -642,6 +1062,7 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
             },
         ),
         ("server_hello", golden_server_hello()),
+        ("join_queued", Outbound::JoinQueued { ahead: 0x0123 }),
         (
             "spawn_player",
             Outbound::SpawnPlayer {
@@ -658,15 +1079,25 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 id: 7,
                 player_token: 0x11223344,
                 seq: 42,
-                frame: canon_frame(),
-                skin: 9,
-                variant: 7,
-                walk_style: 127, // blindman
-                fight_style: 6,  // kung fu
-                headless: true,
-                damage_group: 7,
+                frame: canon_relayed_frame(),
+            },
+        ),
+        (
+            "player_traits",
+            Outbound::PlayerTraits {
+                id: 7,
+                player_token: 0x11223344,
+                event_id: 42,
+                traits: PlayerTraits {
+                    skin: 9,
+                    variant: 7,
+                    walk_style: 127, // blindman
+                    fight_style: 6,  // kung fu
+                    headless: true,
+                    damage_group: 7,
+                    gravity: 0.004,
+                },
                 relation: Relation { rev: 9, teammate: true },
-                gravity: 0.004,
             },
         ),
         (
@@ -806,6 +1237,7 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 active: true,
                 model: 411,
                 pos: [1.5, -2.5, 3.5],
+                moved: true,
                 heading: 90.0,
                 colors: [3, 126],
                 health: 650.5,
@@ -825,6 +1257,8 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 part: 0x09C4,
                 siren_rev: 0x0C0D,
                 pose_rev: 0x0F10,
+                variant: [Some(2), None],
+                dirt: 9,
             },
         ),
         (
@@ -845,8 +1279,7 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 source_token: 0x55667788,
                 seq: 9,
                 vehicle_id: 7,
-                state: canon_vehicle_state(),
-                relation: Relation { rev: 9, teammate: true },
+                state: canon_relayed_vehicle_state(),
             },
         ),
         (
@@ -1101,7 +1534,6 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 components: tuned_components(),
                 paintjob: 1,
                 plate: *b"GROVE 4L",
-                dirt: 12,
                 flags: VEHICLE_TUNING_TAXI_LIGHT,
                 nitro: 10,
             },
@@ -1136,6 +1568,14 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 event_id: 42,
                 vehicle_id: 7,
                 colors: [3, 126],
+            },
+        ),
+        (
+            "vehicle_dirt",
+            Outbound::VehicleDirt {
+                event_id: 42,
+                vehicle_id: 7,
+                dirt: 12,
             },
         ),
         (
@@ -1282,6 +1722,12 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
             },
         ),
         (
+            "player_list_ping",
+            Outbound::PlayerListPing {
+                rows: vec![(7, 42), (12, KEEPALIVE_NO_RTT)],
+            },
+        ),
+        (
             "set_frozen",
             Outbound::SetFrozen {
                 event_id: 42,
@@ -1368,6 +1814,8 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 event_id: 42,
                 sound: 1057,
                 pos: Some([1.5, -2.25, 3.0]),
+                attach_kind: 0,
+                attach_id: 0,
             },
         ),
         (
@@ -1376,6 +1824,18 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 event_id: 42,
                 sound: 1185,
                 pos: None,
+                attach_kind: 0,
+                attach_id: 0,
+            },
+        ),
+        (
+            "play_sound_on_vehicle",
+            Outbound::PlaySound {
+                event_id: 42,
+                sound: 1130,
+                pos: None,
+                attach_kind: 2,
+                attach_id: 7,
             },
         ),
         (
@@ -1397,6 +1857,34 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
             },
         ),
         ("audio_stream_stop", Outbound::AudioStreamStop { event_id: 42 }),
+        (
+            "sound_state",
+            Outbound::SoundState {
+                event_id: 42,
+                sound_id: 9,
+                active: true,
+                volume: 0.5,
+                pos: [0.0, 0.5, 1.0],
+                distance: 40.0,
+                attach_kind: 2,
+                attach_id: 7,
+                url: audio_url("https://radio.example.com/live.mp3"),
+            },
+        ),
+        (
+            "sound_state_hide",
+            Outbound::SoundState {
+                event_id: 42,
+                sound_id: 9,
+                active: false,
+                volume: 0.0,
+                pos: [0.0; 3],
+                distance: 0.0,
+                attach_kind: 0,
+                attach_id: 0,
+                url: Box::new([0; AUDIO_STREAM_URL_LEN]),
+            },
+        ),
         (
             "create_explosion",
             Outbound::CreateExplosion {
@@ -1442,14 +1930,17 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
             },
         ),
         (
-            // Pro deagle: damage 60, the fire loop 0.2 .. 0.6 s, move speed 1.5 and moving while firing.
+            // Pro deagle: damage 60, the fire loop 0.2 .. 0.6 s, move speed 1.5, anim breakout time 0.5 s and moving
+            // while firing.
             "weapon_properties",
             Outbound::WeaponProperties {
                 event_id: 42,
                 weapon: 24,
                 skill: WEAPON_SKILL_PRO,
-                mask: 1 | 1 << 4 | 1 << 5 | 1 << 10 | 1 << 12,
-                values: [60.0, 0.0, 0.0, 0.0, 0.2, 0.6, 0.0, 0.0, 0.0, 0.0, 1.5, 0.0, 1.0, 0.0],
+                mask: 1 | 1 << 4 | 1 << 5 | 1 << 10 | 1 << 11 | 1 << 13,
+                values: [
+                    60.0, 0.0, 0.0, 0.0, 0.2, 0.6, 0.0, 0.0, 0.0, 0.0, 1.5, 0.5, 0.0, 1.0, 0.0,
+                ],
                 rev: 5,
                 following: 2,
             },
@@ -1542,6 +2033,20 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
             },
         ),
         (
+            "world_marker",
+            Outbound::WorldMarker {
+                event_id: 5,
+                marker_id: 9,
+                active: true,
+                kind: WORLD_MARKER_RING,
+                pos: [1.0, 2.0, 3.0],
+                size: 2.5,
+                color: 0x112233,
+                alpha: 0x80,
+                target: [4.0, 5.0, 6.0],
+            },
+        ),
+        (
             "blip",
             Outbound::Blip {
                 event_id: 5,
@@ -1575,6 +2080,7 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 rev: 7,
                 bone: 0,
                 broken: true,
+                collision: false,
                 scale: 2.5,
                 pose_rev: 0x0102_0304,
                 materials: vec![
@@ -1622,6 +2128,28 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 vehicle_id: 24,
                 seat: 1,
                 on_ground: true,
+                clothes: {
+                    let mut items = [0u16; CLOTHING_SLOTS];
+                    items[0] = 2; // vestblack
+                    items[2] = 1024;
+                    items[16] = 281; // cowboy
+                    items
+                },
+            },
+        ),
+        (
+            "player_clothes",
+            Outbound::PlayerClothes {
+                id: 3,
+                player_token: 41,
+                event_id: 12,
+                items: {
+                    let mut items = [0u16; CLOTHING_SLOTS];
+                    items[0] = 3; // vest
+                    items[1] = 69; // player_face
+                    items[3] = 1025;
+                    items
+                },
             },
         ),
         (
@@ -1882,6 +2410,13 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
             },
         ),
         (
+            "world_gravity",
+            Outbound::WorldGravity {
+                event_id: 5,
+                gravity: 0.002,
+            },
+        ),
+        (
             "colshape_shape",
             Outbound::ColshapeShape {
                 event_id: 5,
@@ -2138,6 +2673,7 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                     radar_zoom: 150,
                     radar_zoom_out: 0,
                     radar_rotation: RADAR_ROTATION_NORTH,
+                    player_list_ping: 0,
                     font: UI_FONT_MONO,
                     font_size: 24,
                     chat_rows: 8,
@@ -2326,6 +2862,7 @@ fn an_object_bone_decodes_only_in_range_and_on_a_player() {
         rev: 1,
         bone,
         broken: false,
+        collision: true,
         scale: 1.0,
         pose_rev: 1,
         materials: Vec::new(),
@@ -2335,11 +2872,22 @@ fn an_object_bone_decodes_only_in_range_and_on_a_player() {
     assert!(!decodes(state(ATTACH_PLAYER, MAX_OBJECT_BONE + 1)));
     assert!(!decodes(state(ATTACH_VEHICLE, 1)));
     assert!(!decodes(state(ATTACH_NONE, 1)));
-    // `broken` is a bool on the wire, before the scale, the pose revision and the material count.
-    let mut bytes = state(ATTACH_NONE, 0).encode();
-    let broken_at = bytes.len() - 10;
-    bytes[broken_at] = 2;
-    assert!(Outbound::decode(&bytes).is_none());
+    // `broken` and `collision` are bools on the wire, before the scale, the pose revision and the material count.
+    for from_end in [11, 10] {
+        let mut bytes = state(ATTACH_NONE, 0).encode();
+        let at = bytes.len() - from_end;
+        bytes[at] = 2;
+        assert!(Outbound::decode(&bytes).is_none(), "{from_end}");
+    }
+    let satchel = |attach_kind: u8| {
+        let mut p = state(attach_kind, 0);
+        if let Outbound::ObjectState { model, .. } = &mut p {
+            *model = SATCHEL_OBJECT_MODEL;
+        }
+        p
+    };
+    assert!(!decodes(satchel(ATTACH_OBJECT)), "the satchel hangs on no object");
+    assert!(decodes(satchel(ATTACH_VEHICLE)));
 }
 
 #[test]
@@ -2399,6 +2947,7 @@ fn an_object_scale_decodes_only_in_range() {
         rev: 1,
         bone: 0,
         broken: false,
+        collision: true,
         scale,
         pose_rev: 1,
         materials: Vec::new(),
@@ -2432,6 +2981,7 @@ fn object_materials_decode_only_valid_by_ascending_slot() {
         rev: 1,
         bone: 0,
         broken: false,
+        collision: active,
         scale: 1.0,
         pose_rev: 1,
         materials,
@@ -2491,6 +3041,440 @@ fn object_materials_decode_only_valid_by_ascending_slot() {
     *too_many.last_mut().expect("count") = (MAX_OBJECT_MATERIALS + 1) as u8;
     too_many.extend(std::iter::repeat_n(0, 9 * (MAX_OBJECT_MATERIALS + 1)));
     assert!(Outbound::decode(&too_many).is_none());
+}
+
+#[test]
+fn model_draw_distances_decode_only_models_of_the_table_at_a_distance_in_range() {
+    let packet = |entries: &[(u16, f32)], count: u8| {
+        let mut body = Vec::new();
+        for &(model, meters) in entries {
+            put_model_draw_distance_entry(&mut body, model, meters);
+        }
+        let mut f = [0u8; MODEL_DRAW_DISTANCES_BODY_LEN];
+        f[..body.len()].copy_from_slice(&body);
+        Outbound::ModelDrawDistances {
+            event_id: 1,
+            count,
+            entries: Box::new(f),
+        }
+        .encode()
+    };
+    let decodes = |bytes: Vec<u8>| Outbound::decode(&bytes).is_some();
+    assert!(decodes(packet(
+        &[(1, MIN_MODEL_DRAW_DISTANCE), (19_999, MAX_MODEL_DRAW_DISTANCE)],
+        2
+    )));
+    assert!(decodes(packet(&[(3095, GAME_DRAW_DISTANCE)], 1)));
+    for (model, meters) in [
+        (0, 100.0),
+        (20_000, 100.0),
+        (3095, 0.5),
+        (3095, 750.5),
+        (3095, -0.0),
+        (3095, f32::NAN),
+    ] {
+        assert!(!decodes(packet(&[(model, meters)], 1)), "{model} at {meters}");
+    }
+    // No entries, more than a part holds, and an entry past `count`.
+    assert!(!decodes(packet(&[], 0)));
+    assert!(!decodes(packet(
+        &[(3095, 10.0)],
+        MODEL_DRAW_DISTANCES_PER_PACKET as u8 + 1
+    )));
+    assert!(!decodes(packet(&[(3095, 10.0), (1225, 10.0)], 1)));
+}
+
+#[test]
+fn model_hours_decode_only_models_of_the_table_with_hours_in_range() {
+    let packet = |entries: &[(u16, u8, u8)], count: u8| {
+        let mut body = Vec::new();
+        for &(model, on, off) in entries {
+            put_model_hours_entry(&mut body, model, on, off);
+        }
+        let mut f = [0u8; MODEL_HOURS_BODY_LEN];
+        f[..body.len()].copy_from_slice(&body);
+        Outbound::ModelHours {
+            event_id: 1,
+            count,
+            entries: Box::new(f),
+        }
+        .encode()
+    };
+    let decodes = |bytes: Vec<u8>| Outbound::decode(&bytes).is_some();
+    assert!(decodes(packet(
+        &[(1, 0, MAX_MODEL_HOUR_OFF), (19_999, MAX_MODEL_HOUR_ON, 0)],
+        2
+    )));
+    assert!(decodes(packet(&[(5465, GAME_MODEL_HOURS, GAME_MODEL_HOURS)], 1)));
+    for (model, on, off) in [
+        (0, 22, 7),
+        (20_000, 22, 7),
+        (5465, 7, 7),
+        (5465, 24, 7),
+        (5465, 22, 25),
+        (5465, GAME_MODEL_HOURS, 7),
+        (5465, 22, GAME_MODEL_HOURS),
+    ] {
+        assert!(!decodes(packet(&[(model, on, off)], 1)), "{model} {on}-{off}");
+    }
+    // No entries, more than a part holds, and an entry past `count`.
+    assert!(!decodes(packet(&[], 0)));
+    assert!(!decodes(packet(&[(5465, 22, 7)], MODEL_HOURS_PER_PACKET as u8 + 1)));
+    assert!(!decodes(packet(&[(5465, 22, 7), (7943, 20, 5)], 1)));
+}
+
+#[test]
+fn model_physics_decode_only_models_of_the_table_with_properties_in_range() {
+    let packet = |entries: &[(u16, ModelPhysics)], count: u8| {
+        let mut body = Vec::new();
+        for (model, physics) in entries {
+            put_model_physics_entry(&mut body, *model, physics);
+        }
+        let mut f = [0u8; MODEL_PHYSICS_BODY_LEN];
+        f[..body.len()].copy_from_slice(&body);
+        Outbound::ModelPhysics {
+            event_id: 1,
+            count,
+            entries: Box::new(f),
+        }
+        .encode()
+    };
+    let decodes = |bytes: Vec<u8>| Outbound::decode(&bytes).is_some();
+    let with = |index: usize, value: f32| {
+        let mut physics = ModelPhysics::default();
+        physics.values[index] = Some(value);
+        physics
+    };
+    let fixed = ModelPhysics {
+        fixed: true,
+        ..ModelPhysics::default()
+    };
+    // Every property at the ends of its range, and the game's.
+    for (index, (_, range)) in MODEL_PHYSICS_PROPERTIES.iter().enumerate() {
+        assert!(decodes(packet(
+            &[(1, with(index, *range.start())), (19_999, with(index, *range.end()))],
+            2
+        )));
+        assert!(!decodes(packet(&[(1226, with(index, f32::NAN))], 1)));
+    }
+    assert!(decodes(packet(&[(1226, ModelPhysics::default()), (1225, fixed)], 2)));
+    for (model, physics) in [
+        (0, fixed),
+        (20_000, fixed),
+        (1226, with(MODEL_PHYSICS_MASS, 0.5)),
+        (1226, with(2, 1.5)),
+        (1226, with(6, 101.0)),
+        (
+            1226,
+            ModelPhysics {
+                fixed: true,
+                ..with(MODEL_PHYSICS_MASS, 100.0)
+            },
+        ),
+    ] {
+        assert!(!decodes(packet(&[(model, physics)], 1)), "{model} {physics:?}");
+    }
+    // A value of a property left out.
+    let mut bytes = packet(&[(1226, fixed)], 1);
+    bytes[1 + 4 + 1 + 3] = 1;
+    assert!(!decodes(bytes));
+    // No entries, more than a part holds, and an entry past `count`.
+    assert!(!decodes(packet(&[], 0)));
+    assert!(!decodes(packet(&[(1226, fixed)], MODEL_PHYSICS_PER_PACKET as u8 + 1)));
+    assert!(!decodes(packet(&[(1226, fixed), (1225, fixed)], 1)));
+}
+
+#[test]
+fn surface_properties_decode_only_surfaces_of_the_game_with_values_it_takes() {
+    let packet = |entries: &[(u8, SurfaceProperties)], count: u8| {
+        let mut body = Vec::new();
+        for (surface, properties) in entries {
+            put_surface_properties_entry(&mut body, *surface, properties);
+        }
+        let mut f = [0u8; SURFACE_PROPERTIES_BODY_LEN];
+        f[..body.len()].copy_from_slice(&body);
+        Outbound::SurfaceProperties {
+            event_id: 1,
+            count,
+            entries: Box::new(f),
+        }
+        .encode()
+    };
+    let decodes = |bytes: Vec<u8>| Outbound::decode(&bytes).is_some();
+    let game = SurfaceProperties::default();
+    let top = SurfaceProperties {
+        wet_grip: Some(MAX_SURFACE_WET_GRIP),
+        adhesion: Some(SURFACE_ADHESIONS.len() as u8 - 1),
+        skidmarks: Some(SURFACE_SKIDMARKS.len() as u8 - 1),
+        bullet_effect: Some(SURFACE_BULLET_EFFECTS.len() as u8 - 1),
+        switches: [Some(true); SURFACE_SWITCH_COUNT],
+    };
+    let bottom = SurfaceProperties {
+        wet_grip: Some(-MAX_SURFACE_WET_GRIP),
+        adhesion: Some(0),
+        skidmarks: Some(0),
+        bullet_effect: Some(0),
+        switches: [Some(false); SURFACE_SWITCH_COUNT],
+    };
+    assert!(decodes(packet(&[(0, top), (178, bottom), (43, game)], 3)));
+    for (surface, properties) in [
+        (179, game),
+        (255, top),
+        (
+            1,
+            SurfaceProperties {
+                wet_grip: Some(-MAX_SURFACE_WET_GRIP - 1),
+                ..game
+            },
+        ),
+        (
+            1,
+            SurfaceProperties {
+                adhesion: Some(SURFACE_ADHESIONS.len() as u8),
+                ..game
+            },
+        ),
+        (
+            1,
+            SurfaceProperties {
+                skidmarks: Some(SURFACE_SKIDMARKS.len() as u8),
+                ..game
+            },
+        ),
+        (
+            1,
+            SurfaceProperties {
+                bullet_effect: Some(SURFACE_BULLET_EFFECTS.len() as u8),
+                ..game
+            },
+        ),
+    ] {
+        assert!(
+            !decodes(packet(&[(surface, properties)], 1)),
+            "{surface} {properties:?}"
+        );
+    }
+    // A value of a property left out, a switch left out but on, a bit past the switches.
+    for (offset, byte) in [(2, 7), (6, 0x01), (6, 0x10)] {
+        let mut bytes = packet(&[(1, game)], 1);
+        bytes[1 + 4 + 1 + offset] = byte;
+        assert!(!decodes(bytes), "{offset} {byte:#x}");
+    }
+    // No entries, more than a part holds, and an entry past `count`.
+    assert!(!decodes(packet(&[], 0)));
+    assert!(!decodes(packet(&[(1, game)], SURFACE_PROPERTIES_PER_PACKET as u8 + 1)));
+    assert!(!decodes(packet(&[(1, game), (2, game)], 1)));
+}
+
+#[test]
+fn clothes_decode_only_items_of_their_slot_and_resource_item_numbers() {
+    let packet = |items: [u16; CLOTHING_SLOTS]| {
+        Outbound::PlayerClothes {
+            id: 1,
+            player_token: 2,
+            event_id: 3,
+            items,
+        }
+        .encode()
+    };
+    let decodes = |items| Outbound::decode(&packet(items)).is_some();
+    let mut items = [0u16; CLOTHING_SLOTS];
+    assert!(decodes(items), "every slot empty");
+    items[0] = 3; // vest
+    items[16] = FIRST_RESOURCE_ITEM + MAX_RESOURCE_ITEMS as u16 - 1;
+    assert!(decodes(items));
+    for (slot, bad) in [
+        (1, 3),                                               // vest on the hair
+        (0, 9999),                                            // no such game item
+        (0, FIRST_RESOURCE_ITEM - 1),                         // past the catalog, below the resource items
+        (0, FIRST_RESOURCE_ITEM + MAX_RESOURCE_ITEMS as u16), // past the resource items
+    ] {
+        let mut items = [0u16; CLOTHING_SLOTS];
+        items[slot] = bad;
+        assert!(!decodes(items), "{bad} in slot {slot}");
+    }
+}
+
+#[test]
+fn entity_textures_decode_only_known_targets_once_each_of_an_entity_kind() {
+    // An entry as it goes on the wire, its reserved byte given.
+    let packet = |kind: u8, token: u32, entries: &[(u16, u8, u8, &str)]| {
+        let mut body = Vec::new();
+        for &(image, target, reserved, name) in entries {
+            put_entity_texture_entry(&mut body, image, target, name);
+            let at = body.len() - ENTITY_TEXTURE_ENTRY_LEN + 3;
+            body[at] = reserved;
+        }
+        let mut f = [0u8; ENTITY_TEXTURES_BODY_LEN];
+        f[..body.len()].copy_from_slice(&body);
+        Outbound::EntityTextures {
+            event_id: 1,
+            kind,
+            id: 3,
+            player_token: token,
+            count: entries.len() as u8,
+            entries: Box::new(f),
+        }
+        .encode()
+    };
+    let decodes = |bytes: Vec<u8>| Outbound::decode(&bytes).is_some();
+    assert!(decodes(packet(
+        ENTITY_PLAYER,
+        9,
+        &[(1, TEXTURE_TARGET_NAME, 0, "bfori_clothes")]
+    )));
+    assert!(
+        decodes(packet(ENTITY_ACTOR, 0, &[])),
+        "an empty set clears the entity's textures"
+    );
+    assert!(decodes(packet(
+        ENTITY_ACTOR,
+        0,
+        &[(1, TEXTURE_TARGET_MATERIAL, 0, "Leather seats")]
+    )));
+    assert!(decodes(packet(
+        ENTITY_OBJECT,
+        0,
+        &[(1, TEXTURE_TARGET_NAME, 0, "cj_tv_screen")]
+    )));
+    for (kind, token, entries) in [
+        (ENTITY_OBJECT + 1, 0, vec![(1, TEXTURE_TARGET_NAME, 0, "a")]),
+        (ENTITY_OBJECT, 5, vec![(1, TEXTURE_TARGET_NAME, 0, "a")]),
+        (ENTITY_OBJECT, 0, vec![(1, TEXTURE_TARGET_PAINTJOB, 0, "")]),
+        (ENTITY_VEHICLE, 5, vec![(1, TEXTURE_TARGET_NAME, 0, "a")]),
+        (ENTITY_PLAYER, 0, vec![(1, TEXTURE_TARGET_PAINTJOB, 0, "")]),
+        (ENTITY_VEHICLE, 0, vec![(0, TEXTURE_TARGET_NAME, 0, "a")]),
+        (ENTITY_VEHICLE, 0, vec![(1, TEXTURE_TARGET_NAME, 0, "Bad")]),
+        (ENTITY_VEHICLE, 0, vec![(1, TEXTURE_TARGET_NAME, 1, "a")]),
+        (ENTITY_VEHICLE, 0, vec![(1, TEXTURE_TARGET_MATERIAL, 1, "Seats")]),
+        (ENTITY_VEHICLE, 0, vec![(1, TEXTURE_TARGET_MATERIAL, 0, "")]),
+        (ENTITY_VEHICLE, 0, vec![(1, TEXTURE_TARGET_MATERIAL, 0, "tab\there")]),
+        (ENTITY_VEHICLE, 0, vec![(1, TEXTURE_TARGET_PAINTJOB + 1, 0, "")]),
+        (
+            ENTITY_VEHICLE,
+            0,
+            vec![(1, TEXTURE_TARGET_PAINTJOB, 0, ""), (2, TEXTURE_TARGET_PAINTJOB, 0, "")],
+        ),
+    ] {
+        assert!(!decodes(packet(kind, token, &entries)), "{kind} {token} {entries:?}");
+    }
+}
+
+#[test]
+fn animation_replacements_decode_only_game_clips_once_each_of_a_player_or_actor() {
+    let packet = |kind: u8, token: u32, entries: &[(&str, &str, u16, u16)]| {
+        let mut body = Vec::new();
+        for &(lib, name, block, clip) in entries {
+            put_animation_replacement_entry(&mut body, lib, name, block, clip);
+        }
+        let mut f = [0u8; ANIMATION_REPLACEMENTS_BODY_LEN];
+        f[..body.len()].copy_from_slice(&body);
+        Outbound::AnimationReplacements {
+            event_id: 1,
+            kind,
+            id: 3,
+            player_token: token,
+            count: entries.len() as u8,
+            entries: Box::new(f),
+        }
+        .encode()
+    };
+    let decodes = |bytes: Vec<u8>| Outbound::decode(&bytes).is_some();
+    assert!(decodes(packet(ENTITY_PLAYER, 9, &[("ped", "walk_civi", 1, 0)])));
+    assert!(
+        decodes(packet(ENTITY_ACTOR, 0, &[])),
+        "an empty set gives every clip back"
+    );
+    let full: Vec<String> = (0..MAX_ANIMATION_REPLACEMENTS).map(|i| format!("clip{i}")).collect();
+    let full: Vec<(&str, &str, u16, u16)> = full.iter().map(|n| ("ped", n.as_str(), 1, 0)).collect();
+    assert!(decodes(packet(ENTITY_ACTOR, 0, &full)));
+    for (kind, token, entries) in [
+        (ENTITY_VEHICLE, 0, vec![("ped", "walk_civi", 1, 0)]),
+        (ENTITY_ACTOR + 1, 0, vec![("ped", "walk_civi", 1, 0)]),
+        (ENTITY_ACTOR, 5, vec![("ped", "walk_civi", 1, 0)]),
+        (ENTITY_ACTOR, 0, vec![("res.block", "walk_civi", 1, 0)]),
+        (ENTITY_ACTOR, 0, vec![("ped", "walk civi", 1, 0)]),
+        (ENTITY_ACTOR, 0, vec![("", "walk_civi", 1, 0)]),
+        (ENTITY_ACTOR, 0, vec![("ped", "walk_civi", 0, 0)]),
+        (ENTITY_ACTOR, 0, vec![("ped", "walk_civi", 1, 256)]),
+        (
+            ENTITY_ACTOR,
+            0,
+            vec![("ped", "walk_civi", 1, 0), ("PED", "WALK_civi", 2, 1)],
+        ),
+    ] {
+        assert!(!decodes(packet(kind, token, &entries)), "{kind} {token} {entries:?}");
+    }
+}
+
+#[test]
+fn resource_animations_decode_only_numbered_blocks_with_names_that_fit_a_library() {
+    let packet = |name: &str, entries: &[(u16, u16, &str)]| {
+        let mut body = Vec::new();
+        for &(block, file, block_name) in entries {
+            put_resource_animation_entry(&mut body, block, file, block_name);
+        }
+        let mut f = [0u8; RESOURCE_ANIMATIONS_BODY_LEN];
+        f[..body.len()].copy_from_slice(&body);
+        let mut field = [0u8; RESOURCE_NAME_LEN];
+        field[..name.len()].copy_from_slice(name.as_bytes());
+        Outbound::ResourceAnimations {
+            event_id: 1,
+            name: field,
+            generation: 2,
+            count: entries.len() as u8,
+            entries: Box::new(f),
+        }
+        .encode()
+    };
+    let decodes = |bytes: Vec<u8>| Outbound::decode(&bytes).is_some();
+    assert!(decodes(packet("gm", &[(1, 0, "dances"), (2, 1, "walks")])));
+    // `<resource>.<block>` fills 31 bytes of a library field at most.
+    assert!(decodes(packet("gm", &[(1, 0, &"b".repeat(28))])));
+    for entries in [
+        vec![],
+        vec![(0, 0, "dances")],
+        vec![(1, MAX_CLIENT_FILES as u16, "dances")],
+        vec![(1, 0, "Dances")],
+        vec![(1, 0, "")],
+        vec![(1, 0, &"b".repeat(29)[..])],
+        vec![(1, 0, "dances"), (1, 1, "walks")],
+        vec![(1, 0, "dances"), (2, 1, "dances")],
+    ] {
+        assert!(!decodes(packet("gm", &entries)), "{entries:?}");
+    }
+}
+
+#[test]
+fn resource_clothes_decode_only_resource_item_numbers_slots_and_files_in_range() {
+    let packet = |entries: &[(u16, u8, u16)], count: u8| {
+        let mut body = Vec::new();
+        for &(item, slot, file) in entries {
+            put_resource_clothing_entry(&mut body, item, slot, file);
+        }
+        let mut f = [0u8; RESOURCE_CLOTHES_BODY_LEN];
+        f[..body.len()].copy_from_slice(&body);
+        Outbound::ResourceClothes {
+            event_id: 1,
+            name: view_resource_name(),
+            generation: 1,
+            total: entries.len().max(1) as u16,
+            first: 0,
+            count,
+            entries: Box::new(f),
+        }
+        .encode()
+    };
+    let decodes = |bytes: Vec<u8>| Outbound::decode(&bytes).is_some();
+    assert!(decodes(packet(&[(FIRST_RESOURCE_ITEM, 16, 2047)], 1)));
+    for (item, slot, file) in [
+        (FIRST_RESOURCE_ITEM - 1, 0, 0),
+        (FIRST_RESOURCE_ITEM, CLOTHING_SLOTS as u8, 0),
+        (FIRST_RESOURCE_ITEM, 0, MAX_CLIENT_FILES as u16),
+    ] {
+        assert!(!decodes(packet(&[(item, slot, file)], 1)), "{item} {slot} {file}");
+    }
+    assert!(!decodes(packet(&[(FIRST_RESOURCE_ITEM, 0, 0)], 0)));
 }
 
 #[test]
@@ -2564,17 +3548,14 @@ fn a_bundled_packet_off_the_bundles_position_is_left_out() {
 // the offset to a field.
 #[test]
 fn a_boolean_byte_other_than_0_or_1_drops_the_packet() {
-    // The `Frame` booleans, at the frame's offset 13 in `remote_player_sync` and 5 in `player_sync`.
-    const FRAME_BOOLS: [isize; 6] = [31, 65, 74, 90, 91, 96];
-    let mut cases: Vec<(&str, isize)> = Vec::new();
-    for at in FRAME_BOOLS {
-        cases.push(("player_sync", at - 8));
-        cases.push(("remote_player_sync", at));
-    }
-    cases.extend([
+    // The jetpack block's `jet_stop`, past the frame's motion at offset 13 in `remote_player_sync` and 5 in `player_sync`.
+    let jet_stop = 1 + Frame::MOTION_SIZE as isize;
+    let cases = [
+        ("player_sync", 5 + jet_stop),
+        ("remote_player_sync", 13 + jet_stop),
         ("vehicle_control", 10),
-        ("remote_player_sync", -14), // headless
-        ("remote_player_sync", -5),  // the relation's teammate
+        ("player_traits", -14), // headless
+        ("player_traits", -1),  // the relation's teammate
         ("set_headless", 5),
         ("set_frozen", 5),
         ("set_on_fire", 5),
@@ -2584,7 +3565,7 @@ fn a_boolean_byte_other_than_0_or_1_drops_the_packet() {
         ("vehicle_sync", 9),
         ("give_weapon", 13),
         ("pickup_sync", 30),
-    ]);
+    ];
     for (name, at) in cases {
         let bytes = std::fs::read(format!("{FIX_DIR}/{name}.bin")).expect("fixture");
         let at = if at < 0 {
@@ -2671,6 +3652,7 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             StudioAction,
             EditCamera,
             MenuInput,
+            PlayerListShown,
             OfferResponse,
             DeathReport,
             ViewStatus,
@@ -2691,7 +3673,9 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
         [
             ServerKeepalive,
             ServerHello,
+            JoinQueued,
             RemotePlayerSync,
+            PlayerTraits,
             PlayerLeave,
             PlayerStreamOut,
             ChatMessage,
@@ -2734,13 +3718,32 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             ActionRemove,
             Label3D,
             Checkpoint,
+            WorldMarker,
             Blip,
             GangZone,
             BuildingRemoval,
             WaterLevel,
+            WorldGravity,
+            ModelDrawDistances,
+            ModelHours,
+            ModelPhysics,
+            SurfaceProperties,
             ColshapeShape,
             ResourceFiles,
             ResourceModels,
+            ResourceTextures,
+            ResourceLooks,
+            ResourceEffects,
+            EffectValues,
+            EntityEffects,
+            ResourceClothes,
+            ResourceImages,
+            ResourceScreens,
+            ScreenData,
+            ScreenCamera,
+            EntityTextures,
+            ResourceAnimations,
+            AnimationReplacements,
             ResourceRemove,
             ViewOpen,
             ViewClose,
@@ -2792,6 +3795,7 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             VehicleHandling,
             VehicleTransform,
             VehicleColors,
+            VehicleDirt,
             TakeWeapon,
             SetWeaponAmmo,
             ClearWeapons,
@@ -2803,10 +3807,12 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             SetAnimationSpeed,
             SetWalkingStyle,
             SetFightingStyle,
+            PlayerClothes,
             SetHeadless,
             PlayerNametag,
             PlayerChatBubble,
             PlayerListEntry,
+            PlayerListPing,
             SetFrozen,
             SetCamera,
             SetOnFire,
@@ -2819,6 +3825,7 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             PlaySound,
             AudioStreamPlay,
             AudioStreamStop,
+            SoundState,
             CreateExplosion,
             DetonateSatchels,
             DestroySatchels,

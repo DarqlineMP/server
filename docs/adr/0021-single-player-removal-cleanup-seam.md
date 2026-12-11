@@ -30,8 +30,8 @@ but it is a large mechanism; the question is whether the server state needs one.
     be released there.
 - **The id is freed last.** The id slot is released when `player_disconnect` is taken from the event stream, so a
   newcomer never gets the id before the resources have heard that its previous owner left.
-- **Stale traffic is rejected by generation, not by cancellation.** A late packet of the previous owner carries the old
-  session token and is dropped by validation ([ADR 0004](0004-protocol-v2-envelope.md)); server events about a player
+- **Stale traffic is rejected by generation, not by cancellation.** A late packet of the previous owner belongs to its
+  closed connection and never reaches the session ([ADR 0004](0004-protocol-v2-envelope.md)); server events about a player
   carry its generation (`player_token`), so a client never applies an edge of the old owner to the new one.
 - **Events in flight.** Events that need the live player to act on (action input, offer answers, streaming changes,
   checkpoint and colshape crossings, view events) go with the player. Damage, death and the rest still reach the

@@ -69,5 +69,5 @@ Some parts of a line are dropped while the entry is kept, and the report lists t
   every interior. A map entry belongs to one interior, so these go to interior 0, or to the one given by `--interior`
   when the whole mapping is an interior.
 - **Player and streamer area** of `CreateDynamicObject`: the object is shown to everyone.
-- **MTA attributes**: `alpha`, `collisions="false"`, `doublesided` and a scale that differs by axis. A scale that the
-  model does not allow is dropped as well.
+- **MTA attributes**: `alpha`, `doublesided` and a scale that differs by axis. A scale that the
+  model does not allow is dropped as well. `collisions="false"` becomes `collision = false`.

@@ -3,18 +3,19 @@
 use crate::ids::{PlayerId, VehicleId};
 use crate::protocol::pos_in_world;
 use crate::protocol::{
-    HANDLING_PROPERTIES, MAX_VEHICLE_DIRT, MAX_VEHICLE_NITRO, VEHICLE_COMPONENT_SLOTS, VEHICLE_MAX_COLOR,
+    HANDLING_ABS, HANDLING_DRIVE_TYPE, HANDLING_HANDBRAKE_REAR_WHEEL_STEER, HANDLING_PROPERTIES,
+    HANDLING_STEER_REAR_WHEELS, MAX_VEHICLE_DIRT, MAX_VEHICLE_NITRO, VEHICLE_COMPONENT_SLOTS, VEHICLE_MAX_COLOR,
     VEHICLE_PLATE_LEN, VehicleDamageStatus, handling_value_ok, plate_is_valid,
 };
 use crate::protocol::{
     VEHICLE_FULL_HEALTH, VEHICLE_MAX_DOOR_STATE, VEHICLE_MAX_PANEL_STATE, VEHICLE_MAX_WHEEL_STATE, vehicle_health_ok,
 };
 use crate::roster::{
-    OccupancyError, PlayerVehicleParamsError, RC_MAX_RANGE, RemoteError, STEPS_PER_SECOND, TowError, TrainEdit,
-    TuningEdit, VehicleEdit, VehicleEditError, VehiclePose, euler_of_rotation, rotation_of_euler,
+    ModelHandlingError, OccupancyError, PlayerVehicleParamsError, RC_MAX_RANGE, RemoteError, STEPS_PER_SECOND,
+    TowError, TrainEdit, TuningEdit, VehicleEdit, VehicleEditError, VehiclePose, euler_of_rotation, rotation_of_euler,
 };
 use crate::send::Send;
-use crate::vehicles::{PlayerVehicleParams, VehicleParam, VehicleSpec, Winch};
+use crate::vehicles::{PlayerVehicleParams, VehicleParam, VehicleSpec, VehicleVariant, Winch};
 use crate::world_scope::WorldScope;
 use crate::{vehicle_handling, vehicle_models, vehicle_tuning};
 
@@ -27,6 +28,7 @@ pub use crate::protocol::{MAX_VEHICLE_MODEL, MIN_VEHICLE_MODEL};
 /// controlling player reports them (0 once blown up), and whether it is a wreck.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VehicleView {
+    /// The model it was made as: a resource vehicle model keeps its own number.
     pub model: u16,
     pub pos: [f32; 3],
     pub heading: f32,
@@ -42,6 +44,8 @@ pub struct VehicleView {
     /// How many players sit in it.
     pub occupant_count: usize,
     pub colors: [u8; 2],
+    /// The extras every copy shows.
+    pub variant: VehicleVariant,
     pub scope: WorldScope,
     pub health: f32,
     pub wrecked: bool,
@@ -68,17 +72,36 @@ pub struct VehicleView {
     pub winch: Option<Winch>,
     /// The helicopter whose winch carries it.
     pub lifter: Option<VehicleId>,
-    /// Its tuning: the part of each kind (index = kind, 0 = none), paintjob, number plate, dirt (None = the game's
-    /// own), taxi light and nitro charges left (0 without nitro).
+    /// The dirt level every copy holds, 0 ..= `MAX_VEHICLE_DIRT`.
+    pub dirt: u8,
+    /// Its tuning: the part of each kind (index = kind, 0 = none), paintjob, number plate (None = the game's own),
+    /// taxi light and nitro charges left (0 without nitro).
     pub components: [u16; VEHICLE_COMPONENT_SLOTS],
     pub paintjob: Option<u8>,
     pub plate: Option<[u8; VEHICLE_PLATE_LEN]>,
-    pub dirt: Option<u8>,
     pub taxi_light: bool,
     pub nitro: u8,
     /// Its handling by property (`vehicle_handling_properties`, HANDLING.CFG units): the gamemode's where set, else
     /// its model's own.
     pub handling: [f32; HANDLING_PROPERTIES],
+    /// Which of its wheels are on the ground, as its controller's copy reported them within the last half second; None
+    /// without a fresh report from its current driver or syncer, and for a boat or a train.
+    pub wheels_on_ground: Option<WheelsOnGround>,
+}
+
+/// The wheels of a vehicle on the ground, in `VehicleDamage::wheels` order: a car's (and any four-wheeled vehicle's)
+/// front-left, rear-left, front-right and rear-right, a bike's front and rear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WheelsOnGround {
+    on_ground: [bool; 4],
+    count: usize,
+}
+
+impl WheelsOnGround {
+    /// Whether each wheel is on the ground: four entries for a four-wheeled vehicle, two for a bike.
+    pub fn wheels(&self) -> &[bool] {
+        &self.on_ground[..self.count]
+    }
 }
 
 /// The fastest a gamemode sets a vehicle moving (m/s) and turning (rad/s): below what its controller's frames may
@@ -100,6 +123,44 @@ pub fn vehicle_handling_properties() -> &'static [&'static str] {
 /// The index of handling property `name` in `vehicle_handling_properties`.
 pub fn vehicle_handling_property(name: &str) -> Option<usize> {
     vehicle_handling::property_index(name)
+}
+
+/// How a gamemode gives the value of a handling property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandlingKind {
+    Number,
+    /// 1 (true) or 0 (false).
+    Boolean,
+    /// The index of its name in `VEHICLE_DRIVE_TYPES`.
+    DriveType,
+}
+
+/// The kind of handling property `property` (an index into `vehicle_handling_properties`).
+pub fn vehicle_handling_kind(property: usize) -> HandlingKind {
+    match property {
+        HANDLING_ABS | HANDLING_STEER_REAR_WHEELS | HANDLING_HANDBRAKE_REAR_WHEEL_STEER => HandlingKind::Boolean,
+        HANDLING_DRIVE_TYPE => HandlingKind::DriveType,
+        _ => HandlingKind::Number,
+    }
+}
+
+/// The drive types by value of the `drive_type` handling property: front, rear and all wheels.
+pub const VEHICLE_DRIVE_TYPES: [&str; 3] = ["fwd", "rwd", "awd"];
+
+/// A handling profile: a value for some handling properties (indices into `vehicle_handling_properties`, HANDLING.CFG
+/// units), None for the rest.
+pub type HandlingProfile = [Option<f32>; HANDLING_PROPERTIES];
+
+/// The resource that set a model's handling profile; only it resets the profile, and its stop does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandlingOwner(pub u32);
+
+// The first value of `profile` out of its property's range.
+fn handling_profile_error(profile: &HandlingProfile) -> Option<ApiError> {
+    profile.iter().enumerate().find_map(|(i, v)| {
+        v.filter(|&v| !handling_value_ok(i, v))
+            .map(|v| ApiError::InvalidHandlingValue(vehicle_handling::PROPERTIES[i], v))
+    })
 }
 
 /// Every part a vehicle of `model` takes, by the game's own data (empty for a model that takes none).
@@ -187,7 +248,9 @@ fn vehicle_edit_error(e: VehicleEditError, vehicle: VehicleId) -> ApiError {
         VehicleEditError::NotTaxi => ApiError::VehicleNotTaxi(vehicle),
         VehicleEditError::NoNitro => ApiError::VehicleNoNitro(vehicle),
         VehicleEditError::Train => ApiError::VehicleIsTrain(vehicle),
+        VehicleEditError::TrainModel => ApiError::VehicleTrainModel(vehicle),
         VehicleEditError::Frozen => ApiError::VehicleFrozen(vehicle),
+        VehicleEditError::HandlingSuspension => ApiError::InvalidHandlingSuspension(vehicle),
     }
 }
 
@@ -214,6 +277,48 @@ impl ServerApi<'_> {
         self.add_vehicle_scoped(spec, WorldScope::default())
     }
 
+    /// The game vehicle model whose rules apply to vehicles of `model`: the base of a resource vehicle model (ADR 0079),
+    /// `model` itself for any other number.
+    pub fn vehicle_rules_model(&self, model: u16) -> u16 {
+        self.roster.resource_vehicle_base(model).unwrap_or(model)
+    }
+
+    /// Every part vehicles of `model` take: a resource vehicle model takes the parts of its base it has the tuning
+    /// points or frames for (ADR 0079).
+    pub fn vehicle_model_components(&self, model: u16) -> Vec<u16> {
+        match self.roster.resource_vehicle_tuning(model) {
+            Some(own) => own.compatible_components(self.vehicle_rules_model(model)),
+            None => vehicle_compatible_components(model),
+        }
+    }
+
+    /// How many extras vehicles of `model` have (0 ..= 6): a resource vehicle model has its own frames (ADR 0079).
+    pub fn vehicle_model_extras(&self, model: u16) -> u8 {
+        self.roster.vehicle_extra_count(model)
+    }
+
+    // Whether vehicles of `model` can show `variant`: extras the model has, two different ones.
+    fn check_variant(&self, model: u16, variant: VehicleVariant) -> Result<(), ApiError> {
+        let count = self.vehicle_model_extras(model);
+        if let Some(&extra) = variant.iter().flatten().find(|&&e| e >= count) {
+            return Err(ApiError::VehicleNoExtra(model, extra));
+        }
+        if let [Some(a), Some(b)] = variant
+            && a == b
+        {
+            return Err(ApiError::VehicleExtraTwice(a));
+        }
+        Ok(())
+    }
+
+    /// How many paintjobs vehicles of `model` have: a resource vehicle model has its own (ADR 0079).
+    pub fn vehicle_model_paintjobs(&self, model: u16) -> u8 {
+        match self.roster.resource_vehicle_tuning(model) {
+            Some(own) => own.paintjobs,
+            None => vehicle_paintjobs(model),
+        }
+    }
+
     /// Creates a server-owned vehicle in an explicit world scope: only players sharing `scope`
     /// (and in range) are streamed it. Same validation as `add_vehicle`.
     pub fn add_vehicle_scoped(
@@ -221,7 +326,8 @@ impl ServerApi<'_> {
         spec: VehicleSpec,
         scope: WorldScope,
     ) -> Result<(VehicleId, Vec<Send>), ApiError> {
-        if !crate::vehicle_models::is_spawnable(spec.model) {
+        let base = self.vehicle_rules_model(spec.model);
+        if !crate::vehicle_models::is_spawnable(base) {
             return Err(ApiError::InvalidVehicleModel(spec.model));
         }
         if !spec.pos.iter().all(|v| v.is_finite()) || !pos_in_world(spec.pos) {
@@ -233,11 +339,35 @@ impl ServerApi<'_> {
         if let Some(&c) = spec.colors.iter().find(|&&c| c > VEHICLE_MAX_COLOR) {
             return Err(ApiError::InvalidVehicleColor(c));
         }
+        if let Some(variant) = spec.variant {
+            self.check_variant(spec.model, variant)?;
+        }
+        if let Some(d) = spec.dirt.filter(|&d| d > MAX_VEHICLE_DIRT) {
+            return Err(ApiError::InvalidVehicleDirt(d));
+        }
         if self.roster.vehicle_room() == 0 {
             return Err(ApiError::TooManyVehicles);
         }
         let (id, sends) = self.roster.add_vehicle(spec, scope);
         Ok((VehicleId(id), sends))
+    }
+
+    /// Gives `vehicle` model `model` on every copy, keeping its id, life, pose, speeds, health, colors and the occupants
+    /// of the seats the new model has (ADR 0105). Parts the model does not take, the paintjob, the siren and the damage of
+    /// another kind of vehicle reset; occupants of other seats get out and links the model cannot keep end, without
+    /// events. Refused for a model no vehicle is created as (`InvalidVehicleModel`), a wreck (`VehicleWrecked`), a train
+    /// or a train model (`VehicleTrainModel`) and handling of the vehicle's own that would not hold on the new model
+    /// (`InvalidHandlingSuspension`).
+    pub fn set_vehicle_model(&mut self, vehicle: VehicleId, model: u16) -> Result<Vec<Send>, ApiError> {
+        if self.roster.vehicle(vehicle.0).is_none() {
+            return Err(ApiError::VehicleNotFound(vehicle));
+        }
+        if !crate::vehicle_models::is_spawnable(self.vehicle_rules_model(model)) {
+            return Err(ApiError::InvalidVehicleModel(model));
+        }
+        self.roster
+            .set_vehicle_model(vehicle.0, model)
+            .map_err(|e| vehicle_edit_error(e, vehicle))
     }
 
     /// Removes a server-owned vehicle and streams it out of everyone who had it, or `VehicleNotFound`.
@@ -422,6 +552,15 @@ impl ServerApi<'_> {
         self.edit_vehicle(vehicle, VehicleEdit::Colors(colors))
     }
 
+    /// Shows extras `variant` on every copy of `vehicle`: extras its model has, two different ones. Each client replaces
+    /// its copy in place, with its occupants, as for a model change. A respawn keeps them; not on a wreck. Trains have
+    /// no extras.
+    pub fn set_vehicle_variant(&mut self, vehicle: VehicleId, variant: VehicleVariant) -> Result<Vec<Send>, ApiError> {
+        let model = self.vehicle(vehicle).ok_or(ApiError::VehicleNotFound(vehicle))?.model;
+        self.check_variant(model, variant)?;
+        self.edit_vehicle(vehicle, VehicleEdit::Variant(variant))
+    }
+
     /// Every vehicle, by id.
     pub fn vehicles(&self) -> Vec<VehicleId> {
         self.roster.vehicle_ids().into_iter().map(VehicleId).collect()
@@ -490,13 +629,13 @@ impl ServerApi<'_> {
         self.edit_vehicle(vehicle, VehicleEdit::Tuning(TuningEdit::Plate(plate)))
     }
 
-    /// Sets the dirt of `vehicle` (0 clean ..= `MAX_VEHICLE_DIRT`) on every copy; the copies' own driving changes it
-    /// later as the game does. None stops setting it.
-    pub fn set_vehicle_dirt(&mut self, vehicle: VehicleId, dirt: Option<u8>) -> Result<Vec<Send>, ApiError> {
-        if let Some(d) = dirt.filter(|&d| d > MAX_VEHICLE_DIRT) {
-            return Err(ApiError::InvalidVehicleDirt(d));
+    /// Sets the dirt of `vehicle` (0 clean ..= `MAX_VEHICLE_DIRT`); every copy holds it whatever it drives through. A
+    /// respawn and a model change keep it; not on a wreck.
+    pub fn set_vehicle_dirt(&mut self, vehicle: VehicleId, dirt: u8) -> Result<Vec<Send>, ApiError> {
+        if dirt > MAX_VEHICLE_DIRT {
+            return Err(ApiError::InvalidVehicleDirt(dirt));
         }
-        self.edit_vehicle(vehicle, VehicleEdit::Tuning(TuningEdit::Dirt(dirt)))
+        self.edit_vehicle(vehicle, VehicleEdit::Dirt(dirt))
     }
 
     /// Sets the nitro charges left on `vehicle` (0..=`MAX_VEHICLE_NITRO`; `VehicleNoNitro` without a nitro part). Its
@@ -509,8 +648,11 @@ impl ServerApi<'_> {
     }
 
     /// Sets handling property `property` (an index into `vehicle_handling_properties`) of `vehicle` to `value`
-    /// (HANDLING.CFG units, within the property's range; ABS 0 / 1, gears 1..=5) on every copy, or back to its model's
-    /// own (None). A respawn keeps it; not on a wreck.
+    /// (HANDLING.CFG units, within the property's range; ABS, the steering flags 0 / 1, gears 1..=5, drive type 0..=2) on
+    /// every copy, or back to its model's own (None). With a suspension limit set, the upper limit stays at least
+    /// `HANDLING_MIN_SPRING` above the lower one and the suspension force at least `HANDLING_MIN_SUSPENSION_FORCE`,
+    /// counting the model's own for a property not set (`InvalidHandlingSuspension`). A respawn keeps it; not on a
+    /// wreck.
     pub fn set_vehicle_handling(
         &mut self,
         vehicle: VehicleId,
@@ -524,6 +666,69 @@ impl ServerApi<'_> {
             return Err(ApiError::InvalidHandlingValue(name, v));
         }
         self.edit_vehicle(vehicle, VehicleEdit::Handling(property, value))
+    }
+
+    /// Sets every handling property of `vehicle` at once (`set_vehicle_handling` for each): those `profile` leaves None
+    /// go back to its model's. The whole profile is checked first; a refused one changes nothing.
+    pub fn set_vehicle_handling_profile(
+        &mut self,
+        vehicle: VehicleId,
+        profile: HandlingProfile,
+    ) -> Result<Vec<Send>, ApiError> {
+        if let Some(e) = handling_profile_error(&profile) {
+            return Err(e);
+        }
+        self.edit_vehicle(vehicle, VehicleEdit::HandlingProfile(profile))
+    }
+
+    /// Gives game vehicle model `model` (`MIN_VEHICLE_MODEL..=MAX_VEHICLE_MODEL`) the handling `profile` in the name of
+    /// `owner`, in place of the profile `owner` set for it before. The latest profile set for a model applies to every
+    /// vehicle of the model, the existing ones and those created later; the properties set on a vehicle itself take
+    /// precedence. The whole profile is checked first, a refused one changes nothing: each value in its range, the
+    /// suspension rule of `set_vehicle_handling` on the model (`InvalidModelHandlingSuspension`) and on every vehicle of
+    /// the model with its own properties (`InvalidHandlingSuspension`). At most 1024 profiles exist.
+    pub fn set_model_handling(
+        &mut self,
+        model: u16,
+        profile: HandlingProfile,
+        owner: HandlingOwner,
+    ) -> Result<Vec<Send>, ApiError> {
+        if vehicle_handling::defaults(model).is_none() {
+            return Err(ApiError::InvalidVehicleModel(model));
+        }
+        if let Some(e) = handling_profile_error(&profile) {
+            return Err(e);
+        }
+        self.roster
+            .set_model_handling(model, owner.0, profile)
+            .map_err(|e| match e {
+                ModelHandlingError::Suspension => ApiError::InvalidModelHandlingSuspension(model),
+                ModelHandlingError::VehicleSuspension(v) => ApiError::InvalidHandlingSuspension(VehicleId(v)),
+                ModelHandlingError::TooMany => ApiError::TooManyModelHandlings,
+            })
+    }
+
+    /// Takes away the profile `owner` set for `model`, if any: the profile set before it applies again, or the game's
+    /// handling.
+    pub fn reset_model_handling(&mut self, model: u16, owner: HandlingOwner) -> Vec<Send> {
+        self.roster.reset_model_handling(model, owner.0)
+    }
+
+    /// Takes away every profile `owner` set: `owner` stopped.
+    pub fn reset_model_handlings_of(&mut self, owner: HandlingOwner) -> Vec<Send> {
+        self.roster.reset_model_handlings_of(owner.0)
+    }
+
+    /// The handling of `model` by property (`vehicle_handling_properties`): its latest profile over the game's values;
+    /// None for a model that is not a vehicle.
+    pub fn model_handling(&self, model: u16) -> Option<[f32; HANDLING_PROPERTIES]> {
+        let mut values = vehicle_handling::defaults(model)?;
+        for (value, set) in values.iter_mut().zip(self.roster.model_handling(model)) {
+            if let Some(set) = set {
+                *value = set;
+            }
+        }
+        Some(values)
     }
 
     /// Switches the taxi light of a taxi (420, 438; `VehicleNotTaxi` otherwise).
@@ -638,7 +843,7 @@ impl ServerApi<'_> {
     /// Server state of a vehicle, None if no such id.
     pub fn vehicle(&self, id: VehicleId) -> Option<VehicleView> {
         self.roster.vehicle(id.0).map(|v| VehicleView {
-            model: v.model,
+            model: v.look,
             pos: v.pos,
             heading: v.heading,
             rotation: euler_of_rotation(&v.rot),
@@ -648,6 +853,8 @@ impl ServerApi<'_> {
             last_driver: v.last_driver.map(PlayerId),
             occupant_count: v.occupants.iter().flatten().count(),
             colors: v.colors,
+            variant: v.variant,
+            dirt: v.dirt,
             scope: v.scope,
             health: v.health,
             wrecked: v.wrecked,
@@ -667,18 +874,21 @@ impl ServerApi<'_> {
             components: v.tuning.components,
             paintjob: v.tuning.paintjob,
             plate: v.tuning.plate,
-            dirt: v.tuning.dirt,
             taxi_light: v.tuning.taxi_light,
             nitro: v.tuning.nitro,
             handling: {
                 let mut h = vehicle_handling::defaults(v.model).unwrap_or([0.0; HANDLING_PROPERTIES]);
-                for (value, set) in h.iter_mut().zip(v.handling.values) {
+                for (value, set) in h.iter_mut().zip(v.handling.effective()) {
                     if let Some(set) = set {
                         *value = set;
                     }
                 }
                 h
             },
+            wheels_on_ground: self.roster.wheels_on_ground(id.0).map(|bits| WheelsOnGround {
+                on_ground: std::array::from_fn(|i| bits & (1 << i) != 0),
+                count: vehicle_models::wheel_count(v.model),
+            }),
             train: v.train.map(|t| TrainView {
                 clockwise: t.clockwise,
                 derailed: t.derailed,

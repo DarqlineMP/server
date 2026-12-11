@@ -123,7 +123,7 @@ pub fn help_text() -> String {
     let mut text = String::from("available console commands:");
     text.push_str("\n  server: help, status, uptime, version (sver), perf, shutdown [reason]");
     text.push_str(&format!("\n  operator: {operator}"));
-    text.push_str("\n  resource: resource list | start <name> | stop <name> | reload <name>");
+    text.push_str("\n  resource: resource list | start <name> | stop <name> | reload <name> | reload_models <name>");
     text
 }
 

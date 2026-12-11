@@ -122,6 +122,9 @@ impl Session {
             Inbound::PlayerWaypoint { event_id, active, pos } => {
                 ("PlayerWaypoint", self.player_waypoint(from, event_id, active, pos))
             }
+            Inbound::PlayerListShown { event_id, rows } => {
+                ("PlayerListShown", self.player_list_shown(from, event_id, rows))
+            }
             Inbound::WaterApplied { event_id, level_event } => {
                 ("WaterApplied", self.water_applied(from, event_id, level_event))
             }
@@ -145,6 +148,7 @@ impl Session {
                 key,
                 value,
                 models,
+                entities,
                 pos,
                 rot,
             } => (
@@ -159,6 +163,7 @@ impl Session {
                         key,
                         value,
                         models,
+                        entities,
                         pos,
                         rot,
                     },

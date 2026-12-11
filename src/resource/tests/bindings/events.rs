@@ -217,6 +217,7 @@ fn player_weapon_fire_names_an_object_only_to_the_resource_that_owns_it() {
         viewer: None,
         scope: crate::sdk::WorldScope::default(),
         scale: 1.0,
+        collision: true,
     };
     let object = h.session.api().add_object(params).expect("valid").0;
     h.host.registries.borrow_mut().owned.own(owner, object);
@@ -408,4 +409,35 @@ fn an_event_of_a_vehicle_removed_earlier_in_the_pass_is_dropped() {
     });
     assert_eq!(refused, (true, false));
     assert_eq!(*log.borrow(), vec!["damage 1", "death 2", "control 2"]);
+}
+
+#[test]
+fn handles_every_callback_leaves_behind_keep_the_vm_heap_bounded() {
+    // Each callback leaves its `dlmp.source` handle behind, garbage with a finalizer: at Lua's default pause such
+    // garbage grows the heap without bound (ADR 0122).
+    let mut h = Harness::new();
+    let (id, _log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"dlmp.add_event_handler("player_stream_in", dlmp.root, function() end)"#,
+    );
+    for (n, pid) in [(1, 0), (2, 1)] {
+        connect(&mut h.session, host_addr(n));
+        spawn_player(&mut h.session, host_addr(n), pid);
+    }
+    let (live, _) = h.host.live_lua();
+    h.run_in_dispatch(|host| {
+        for _ in 0..40_000 {
+            host.dispatch_player_stream(
+                "player_stream_in",
+                crate::event::PlayerStreamChange {
+                    player: PlayerId(0),
+                    for_player: PlayerId(1),
+                    shown: true,
+                },
+            );
+        }
+    });
+    let held = h.host.vm_of(id).expect("vm").used_memory();
+    assert!(held < 4 * live, "{held} bytes held, {live} live");
 }

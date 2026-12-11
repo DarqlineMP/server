@@ -1,11 +1,12 @@
 //! Voice chat's side of the session: each pass tells the players what changed for them on the reliable lane and leaves
-//! the routes for the relay.
+//! the route changes for the relay.
 
 use crate::event::{GameEvent, PlayerVoice};
 use crate::protocol::{Outbound, VoiceChannel};
 use crate::sdk::PlayerId;
 use crate::send::Send;
-use crate::voice::{Output, Routes};
+use crate::voice::plane::Refresh;
+use crate::voice::{Output, RouteChange};
 
 use super::Session;
 
@@ -27,6 +28,11 @@ impl Session {
         self.raise_voice_edges();
     }
 
+    /// The game connections whose frames the relay holds for listeners, at the step time.
+    pub fn voice_waiting(&mut self, keys: Vec<(u32, u32)>) {
+        self.voice.plane.waiting(self.roster.now(), keys);
+    }
+
     // A player that started or stopped speaking, as an event for the resources.
     fn raise_voice_edges(&mut self) {
         for ((id, token), speaking) in self.voice.plane.take_edges() {
@@ -39,14 +45,24 @@ impl Session {
         }
     }
 
-    /// One pass of voice chat: who hears whom until the next one. Returns the packets that tell players their policy
-    /// and channels.
+    /// The periodic pass of voice chat: the listeners of every speaker, as the players moved. Returns the packets that
+    /// tell players their policy and channels.
     pub fn voice_pass(&mut self) -> Vec<Send> {
-        let players = self.roster.voice_players();
-        let (out, routes) = self.voice.plane.pass(self.roster.now(), &players);
-        if self.voice.plane.enabled() {
-            self.voice.routes = Some(routes);
-        }
+        self.voice_pass_of(Refresh::All)
+    }
+
+    /// The pass the relay asks for when it holds the frames of a speaker without listeners: picks theirs alone.
+    pub fn voice_new_speakers(&mut self) -> Vec<Send> {
+        self.voice_pass_of(Refresh::New)
+    }
+
+    fn voice_pass_of(&mut self, refresh: Refresh) -> Vec<Send> {
+        self.voice.plane.follow(self.roster.take_joins_and_leaves());
+        let roster = &self.roster;
+        let out = self
+            .voice
+            .plane
+            .pass(roster.now(), refresh, |players| roster.voice_players(players));
         self.raise_voice_edges();
         out.into_iter()
             .filter_map(|output| match output {
@@ -67,9 +83,9 @@ impl Session {
             .collect()
     }
 
-    /// The routes of the last pass, once, for the relay.
-    pub fn take_voice_routes(&mut self) -> Option<Routes> {
-        self.voice.routes.take()
+    /// The route changes since the last call, in order, for the relay.
+    pub fn take_voice_routes(&mut self) -> Vec<RouteChange> {
+        self.voice.plane.take_route_changes()
     }
 
     /// Players in voice chat, for the performance report.

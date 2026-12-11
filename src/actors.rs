@@ -5,10 +5,17 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use crate::clothing::Outfit;
+use crate::footprints::{Footprint, Footprints, Kind};
+use crate::grid::Placed;
+use crate::id_hash::IdMap;
+use crate::objects::ParentPlace;
 use crate::protocol::{
-    ACTOR_AIM_NONE, ACTOR_AIM_PLAYER, ACTOR_AIM_POINT, ANIM_FLAG_FREEZE, ANIM_NAME_LEN, NO_PLAYER, Outbound,
+    ACTOR_AIM_NONE, ACTOR_AIM_PLAYER, ACTOR_AIM_POINT, ANIM_FLAG_FREEZE, ANIM_NAME_LEN, CLOTHING_SLOTS, NO_PLAYER,
+    Outbound, resource_item_number_ok,
 };
 use crate::reliable::ReliableEndpoint;
+use crate::roster::rotation_of_heading;
 use crate::send::Send;
 use crate::world_scope::WorldScope;
 
@@ -20,6 +27,8 @@ pub const MAX_SHOWN_ACTORS: usize = 100;
 pub const ACTOR_STREAM_DISTANCE: f32 = 150.0;
 // Queue room actors leave free: a crowd shown at once must not refuse the teleport or the chat line behind it.
 const ACTOR_QUEUE_RESERVE: usize = 32;
+// Cells of the grid actors are found by: no smaller than their stream distance.
+const ACTOR_CELL: f32 = 250.0;
 
 /// The copy of an actor a viewer holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +36,7 @@ pub(crate) struct HeldActor {
     rev: u32,
     anim_rev: u32,
     seat: Option<ActorSeat>,
+    clothes: Outfit,
 }
 
 /// What an actor aims its weapon at: a point, or player `id` of connection generation `token`.
@@ -55,7 +65,7 @@ pub(crate) enum ActorSeatError {
 }
 
 /// Where each server vehicle is: an actor in a vehicle is shown where the vehicle is.
-pub(crate) type VehiclePlaces = HashMap<u32, ([f32; 3], WorldScope)>;
+pub(crate) type VehiclePlaces = IdMap<u32, ([f32; 3], WorldScope)>;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ActorSpec {
@@ -72,6 +82,8 @@ pub(crate) struct ActorSpec {
     pub(crate) seat: Option<ActorSeat>,
     /// Stands on the surface under `pos` on each client rather than at its exact height.
     pub(crate) on_ground: bool,
+    /// What it wears while its model is the player character's (ADR 0086).
+    pub(crate) clothes: Outfit,
 }
 
 impl ActorSpec {
@@ -146,6 +158,26 @@ impl Actors {
         self.items.len() != before
     }
 
+    /// Every actor with the skin it wears.
+    pub(crate) fn all_models(&self) -> Vec<(u32, u32)> {
+        self.items.iter().map(|a| (a.id, a.spec.model)).collect()
+    }
+
+    /// Every actor with what it wears.
+    pub(crate) fn all_clothes(&self) -> Vec<(u32, Outfit)> {
+        self.items.iter().map(|a| (a.id, a.spec.clothes)).collect()
+    }
+
+    /// Where actor `id` is and which way it faces: as the vehicle it sits in, or at its own place and heading.
+    pub(crate) fn world_place(&self, id: u32, vehicles: &IdMap<u32, ParentPlace>) -> Option<ParentPlace> {
+        let spec = self.items.iter().find(|a| a.id == id)?.spec;
+        Some(
+            spec.seat
+                .and_then(|s| vehicles.get(&s.vehicle).copied())
+                .unwrap_or_else(|| ParentPlace::new(spec.pos, spec.scope, rotation_of_heading(spec.heading))),
+        )
+    }
+
     pub(crate) fn spec(&self, id: u32) -> Option<ActorSpec> {
         self.items.iter().find(|a| a.id == id).map(|a| a.spec)
     }
@@ -188,8 +220,17 @@ impl Actors {
 
     /// Stands the actors in vehicle `id` back at their own place under a new revision.
     pub(crate) fn forget_vehicle(&mut self, id: u32) {
+        self.leave_seats_from(id, 0);
+    }
+
+    /// Stands the actors in seat `from` and later seats of vehicle `id` back at their own place under a new revision.
+    pub(crate) fn leave_seats_from(&mut self, id: u32, from: usize) {
         for actor in &mut self.items {
-            if actor.spec.seat.is_some_and(|s| s.vehicle == id) {
+            if actor
+                .spec
+                .seat
+                .is_some_and(|s| s.vehicle == id && usize::from(s.seat) >= from)
+            {
                 actor.spec.seat = None;
                 actor.rev = actor.rev.wrapping_add(1);
             }
@@ -225,13 +266,48 @@ impl Actors {
         }
     }
 
+    /// Where each actor stands now, by its index: `visible_to` and `stale_at` find them through it.
+    pub(crate) fn places(&self, vehicles: &VehiclePlaces) -> Placed {
+        let mut placed = Placed::new(ACTOR_CELL);
+        self.places_into(vehicles, &mut placed);
+        placed
+    }
+
+    /// `places` into the room of an earlier pass.
+    pub(crate) fn places_into(&self, vehicles: &VehiclePlaces, placed: &mut Placed) {
+        placed.clear();
+        for a in &self.items {
+            placed.push(Some(a.spec.place(vehicles)), ACTOR_STREAM_DISTANCE);
+        }
+    }
+
+    /// The footprints of the actors as `placed` placed them.
+    pub(crate) fn footprints(&self, placed: &Placed, out: &mut Footprints) {
+        for (i, a) in self.items.iter().enumerate() {
+            if let Some((pos, scope)) = placed.get(i) {
+                let stamp = u64::from(a.rev) << 32 | u64::from(a.anim_rev);
+                let reach = ACTOR_STREAM_DISTANCE;
+                out.add(
+                    Kind::Actor,
+                    a.id,
+                    Footprint {
+                        scope,
+                        pos,
+                        reach,
+                        stamp,
+                    },
+                );
+            }
+        }
+    }
+
     // Nearest first, as many as a client holds.
-    fn visible_to(&self, pos: [f32; 3], scope: WorldScope, vehicles: &VehiclePlaces) -> Vec<&Actor> {
+    fn visible_to(&self, pos: [f32; 3], scope: WorldScope, placed: &Placed, candidates: &mut Vec<u32>) -> Vec<&Actor> {
         let reach = ACTOR_STREAM_DISTANCE * ACTOR_STREAM_DISTANCE;
-        let mut visible: Vec<(&Actor, f32)> = self
-            .items
+        placed.near(scope, pos, candidates);
+        let mut visible: Vec<(&Actor, f32)> = candidates
             .iter()
-            .map(|a| (a, a.spec.place(vehicles)))
+            .filter_map(|&i| Some((&self.items[i as usize], placed.get(i as usize)?)))
             .filter(|(_, (_, s))| *s == scope)
             .map(|(a, (p, _))| (a, dist2(p, pos)))
             .filter(|(_, d)| *d <= reach)
@@ -241,15 +317,21 @@ impl Actors {
         visible.into_iter().map(|(a, _)| a).collect()
     }
 
-    /// The actors a viewer holding `shown` would no longer hold at `pos` in `scope`.
+    /// The actors a viewer holding `shown` would no longer hold at `pos` in `scope`; `placed` holds where they stand
+    /// (`places`).
     pub(crate) fn stale_at(
         &self,
         pos: [f32; 3],
         scope: WorldScope,
-        vehicles: &VehiclePlaces,
+        placed: &Placed,
         shown: &HashMap<u32, HeldActor>,
+        candidates: &mut Vec<u32>,
     ) -> Vec<u32> {
-        let keep: HashSet<u32> = self.visible_to(pos, scope, vehicles).iter().map(|a| a.id).collect();
+        let keep: HashSet<u32> = self
+            .visible_to(pos, scope, placed, candidates)
+            .iter()
+            .map(|a| a.id)
+            .collect();
         shown.keys().copied().filter(|id| !keep.contains(id)).collect()
     }
 
@@ -279,7 +361,8 @@ impl Actors {
         &self,
         pos: [f32; 3],
         scope: WorldScope,
-        vehicles: &VehiclePlaces,
+        placed: &Placed,
+        candidates: &mut Vec<u32>,
         shown: &mut HashMap<u32, HeldActor>,
         reliable: &mut ReliableEndpoint<Outbound>,
         addr: SocketAddr,
@@ -287,24 +370,31 @@ impl Actors {
         out: &mut Vec<Send>,
     ) {
         Self::hide(
-            &self.stale_at(pos, scope, vehicles, shown),
+            &self.stale_at(pos, scope, placed, shown, candidates),
             shown,
             reliable,
             addr,
             now,
             out,
         );
-        for actor in self.visible_to(pos, scope, vehicles) {
+        for actor in self.visible_to(pos, scope, placed, candidates) {
             let held = shown.get(&actor.id).copied();
             if held.is_some_and(|h| h.rev == actor.rev) {
                 continue;
             }
-            // Critical as a hide is: the viewer's copy plays an animation that has ended or was cleared, or holds a seat
-            // the server may already have given a player, whose seat change is critical too. A show that has to wait for
-            // room is skipped, not the rest of the pass, so a farther stop still goes out.
+            // Critical as a hide is: the viewer's copy plays an animation that has ended or was cleared, holds a seat
+            // the server may already have given a player, whose seat change is critical too, or wears a resource
+            // clothing item whose number the item's resource is about to free. A show that has to wait for room is
+            // skipped, not the rest of the pass, so a farther stop still goes out.
             let stops = held.is_some_and(|h| h.anim_rev != actor.anim_rev) && actor.playing(now).is_none();
             let reseats = held.is_some_and(|h| h.seat != actor.spec.seat);
-            let packet = if stops || reseats {
+            let undresses = held.is_some_and(|h| {
+                h.clothes
+                    .iter()
+                    .zip(actor.spec.clothes)
+                    .any(|(&was, now)| was != now && resource_item_number_ok(was))
+            });
+            let packet = if stops || reseats || undresses {
                 reliable.enqueue_critical(now, |event_id| actor.show(event_id, now))
             } else if reliable.droppable_room() > ACTOR_QUEUE_RESERVE {
                 reliable.enqueue(now, |event_id| actor.show(event_id, now))
@@ -320,6 +410,7 @@ impl Actors {
                     rev: actor.rev,
                     anim_rev: actor.anim_rev,
                     seat: actor.spec.seat,
+                    clothes: actor.spec.clothes,
                 },
             );
             out.push(Send::one(addr, packet));
@@ -380,6 +471,7 @@ impl Actor {
             vehicle_id: self.spec.seat.map_or(0, |s| s.vehicle),
             seat: self.spec.seat.map_or(0, |s| s.seat),
             on_ground: self.spec.on_ground,
+            clothes: self.spec.clothes,
         }
     }
 }
@@ -409,6 +501,7 @@ fn actor_hide(event_id: u32, actor_id: u32) -> Outbound {
         vehicle_id: 0,
         seat: 0,
         on_ground: false,
+        clothes: [0; CLOTHING_SLOTS],
     }
 }
 
@@ -431,6 +524,7 @@ mod tests {
             aim: None,
             seat: None,
             on_ground: false,
+            clothes: crate::clothing::default_outfit(),
         }
     }
 
@@ -440,8 +534,9 @@ mod tests {
         let ids: Vec<u32> = (0..MAX_SHOWN_ACTORS + 3)
             .map(|i| actors.add(spec(i as f32)).unwrap())
             .collect();
+        let placed = actors.places(&VehiclePlaces::default());
         let visible: Vec<u32> = actors
-            .visible_to([0.0, 0.0, 10.0], WorldScope::default(), &VehiclePlaces::new())
+            .visible_to([0.0, 0.0, 10.0], WorldScope::default(), &placed, &mut Vec::new())
             .iter()
             .map(|a| a.id)
             .collect();
@@ -455,13 +550,18 @@ mod tests {
         let mut inside = spec(1.0);
         inside.scope.interior = 3;
         actors.add(inside).unwrap();
-        let none = VehiclePlaces::new();
+        let placed = actors.places(&VehiclePlaces::default());
         assert!(
             actors
-                .visible_to([0.0, 0.0, 10.0], WorldScope::default(), &none)
+                .visible_to([0.0, 0.0, 10.0], WorldScope::default(), &placed, &mut Vec::new())
                 .is_empty()
         );
-        assert_eq!(actors.visible_to([0.0, 0.0, 10.0], inside.scope, &none).len(), 1);
+        assert_eq!(
+            actors
+                .visible_to([0.0, 0.0, 10.0], inside.scope, &placed, &mut Vec::new())
+                .len(),
+            1
+        );
     }
 
     #[test]

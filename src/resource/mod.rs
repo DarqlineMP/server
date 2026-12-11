@@ -13,10 +13,13 @@ pub(crate) mod files;
 mod handles;
 mod host;
 mod json;
+mod lua_time;
 mod manifest;
 mod marshal;
 mod ownership;
+mod patterns;
 mod registry;
+mod stdlib;
 mod tasks;
 
 #[cfg(test)]
@@ -58,7 +61,7 @@ use crate::sdk::{
     SatchelDetonateRequest, ServerApi, ShotTarget, SpectateLoss, SpectateTarget, StealthKillRequest,
     TrailerHitchRequest, TrailerUnhitch, VehicleControlRequest, VehicleDamageChange, VehicleDeath, VehicleDeathCause,
     VehicleEnterRequest, VehicleId, VehicleJackRequest, VehicleParam, VehicleSyncerChange, WinchLiftRequest,
-    WinchRelease,
+    WinchRelease, WorldMarkerEvent,
 };
 use crate::sdk::{
     EditEntity, EditEvent, EditEventKind, MenuEvent, MenuEventKind, ObjectId, OfferAnswer, OfferEvent, PickupId,
@@ -71,8 +74,9 @@ use dispatch::{SharedDispatch, Watchdog};
 use elements::{ElementId, LuaElement, is_ancestor};
 use handles::{
     LuaAuthRequest, LuaCheckpoint, LuaColshape, LuaGangZone, LuaObject, LuaPending, LuaPickup, LuaPlayer, LuaVehicle,
-    PlayerArg,
+    LuaWorldMarker, PlayerArg,
 };
+use lua_time::{Call, CallKind, LuaClock};
 use registry::{Registries, SharedRegistries};
 
 /// Opaque identity of a loaded resource. Not reused within a host's lifetime.
@@ -177,6 +181,26 @@ pub struct Prepared {
     spec: StartSpec,
 }
 
+/// A running resource's models read and compiled again off the loop, and its client files with them
+/// (`ResourceHost::prepare_models`), for `ResourceHost::reload_models_prepared` (ADR 0074).
+pub struct PreparedModels {
+    name: String,
+    /// The running client files they were made from: they go in only in place of these.
+    base: std::sync::Arc<ClientResource>,
+    reloaded: ClientResource,
+    /// The models whose file or material names changed.
+    changed: Vec<String>,
+}
+
+/// What `ResourceHost::prepare` takes from the host, so it may run on another thread.
+#[derive(Debug, Clone, Default)]
+pub struct PrepareOptions {
+    /// The backend whose migrations a resource with `[storage]` runs; None on a server without storage.
+    pub storage_backend: Option<&'static str>,
+    /// Where compiled model images are kept between starts; None compiles every image.
+    pub image_cache: Option<PathBuf>,
+}
+
 /// What the handlers of a refusable event decided; `reason` is the first one a refusing handler gave.
 #[derive(Debug, Default)]
 pub struct Refusal {
@@ -210,6 +234,10 @@ pub struct ResourceHost {
     next_generation: u32,
     /// The resource that decides who gets in (the config's `[auth] resource`); None is guest mode (ADR 0052).
     auth_resource: Option<String>,
+    /// Where compiled model images are kept between starts (ADR 0074); None compiles every image at every start.
+    image_cache: Option<PathBuf>,
+    /// The resources' Lua time since the last `perf` report.
+    lua_clock: LuaClock,
     /// Last field: dropped after the VMs, it waits for the writes they queued.
     storage: Option<Storage>,
 }
@@ -229,6 +257,7 @@ struct ContextValues {
     source: mlua::String,
     this_resource: mlua::String,
     resource: Value,
+    resource_name: String,
     events: RefCell<HashMap<String, mlua::String>>,
 }
 
@@ -244,17 +273,25 @@ impl ContextValues {
 }
 
 /// Keeps the `dlmp` table of resource `rid` for its callback context. The bindings call it once, as they install it.
-fn install_context(lua: &Lua, rid: ResourceId, dlmp: &Table) -> mlua::Result<()> {
+fn install_context(lua: &Lua, rid: ResourceId, name: &str, dlmp: &Table) -> mlua::Result<()> {
     let values = ContextValues {
         dlmp: dlmp.clone(),
         event_name: lua.create_string("event_name")?,
         source: lua.create_string("source")?,
         this_resource: lua.create_string("this_resource")?,
         resource: LuaElement(ElementId::Resource(rid)).into_lua(lua)?,
+        resource_name: name.to_string(),
         events: RefCell::default(),
     };
     lua.set_app_data(values);
     Ok(())
+}
+
+/// The name of the resource whose VM this is: the one a call from Lua comes from.
+pub(crate) fn this_resource_name(lua: &Lua) -> mlua::Result<String> {
+    lua.app_data_ref::<ContextValues>()
+        .map(|values| values.resource_name.clone())
+        .ok_or_else(|| mlua::Error::RuntimeError("callback context values are missing".into()))
 }
 
 /// The `dlmp` table of the VM as the bindings installed it.

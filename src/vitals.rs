@@ -257,6 +257,11 @@ impl VitalLedger {
         lost
     }
 
+    /// When the frame waiting for its report counts without it (`settle`).
+    pub(crate) fn settles_at(&self) -> Option<Instant> {
+        self.waiting.map(|w| w.since + REPORT_WAIT)
+    }
+
     /// A frame that waited past `REPORT_WAIT` counts without its report. Returns what the count lost.
     pub(crate) fn settle(&mut self, now: Instant) -> f32 {
         match self.waiting {

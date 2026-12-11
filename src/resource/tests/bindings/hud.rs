@@ -193,6 +193,10 @@ fn the_game_zone_name_is_shown_until_a_theme_hides_it() {
                 assert(not dlmp.set_ui_theme({ radar_zoom = 0.499 }), "out of range before rounding")
                 assert(not pcall(dlmp.set_ui_theme, { radar_zoom_out = "yes" }))
                 assert(not pcall(dlmp.set_ui_theme, { radar_rotation = "player" }))
+                assert(dlmp.ui_theme().show_player_list_ping == true)
+                assert(dlmp.set_ui_theme({ show_player_list_ping = false }))
+                assert(dlmp.ui_theme().show_player_list_ping == false)
+                assert(not pcall(dlmp.set_ui_theme, { show_player_list_ping = 1 }))
                 return true
             end
         "#;
@@ -247,7 +251,7 @@ fn markers_gauges_and_speedometer_fields_go_with_the_stop() {
     let script = r#"
             function setup()
                 local who = dlmp.get_player(0)
-                marker = assert(dlmp.create_marker({ x = 100, y = 200, z = 10, icon = "flag", text = "Base", color = 0xFF0000 }))
+                marker = assert(dlmp.create_objective_marker({ x = 100, y = 200, z = 10, icon = "flag", text = "Base", color = 0xFF0000 }))
                 assert(marker:set_text("Home"))
                 assert(marker:set_position(101, 200, 10))
                 assert(dlmp.set_gauge(dlmp.root, 1, { icon = "fuel", label = "Fuel", value = 0.5 }))
@@ -257,7 +261,7 @@ fn markers_gauges_and_speedometer_fields_go_with_the_stop() {
                 return true
             end
             function bad_icon()
-                return (pcall(dlmp.create_marker, { x = 0, y = 0, z = 0, icon = "nope" }))
+                return (pcall(dlmp.create_objective_marker, { x = 0, y = 0, z = 0, icon = "nope" }))
             end
             function bad_value()
                 return dlmp.set_gauge(dlmp.root, 1, { value = 2 })

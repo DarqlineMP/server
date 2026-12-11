@@ -41,8 +41,10 @@ use super::dispatch::{self, SharedDispatch, Watchdog};
 use super::elements::{ElementId, LuaElement};
 use super::handles::{
     LuaActor, LuaBlip, LuaBuildingRemoval, LuaCheckpoint, LuaColshape, LuaEffect, LuaGangZone, LuaLabel, LuaMarker,
-    LuaObject, LuaPickup, LuaPlayer, LuaSeaLevel, LuaTeam, LuaVehicle, LuaVoiceChannel, PLAYER_TWINS,
+    LuaObject, LuaPickup, LuaPlayer, LuaSeaLevel, LuaSound, LuaTeam, LuaVehicle, LuaVoiceChannel, LuaWorldGravity,
+    LuaWorldMarker, PLAYER_TWINS,
 };
+use super::lua_time::{Call, CallKind};
 use super::marshal;
 use super::ownership::{Owned, OwnedKind};
 use super::registry::DialogEntry;
@@ -69,7 +71,7 @@ pub(crate) const REFUSABLE_EVENTS: [&str; 10] = [
 ];
 
 /// Accepted built-in event names. Custom resource events are a separate feature.
-pub(crate) const BUILTIN_EVENTS: [&str; 56] = [
+pub(crate) const BUILTIN_EVENTS: [&str; 58] = [
     "resource_start",
     "resource_stop",
     "player_auth",
@@ -94,6 +96,8 @@ pub(crate) const BUILTIN_EVENTS: [&str; 56] = [
     "pickup_interact",
     "checkpoint_enter",
     "checkpoint_leave",
+    "world_marker_enter",
+    "world_marker_leave",
     "colshape_enter",
     "colshape_leave",
     "object_move_end",
@@ -173,6 +177,19 @@ pub(crate) struct InstallCtx<'a> {
 }
 
 pub(crate) use http::reply_args as http_reply_args;
+
+/// The callback arguments of the end of a model reload: the names of the models that changed, or `nil, err`.
+pub(crate) fn model_reload_args(lua: &Lua, result: Result<Vec<String>, String>) -> mlua::Result<MultiValue> {
+    match result {
+        Ok(changed) => Ok(MultiValue::from_vec(vec![Value::Table(
+            lua.create_sequence_from(changed)?,
+        )])),
+        Err(e) => Ok(MultiValue::from_vec(vec![
+            Value::Nil,
+            Value::String(lua.create_string(e)?),
+        ])),
+    }
+}
 pub(crate) use storage::reply_args as storage_reply_args;
 pub(crate) use views::{ViewOwner, open_view};
 
@@ -274,6 +291,7 @@ pub(crate) fn install(lua: &Lua, ctx: InstallCtx<'_>) -> mlua::Result<()> {
     )
     .set_name("=sandbox")
     .call::<()>((expired, dispatch::TIME_LIMIT_ERROR))?;
+    super::stdlib::install(lua, &watchdog)?;
     dispatch::hook_running(lua, &watchdog);
 
     // Loaded only for the server's tasks (ADR 0068): a resource cannot suspend or resume a coroutine itself.
@@ -308,7 +326,7 @@ pub(crate) fn install(lua: &Lua, ctx: InstallCtx<'_>) -> mlua::Result<()> {
     install_sdk(lua, &dlmp, id, &registries, &dispatch)?;
     views::install(lua, &dlmp, id, name, &registries, &dispatch)?;
     install_import(lua, &dlmp, name, dependencies, &registries, &dispatch, &watchdog)?;
-    install_models(lua, &dlmp, name, &dispatch)?;
+    install_models(lua, &dlmp, id, name, &registries, &dispatch)?;
     editing::install(lua, &dlmp, id, dir.clone(), &registries, &dispatch)?;
     install_require(lua, dir, &dispatch, &watchdog)?;
     let task_owner = tasks::Owner {
@@ -325,7 +343,7 @@ pub(crate) fn install(lua: &Lua, ctx: InstallCtx<'_>) -> mlua::Result<()> {
     http::install(lua, &dlmp, &task_owner, &awaiting)?;
     secrets::install(lua, &dlmp, id, name, &registries, &dispatch)?;
 
-    super::install_context(lua, id, &dlmp)?;
+    super::install_context(lua, id, name, &dlmp)?;
     globals.set("dlmp", dlmp)?;
     Ok(())
 }
@@ -442,7 +460,14 @@ fn module_rel_path(name: &str) -> Result<PathBuf, String> {
 /// `dlmp.get_model(name [, resource])`: the number a model of this resource, or of the running resource `resource`,
 /// holds for objects (ADR 0074); nil when there is no such model. The number holds for the run, so it is never stored.
 /// `dlmp.get_model_name(number)`: the model and resource names of the running resource model that holds `number`.
-fn install_models(lua: &Lua, dlmp: &Table, resource_name: &str, dispatch: &SharedDispatch) -> mlua::Result<()> {
+fn install_models(
+    lua: &Lua,
+    dlmp: &Table,
+    id: ResourceId,
+    resource_name: &str,
+    registries: &SharedRegistries,
+    dispatch: &SharedDispatch,
+) -> mlua::Result<()> {
     let this = resource_name.to_string();
     let ctx = dispatch.clone();
     dlmp.set(
@@ -463,7 +488,298 @@ fn install_models(lua: &Lua, dlmp: &Table, resource_name: &str, dispatch: &Share
             Ok(named.map_or((None, None), |(resource, model)| (Some(model), Some(resource))))
         })?,
     )?;
+
+    // dlmp.model_textures(model) -> string[] | nil: the texture names `[textures.*]` (ADR 0082) and `set_texture`
+    // (ADR 0087) take for model `model`.
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "model_textures",
+        lua.create_function(move |_, model: i64| {
+            let Ok(model) = u32::try_from(model) else {
+                return Ok(None);
+            };
+            dispatch::read(&ctx, |api| api.model_textures(model))
+        })?,
+    )?;
+
+    // dlmp.model_texture_size(model, texture) -> width, height | nil: the size in pixels of texture `texture` of game
+    // model `model`, from the catalog of the game's models; `overlay.rect` of an effect (ADR 0107) is in its shares.
+    dlmp.set(
+        "model_texture_size",
+        lua.create_function(|_, (model, texture): (i64, String)| {
+            let size = u16::try_from(model)
+                .ok()
+                .and_then(|model| crate::model_textures::game_texture_size(model, &texture));
+            Ok(size.map_or((None, None), |(width, height)| (Some(width), Some(height))))
+        })?,
+    )?;
+
+    // dlmp.reload_models(resource [, callback]) -> true | nil, err (ADR 0074): the server reads the models of the running
+    // resource `resource` again off its loop and puts those whose file changed in place; `callback(changed)` gets their
+    // names, `callback(nil, err)` why none changed.
+    let reg = registries.clone();
+    dlmp.set(
+        "reload_models",
+        lua.create_function(move |lua, (resource, callback): (String, Option<Function>)| {
+            let mut reg = reg.borrow_mut();
+            if reg.model_reloads.iter().any(|c| c.target == resource) {
+                return actions::fail(lua, &format!("the models of '{resource}' are being read already"));
+            }
+            reg.next_ticket += 1;
+            let ticket = reg.next_ticket;
+            reg.model_reloads.push(crate::resource::registry::ModelReloadCall {
+                ticket,
+                resource: id,
+                target: resource,
+                callback,
+                begun: false,
+            });
+            Ok(actions::ok_true())
+        })?,
+    )?;
+
+    // dlmp.set_model_draw_distance(model, meters) / dlmp.reset_model_draw_distance(model) -> true | nil, err (ADR 0085).
+    // A model held by another running resource fails with an error that names it; this resource's stop resets the
+    // models it holds.
+    let held_by = |lua: &Lua, ctx: &SharedDispatch, model: u32, this: &str| -> mlua::Result<Option<actions::LuaPair>> {
+        let holder = dispatch::read(ctx, |api| api.model_draw_distance(model).map(|(_, holder)| holder))?;
+        match holder {
+            Some(holder) if holder != this => Ok(Some(actions::fail(
+                lua,
+                &format!("the draw distance of model {model} is held by resource '{holder}'"),
+            )?)),
+            _ => Ok(None),
+        }
+    };
+    let this = resource_name.to_string();
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "set_model_draw_distance",
+        lua.create_function(move |lua, (model, meters): (u32, f32)| {
+            if let Some(held) = held_by(lua, &ctx, model, &this)? {
+                return Ok(held);
+            }
+            let result = actions::act_deferred(lua, &ctx, |api| api.set_model_draw_distance(model, meters, &this))?;
+            if matches!(result.0, Value::Boolean(true)) {
+                let mut reg = reg.borrow_mut();
+                if !reg.draw_distance_writers.contains(&id) {
+                    reg.draw_distance_writers.push(id);
+                }
+            }
+            Ok(result)
+        })?,
+    )?;
+    let this = resource_name.to_string();
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "reset_model_draw_distance",
+        lua.create_function(move |lua, model: u32| {
+            if let Some(held) = held_by(lua, &ctx, model, &this)? {
+                return Ok(held);
+            }
+            actions::act_deferred(lua, &ctx, |api| api.reset_model_draw_distance(model, &this))
+        })?,
+    )?;
+
+    // dlmp.set_model_hours(model, on, off) / dlmp.reset_model_hours(model) -> true | nil, err (ADR 0104). A call replaces
+    // this resource's own hours for the model and the latest applies; a reset or the stop brings back the hours set
+    // before.
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "set_model_hours",
+        lua.create_function(move |lua, (model, on, off): (f64, f64, f64)| {
+            let (Some(model), Some(on), Some(off)) = (whole(model), whole(on), whole(off)) else {
+                return actions::fail(lua, "the model and the hours are whole numbers");
+            };
+            let owner = crate::sdk::HoursOwner(id.0);
+            let result = actions::act_deferred(lua, &ctx, |api| api.set_model_hours(model, on, off, owner))?;
+            if matches!(result.0, Value::Boolean(true)) {
+                let mut reg = reg.borrow_mut();
+                if !reg.hours_writers.contains(&id) {
+                    reg.hours_writers.push(id);
+                }
+            }
+            Ok(result)
+        })?,
+    )?;
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "reset_model_hours",
+        lua.create_function(move |lua, model: f64| {
+            let Some(model) = whole(model) else {
+                return actions::fail(lua, "the model is a whole number");
+            };
+            let owner = crate::sdk::HoursOwner(id.0);
+            actions::act_deferred(lua, &ctx, |api| api.reset_model_hours(model, owner))
+        })?,
+    )?;
+
+    // dlmp.set_model_physics(model, properties) / dlmp.reset_model_physics(model) -> true | nil, err (ADR 0109). A call
+    // replaces this resource's own properties for the model and the latest applies; a reset or the stop brings back the
+    // properties set before.
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "set_model_physics",
+        lua.create_function(move |lua, (model, t): (f64, Table)| {
+            let Some(model) = whole(model) else {
+                return actions::fail(lua, "the model is a whole number");
+            };
+            let physics = match model_physics(&t) {
+                Ok(physics) => physics,
+                Err(e) => return actions::fail(lua, &e),
+            };
+            let owner = crate::sdk::PhysicsOwner(id.0);
+            let result = actions::act_deferred(lua, &ctx, |api| api.set_model_physics(model, physics, owner))?;
+            if matches!(result.0, Value::Boolean(true)) {
+                let mut reg = reg.borrow_mut();
+                if !reg.physics_writers.contains(&id) {
+                    reg.physics_writers.push(id);
+                }
+            }
+            Ok(result)
+        })?,
+    )?;
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "reset_model_physics",
+        lua.create_function(move |lua, model: f64| {
+            let Some(model) = whole(model) else {
+                return actions::fail(lua, "the model is a whole number");
+            };
+            let owner = crate::sdk::PhysicsOwner(id.0);
+            actions::act_deferred(lua, &ctx, |api| api.reset_model_physics(model, owner))
+        })?,
+    )?;
+
+    // dlmp.set_surface(surface, properties) / dlmp.reset_surface(surface) -> true | nil, err (ADR 0110). A call replaces
+    // this resource's own properties for the surface and the latest applies; a reset or the stop brings back the
+    // properties set before.
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "set_surface",
+        lua.create_function(move |lua, (surface, t): (String, Table)| {
+            let Some(number) = crate::surfaces::surface(&surface) else {
+                return actions::fail(lua, &format!("unknown surface {surface:?}"));
+            };
+            let properties = match surface_properties(&t) {
+                Ok(properties) => properties,
+                Err(e) => return actions::fail(lua, &e),
+            };
+            let owner = crate::sdk::SurfaceOwner(id.0);
+            let result = actions::act_deferred(lua, &ctx, |api| api.set_surface(u32::from(number), properties, owner))?;
+            if matches!(result.0, Value::Boolean(true)) {
+                let mut reg = reg.borrow_mut();
+                if !reg.surface_writers.contains(&id) {
+                    reg.surface_writers.push(id);
+                }
+            }
+            Ok(result)
+        })?,
+    )?;
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "reset_surface",
+        lua.create_function(move |lua, surface: String| {
+            let Some(number) = crate::surfaces::surface(&surface) else {
+                return actions::fail(lua, &format!("unknown surface {surface:?}"));
+            };
+            let owner = crate::sdk::SurfaceOwner(id.0);
+            actions::act_deferred(lua, &ctx, |api| api.reset_surface(u32::from(number), owner))
+        })?,
+    )?;
     Ok(())
+}
+
+// Surface properties from a table of property names and values, in the wire's units: wet grip in steps of 0.01, the
+// kinds by name. An unknown name, a value of the wrong kind or out of range refuses the whole table.
+fn surface_properties(t: &Table) -> Result<crate::sdk::SurfaceProperties, String> {
+    use crate::protocol::{
+        MAX_SURFACE_WET_GRIP, SURFACE_ADHESIONS, SURFACE_BULLET_EFFECTS, SURFACE_SKIDMARKS, SURFACE_SWITCHES,
+    };
+    let mut properties = crate::sdk::SurfaceProperties::default();
+    for pair in t.pairs::<Value, Value>() {
+        let (key, value) = pair.map_err(|e| e.to_string())?;
+        let Some(name) = key.as_str() else {
+            return Err("surface properties are keyed by property names".into());
+        };
+        let name = &*name;
+        let number = || match value {
+            Value::Integer(n) => Ok(n as f64),
+            Value::Number(n) => Ok(n),
+            _ => Err(format!("{name} is a number")),
+        };
+        let kind = |kinds: &[&str]| {
+            value
+                .as_str()
+                .and_then(|v| kinds.iter().position(|k| *k == &*v))
+                .map(|i| i as u8)
+                .ok_or_else(|| format!("{name} is one of {}", kinds.join(", ")))
+        };
+        match name {
+            "wet_grip" => {
+                let max = f64::from(MAX_SURFACE_WET_GRIP) / 100.0;
+                let grip = number()?;
+                if !(-max..=max).contains(&grip) {
+                    return Err(format!("wet_grip {grip} out of range (-{max}..={max})"));
+                }
+                properties.wet_grip = Some((grip * 100.0).round() as i8);
+            }
+            "adhesion" => properties.adhesion = Some(kind(&SURFACE_ADHESIONS)?),
+            "skidmarks" => properties.skidmarks = Some(kind(&SURFACE_SKIDMARKS)?),
+            "bullet_effect" => properties.bullet_effect = Some(kind(&SURFACE_BULLET_EFFECTS)?),
+            _ => {
+                let Some(index) = SURFACE_SWITCHES.iter().position(|s| *s == name) else {
+                    return Err(format!("unknown surface property {name:?}"));
+                };
+                let Value::Boolean(on) = value else {
+                    return Err(format!("{name} is true or false"));
+                };
+                properties.switches[index] = Some(on);
+            }
+        }
+    }
+    Ok(properties)
+}
+
+// Physical properties from a table of property names and values: an unknown name or a value of the wrong kind refuses
+// the whole table; the ranges are the facade's.
+fn model_physics(t: &Table) -> Result<crate::sdk::ModelPhysics, String> {
+    let mut physics = crate::sdk::ModelPhysics::default();
+    for pair in t.pairs::<Value, Value>() {
+        let (key, value) = pair.map_err(|e| e.to_string())?;
+        let Some(name) = key.as_str() else {
+            return Err("physical properties are keyed by property names".into());
+        };
+        if &*name == "fixed" {
+            let Value::Boolean(fixed) = value else {
+                return Err("fixed is true or false".into());
+            };
+            physics.fixed = fixed;
+            continue;
+        }
+        let Some(index) = crate::sdk::MODEL_PHYSICS_PROPERTIES
+            .iter()
+            .position(|(n, _)| *n == &*name)
+        else {
+            return Err(format!("unknown physical property {:?}", &*name));
+        };
+        let number = match value {
+            Value::Integer(n) => n as f64,
+            Value::Number(n) => n,
+            _ => return Err(format!("{} is a number", &*name)),
+        };
+        physics.values[index] = Some(number as f32);
+    }
+    Ok(physics)
+}
+
+// A Lua number that is a whole u32: an hour or a model number, refused with a fraction rather than cut to one.
+fn whole(n: f64) -> Option<u32> {
+    (n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&n)).then_some(n as u32)
 }
 
 /// `dlmp.import("<resource>")`, the only public entry to another resource's exports (ADR 0027), gated on a declared
@@ -566,7 +882,7 @@ fn call_export(
     // Present the callee's own resource as `dlmp.this_resource` for its duration;
     // restore whatever was there (the caller may itself be the target mid-event).
     let ctx_guard = ExportContext::enter(&target.lua, target.resource)?;
-    let wd = target.watchdog.arm();
+    let wd = target.watchdog.arm(Call::new(CallKind::Export, func, &target.func));
     let result = target.func.call::<MultiValue>(target_args);
     drop(wd);
     drop(ctx_guard);

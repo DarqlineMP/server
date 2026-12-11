@@ -27,8 +27,8 @@ a primitive that spawns a player and an event that says a player is waiting.
   `RequestSpawn` is answered with `SpawnPlayer` carrying exactly that info; until the call it is answered with nothing.
   A repeated request before the player's first living frame gets the same grant again, which covers a lost
   `SpawnPlayer`. After that, and during death and respawn, the request is ignored: it is not a second spawn path.
-- **The repeating request is the PreSpawn keepalive.** Its session token is validated, which refreshes the player's
-  liveness, so a player who spends minutes on a login or skin screen is not timed out. The other direction is
+- **The repeating request is the PreSpawn keepalive.** It arrives on the player's authenticated connection and
+  refreshes the player's liveness, so a player who spends minutes on a login or skin screen is not timed out. The other direction is
   [ServerKeepalive](../protocol/connection.md#serverkeepalive-0x8c).
 - **The grant fixes the appearance and the scope.** The player takes the skin and variant from the call, and its
   interior scope from the point. `player_spawn(player)` is raised on the player's first living frame after the grant,

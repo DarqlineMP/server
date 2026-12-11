@@ -44,26 +44,25 @@ fn tuned_components() -> [u16; VEHICLE_COMPONENT_SLOTS] {
     c
 }
 
+// Every value sits on its fixed-point step, so the frame decodes back to itself.
 fn frame() -> Frame {
     Frame {
         pos: [1.0, -2.0, 3.5],
-        yaw: 123.0,
+        yaw: 135.0,
         keys: 0x0155,
         ducked: true,
-        cam: [0.1, 0.2, 0.3],
+        cam: [0.5, 0.25, -0.75],
         vel: [4.0, 5.0, 6.0],
-        shift: [0.7, 0.8],
         move_state: 6,
         on_ground: true,
         hp: 75.0,
         armor: 50.0,
         alive: false,
-        death_epoch: 7,
         weapon: 30,
         state: 2,
         clip: 24,
         total: 287,
-        cam_yaw: 1.5,
+        cam_yaw: std::f32::consts::FRAC_PI_2,
         weapon_rev: 5,
         parachute_stage: 1,
         paused: true,
@@ -81,11 +80,21 @@ fn frame() -> Frame {
     }
 }
 
-// Mass 1500, ABS on, top speed 250 and 4 gears set; the rest the model's own.
+// Mass 1500, ABS on, top speed 250, 4 gears, all-wheel drive, limits 0.3 / -0.2 and rear wheels steering set; the rest
+// the model's own.
 fn tuned_handling() -> (u32, [f32; HANDLING_PROPERTIES]) {
     let mut values = [0.0; HANDLING_PROPERTIES];
     let mut mask = 0;
-    for (i, v) in [(0, 1500.0), (HANDLING_ABS, 1.0), (17, 250.0), (HANDLING_GEARS, 4.0)] {
+    for (i, v) in [
+        (0, 1500.0),
+        (HANDLING_ABS, 1.0),
+        (17, 250.0),
+        (HANDLING_GEARS, 4.0),
+        (HANDLING_DRIVE_TYPE, 2.0),
+        (HANDLING_SUSPENSION_UPPER, 0.3),
+        (HANDLING_SUSPENSION_LOWER, -0.2),
+        (HANDLING_STEER_REAR_WHEELS, 1.0),
+    ] {
         mask |= 1 << i;
         values[i] = v;
     }

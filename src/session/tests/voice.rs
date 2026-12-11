@@ -6,6 +6,7 @@ use std::time::Duration;
 use super::*;
 use crate::protocol::VoiceChannel;
 use crate::test_support::{TEST_BINDING, hello_of, join_on_foot};
+use crate::voice::{Route, RouteChange};
 
 fn voice_session() -> Session {
     let mut s = session();
@@ -26,6 +27,18 @@ fn voice_packets(sends: &[Send], to: SocketAddr) -> Vec<Outbound> {
         })
         .map(|send| send.packet.clone())
         .collect()
+}
+
+// The route each address ends with after `changes`, None for one removed.
+fn routes(changes: Vec<RouteChange>) -> HashMap<SocketAddr, Option<Route>> {
+    let mut routes = HashMap::new();
+    for change in changes {
+        match change {
+            RouteChange::Set(addr, route) => routes.insert(addr, Some(route)),
+            RouteChange::Remove(peer) => routes.insert(peer.addr, None),
+        };
+    }
+    routes
 }
 
 fn policy(packets: &[Outbound]) -> Option<bool> {
@@ -56,11 +69,22 @@ fn a_joined_player_learns_its_policy_and_channels_on_the_reliable_lane() {
     let sends = s.voice_pass();
     assert_eq!(policy(&voice_packets(&sends, addr(1))), Some(true));
     assert_eq!(policy(&voice_packets(&sends, addr(2))), Some(true));
-    // The routes name each connection by its address and binding.
-    let routes = s.take_voice_routes().expect("a pass ran");
-    let route = &routes.speakers[&addr(1)];
+    // Every joined connection may transmit, named by its address and binding; nobody speaks, so no route has listeners.
+    let joined = routes(s.take_voice_routes());
+    let route = joined[&addr(1)].as_ref().expect("may transmit");
     assert_eq!((route.binding, route.player_id), (TEST_BINDING, a.id.0));
-    let near: Vec<SocketAddr> = route
+    assert!(joined[&addr(2)].as_ref().is_some_and(|r| r.targets.is_none()));
+    // The relay holds a frame of player 1 for listeners; the pass of new speakers picks them.
+    let token = s.player_token(a.id.0).expect("joined");
+    s.voice_waiting(vec![(a.id.0, token)]);
+    assert!(s.voice_new_speakers().is_empty());
+    let picked = routes(s.take_voice_routes());
+    assert_eq!(picked.len(), 1);
+    let targets = picked[&addr(1)]
+        .as_ref()
+        .and_then(|r| r.targets.as_ref())
+        .expect("listeners");
+    let near: Vec<SocketAddr> = targets
         .nearby
         .as_ref()
         .expect("may talk")
@@ -76,12 +100,7 @@ fn a_joined_player_learns_its_policy_and_channels_on_the_reliable_lane() {
     let sends = s.voice_pass();
     assert_eq!(policy(&voice_packets(&sends, addr(1))), Some(false));
     assert!(voice_packets(&sends, addr(2)).is_empty());
-    assert!(
-        !s.take_voice_routes()
-            .expect("a pass ran")
-            .speakers
-            .contains_key(&addr(1))
-    );
+    assert_eq!(routes(s.take_voice_routes()).get(&addr(1)), Some(&None));
 
     // A channel reaches its member as a list of the channels it is in.
     let team = s.api().add_voice_channel("Team", false, false).expect("valid");
@@ -117,7 +136,7 @@ fn a_player_in_pre_auth_is_not_in_voice() {
         }
     ));
     assert!(voice_packets(&s.voice_pass(), addr(1)).is_empty());
-    assert!(s.take_voice_routes().expect("a pass ran").speakers.is_empty());
+    assert!(s.take_voice_routes().is_empty());
 }
 
 #[test]
@@ -127,5 +146,21 @@ fn a_server_without_voice_tells_nothing_and_routes_nothing() {
     join_on_foot(&mut s, addr(1));
     join_on_foot(&mut s, addr(2));
     assert!(s.voice_pass().is_empty());
-    assert!(s.take_voice_routes().is_none());
+    assert!(s.take_voice_routes().is_empty());
+}
+
+#[test]
+fn a_player_who_leaves_loses_its_route_and_its_speech_without_an_edge() {
+    let mut s = voice_session();
+    let a = join_on_foot(&mut s, addr(1));
+    join_on_foot(&mut s, addr(2));
+    s.voice_pass();
+    s.take_voice_routes();
+    let token = s.player_token(a.id.0).expect("joined");
+    s.voice_talking(vec![(a.id.0, token)]);
+    assert_eq!(s.api().voice_speaking(a.id), Some(true));
+    s.closed(addr(1));
+    s.voice_pass();
+    assert_eq!(routes(s.take_voice_routes()).get(&addr(1)), Some(&None));
+    assert!(!s.voice.plane.speaking((a.id.0, token)));
 }

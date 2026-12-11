@@ -99,9 +99,6 @@ fn object(tag: &Tag, report: &mut Report) -> Option<SourceObject> {
     if tag.integer("alpha").is_some_and(|a| a != 255) {
         report.change("transparency is not kept", line);
     }
-    if tag.flag("collisions") == Some(false) {
-        report.change("collision is not turned off", line);
-    }
     if tag.flag("doublesided") == Some(true) {
         report.change("double-sided faces are not kept", line);
     }
@@ -114,6 +111,7 @@ fn object(tag: &Tag, report: &mut Report) -> Option<SourceObject> {
         every_world: dimension == Some(-1),
         stream_distance: None,
         scale: if uniform { axes[0] } else { 1.0 },
+        collision: tag.flag("collisions") != Some(false),
         name: tag.get("id").and_then(label),
     })
 }

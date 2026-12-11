@@ -1,5 +1,5 @@
 use super::*;
-use crate::protocol::MAX_NAME_CHARS;
+use crate::protocol::{KEEPALIVE_NO_RTT, MAX_NAME_CHARS};
 
 // --- rename ------------------------------------------------------------------------------------
 
@@ -407,6 +407,8 @@ fn a_hidden_player_takes_no_seat_and_a_seated_one_cannot_hide() {
         heading: 0.0,
         colors: [1, 1],
         clockwise: true,
+        variant: None,
+        dirt: None,
     };
     let (VehicleId(vehicle), _) = s
         .api()
@@ -983,6 +985,144 @@ fn the_world_scope_lists_the_viewers_world_in_any_interior() {
         "an interior does not take a player off the list: {rows:?}"
     );
     assert_eq!(s.api().player_list_scope(), crate::sdk::PlayerListScope::World);
+}
+
+// The (recipient, rows) of the ping packets among the sends.
+fn list_pings(sends: &[Send]) -> Vec<(SocketAddr, Vec<(u32, u16)>)> {
+    let mut pings: Vec<_> = sends
+        .iter()
+        .filter_map(|snd| match &snd.packet {
+            Outbound::PlayerListPing { rows } => Some((snd.to[0], rows.clone())),
+            _ => None,
+        })
+        .collect();
+    pings.sort();
+    pings
+}
+
+// Tells the server how many rows of other players the list of `from` shows, its `event_id`-th event on the lane.
+fn show_list(s: &mut Session, from: SocketAddr, event_id: u32, rows: u16) -> Vec<Send> {
+    let sends = s.handle(Inbound::PlayerListShown { event_id, rows }, from);
+    assert_eq!(
+        server_ack_to(&sends, from),
+        Some(event_id),
+        "acknowledged, taken or not"
+    );
+    sends
+}
+
+#[test]
+fn the_keepalive_brings_each_open_list_the_ping_of_the_rows_it_shows() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    join(&mut s, addr(2)); // id 1
+    join(&mut s, addr(3)); // id 2, not measured yet
+    s.set_rtt_for_test(&addr(1), std::time::Duration::from_millis(35));
+    s.set_rtt_for_test(&addr(2), std::time::Duration::from_millis(80));
+    assert_eq!(s.api().player_ping(PlayerId(1)), Some(80));
+    assert!(
+        list_pings(&s.keepalive()).is_empty(),
+        "a list starts closed and gets no pings"
+    );
+
+    s.api().set_virtual_world(PlayerId(2), 7).expect("known");
+    s.api().set_player_list_scope(crate::sdk::PlayerListScope::World);
+    show_list(&mut s, addr(1), 1, 5);
+    show_list(&mut s, addr(2), 1, 5);
+    show_list(&mut s, addr(3), 1, 5);
+    assert_eq!(
+        list_pings(&s.keepalive()),
+        vec![(addr(1), vec![(1, 80)]), (addr(2), vec![(0, 35)])],
+        "the rows of each list with player_ping's value, no own row, nothing for an empty list"
+    );
+
+    s.api().set_player_list_scope(crate::sdk::PlayerListScope::All);
+    show_list(&mut s, addr(3), 2, 0);
+    assert_eq!(
+        list_pings(&s.keepalive()),
+        vec![
+            (addr(1), vec![(1, 80), (2, KEEPALIVE_NO_RTT)]),
+            (addr(2), vec![(0, 35), (2, KEEPALIVE_NO_RTT)]),
+        ],
+        "a player with no round trip yet goes as not measured; a closed list gets nothing"
+    );
+
+    show_list(&mut s, addr(1), 2, 1);
+    show_list(&mut s, addr(2), 2, 0);
+    assert_eq!(
+        list_pings(&s.keepalive()),
+        vec![(addr(1), vec![(1, 80)])],
+        "only the first rows by id the list shows"
+    );
+}
+
+#[test]
+fn a_list_showing_more_rows_than_a_datagram_holds_gets_one_datagram() {
+    let mut s = session();
+    let max = crate::protocol::PLAYER_LIST_PING_MAX_ROWS;
+    for i in 0..=max as u16 + 5 {
+        join(&mut s, addr(1 + i)); // id i
+    }
+    // The rows past half the queue come with later reconciles.
+    for _ in 0..3 {
+        s.handle(Inbound::ClientAck { ack: 10_000 }, addr(1));
+        s.tick();
+    }
+    show_list(&mut s, addr(1), 1, crate::roster::MAX_PLAYERS as u16 - 1);
+    let pings = list_pings(&s.keepalive());
+    assert_eq!(pings.len(), 1, "one packet, to the open list only");
+    let (to, rows) = &pings[0];
+    assert_eq!(*to, addr(1));
+    assert_eq!(
+        rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+        (1..=max as u32).collect::<Vec<_>>(),
+        "the first rows by id that fit one datagram"
+    );
+}
+
+#[test]
+fn opening_and_closing_the_list_often_sends_no_more_pings() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    join(&mut s, addr(2)); // id 1
+    let mut event_id = 0;
+    let mut toggle = |s: &mut Session, rows: u16| {
+        event_id += 1;
+        let sends = show_list(s, addr(1), event_id, rows);
+        assert!(list_pings(&sends).is_empty(), "the list's state sends no pings itself");
+    };
+    for _ in 0..50 {
+        toggle(&mut s, 1);
+        toggle(&mut s, 0);
+    }
+    assert!(
+        list_pings(&s.keepalive()).is_empty(),
+        "closed at the keepalive: nothing"
+    );
+    for _ in 0..50 {
+        toggle(&mut s, 0);
+        toggle(&mut s, 1);
+    }
+    assert_eq!(
+        list_pings(&s.keepalive()),
+        vec![(addr(1), vec![(1, KEEPALIVE_NO_RTT)])],
+        "open at the keepalive: one packet a second"
+    );
+}
+
+#[test]
+fn a_list_with_more_rows_than_other_players_can_fill_is_dropped() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    join(&mut s, addr(2)); // id 1
+    show_list(&mut s, addr(1), 1, 1);
+    show_list(&mut s, addr(1), 2, crate::roster::MAX_PLAYERS as u16);
+    show_list(&mut s, addr(1), 3, u16::MAX);
+    assert_eq!(
+        list_pings(&s.keepalive()),
+        vec![(addr(1), vec![(1, KEEPALIVE_NO_RTT)])],
+        "the list keeps the rows it showed"
+    );
 }
 
 // --- player color ----------------------------------------------------------------------------

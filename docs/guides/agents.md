@@ -34,9 +34,10 @@ ports or on the ports given after `mcp` (`darqlinemp-server mcp 23377`). Its dif
 - The log goes to standard error and to the `logs` tool. Standard input and output carry the protocol, so the server
   has no console of its own; the `console` tool takes its place.
 - The server stops when the agent closes the connection.
+- It listens on 127.0.0.1 only: a game client on the same computer can join it, players on other computers cannot.
 
-The agent has the full power of the server console, so run the developer server only on your own machine. Players who
-join it are real connections, as on any server.
+The agent has the full power of the server console and reads the log, players' chat included. That is why the
+developer server takes no players from other computers: to play a mode with others, run a regular server.
 
 ## Tools
 

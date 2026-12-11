@@ -1,7 +1,9 @@
 -- Tuning. /mod <part> puts a part on the vehicle you sit in (in place of the part of its kind), /unmod <part>
 -- takes it off, /mods lists what it carries and what its model takes; /paintjob [n] paints it (none = plain colors),
--- /plate [text] sets its number plate (none = a random one), /dirt [0..15] its dirt, /nitro [n] shows or sets its nitro
--- charges, /handling [property value|reset] shows or sets its handling.
+-- /plate [text] sets its number plate (none = a random one), /dirt [0..15] shows or sets its dirt, /nitro [n] shows
+-- or sets its nitro charges, /handling [property value|reset] shows or sets its handling (/handling reset clears
+-- everything set on it), /modelhandling [property value|reset] adds to the profile of its model or takes the profile
+-- away.
 
 local current_vehicle = require("own_vehicles").current_vehicle
 local report = require("util").report
@@ -47,10 +49,27 @@ end)
 dlmp.add_command_handler("dirt", function(player, level)
     local vehicle = current_vehicle(player)
     if vehicle then
-        report(player, dlmp.set_vehicle_dirt(vehicle, tonumber(level)))
+        local value = math.tointeger(tonumber(level))
+        if level == nil then
+            player:send_message("dirt: " .. vehicle:dirt())
+        elseif value then
+            report(player, dlmp.set_vehicle_dirt(vehicle, value))
+        else
+            player:send_message("usage: /dirt [0..15]")
+        end
     end
     return true
 end)
+
+-- A handling value typed in a command: a boolean, a drive type or a number; nil for anything else.
+local function handling_value(text)
+    if text == "true" or text == "false" then
+        return text == "true"
+    elseif text == "fwd" or text == "rwd" or text == "awd" then
+        return text
+    end
+    return tonumber(text)
+end
 
 dlmp.add_command_handler("handling", function(player, property, value)
     local vehicle = current_vehicle(player)
@@ -68,14 +87,54 @@ dlmp.add_command_handler("handling", function(player, property, value)
                 h.number_of_gears
             )
         )
+        player:send_message(
+            ("drive_type %s, suspension %s / %s, bias %s, anti-dive %s, rear steer %s, handbrake rear steer %s"):format(
+                h.drive_type,
+                h.suspension_upper_limit,
+                h.suspension_lower_limit,
+                h.suspension_front_rear_bias,
+                h.suspension_anti_dive_multiplier,
+                tostring(h.steer_rear_wheels),
+                tostring(h.handbrake_rear_wheel_steer)
+            )
+        )
+    elseif property == "reset" then
+        report(player, dlmp.set_vehicle_handling(vehicle, nil))
     elseif value == "reset" then
         report(player, dlmp.set_vehicle_handling(vehicle, property, nil))
-    elseif value == "true" or value == "false" then
-        report(player, dlmp.set_vehicle_handling(vehicle, property, value == "true"))
-    elseif tonumber(value) then
-        report(player, dlmp.set_vehicle_handling(vehicle, property, tonumber(value)))
+    elseif handling_value(value) ~= nil then
+        report(player, dlmp.set_vehicle_handling(vehicle, property, handling_value(value)))
     else
-        player:send_message("usage: /handling [property [number | true | false | reset]]")
+        player:send_message("usage: /handling [reset | property [number | true | false | fwd | rwd | awd | reset]]")
+    end
+    return true
+end)
+
+-- The profile this resource gave each model, by model.
+local model_profiles = {}
+
+dlmp.add_command_handler("modelhandling", function(player, property, value)
+    local vehicle = current_vehicle(player)
+    if not vehicle then
+        return true
+    end
+    local model = vehicle:model()
+    if property == "reset" then
+        model_profiles[model] = nil
+        report(player, dlmp.reset_model_handling(model))
+    elseif property and handling_value(value) ~= nil then
+        local profile = {}
+        for k, v in pairs(model_profiles[model] or {}) do
+            profile[k] = v
+        end
+        profile[property] = handling_value(value)
+        local ok, err = dlmp.set_model_handling(model, profile)
+        if ok then
+            model_profiles[model] = profile
+        end
+        report(player, ok, err)
+    else
+        player:send_message("usage: /modelhandling [reset | property number | true | false | fwd | rwd | awd]")
     end
     return true
 end)

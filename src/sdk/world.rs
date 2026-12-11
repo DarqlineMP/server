@@ -1,25 +1,40 @@
-//! The world: per-player time and weather, garages, pickups, objects and actors.
+//! The world: per-player time and weather, garages, model draw distances, hours and physics, surface properties,
+//! pickups, objects and actors.
 
 use std::time::Duration;
 
 use crate::actors::{ActorAim, ActorAnim, ActorSeatError, ActorSpec};
 use crate::ids::{ActorId, ObjectId, PickupId, PlayerId, VehicleId};
-use crate::object_models::{is_object_model, is_pickup_model, is_placeable_model, model_scalable, scale_fits};
+use crate::object_models::{
+    is_object_model, is_physical_model, is_pickup_model, is_placeable_model, is_time_model, model_scalable, scale_fits,
+};
 use crate::objects::{ObjectEditError, ObjectParent, ObjectSpec, PedBone};
 use crate::pickups::PickupSpec;
 use crate::protocol::{
-    ANIM_NAME_LEN, GARAGE_COUNT, MAX_AREA, MAX_OBJECT_MATERIAL_SLOT, MAX_OBJECT_MOVE_MS, MAX_TIME_HOURS,
-    MAX_TIME_MINUTES, MAX_WEATHER, ObjectMaterial, actor_heading_ok, is_actor_weapon, object_offset_ok,
-    object_rotation_ok, object_scale_ok,
+    ANIM_NAME_LEN, GARAGE_COUNT, MAX_AREA, MAX_MODEL_DRAW_DISTANCES, MAX_OBJECT_MATERIAL_SLOT, MAX_OBJECT_MOVE_MS,
+    MAX_TIME_HOURS, MAX_TIME_MINUTES, MAX_WEATHER, ModelPhysics, ObjectMaterial, SurfaceProperties, actor_heading_ok,
+    is_actor_weapon, model_draw_distance_ok, model_hours_ok, object_offset_ok, object_rotation_ok, object_scale_ok,
 };
 use crate::protocol::{pickup_pos_in_world, pos_in_world};
+use crate::roster::{LookKey, ModelDrawDistance, TooManyModelHours, TooManyModelPhysics, TooManySurfaceProperties};
 use crate::send::Send;
 use crate::world_scope::WorldScope;
 
 use super::ServerApi;
 use super::body::{AnimationParams, MAX_ANIM_TIME_MS, anim_flags, anim_name_field, anim_params};
 use super::error::ApiError;
-use super::players::is_allowed_skin;
+
+/// The resource that set hours of a model; only it resets them, and its stop does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoursOwner(pub u32);
+
+/// The resource that set physical properties of a model; only it resets them, and its stop does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicsOwner(pub u32);
+
+/// The resource that set properties of a surface; only it resets them, and its stop does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceOwner(pub u32);
 
 /// The scales a pickup is shown at; 1.0 is the game's.
 pub const PICKUP_SCALES: std::ops::RangeInclusive<f32> = 0.1..=10.0;
@@ -49,7 +64,7 @@ impl ObjectParentId {
 
 /// An object to create. `pos` is the offset and `rot` relative when `parent` is set; `viewer` shows it to that player
 /// alone; `stream_distance` is how far from a player's view it is shown, up to `MAX_OBJECT_STREAM_DISTANCE`; `scale` is
-/// times the model's size, as `set_object_scale` takes it.
+/// times the model's size, as `set_object_scale` takes it; `collision` as `set_object_collision` sets it.
 #[derive(Debug, Clone, Copy)]
 pub struct ObjectParams {
     pub model: u16,
@@ -60,6 +75,7 @@ pub struct ObjectParams {
     pub viewer: Option<PlayerId>,
     pub scope: WorldScope,
     pub scale: f32,
+    pub collision: bool,
 }
 
 /// How a material slot of an object looks instead of its model's: `color` (0xRRGGBB) over the slot's material, the
@@ -195,7 +211,13 @@ impl ServerApi<'_> {
             ObjectEditError::Broken => {
                 ApiError::InvalidPrimitive("a broken object goes on no bone, and one on a bone does not break")
             }
-            ObjectEditError::Unbreakable => ApiError::InvalidPrimitive("the game never breaks this object's model"),
+            ObjectEditError::SatchelOnObject => {
+                ApiError::ObjectParentInvalid("an object of the satchel's model (363) cannot hang on another object")
+            }
+            ObjectEditError::Unbreakable => ApiError::InvalidPrimitive(
+                "the object's model never breaks: a game model the game does not break, or a resource model without a \
+                 broken look or pieces",
+            ),
             ObjectEditError::FixedSize => ApiError::InvalidPrimitive("this object's model keeps its own size"),
             ObjectEditError::TooManySizes => ApiError::InvalidPrimitive(
                 "too many models at other sizes in the world: reuse a size or scale fewer models",
@@ -271,6 +293,7 @@ impl ServerApi<'_> {
             viewer: params.viewer.map(|v| v.0),
             scope: params.scope,
             scale: params.scale,
+            collision: params.collision,
         };
         if !self.roster.has_object_room() {
             return Err(ApiError::TooManyPrimitives);
@@ -282,8 +305,8 @@ impl ServerApi<'_> {
         Ok((ObjectId(id), sends))
     }
 
-    fn check_actor(params: &ActorParams) -> Result<(), ApiError> {
-        if !is_allowed_skin(params.model) {
+    fn check_actor(&self, params: &ActorParams) -> Result<(), ApiError> {
+        if !self.skin_ok(params.model) {
             return Err(ApiError::InvalidSkin(params.model));
         }
         if params.variant == 0 {
@@ -305,7 +328,7 @@ impl ServerApi<'_> {
     /// `MAX_SHOWN_ACTORS` of them at once. Refused for a model that is not a player skin, a pose out of range or past
     /// `MAX_ACTORS`.
     pub fn add_actor(&mut self, params: ActorParams) -> Result<(ActorId, Vec<Send>), ApiError> {
-        Self::check_actor(&params)?;
+        self.check_actor(&params)?;
         let spec = ActorSpec {
             model: params.model,
             variant: params.variant,
@@ -316,6 +339,7 @@ impl ServerApi<'_> {
             aim: None,
             seat: None,
             on_ground: params.on_ground,
+            clothes: crate::clothing::default_outfit(),
         };
         let (id, sends) = self.roster.add_actor(spec).ok_or(ApiError::TooManyActors)?;
         Ok((ActorId(id), sends))
@@ -340,7 +364,7 @@ impl ServerApi<'_> {
     fn edit_actor(&mut self, id: ActorId, change: impl Fn(&mut ActorParams)) -> Result<Vec<Send>, ApiError> {
         let mut params = self.actor(id).ok_or(ApiError::ActorNotFound(id))?;
         change(&mut params);
-        Self::check_actor(&params)?;
+        self.check_actor(&params)?;
         self.roster
             .edit_actor(id.0, |spec| {
                 spec.model = params.model;
@@ -377,8 +401,9 @@ impl ServerApi<'_> {
         name: &str,
         params: AnimationParams,
     ) -> Result<Vec<Send>, ApiError> {
-        let lib = anim_name_field(lib)?;
-        let name = anim_name_field(name)?;
+        let (lib_field, name_field) = (anim_name_field(lib)?, anim_name_field(name)?);
+        self.resource_clip_ok(lib, name)?;
+        let (lib, name) = (lib_field, name_field);
         if !params.delta.is_finite() || params.delta <= 0.0 {
             return Err(ApiError::InvalidAnimDelta(params.delta));
         }
@@ -503,6 +528,21 @@ impl ServerApi<'_> {
         self.roster.object_spec(id.0).map(|s| s.model)
     }
 
+    /// Gives the object `model` on every copy, keeping its id, pose, movement, parent, what hangs on it and its scale
+    /// (ADR 0105); a broken object comes back whole and its material slots wear the new model's own. Refused for a model
+    /// an object cannot have and for one that cannot take the object's scale. True if it changed.
+    pub fn set_object_model(&mut self, id: ObjectId, model: u16) -> Result<(bool, Vec<Send>), ApiError> {
+        if !self.roster.object_exists(id.0) {
+            return Err(ApiError::ObjectNotFound(id));
+        }
+        if !self.roster.is_resource_model(model) && !is_placeable_model(model) {
+            return Err(ApiError::InvalidPrimitive("not an object model"));
+        }
+        self.roster
+            .set_object_model(id.0, model)
+            .map_err(|e| Self::object_error(id, e))
+    }
+
     /// Whether other objects hang on the object now; false for an unknown one.
     pub fn object_carries(&self, id: ObjectId) -> bool {
         self.roster.object_carries(id.0)
@@ -546,6 +586,20 @@ impl ServerApi<'_> {
 
     pub fn object_scale(&self, id: ObjectId) -> Option<f32> {
         self.roster.object_scale(id.0)
+    }
+
+    /// Whether the object's collision is on, as `set_object_collision` sets it.
+    pub fn object_has_collision(&self, id: ObjectId) -> Option<bool> {
+        self.roster.object_has_collision(id.0)
+    }
+
+    /// Turns the object's collision on or off on every copy. Without it players, vehicles and shots pass through the
+    /// object, and the server counts no shot at it. A broken object, an object on a bone and an object of a weapon model
+    /// have no collision whatever this says. True if it changed.
+    pub fn set_object_collision(&mut self, id: ObjectId, on: bool) -> Result<(bool, Vec<Send>), ApiError> {
+        self.roster
+            .set_object_collision(id.0, on)
+            .map_err(|e| Self::object_error(id, e))
     }
 
     /// Shows the object at `scale` times its model's size on every copy, its collision and the reach of a shot at it
@@ -735,5 +789,265 @@ impl ServerApi<'_> {
     /// Whether the door of native garage `garage` is open, None for an id out of range.
     pub fn garage_open(&self, garage: u32) -> Option<bool> {
         (garage < GARAGE_COUNT).then(|| self.roster.garage_doors() & (1 << garage) != 0)
+    }
+
+    /// Every client draws the objects of `model`, and the game's buildings of that number, up to `meters` from the
+    /// camera (ADR 0085), in the name of the running resource `holder`. `model` is an object model of the game or of a
+    /// running resource. Fails when another resource holds the model's distance; ends with `holder`'s stop
+    /// (`reset_model_draw_distances_of`) and, for a resource model, with its resource.
+    pub fn set_model_draw_distance(&mut self, model: u32, meters: f32, holder: &str) -> Result<Vec<Send>, ApiError> {
+        let number = self.draw_distance_model(model)?;
+        if !model_draw_distance_ok(meters) {
+            return Err(ApiError::InvalidDrawDistance(meters));
+        }
+        match self.roster.model_draw_distance(number) {
+            Some(d) if d.holder != holder => return Err(ApiError::DrawDistanceHeld(number)),
+            None if self.roster.model_draw_distance_count() >= MAX_MODEL_DRAW_DISTANCES => {
+                return Err(ApiError::TooManyDrawDistances);
+            }
+            _ => {}
+        }
+        let distance = ModelDrawDistance {
+            holder: holder.to_string(),
+            meters,
+        };
+        Ok(self.roster.set_model_draw_distance(number, distance))
+    }
+
+    /// `model` draws as far as the game's own value says again, if `holder` set its distance; nothing to do when no
+    /// resource did. Fails when another resource holds it.
+    pub fn reset_model_draw_distance(&mut self, model: u32, holder: &str) -> Result<Vec<Send>, ApiError> {
+        let Ok(number) = u16::try_from(model) else {
+            return Ok(Vec::new());
+        };
+        match self.roster.model_draw_distance(number) {
+            None => Ok(Vec::new()),
+            Some(d) if d.holder != holder => Err(ApiError::DrawDistanceHeld(number)),
+            Some(_) => Ok(self.roster.reset_model_draw_distances(&[number])),
+        }
+    }
+
+    /// The draw distance of `model` in meters and the resource that set it; None while it draws as far as the game's
+    /// own value says.
+    pub fn model_draw_distance(&self, model: u32) -> Option<(f32, String)> {
+        let d = self.roster.model_draw_distance(u16::try_from(model).ok()?)?;
+        Some((d.meters, d.holder.clone()))
+    }
+
+    /// Every model whose distance `holder` set draws as far as the game's own value says again: `holder` stopped.
+    pub fn reset_model_draw_distances_of(&mut self, holder: &str) -> Vec<Send> {
+        let models = self.roster.model_draw_distances_of(holder);
+        self.roster.reset_model_draw_distances(&models)
+    }
+
+    /// Every client draws the objects of `model` from hour `on` up to hour `off` (ADR 0104), in the name of `owner`, in
+    /// place of the hours `owner` set before; the latest hours set for a model apply. `model` is a timed object model of
+    /// the game or a running resource's object model with hours. The game's map buildings of the number do not follow
+    /// them. At most `MAX_MODEL_HOURS` values exist; they end with `owner`'s stop (`reset_model_hours_of`) and, for a
+    /// resource model, with its resource.
+    pub fn set_model_hours(&mut self, model: u32, on: u32, off: u32, owner: HoursOwner) -> Result<Vec<Send>, ApiError> {
+        let number = self.hours_model(model)?;
+        let hours = u8::try_from(on)
+            .ok()
+            .zip(u8::try_from(off).ok())
+            .filter(|&(on, off)| model_hours_ok(on, off))
+            .ok_or(ApiError::InvalidModelHours(on, off))?;
+        self.roster
+            .set_model_hours(number, owner.0, hours)
+            .map_err(|TooManyModelHours| ApiError::TooManyModelHours)
+    }
+
+    /// Takes away the hours `owner` set for `model`, if any: the hours set before apply again, or the model's own.
+    pub fn reset_model_hours(&mut self, model: u32, owner: HoursOwner) -> Result<Vec<Send>, ApiError> {
+        let number = self.hours_model(model)?;
+        Ok(self.roster.reset_model_hours(number, owner.0))
+    }
+
+    /// The hours `model` is drawn between, set by a resource; None while it keeps its own.
+    pub fn model_hours(&self, model: u32) -> Option<(u8, u8)> {
+        self.roster.model_hours(u16::try_from(model).ok()?)
+    }
+
+    /// Takes away every value of model hours `owner` set: `owner` stopped.
+    pub fn reset_model_hours_of(&mut self, owner: HoursOwner) -> Vec<Send> {
+        self.roster.reset_model_hours_of(owner.0)
+    }
+
+    /// Gives game object model `model` the physical properties `physics` in the name of `owner` (ADR 0109), in place of
+    /// the ones `owner` set before; the latest set applies, for every player, to the objects of the game's map, which
+    /// each client moves. The model is one the game has physical properties for. At most `MAX_MODEL_PHYSICS` values
+    /// exist; they end with `owner`'s stop (`reset_model_physics_of`).
+    pub fn set_model_physics(
+        &mut self,
+        model: u32,
+        physics: ModelPhysics,
+        owner: PhysicsOwner,
+    ) -> Result<Vec<Send>, ApiError> {
+        let number = physics_model(model)?;
+        if let Some((name, value)) = physics.out_of_range() {
+            return Err(ApiError::InvalidModelPhysics(name, value));
+        }
+        if physics.fixed_with_mass() {
+            return Err(ApiError::FixedModelMass);
+        }
+        self.roster
+            .set_model_physics(number, owner.0, physics)
+            .map_err(|TooManyModelPhysics| ApiError::TooManyModelPhysics)
+    }
+
+    /// Takes away the physical properties `owner` set for `model`, if any: the ones set before apply again, or the
+    /// game's.
+    pub fn reset_model_physics(&mut self, model: u32, owner: PhysicsOwner) -> Result<Vec<Send>, ApiError> {
+        let number = physics_model(model)?;
+        Ok(self.roster.reset_model_physics(number, owner.0))
+    }
+
+    /// The physical properties `model` has, set by a resource; None while it keeps the game's.
+    pub fn model_physics(&self, model: u32) -> Option<ModelPhysics> {
+        self.roster.model_physics(u16::try_from(model).ok()?)
+    }
+
+    /// Takes away every physical property `owner` set: `owner` stopped.
+    pub fn reset_model_physics_of(&mut self, owner: PhysicsOwner) -> Vec<Send> {
+        self.roster.reset_model_physics_of(owner.0)
+    }
+
+    /// Gives game surface `surface` the properties `properties` in the name of `owner` (ADR 0110), in place of the ones
+    /// `owner` set before; the latest set applies, for every player, to every collision of the surface. At most
+    /// `MAX_SURFACE_PROPERTIES` values exist; they end with `owner`'s stop (`reset_surface_properties_of`).
+    pub fn set_surface(
+        &mut self,
+        surface: u32,
+        properties: SurfaceProperties,
+        owner: SurfaceOwner,
+    ) -> Result<Vec<Send>, ApiError> {
+        let number = surface_number(surface)?;
+        if !properties.in_range() {
+            return Err(ApiError::InvalidSurfaceProperties);
+        }
+        self.roster
+            .set_surface_properties(number, owner.0, properties)
+            .map_err(|TooManySurfaceProperties| ApiError::TooManySurfaceProperties)
+    }
+
+    /// Takes away the properties `owner` set for `surface`, if any: the ones set before apply again, or the game's.
+    pub fn reset_surface(&mut self, surface: u32, owner: SurfaceOwner) -> Result<Vec<Send>, ApiError> {
+        let number = surface_number(surface)?;
+        Ok(self.roster.reset_surface_properties(number, owner.0))
+    }
+
+    /// The properties `surface` has, set by a resource; None while it keeps the game's.
+    pub fn surface_properties(&self, surface: u32) -> Option<SurfaceProperties> {
+        self.roster.surface_properties(u8::try_from(surface).ok()?)
+    }
+
+    /// Takes away every surface property `owner` set: `owner` stopped.
+    pub fn reset_surface_properties_of(&mut self, owner: SurfaceOwner) -> Vec<Send> {
+        self.roster.reset_surface_properties_of(owner.0)
+    }
+
+    /// Shows player `id` the replacement of game model `model`, or hides it from them (ADR 0081). The choice
+    /// lasts until the player leaves or the replacing resource stops.
+    pub fn show_replacement(&mut self, id: PlayerId, model: u32, shown: bool) -> Result<Vec<Send>, ApiError> {
+        let key = replacement_key(model)?;
+        self.show_look(id, key, shown)
+            .map_err(|e| e.unwrap_or(ApiError::NotReplaced(model)))
+    }
+
+    /// Whether player `id` sees the replacement of game model `model`.
+    pub fn replacement_shown(&self, id: PlayerId, model: u32) -> Result<bool, ApiError> {
+        let key = replacement_key(model)?;
+        self.look_shown(id, &key)
+            .map_err(|e| e.unwrap_or(ApiError::NotReplaced(model)))
+    }
+
+    /// Shows player `id` the texture `texture` a running resource gives game model `model` (ADR 0082), or every model of
+    /// the game with None (ADR 0107), or hides it from them (ADR 0081). The choice lasts until the player leaves or the
+    /// retexturing resource stops.
+    pub fn show_retexture(
+        &mut self,
+        id: PlayerId,
+        model: Option<u32>,
+        texture: &str,
+        shown: bool,
+    ) -> Result<Vec<Send>, ApiError> {
+        let key = retexture_key(model, texture)?;
+        self.show_look(id, key, shown)
+            .map_err(|e| e.unwrap_or(ApiError::NotRetextured(model)))
+    }
+
+    /// Whether player `id` sees the texture `texture` a running resource gives game model `model`, or every model of the
+    /// game with None.
+    pub fn retexture_shown(&self, id: PlayerId, model: Option<u32>, texture: &str) -> Result<bool, ApiError> {
+        let key = retexture_key(model, texture)?;
+        self.look_shown(id, &key)
+            .map_err(|e| e.unwrap_or(ApiError::NotRetextured(model)))
+    }
+
+    // Err(None) when no running resource declares `key`.
+    fn show_look(&mut self, id: PlayerId, key: LookKey, shown: bool) -> Result<Vec<Send>, Option<ApiError>> {
+        match self.roster.show_look(id.0, key, shown) {
+            None => Err(Some(ApiError::PlayerNotFound(id))),
+            Some(false) => Err(None),
+            Some(true) => Ok(self.roster.reconcile_streaming()),
+        }
+    }
+
+    // Err(None) when no running resource declares `key`.
+    fn look_shown(&self, id: PlayerId, key: &LookKey) -> Result<bool, Option<ApiError>> {
+        if self.player(id).is_none() {
+            return Err(Some(ApiError::PlayerNotFound(id)));
+        }
+        self.roster.look_shown(id.0, key).ok_or(None)
+    }
+
+    // A timed game object model or a running resource's object model with hours.
+    fn hours_model(&self, model: u32) -> Result<u16, ApiError> {
+        u16::try_from(model)
+            .ok()
+            .filter(|&m| is_time_model(m) || self.roster.is_timed_resource_model(m))
+            .ok_or(ApiError::NoModelHours(model))
+    }
+
+    // A game object model (`create_object` takes it, a weapon's excepted) or a running resource's object model.
+    fn draw_distance_model(&self, model: u32) -> Result<u16, ApiError> {
+        u16::try_from(model)
+            .ok()
+            .filter(|&m| is_object_model(m) || self.roster.is_resource_model(m))
+            .ok_or(ApiError::NoDrawDistanceModel(model))
+    }
+}
+
+// A game object model with physical properties: a resource model's objects are always the server's, which never move.
+fn physics_model(model: u32) -> Result<u16, ApiError> {
+    u16::try_from(model)
+        .ok()
+        .filter(|&m| is_physical_model(m))
+        .ok_or(ApiError::NoModelPhysics(model))
+}
+
+fn surface_number(surface: u32) -> Result<u8, ApiError> {
+    u8::try_from(surface)
+        .ok()
+        .filter(|&s| crate::surfaces::surface_ok(s))
+        .ok_or(ApiError::NoSurface(surface))
+}
+
+// A number past the game's models is no model any resource replaces.
+fn replacement_key(model: u32) -> Result<LookKey, ApiError> {
+    u16::try_from(model)
+        .map(LookKey::Replacement)
+        .map_err(|_| ApiError::NotReplaced(model))
+}
+
+// Model 0 stands for every model of the game, which a script names with None.
+fn retexture_key(model: Option<u32>, texture: &str) -> Result<LookKey, ApiError> {
+    match model {
+        None => Ok(LookKey::Texture(0, texture.to_string())),
+        Some(number) => u16::try_from(number)
+            .ok()
+            .filter(|&m| m != 0)
+            .map(|m| LookKey::Texture(m, texture.to_string()))
+            .ok_or(ApiError::NotRetextured(model)),
     }
 }

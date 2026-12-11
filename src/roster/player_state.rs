@@ -286,6 +286,9 @@ pub(crate) struct PlayerState {
     pub(super) multiplier_delivery: DamageMultiplierDelivery,
     // A death the server counted and waits for the `DeathReport` of, then commits itself.
     pub(super) doom: Option<Doom>,
+    // Where the server looks at this life by a moment (`watch_death`), and the earliest moment it is on the watch for.
+    pub(super) deaths: DeathWatch,
+    pub(super) death_watched: Option<Instant>,
     // The `SetHealth(0)` event of a death the server committed: no respawn grant before the client acked it, or the
     // late command would kill the new life.
     pub(super) death_fence: Option<u32>,
@@ -326,6 +329,11 @@ pub(crate) struct PlayerState {
     // retransmitted ignite can't light the new life.
     pub(super) ignite_sent: bool,
     pub(super) last_sync_seq: Option<u32>, // seq of the last accepted PlayerSync from this connection (None before the first)
+    // Its frames relayed so far, which `Roster::thin_frame` counts by.
+    pub(crate) relayed_frames: u32,
+    // Where this viewer's turn falls among a subject's relayed frames (`Roster::thin_frame`): random, so a sender that
+    // learns its own viewer's turn learns nothing of the others'.
+    pub(crate) thin_phase: u32,
     pub(super) last_stealth_kill: Option<Instant>, // most recent ACCEPTED stealth kill by this player — attacker cadence
     // A stealth kill accepted ON this player. The victim stays alive ~2 s while the animation plays: it must not be killed
     // twice, and the death must name the attacker. Not stamped into `last_damage`: that record outlives the attempt, so a
@@ -335,10 +343,10 @@ pub(crate) struct PlayerState {
     // Vehicle id -> seq of the last VehicleFrame accepted from this connection for it. Kept per vehicle, as
     // one counter numbers the frames of all its vehicles, and across control periods, so a frame delayed from an
     // earlier one cannot roll the state back when control returns.
-    pub(super) vehicle_seqs: HashMap<u32, u32>,
+    pub(super) vehicle_seqs: IdMap<u32, u32>,
     // Vehicle id -> the gamemode's params of that vehicle for this player alone (lock, objective marker). Dropped with the
     // player, so a reused id starts without them.
-    pub(super) vehicle_params: HashMap<u32, PlayerVehicleParams>,
+    pub(super) vehicle_params: IdMap<u32, PlayerVehicleParams>,
     // Shots credited to this victim, (attacker_id, attacker_token, shot_order, at), oldest first: each is credited once.
     // A shot correlates only within its window, so the set spans just that, at most CREDITED_SHOTS_CAP.
     pub(super) credited_shots: VecDeque<(u32, u32, u32, Instant)>,
@@ -384,25 +392,49 @@ pub(crate) struct PlayerState {
     // `reconcile_streaming`, checked by the touch path. Dropped with the player, so a reused id starts empty (ADR 0021).
     pub(super) streamed: HashSet<u32>,
     // The server-owned vehicles currently streamed to this player, same contract as `streamed`
-    // (mutated only on a successful reliable enqueue; dropped with the `Client`).
-    pub(super) streamed_vehicles: HashSet<u32>,
+    // (mutated only on a successful reliable enqueue; dropped with the `Client`). Changed only through `Viewers`.
+    pub(super) streamed_vehicles: IdSet<u32>,
     // The other players shown to this one (same contract as `streamed`): every relay about a player goes only to the
-    // connections that have it here. Subject ids leave every set when the subject disconnects.
+    // connections that have it here. Subject ids leave every set when the subject disconnects. Changed only through
+    // `Viewers`.
     pub(super) streamed_players: PlayerSet,
+    // When the last paced frame of each player or vehicle went to it (`Roster::frame_viewers`), by `FrameSubject::key`. A
+    // subject leaves it with the stream, so its next show gets the next frame.
+    pub(super) paced_frames: IdMap<u64, Instant>,
+    // Its stream center at the last streaming pass, which the frame pace measures a camera not its own from.
+    pub(super) pass_center: [f32; 3],
     // Players that left `streamed_players` whose `PlayerStreamOut` did not fit the queue yet: the relays stop at once, the
     // hide is retried by the next reconcile, and a show of the player waits for it.
     pub(super) owed_stream_outs: PlayerSet,
     // Occupied vehicles that left `streamed_vehicles` with their occupants and whose packets did not fit yet.
     pub(super) owed_occupied_hides: Vec<OwedOccupiedHide>,
-    // Streamed vehicles whose respawn did not fit the queue: the client still holds the old life, which counts toward its
-    // pool until the next reconcile shows the new one or hides it.
-    pub(super) owed_respawns: HashSet<u32>,
+    // Streamed vehicles whose respawn or model change did not fit the queue: the client still holds the old copy, which
+    // counts toward its pool until the next reconcile shows the new one or hides it.
+    pub(super) owed_shows: HashSet<u32>,
     // Shown players whose nametag change did not fit the queue yet; the next reconcile sends their current state.
     pub(super) owed_nametags: PlayerSet,
+    // Shown players whose clothes change did not fit the queue yet; the next reconcile sends their current outfit.
+    pub(super) owed_clothes: PlayerSet,
+    // The outfit last queued to this client for each other player it holds, until that player's stream-out is queued: a
+    // resource stop sends the current one again where it holds an item of the resource.
+    pub(super) held_clothes: HashMap<u32, crate::clothing::Outfit>,
+    // What this player wears while its skin is the player character's (ADR 0086). Kept through death, respawn and skin
+    // changes, gone with the `Client`.
+    pub(crate) clothes: crate::clothing::Outfit,
     // Shown players whose chat bubble change did not fit the queue yet; the next reconcile sends their current state.
     pub(super) owed_chat_bubbles: PlayerSet,
+    // Shown players whose traits or relation to this player changed and are not queued to it yet (`PlayerTraits`).
+    pub(super) owed_traits: PlayerSet,
+    // This player's traits changed since the last streaming pass: the players it is shown to are owed them.
+    pub(super) traits_dirty: bool,
+    // This player's damage group changed since the last streaming pass: it is owed the traits of every player shown to
+    // it, whose relation to it changed with the group.
+    pub(super) regrouped: bool,
     // The other players in this one's player list, as far as the queue took them (docs/protocol/ui.md §PlayerListEntry).
     pub(super) listed_players: PlayerSet,
+    // How many rows of other players this player's list shows on screen, 0 while it is closed: the first ones of
+    // `listed_players` by id get their ping (docs/protocol/ui.md §PlayerListShown).
+    pub(super) list_rows_shown: u16,
     // Players that left `listed_players` whose removal did not go yet; a new row of that id waits for it.
     pub(super) owed_unlists: PlayerSet,
     // Rows whose name or color change did not fit the queue yet, this player's own among them; the next reconcile sends
@@ -421,9 +453,9 @@ pub(crate) struct PlayerState {
     // Wanted level last queued to the owner (`SetWanted`). The client keeps it across respawn, so the server does too; 0 on a
     // fresh connect.
     pub(super) wanted: u8,
-    // Server-owned walking style (a move-anim group id; 0 = the default gait). STORED like skin: it
-    // persists across respawn, every `RemotePlayerSync` relays it (puppets/late-joiners converge without a
-    // broadcast), and the owner gets it via `SetWalkingStyle`. Inside-`Client`, so disconnect/id-reuse resets it.
+    // Server-owned walking style (a move-anim group id; 0 = the default gait). STORED like skin: it persists across
+    // respawn, the players it is shown to get it in `PlayerTraits` (a show and every change, `traits_dirty`), and the
+    // owner gets it via `SetWalkingStyle`. Inside-`Client`, so disconnect/id-reuse resets it.
     pub(crate) walk_style: u8,
     // Server-owned fighting style, stored and relayed exactly like `walk_style` (owner: `SetFightingStyle`).
     pub(crate) fight_style: u8,
@@ -462,6 +494,8 @@ pub(crate) struct PlayerState {
     // Server-owned physics of the body. Gravity is relayed (puppets fall with it) and loosens the movement check; the rest
     // goes to the owner only. All are kept through death and respawn but the drunk level, which a new respawn grant clears
     // like the game does on a respawn. A disconnect resets them.
+    // The body's own gravity, None to fall with its world's (ADR 0093); `gravity` is the one in force, as last sent.
+    pub(crate) own_gravity: Option<f32>,
     pub(crate) gravity: f32,
     // What the owner's client runs on: `gravity` as of the last physics revision it echoed, so neither the movement
     // check nor the relay runs ahead of the owner.
@@ -669,8 +703,8 @@ impl PlayerState {
     /// Where its world is streamed around: what its camera shows, not where its body stands.
     pub(super) fn stream_center(
         &self,
-        players: &HashMap<u32, ([f32; 3], WorldScope)>,
-        vehicles: &HashMap<u32, ([f32; 3], WorldScope)>,
+        players: &IdMap<u32, ([f32; 3], WorldScope)>,
+        vehicles: &IdMap<u32, ([f32; 3], WorldScope)>,
     ) -> [f32; 3] {
         match self.camera {
             Camera::Own => self.last_pos,
@@ -684,6 +718,30 @@ impl PlayerState {
             }
             Camera::Free { pos } => pos,
         }
+    }
+
+    /// Where the frame pace measures the distance to a subject from: its body under its own camera, else its stream
+    /// center at the last pass.
+    pub(super) fn frame_center(&self) -> [f32; 3] {
+        match self.camera {
+            Camera::Own => self.last_pos,
+            _ => self.pass_center,
+        }
+    }
+
+    /// Whether its camera may show `pos` (ADR 0035): within a cone around the camera front of its latest frame, from
+    /// behind `followed`, what its camera follows (its body, or the RC it drives). Always under a camera not its own,
+    /// while dead or respawning (the death camera circles the body until the new life's first frame) and before a frame
+    /// told where its camera looks: there is no front to go by.
+    pub(super) fn may_see(&self, followed: [f32; 3], pos: [f32; 3]) -> bool {
+        let front = self.last_cam;
+        if !matches!(self.camera, Camera::Own) || !self.alive || self.respawning || front == [0.0; 3] {
+            return true;
+        }
+        let to: [f32; 3] = std::array::from_fn(|i| pos[i] - followed[i] + front[i] * VIEW_APEX_BEHIND);
+        let along: f32 = to.iter().zip(front).map(|(t, f)| t * f).sum();
+        let length2: f32 = to.iter().map(|t| t * t).sum();
+        along >= 0.0 && along * along >= VIEW_HALF_ANGLE_COS * VIEW_HALF_ANGLE_COS * length2
     }
 
     /// It controls no vehicle: its game is paused, or it is frozen. A vehicle it drives goes to a syncer.
@@ -763,7 +821,10 @@ impl PlayerState {
                 };
                 self.mover.throw(speed, p.sent, latest, now);
             }
-            PhysicsCommand::Gravity(gravity) => self.gravity_live = gravity,
+            PhysicsCommand::Gravity(gravity) => {
+                self.traits_dirty |= self.gravity_live.to_bits() != gravity.to_bits();
+                self.gravity_live = gravity;
+            }
         }
         self.airborne = None;
         self.physics_echo = p.rev;
@@ -969,6 +1030,8 @@ impl PlayerState {
             .vitals
             .frame((frame.hp, frame.armor), frame.vital_rev, frame.damage_seq, now);
         self.book_loss(taken.lost, death_wait, now);
+        // The frame may wait for its report.
+        self.watch_death();
         taken.raised
     }
 
@@ -1025,6 +1088,23 @@ impl PlayerState {
     pub(super) fn doom(&mut self, deadline: Instant, pose: (u8, u16, u16)) {
         if self.in_life() && self.doom.is_none_or(|d| deadline < d.deadline) {
             self.doom = Some(Doom { deadline, pose });
+            self.watch_death();
+        }
+    }
+
+    /// Puts this life on the death watch for the first moment the server must look at it: a frame's wait for its report
+    /// running out, or a counted death's deadline.
+    pub(super) fn watch_death(&mut self) {
+        let settles = self
+            .vitals
+            .settles_at()
+            .filter(|_| self.in_life() && self.strict_checks);
+        let Some(at) = [settles, self.doom.map(|d| d.deadline)].into_iter().flatten().min() else {
+            return;
+        };
+        if self.death_watched.is_none_or(|watched| at < watched) {
+            self.death_watched = Some(at);
+            self.deaths.push(at, self.id);
         }
     }
 
@@ -1086,7 +1166,6 @@ impl PlayerState {
         }
         frame.pos[2] = frame.pos[2].min(top);
         frame.vel = [0.0; 3];
-        frame.shift = [0.0; 2];
         frame.move_state = 0;
     }
 
@@ -1096,8 +1175,8 @@ impl PlayerState {
         let Some(bounds) = self.world_bounds else {
             return;
         };
-        if self.alive && hold_in_bounds(&mut frame.pos, &mut frame.vel, bounds) {
-            frame.shift = [0.0; 2];
+        if self.alive {
+            hold_in_bounds(&mut frame.pos, &mut frame.vel, bounds);
         }
     }
 
@@ -1645,6 +1724,19 @@ impl PlayerState {
         }
     }
 
+    /// What the players it is shown to show on its copy besides the frame.
+    pub(super) fn traits(&self) -> PlayerTraits {
+        PlayerTraits {
+            skin: self.skin,
+            variant: self.variant,
+            walk_style: self.walk_style,
+            fight_style: self.fight_style,
+            headless: self.headless,
+            damage_group: self.damage_group,
+            gravity: self.gravity_live,
+        }
+    }
+
     /// Arms the connect spawn-info (ADR 0023). Only in PreSpawn (respawn owns re-spawning); re-arming before the grant is
     /// allowed. False if already spawned.
     pub(crate) fn arm_connect_spawn(&mut self, spawn: SpawnPoint, skin: u32, variant: u16) -> bool {
@@ -1659,6 +1751,7 @@ impl PlayerState {
     /// player Spawned. `None` if nothing is armed (the request is just a PreSpawn keepalive). Idempotent across retries.
     pub(crate) fn grant_connect_spawn(&mut self, now: Instant) -> Option<ConnectSpawn> {
         let cs = self.connect_spawn?;
+        self.traits_dirty |= self.skin != cs.skin || self.variant != cs.variant;
         self.skin = cs.skin;
         self.variant = cs.variant;
         // A retry of the grant must not take back what the gamemode gave since the first.

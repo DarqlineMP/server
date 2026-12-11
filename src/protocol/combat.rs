@@ -57,8 +57,8 @@ const PKT_EXTINGUISH_FIRE: u8 = 0x5F;
 const PKT_WEAPON_PROPERTIES: u8 = 0x60;
 
 /// `WeaponProperties`: the skill tiers, how many properties a gamemode sets (wire order: damage, range, accuracy, clip,
-/// fire loop start / end / fire time, crouched fire loop start / end / fire time, move speed, then the flags move and aim,
-/// move and fire, heavy), each one's allowed range,
+/// fire loop start / end / fire time, crouched fire loop start / end / fire time, move speed, anim breakout time, then
+/// the flags move and aim, move and fire, heavy), each one's allowed range,
 /// the ones that take whole numbers only (damage, clip, the flags) and the one set only at the std tier (heavy).
 pub const WEAPON_SKILL_POOR: u8 = 0;
 
@@ -66,7 +66,7 @@ pub const WEAPON_SKILL_STD: u8 = 1;
 
 pub const WEAPON_SKILL_PRO: u8 = 2;
 
-pub const WEAPON_PROPERTIES: usize = 14;
+pub const WEAPON_PROPERTIES: usize = 15;
 
 /// The fastest aimed move anim a gamemode sets: the strafe stays within the on-foot speed bound.
 pub const WEAPON_MOVE_SPEED_MAX: f32 = 2.0;
@@ -83,6 +83,7 @@ pub const WEAPON_PROPERTY_RANGES: [(f32, f32); WEAPON_PROPERTIES] = [
     (0.0, 5.0),                   // crouched fire loop end, s
     (0.0, 2.0),                   // crouched fire time, s
     (0.0, WEAPON_MOVE_SPEED_MAX), // move speed
+    (0.0, 5.0),                   // anim breakout time, s
     (0.0, 1.0),                   // move and aim
     (0.0, 1.0),                   // move and fire
     (0.0, 1.0),                   // heavy
@@ -98,9 +99,9 @@ pub const WEAPON_PROPERTY_CLIP: usize = 3;
 pub const WEAPON_PROPERTY_LOOPS: [usize; 2] = [4, 7];
 
 /// The first flag property (1 set, 0 clear); the flags run to the end of the list.
-pub const WEAPON_PROPERTY_FIRST_FLAG: usize = 11;
+pub const WEAPON_PROPERTY_FIRST_FLAG: usize = 12;
 
-pub const WEAPON_PROPERTY_HEAVY: usize = 13;
+pub const WEAPON_PROPERTY_HEAVY: usize = 14;
 
 /// Whether `value` may be set as weapon property `index`.
 pub fn weapon_property_value_ok(index: usize, value: f32) -> bool {

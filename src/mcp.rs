@@ -25,7 +25,7 @@ const INSTRUCTIONS: &str = "A DarqlineMP developer server runs in this process w
 Edit a resource's files, then start it with the `resource` tool, or reload it once it runs: a failed start answers \
 with the Lua error and its file:line. Read `logs` with `script_errors` to see errors raised later by handlers, timers and commands. `run_tests` runs \
 a resource's tests/*.lua headless, with virtual players and no game; `check_map` checks its map documents. Game clients \
-can join this server at the same time.";
+on this computer can join this server at the same time; it listens on 127.0.0.1 only.";
 
 /// What the tools reach: the server's console, its log, and the installed resources.
 pub struct Tools {
@@ -122,11 +122,13 @@ fn tool_list() -> Value {
             "name": "resource",
             "description": "Lists the installed resources, or starts, stops or reloads one. A start or reload \
                             answers once the resource runs, or with the error that stopped it, Lua errors with \
-                            their file:line.",
+                            their file:line. `reload_models` compiles the models of a running resource again and \
+                            puts those whose files changed in place, keeping the resource and what stands as its \
+                            models; it answers with the models that changed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "start", "stop", "reload"] },
+                    "action": { "type": "string", "enum": ["list", "start", "stop", "reload", "reload_models"] },
                     "name": resource,
                 },
                 "required": ["action"],
@@ -201,8 +203,10 @@ async fn call(tools: &Tools, params: &Value) -> Result<Value, (i64, String)> {
             let action = string_arg(&args, "action")?;
             let line = match (action, args.get("name").and_then(Value::as_str)) {
                 ("list", _) => "resource list".to_string(),
-                ("start" | "stop" | "reload", Some(resource)) => format!("resource {action} {resource}"),
-                ("start" | "stop" | "reload", None) => {
+                ("start" | "stop" | "reload" | "reload_models", Some(resource)) => {
+                    format!("resource {action} {resource}")
+                }
+                ("start" | "stop" | "reload" | "reload_models", None) => {
                     return Err((-32602, format!("resource {action} needs a name")));
                 }
                 _ => return Err((-32602, format!("unknown action '{action}'"))),

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use dlmp_voice::wire::{NEARBY, channel_name_ok};
 
+use crate::id_hash::IdMap;
 use crate::world_elements::MAX_ELEMENTS;
 
 /// The most members one channel has.
@@ -37,6 +38,8 @@ pub(crate) enum JoinError {
 #[derive(Debug)]
 pub(crate) struct Channels {
     channels: BTreeMap<u32, Channel>,
+    // The channels of each member, ascending: a pass reads a speaker's channels without walking every channel.
+    by_member: IdMap<Key, Vec<u32>>,
     last_id: u32,
 }
 
@@ -44,6 +47,7 @@ impl Default for Channels {
     fn default() -> Self {
         Channels {
             channels: BTreeMap::new(),
+            by_member: IdMap::default(),
             last_id: NEARBY,
         }
     }
@@ -76,7 +80,11 @@ impl Channels {
 
     /// The channel with its members, if it was there.
     pub(crate) fn remove(&mut self, id: u32) -> Option<Channel> {
-        self.channels.remove(&id)
+        let channel = self.channels.remove(&id)?;
+        for member in &channel.members {
+            self.unlist(*member, id);
+        }
+        Some(channel)
     }
 
     pub(crate) fn get(&self, id: u32) -> Option<&Channel> {
@@ -85,7 +93,7 @@ impl Channels {
 
     /// Ok(true) when `key` joined, Ok(false) when it was a member already.
     pub(crate) fn join(&mut self, id: u32, key: Key) -> Result<bool, JoinError> {
-        let held = self.of(key).count();
+        let held = self.by_member.get(&key).map_or(0, Vec::len);
         let channel = self.channels.get_mut(&id).ok_or(JoinError::NoChannel)?;
         if channel.members.contains(&key) {
             return Ok(false);
@@ -97,6 +105,9 @@ impl Channels {
             return Err(JoinError::PlayerFull);
         }
         channel.members.push(key);
+        let ids = self.by_member.entry(key).or_default();
+        let at = ids.partition_point(|&held| held < id);
+        ids.insert(at, id);
         Ok(true)
     }
 
@@ -105,21 +116,35 @@ impl Channels {
         let channel = self.channels.get_mut(&id)?;
         let before = channel.members.len();
         channel.members.retain(|&member| member != key);
-        Some(channel.members.len() != before)
+        let left = channel.members.len() != before;
+        if left {
+            self.unlist(key, id);
+        }
+        Some(left)
     }
 
     /// The channels `key` is a member of, in id order.
     pub(crate) fn of(&self, key: Key) -> impl Iterator<Item = (u32, &Channel)> {
-        self.channels
-            .iter()
-            .filter(move |(_, channel)| channel.members.contains(&key))
-            .map(|(&id, channel)| (id, channel))
+        let ids = self.by_member.get(&key).map_or(&[][..], Vec::as_slice);
+        ids.iter().map(|id| (*id, &self.channels[id]))
     }
 
-    /// Drops the members `keeps` says no to: game connections that ended.
-    pub(crate) fn retain_members(&mut self, keeps: impl Fn(&Key) -> bool) {
-        for channel in self.channels.values_mut() {
-            channel.members.retain(&keeps);
+    /// Takes `key` out of every channel: its game connection ended.
+    pub(crate) fn forget(&mut self, key: Key) {
+        for id in self.by_member.remove(&key).unwrap_or_default() {
+            if let Some(channel) = self.channels.get_mut(&id) {
+                channel.members.retain(|&member| member != key);
+            }
+        }
+    }
+
+    // Strikes `id` from the channels of `key`.
+    fn unlist(&mut self, key: Key, id: u32) {
+        if let Some(ids) = self.by_member.get_mut(&key) {
+            ids.retain(|&held| held != id);
+            if ids.is_empty() {
+                self.by_member.remove(&key);
+            }
         }
     }
 }
@@ -161,12 +186,20 @@ mod tests {
         assert_eq!(channels.leave(team, (1, 10)), Some(true));
         assert_eq!(channels.leave(team, (1, 10)), Some(false));
         assert_eq!(channels.join(more[MAX_PLAYER_CHANNELS - 1], (1, 10)), Ok(true));
-        channels.retain_members(|&(id, _)| id != 1);
+        let ids: Vec<u32> = channels.of((1, 10)).map(|(id, _)| id).collect();
+        assert!(ids.is_sorted() && ids.len() == MAX_PLAYER_CHANNELS, "{ids:?}");
+        channels.forget((1, 10));
+        channels.forget((1, 11));
         assert_eq!(channels.of((1, 10)).count(), 0);
         assert_eq!(channels.of((1, 11)).count(), 0);
+        assert!(
+            more.iter()
+                .all(|&id| !channels.get(id).expect("there").members.contains(&(1, 10)))
+        );
 
         let removed = channels.remove(team).expect("there");
         assert_eq!(removed.members.len(), MAX_CHANNEL_MEMBERS - 1);
+        assert_eq!(channels.of((101, 0)).count(), 0, "a removed channel is nobody's");
         assert_eq!(channels.leave(team, (2, 20)), None);
         assert!(channels.get(team).is_none());
         // A new channel does not take the id of a removed one.

@@ -83,6 +83,7 @@ pub(crate) fn parse_ui_theme(t: &Table, mut theme: UiTheme) -> mlua::Result<UiTh
             "show_nametags" => widget(UI_WIDGET_NAMETAGS, &mut theme)?,
             "show_corner_label" => widget(UI_WIDGET_CORNER_LABEL, &mut theme)?,
             "show_player_list" => widget(UI_WIDGET_PLAYER_LIST, &mut theme)?,
+            "show_player_list_ping" => theme.player_list_ping = u8::from(value.as_boolean().ok_or_else(bad)?),
             "show_announcement" => widget(UI_WIDGET_ANNOUNCEMENT, &mut theme)?,
             "show_countdown" => widget(UI_WIDGET_COUNTDOWN, &mut theme)?,
             "show_status" => widget(UI_WIDGET_STATUS, &mut theme)?,
@@ -260,6 +261,7 @@ pub(crate) fn ui_theme_table(lua: &Lua, theme: UiTheme) -> mlua::Result<Table> {
     t.set("show_nametags", theme.widgets & UI_WIDGET_NAMETAGS != 0)?;
     t.set("show_corner_label", theme.widgets & UI_WIDGET_CORNER_LABEL != 0)?;
     t.set("show_player_list", theme.widgets & UI_WIDGET_PLAYER_LIST != 0)?;
+    t.set("show_player_list_ping", theme.player_list_ping != 0)?;
     t.set("show_announcement", theme.widgets & UI_WIDGET_ANNOUNCEMENT != 0)?;
     t.set("show_countdown", theme.widgets & UI_WIDGET_COUNTDOWN != 0)?;
     t.set("show_status", theme.widgets & UI_WIDGET_STATUS != 0)?;

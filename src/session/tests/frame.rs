@@ -395,6 +395,8 @@ fn the_life_state_follows_spawn_seat_camera_and_death() {
         heading: 0.0,
         colors: [0, 0],
         clockwise: false,
+        variant: None,
+        dirt: None,
     };
     let (vehicle, _) = s.api().add_vehicle(spec).expect("created");
     s.api().put_player_in_vehicle(PlayerId(0), vehicle, 0).expect("seated");
@@ -488,6 +490,8 @@ fn a_shot_names_what_it_hit_when_the_server_agrees() {
         heading: 0.0,
         colors: [0, 0],
         clockwise: false,
+        variant: None,
+        dirt: None,
     };
     let (vehicle, _) = s.api().add_vehicle(spec).expect("created");
     s.tick();
@@ -535,6 +539,8 @@ fn a_false_hit_claim_keeps_the_shot_and_drops_the_claim() {
             heading: 0.0,
             colors: [0, 0],
             clockwise: false,
+            variant: None,
+            dirt: None,
         })
         .expect("created");
     let (far_vehicle, _) = s
@@ -545,6 +551,8 @@ fn a_false_hit_claim_keeps_the_shot_and_drops_the_claim() {
             heading: 0.0,
             colors: [0, 0],
             clockwise: false,
+            variant: None,
+            dirt: None,
         })
         .expect("created");
     s.tick();
@@ -606,6 +614,7 @@ fn barrel(pos: [f32; 3]) -> crate::sdk::ObjectParams {
         viewer: None,
         scope: crate::sdk::WorldScope::default(),
         scale: 1.0,
+        collision: true,
     }
 }
 
@@ -634,6 +643,51 @@ fn a_shot_names_an_object_shown_to_the_shooter_within_its_reach() {
         "two meters off"
     );
     assert_eq!(object_claim(&mut s, 3, [10.0, 2.0, 3.0], 4242), None, "no such object");
+}
+
+#[test]
+fn a_shot_at_a_replaced_object_reaches_as_far_as_its_replacement() {
+    let mut s = session();
+    let (_, _) = combat_pair(&mut s);
+    let (target, _) = s.api().add_object(barrel([10.0, 2.0, 3.0])).expect("valid");
+    let compiled = crate::resource_models::CompiledModel {
+        bytes: vec![1; 16],
+        reach: 3.0,
+        tuning: None,
+        breakable: false,
+        timed_or_moving: false,
+        timed: false,
+        material_names: Vec::new(),
+        images: Vec::new(),
+    };
+    let model = crate::resource_models::DeclaredModel {
+        name: "tank".to_string(),
+        base: 3095,
+        replaces: Some(1225),
+        chosen: false,
+        compiled,
+    };
+    let run =
+        crate::client_files::ClientResource::with_models("city", 1, Vec::new(), vec![model], Vec::new(), Vec::new())
+            .expect("valid");
+    s.api().add_client_resource(std::sync::Arc::new(run)).expect("fits");
+    // 2.5 m off: past the barrel's 1.1 m, within the replacement's 3 m.
+    assert_eq!(
+        object_claim(&mut s, 1, [10.0, 4.5, 3.0], target.0),
+        Some(ShotTarget::Object(target)),
+        "on the replacement's edge"
+    );
+    assert_eq!(
+        object_claim(&mut s, 2, [10.0, 6.0, 3.0], target.0),
+        None,
+        "past the replacement"
+    );
+    s.api().remove_client_resource("city");
+    assert_eq!(
+        object_claim(&mut s, 3, [10.0, 4.5, 3.0], target.0),
+        None,
+        "the game's model again"
+    );
 }
 
 #[test]
@@ -756,6 +810,8 @@ fn an_object_on_a_vehicle_reaches_by_a_former_size_only_where_the_vehicle_was() 
             heading: 0.0,
             colors: [0, 0],
             clockwise: false,
+            variant: None,
+            dirt: None,
         })
         .expect("created");
     // A pad of reach 6.4 m, 64 m at ten times its size.
@@ -803,6 +859,8 @@ fn an_object_on_a_vehicle_reaches_by_a_former_size_nowhere_after_a_teleport() {
             heading: 0.0,
             colors: [0, 0],
             clockwise: false,
+            variant: None,
+            dirt: None,
         })
         .expect("created");
     // A pad of reach 6.4 m, 64 m at ten times its size.
@@ -1474,6 +1532,8 @@ fn a_dead_player_neither_moves_nor_touches_nor_syncs() {
             heading: 0.0,
             colors: [1, 1],
             clockwise: true,
+            variant: None,
+            dirt: None,
         })
         .expect("valid vehicle")
         .0
@@ -1581,6 +1641,44 @@ fn a_frame_outside_the_world_is_dropped_and_vehicle_flags_are_masked() {
 // The relays of id 0's frames in `sends`.
 fn frame_relays(sends: &[Send]) -> usize {
     recipients(sends, |p| matches!(p, Outbound::RemotePlayerSync { id: 0, .. })).len()
+}
+
+#[test]
+fn a_loop_behind_relays_each_viewer_one_in_its_share_of_the_frames_and_every_edge() {
+    let mut s = session();
+    let at = [0.0, 0.0, 10.0];
+    for n in 1..=5 {
+        join(&mut s, addr(n));
+        s.place_for_test(&addr(n), at);
+    }
+    for n in 1..=5 {
+        send_frame(&mut s, addr(n), 1, frame_at(at));
+    }
+    s.tick();
+    s.set_frame_share(2);
+    let mut got: HashMap<SocketAddr, usize> = HashMap::new();
+    for seq in 2..=11 {
+        s.advance(Duration::from_millis(100));
+        let sends = send_frame(&mut s, addr(1), seq, frame_at(at));
+        for to in recipients(&sends, |p| matches!(p, Outbound::RemotePlayerSync { id: 0, .. })) {
+            *got.entry(to).or_default() += 1;
+        }
+    }
+    assert_eq!(got.len(), 4, "{got:?}");
+    assert!(
+        got.values().all(|&n| n == 5),
+        "half of the frames for each viewer: {got:?}"
+    );
+    // A frame that changes what a viewer replays as an edge reaches every viewer.
+    s.advance(Duration::from_millis(100));
+    let pressed = Frame {
+        keys: 1,
+        ..frame_at(at)
+    };
+    assert_eq!(frame_relays(&send_frame(&mut s, addr(1), 12, pressed)), 4);
+    s.set_frame_share(1);
+    s.advance(Duration::from_millis(100));
+    assert_eq!(frame_relays(&send_frame(&mut s, addr(1), 13, pressed)), 4);
 }
 
 #[test]

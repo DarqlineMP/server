@@ -1528,29 +1528,23 @@ fn a_teammates_vehicle_kill_kills_those_inside_with_no_killer() {
 fn a_team_change_raises_the_revision_only_when_a_group_changes() {
     let mut s = session();
     let (_, _) = combat_pair(&mut s);
-    let rev = |s: &mut Session, seq: u32| {
-        let sends = s.handle(
-            Inbound::PlayerSync {
-                seq,
-                frame: test_frame(),
-            },
-            addr(1),
-        );
-        sends.iter().find_map(|sd| match sd.packet {
-            Outbound::RemotePlayerSync { relation, .. } => Some(relation.rev),
+    // The revision the observer's next `PlayerTraits` of player 0 carries, None when nothing changed.
+    let rev = |s: &mut Session| {
+        s.tick().iter().find_map(|sd| match sd.packet {
+            Outbound::PlayerTraits { id: 0, relation, .. } if sd.to.contains(&addr(2)) => Some(relation.rev),
             _ => None,
         })
     };
-    assert_eq!(rev(&mut s, 10), Some(0));
+    assert_eq!(rev(&mut s), None);
     let team = s.api().add_team("red", 0xFF0000, true).expect("team");
     s.api().set_player_team(PlayerId(0), Some(team)).expect("member");
-    assert_eq!(rev(&mut s, 11), Some(0), "friendly fire on: no group, nothing changed");
+    assert_eq!(rev(&mut s), None, "friendly fire on: no group, nothing changed");
     s.api().set_team_friendly_fire(team, false).expect("off");
-    assert_eq!(rev(&mut s, 12), Some(1));
+    assert_eq!(rev(&mut s), Some(1));
     s.api().set_team_friendly_fire(team, false).expect("again");
-    assert_eq!(rev(&mut s, 13), Some(1));
+    assert_eq!(rev(&mut s), None);
     s.api().remove_team(team).expect("remove");
-    assert_eq!(rev(&mut s, 14), Some(2));
+    assert_eq!(rev(&mut s), Some(2));
     assert_eq!(s.api().player(PlayerId(0)).unwrap().team, None);
     assert!(matches!(s.api().remove_team(team), Err(ApiError::TeamNotFound(_))));
 }
@@ -1581,8 +1575,23 @@ fn a_thrown_projectile_is_stamped_per_recipient() {
     assert_eq!(relation, Some(crate::protocol::Relation { rev: 2, teammate: true }));
 }
 
+// Each `PlayerTraits` among `sends`: recipient, subject, teammate, revision and the subject's group.
+fn relations(sends: &[Send]) -> Vec<(SocketAddr, u32, bool, u32, u32)> {
+    let mut out: Vec<_> = sends
+        .iter()
+        .filter_map(|sd| match sd.packet {
+            Outbound::PlayerTraits {
+                id, traits, relation, ..
+            } => Some((sd.to[0], id, relation.teammate, relation.rev, traits.damage_group)),
+            _ => None,
+        })
+        .collect();
+    out.sort_by_key(|&(to, id, ..)| (to.port(), id));
+    out
+}
+
 #[test]
-fn a_relay_stamps_its_relation_per_recipient() {
+fn a_team_change_tells_each_viewer_its_relation_and_a_shot_stamps_its_own() {
     let mut s = session();
     let (_, _) = combat_pair(&mut s);
     join(&mut s, addr(3));
@@ -1595,44 +1604,51 @@ fn a_relay_stamps_its_relation_per_recipient() {
     );
     s.tick();
     let team = one_team(&mut s, &[0, 1], false);
-    let frame = |seq: u32| Inbound::PlayerSync {
-        seq,
-        frame: test_frame(),
-    };
+    // Two members: the first joined alone (rev 1), the second flipped the pair (rev 2). Each member's viewers learn its
+    // group, and each member learns its relation to everyone it sees.
+    let g = team.0;
+    assert_eq!(
+        relations(&s.tick()),
+        vec![
+            (addr(1), 1, true, 2, g),
+            (addr(1), 2, false, 2, 0),
+            (addr(2), 0, true, 2, g),
+            (addr(2), 2, false, 2, 0),
+            (addr(3), 0, false, 2, g),
+            (addr(3), 1, false, 2, g),
+        ]
+    );
     let stamps = |sends: Vec<Send>| {
         let mut out: Vec<_> = sends
             .into_iter()
             .filter_map(|sd| match sd.packet {
-                Outbound::RemotePlayerSync {
-                    relation, damage_group, ..
-                } => Some((sd.to, relation.teammate, relation.rev, damage_group)),
-                Outbound::RemoteWeaponShot { relation, .. } => Some((sd.to, relation.teammate, relation.rev, 0)),
+                Outbound::RemoteWeaponShot { relation, .. } => Some((sd.to, relation.teammate, relation.rev)),
                 _ => None,
             })
             .collect();
-        out.sort_by_key(|(_, teammate, ..)| !*teammate);
+        out.sort_by_key(|(_, teammate, _)| !*teammate);
         out
     };
-    // Two members: the first joined alone (rev 1), the second flipped the pair (rev 2).
-    assert_eq!(
-        stamps(s.handle(frame(10), addr(1))),
-        vec![(vec![addr(2)], true, 2, team.0), (vec![addr(3)], false, 2, team.0)]
-    );
     assert_eq!(
         stamps(s.handle(shot(1, 24), addr(1))),
-        vec![(vec![addr(2)], true, 2, 0), (vec![addr(3)], false, 2, 0)]
+        vec![(vec![addr(2)], true, 2), (vec![addr(3)], false, 2)]
     );
-    // The change is in the very next relay, whatever became of the reliable packet.
     s.api().set_team_friendly_fire(team, true).expect("on");
-    let mut after = stamps(s.handle(frame(11), addr(1)));
-    assert_eq!(after.len(), 1, "with no teammates left one packet serves all");
-    let (mut to, teammate, rev, group) = after.remove(0);
-    to.sort_by_key(|a| a.port());
-    assert_eq!((to, teammate, rev, group), (vec![addr(2), addr(3)], false, 3, 0));
+    assert_eq!(
+        relations(&s.tick()),
+        vec![
+            (addr(1), 1, false, 3, 0),
+            (addr(1), 2, false, 3, 0),
+            (addr(2), 0, false, 3, 0),
+            (addr(2), 2, false, 3, 0),
+            (addr(3), 0, false, 3, 0),
+            (addr(3), 1, false, 3, 0),
+        ]
+    );
 }
 
 #[test]
-fn a_vehicle_frame_stamps_its_relation_so_a_silent_driver_cannot_hide_a_team_change() {
+fn a_team_change_reaches_the_viewers_of_a_silent_driver() {
     let mut s = session();
     join(&mut s, addr(1)); // id 0
     join(&mut s, addr(2)); // id 1
@@ -1642,21 +1658,19 @@ fn a_vehicle_frame_stamps_its_relation_so_a_silent_driver_cannot_hide_a_team_cha
     sync_pos(&mut s, 2, addr(2), far);
     s.tick();
     enter(&mut s, addr(1), 1, vid, 0);
+    s.tick();
     let team = one_team(&mut s, &[0, 1], false);
-    let stamp = |sends: Vec<Send>| {
+    let relation = |sends: Vec<Send>| {
         sends.into_iter().find_map(|sd| match sd.packet {
-            Outbound::RemoteVehicleFrame { relation, .. } if sd.to.contains(&addr(2)) => {
+            Outbound::PlayerTraits { id: 0, relation, .. } if sd.to.contains(&addr(2)) => {
                 Some((relation.rev, relation.teammate))
             }
             _ => None,
         })
     };
-    let mut pos = s.api().spawn_point().pos;
-    pos[0] += 10.0;
-    let st = driving_state(pos);
-    assert_eq!(stamp(vehicle_frame(&mut s, addr(1), vid, st)), Some((2, true)));
+    assert_eq!(relation(s.tick()), Some((2, true)), "no frame of the driver needed");
     s.api().set_team_friendly_fire(team, true).expect("on");
-    assert_eq!(stamp(vehicle_frame(&mut s, addr(1), vid, st)), Some((3, false)));
+    assert_eq!(relation(s.tick()), Some((3, false)));
 }
 
 #[test]

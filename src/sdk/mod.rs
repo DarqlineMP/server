@@ -17,18 +17,23 @@ use crate::roster::{ReliableSendError, Roster};
 use crate::send::Send;
 use crate::spawn::SpawnPolicy;
 
+mod animations;
 mod body;
 mod camera;
+mod clothing;
 mod dialogs;
 mod editing;
 mod effects;
 mod elements;
+mod entity_textures;
 mod error;
 mod hud;
 mod input;
 mod players;
 mod requests;
 mod server;
+mod sounds;
+mod surface_effects;
 #[cfg(test)]
 mod test_reads;
 #[cfg(test)]
@@ -51,26 +56,31 @@ pub use editing::{EditParams, LoadedMap};
 pub use effects::EffectParams;
 pub use elements::{
     BLIP_DRAW_DISTANCES, BlipParams, BuildingRemovalParams, CheckpointParams, DEFAULT_GANG_ZONE_ALPHA,
-    DEFAULT_LABEL_DRAW_DISTANCE, GangZoneParams, LabelParams, MarkerParams, SeaLevelParams,
+    DEFAULT_LABEL_DRAW_DISTANCE, GangZoneParams, LabelParams, MarkerParams, SeaLevelParams, WorldGravityParams,
+    WorldMarkerParams,
 };
 pub use error::ApiError;
 pub use hud::{
     AnnouncementParams, GaugeParams, NotificationParams, ProgressParams, SpeedometerParams, StatusLineParams,
 };
 pub use players::{ChatRecipients, PLAYER_KEY_NAMES, PlayerView, TeamView};
+pub(crate) use players::{is_ped_base, is_retexturable_skin};
 pub use server::PendingPlayerView;
+pub use sounds::SoundParams;
+pub use surface_effects::EffectPatch;
 pub use vehicles::{
-    MAX_VEHICLE_MODEL, MAX_VEHICLE_TURN_VELOCITY, MAX_VEHICLE_VELOCITY, MIN_VEHICLE_MODEL, TRAIN_MAX_SPEED_KMH,
-    TrainView, VehicleDamage, VehicleView, vehicle_compatible_components, vehicle_component_slot,
-    vehicle_handling_properties, vehicle_handling_property, vehicle_paintjobs,
+    HandlingKind, HandlingOwner, HandlingProfile, MAX_VEHICLE_MODEL, MAX_VEHICLE_TURN_VELOCITY, MAX_VEHICLE_VELOCITY,
+    MIN_VEHICLE_MODEL, TRAIN_MAX_SPEED_KMH, TrainView, VEHICLE_DRIVE_TYPES, VehicleDamage, VehicleView, WheelsOnGround,
+    vehicle_compatible_components, vehicle_component_slot, vehicle_handling_kind, vehicle_handling_properties,
+    vehicle_handling_property, vehicle_paintjobs,
 };
 pub use voice::VoiceChannelView;
 pub use weapons::{
     DEFAULT_EXTINGUISH_RADIUS, DEFAULT_FIRE_SIZE, EffectScope, weapon_property_index, weapon_property_names,
 };
 pub use world::{
-    ActorAimTarget, ActorAnimation, ActorParams, DEFAULT_OBJECT_STREAM_DISTANCE, MAX_OBJECT_STREAM_DISTANCE,
-    MaterialLook, ObjectParams, ObjectParentId, PICKUP_SCALES,
+    ActorAimTarget, ActorAnimation, ActorParams, DEFAULT_OBJECT_STREAM_DISTANCE, HoursOwner,
+    MAX_OBJECT_STREAM_DISTANCE, MaterialLook, ObjectParams, ObjectParentId, PICKUP_SCALES, PhysicsOwner, SurfaceOwner,
 };
 
 // Types of the facade's surface defined by the modules that own the state, so `roster` and `event` never import
@@ -95,20 +105,24 @@ pub use crate::event::{
     SatchelDetonateRequest, ServerEvent, ShotTarget, SpectateLoss, SpectateTarget, StealthKillRequest, StudioAction,
     StudioEvent, StudioValueArg, TrailerHitchRequest, TrailerUnhitch, VehicleControlRequest, VehicleDamageChange,
     VehicleDeath, VehicleDeathCause, VehicleEnterRequest, VehicleJackRequest, VehicleSyncerChange, ViewActionEvent,
-    ViewClosed, ViewReady, VoiceChannelChange, WinchLiftRequest, WinchRelease,
+    ViewClosed, ViewReady, VoiceChannelChange, WinchLiftRequest, WinchRelease, WorldMarkerEvent,
 };
 pub use crate::hud::{HudOwner, HudTarget};
 pub use crate::ids::{
     ActorId, BlipId, BuildingRemovalId, CheckpointId, ColshapeId, DialogId, EffectId, GangZoneId, LabelId, MarkerId,
-    MenuId, ObjectId, OfferId, PickupId, PlayerId, SeaLevelId, TeamId, VehicleId, ViewId, VoiceChannelId,
+    MenuId, ObjectId, OfferId, PickupId, PlayerId, SeaLevelId, SoundId, TeamId, VehicleId, ViewId, VoiceChannelId,
+    WorldGravityId, WorldMarkerId,
 };
 pub use crate::input_actions::PlatformAction;
 pub use crate::objects::PedBone;
 pub use crate::pickups::{PickupBehavior, PickupSpec};
 pub use crate::players::{PlayerLifeState, PlayerListScope};
 pub use crate::protocol::MAX_CAMERA_COORD;
+pub use crate::protocol::{MODEL_PHYSICS_PROPERTIES, ModelPhysics, SurfaceProperties};
+pub use crate::roster::screens::ScreenCamera;
+pub use crate::sounds::{MAX_SHOWN_SOUNDS, MAX_SOUNDS, MAX_SOUNDS_PER_ENTITY, SoundEntity, SoundLimit, SoundPlace};
 pub use crate::spawn::SpawnPoint;
-pub use crate::vehicles::{PlayerVehicleParams, VehicleDoor, VehicleParam, VehicleSpec, Winch};
+pub use crate::vehicles::{PlayerVehicleParams, VehicleDoor, VehicleParam, VehicleSpec, VehicleVariant, Winch};
 pub use crate::views::{ViewAction, ViewCloseReason, ViewField, ViewFieldKind, ViewInput, ViewParams, ViewValue};
 pub use crate::weapons::WEAPON_SLOT_COUNT;
 pub use crate::weapons::WeaponSlot;

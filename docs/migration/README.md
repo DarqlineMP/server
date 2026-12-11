@@ -9,6 +9,7 @@ spawning, pickups and scoring work in a ported resource.
 - [From MTA](mta.md)
 - [Example: porting a deathmatch](example.md): a small Pawn game mode and its Lua resource
 - [Importing a mapping](map-import.md): SA:MP and MTA objects and building removals into a map
+- [Importing models](model-import.md): DFF, TXD and COL files into models of a resource
 
 ## What is different
 
@@ -66,3 +67,7 @@ dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
     local map = assert(dlmp.load_map("garage"))
 end)
 ```
+
+6. Bring the models: [import](model-import.md) each DFF with its TXD and COL files into a resource of your game mode.
+   The import adds it to the resource's `resource.toml`; with `--replaces` it stands in for a game model for every
+   player.

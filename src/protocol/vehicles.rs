@@ -27,6 +27,10 @@ pub const VEHICLE_FLAG_DERAILED: u8 = 0x20;
 /// `VehicleState.flags` bit: the police Maverick's searchlight is on.
 pub const VEHICLE_FLAG_SEARCHLIGHT: u8 = 0x40;
 
+/// `VehicleState.flags` bit, `RemoteVehicleFrame` only: the vehicle is frozen and has not moved, so the frame carries no
+/// pose, velocities or driving inputs for the recipient to apply.
+pub const VEHICLE_FLAG_HELD: u8 = 0x80;
+
 /// `TrainState.flags` bits: the train faces along its track (clockwise), is off its rails, and the packet sets its speed.
 pub const TRAIN_STATE_CLOCKWISE: u8 = 0x01;
 
@@ -61,6 +65,11 @@ pub const VEHICLE_DOOR_COUNT: u8 = 6;
 /// The highest vehicle color index (the game reads seven bits of it).
 pub const VEHICLE_MAX_COLOR: u8 = 127;
 
+/// The highest index of a vehicle model's extras (the game has six at most), and `VehicleSync.variant`'s "none".
+pub const VEHICLE_MAX_EXTRA: u8 = 5;
+
+pub const VEHICLE_NO_EXTRA: u8 = 0xFF;
+
 /// `VehicleTransform.flags` bits: the fields it sets (position, rotation, move speed, turn speed), and the vehicle is
 /// frozen (always with position and rotation, where it is held).
 pub const VEHICLE_TRANSFORM_POS: u8 = 0x01;
@@ -73,8 +82,9 @@ pub const VEHICLE_TRANSFORM_TURN: u8 = 0x08;
 
 pub const VEHICLE_TRANSFORM_FROZEN: u8 = 0x10;
 
-/// `VehicleTuning`: one part per kind (index = kind, 0 = none), part ids, the plate length, "not set" for the paintjob
-/// and the dirt, the dirt levels, the most paintjobs a model has and the taxi light bit.
+/// `VehicleTuning`: one part per kind (index = kind, 0 = none), part ids, the plate length, "not set" for the
+/// paintjob, the most paintjobs a model has and the taxi light bit; and the highest dirt level (`VehicleSync`,
+/// `VehicleDirt`).
 pub const VEHICLE_COMPONENT_SLOTS: usize = 17;
 
 pub const MIN_VEHICLE_COMPONENT: u16 = 1000;
@@ -161,26 +171,33 @@ pub const VEHICLE_DOOR_OPEN: u8 = 1;
 pub const VEHICLE_MAX_WHEEL_STATE: u8 = 2;
 pub const VEHICLE_LIGHTS_MASK: u32 = 0x55;
 
+/// `VehicleState.wheels`: one bit per wheel on the ground, bit i = wheel i in `VehicleDamageStatus.wheels` order (cars
+/// front-left, rear-left, front-right, rear-right; bikes front, rear), and the bit that says the sender's physics found the
+/// wheels in the vehicle's current life and transform (without it the wheels say nothing).
+pub const VEHICLE_WHEELS_MASK: u8 = 0x0F;
+pub const VEHICLE_WHEELS_KNOWN: u8 = 0x80;
+
 /// Whether a health a gamemode or a map sets is in range.
 pub fn vehicle_health_ok(health: f32) -> bool {
     health.is_finite() && (0.0..=VEHICLE_MAX_HEALTH).contains(&health)
 }
 
-/// Whether a driver state is inside the coarse bounds (finite floats are guaranteed by the codec).
+/// Whether a decoded driver state is inside the coarse bounds (finite floats are guaranteed by the codec). A bound that
+/// falls between two fixed-point steps holds at the step nearest it, so a state within the bounds passes after the trip.
 pub fn vehicle_state_ok(s: &VehicleState) -> bool {
     let len = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
     let in_unit = |x: f32| (-1.01..=1.01).contains(&x);
     pos_in_world(s.pos)
         && (len(&s.rot) - 1.0).abs() <= VEHICLE_ROT_NORM_TOLERANCE
-        && len(&s.move_speed) <= VEHICLE_MAX_MOVE_SPEED
-        && len(&s.turn_speed) <= VEHICLE_MAX_TURN_SPEED
+        && len(&s.move_speed) <= fixed::length_bound(VEHICLE_MAX_MOVE_SPEED, VELOCITY_SCALE)
+        && len(&s.turn_speed) <= fixed::length_bound(VEHICLE_MAX_TURN_SPEED, RADIAN_SCALE)
         && in_unit(s.raw_steer)
-        && s.steer.abs() <= VEHICLE_MAX_STEER_ANGLE
+        && s.steer.abs() <= fixed::step_bound(VEHICLE_MAX_STEER_ANGLE, RADIAN_SCALE)
         && in_unit(s.gas)
         && (0.0..=1.01).contains(&s.brake)
         && s.health.abs() <= VEHICLE_MAX_HEALTH
         && in_unit(s.lean)
-        && s.lean_angle.abs() <= VEHICLE_MAX_LEAN_ANGLE
+        && s.lean_angle.abs() <= fixed::step_bound(VEHICLE_MAX_LEAN_ANGLE, RADIAN_SCALE)
         && (0.0..=VEHICLE_MAX_PEDAL).contains(&s.pedal)
         && (0.0..=VEHICLE_MAX_HOP).contains(&s.hop)
         && [s.yaw, s.pitch, s.roll, s.throttle]
@@ -189,7 +206,7 @@ pub fn vehicle_state_ok(s: &VehicleState) -> bool {
         && (0.0..=VEHICLE_MAX_ROTOR).contains(&s.rotor)
         && s.part <= VEHICLE_MAX_PART
         && s.turret_yaw.abs() <= VEHICLE_MAX_TURRET_YAW
-        && s.turret_pitch.abs() <= VEHICLE_MAX_TURRET_PITCH
+        && s.turret_pitch.abs() <= fixed::step_bound(VEHICLE_MAX_TURRET_PITCH, WIDE_SCALE)
         && (0.0..=VEHICLE_MAX_RAIL).contains(&s.rail)
         && s.rail_speed.abs() <= TRAIN_MAX_SPEED
         && s.track < TRAIN_TRACKS
@@ -199,6 +216,7 @@ pub fn vehicle_state_ok(s: &VehicleState) -> bool {
         && s.hydraulic_axes
             .iter()
             .all(|a| a.unsigned_abs() <= VEHICLE_MAX_HYDRAULIC_AXIS.unsigned_abs())
+        && s.wheels & !(VEHICLE_WHEELS_MASK | VEHICLE_WHEELS_KNOWN) == 0
 }
 
 /// Whether the panel, door and wheel states of a damage status are in their ranges. The light bits are not checked:
@@ -211,8 +229,10 @@ pub(crate) fn damage_status_ok(s: &VehicleDamageStatus) -> bool {
 }
 
 /// `VehicleHandling`: how many properties a gamemode sets (wire order in `vehicle_handling::PROPERTIES`), each one's
-/// allowed range in HANDLING.CFG units, and the two that take whole numbers only (ABS 0 / 1, gears).
-pub const HANDLING_PROPERTIES: usize = 21;
+/// allowed range in HANDLING.CFG units, the ones that take whole numbers only (ABS, gears, drive type, the two steering
+/// flags), and the smallest spring length (upper limit - lower limit, m) and suspension force of a vehicle with a
+/// suspension limit set.
+pub const HANDLING_PROPERTIES: usize = 28;
 
 pub const HANDLING_RANGES: [(f32, f32); HANDLING_PROPERTIES] = [
     (1.0, 100_000.0),    // mass
@@ -236,18 +256,62 @@ pub const HANDLING_RANGES: [(f32, f32); HANDLING_PROPERTIES] = [
     (0.0, 1000.0),       // engine acceleration
     (0.01, 1000.0),      // engine inertia
     (1.0, 5.0),          // gears
+    (0.0, 2.0),          // drive type: front, rear, all
+    (-1.0, 1.0),         // suspension upper limit
+    (-1.0, 1.0),         // suspension lower limit
+    (0.0, 1.0),          // suspension front / rear bias
+    (0.0, 10.0),         // anti-dive multiplier
+    (0.0, 1.0),          // rear wheels steer
+    (0.0, 1.0),          // handbrake steers the rear wheels
 ];
 
 pub const HANDLING_ABS: usize = 11;
 
+pub const HANDLING_SUSPENSION_FORCE: usize = 13;
+
 pub const HANDLING_GEARS: usize = 20;
+
+pub const HANDLING_DRIVE_TYPE: usize = 21;
+
+pub const HANDLING_SUSPENSION_UPPER: usize = 22;
+
+pub const HANDLING_SUSPENSION_LOWER: usize = 23;
+
+pub const HANDLING_STEER_REAR_WHEELS: usize = 26;
+
+pub const HANDLING_HANDBRAKE_REAR_WHEEL_STEER: usize = 27;
+
+pub const HANDLING_MIN_SPRING: f32 = 0.01;
+
+pub const HANDLING_MIN_SUSPENSION_FORCE: f32 = 0.01;
 
 /// Whether `value` may be set as handling property `index`.
 pub fn handling_value_ok(index: usize, value: f32) -> bool {
     let Some(&(lo, hi)) = HANDLING_RANGES.get(index) else {
         return false;
     };
-    (lo..=hi).contains(&value) && (!matches!(index, HANDLING_ABS | HANDLING_GEARS) || value.fract() == 0.0)
+    (lo..=hi).contains(&value) && (!handling_whole(index) || value.fract() == 0.0)
+}
+
+/// Whether handling property `index` takes whole numbers only.
+pub fn handling_whole(index: usize) -> bool {
+    matches!(
+        index,
+        HANDLING_ABS
+            | HANDLING_GEARS
+            | HANDLING_DRIVE_TYPE
+            | HANDLING_STEER_REAR_WHEELS
+            | HANDLING_HANDBRAKE_REAR_WHEEL_STEER
+    )
+}
+
+/// Whether the suspension of handling `values` holds: with a suspension limit set (`set_limit`), the upper limit stays
+/// at least `HANDLING_MIN_SPRING` above the lower one and the suspension force is at least
+/// `HANDLING_MIN_SUSPENSION_FORCE`.
+pub fn handling_suspension_ok(values: &[f32; HANDLING_PROPERTIES], set_limit: bool) -> bool {
+    !set_limit
+        || (values[HANDLING_SUSPENSION_UPPER] - values[HANDLING_SUSPENSION_LOWER] >= HANDLING_MIN_SPRING
+            && values[HANDLING_SUSPENSION_FORCE] >= HANDLING_MIN_SUSPENSION_FORCE)
 }
 
 /// Whether `plate` is unset (all zero) or 8 characters of A-Z, 0-9 and space.
@@ -274,6 +338,9 @@ const VEHICLE_SYNC_FLAG_DROWNED: u8 = 0x02;
 const VEHICLE_SYNC_FLAG_TRAIN_CLOCKWISE: u8 = 0x04;
 
 const VEHICLE_SYNC_FLAG_TRAIN_DERAILED: u8 = 0x08;
+
+/// `VehicleSync` flags bit: the position is the vehicle's origin as play left it, not its spawn point.
+const VEHICLE_SYNC_FLAG_MOVED: u8 = 0x10;
 
 /// `VehicleExplode.cause` / `VehicleDeath.cause`: the vehicle blew up, or it sank and drowned.
 pub const VEHICLE_DEATH_EXPLODED: u8 = 0;
@@ -349,6 +416,8 @@ const PKT_VEHICLE_TRANSFORM: u8 = 0x54;
 
 const PKT_VEHICLE_COLORS: u8 = 0x55;
 
+const PKT_VEHICLE_DIRT: u8 = 0xCE;
+
 /// A shot ray: start and end.
 pub type Ray = ([f32; 3], [f32; 3]);
 
@@ -392,14 +461,16 @@ fn write_rays(b: &mut Writer, count: u8, rays: &[Ray; MAX_VEHICLE_SHOT_RAYS]) {
 /// `flags`), health and life `epoch`, door open ratios 0..=255, bike leans, bicycle pedal effort (> 5 = sprint) and hop
 /// charge (0..=25), aircraft controls (-1..1), rotor speed, the moving `part` (the Hydra nozzle, 0 forward ..= 5000
 /// down; the tow truck's and farm tractor's boom, 0 ..= 20000 lowered; the Dumper's bed, Packer's ramp, Dozer's blade,
-/// Forklift's fork and Andromada's cargo door, 0 at rest ..= 2500 fully moved), gear (0 down ..= 255 up), `health_rev`, the last gamemode health set the sender's copy took, and the turret of a Rhino, Firetruck or SWAT
-/// van (yaw and pitch, radians, relative to the vehicle) and a train's place on its track (`rail` distance in meters,
-/// `rail_speed` along the track in units per step, `track` 0..=3) and the `rope` of a helicopter's winch (the game's
-/// rope length, 0.01 ..= 0.84 deployed), `siren_rev`, the last gamemode siren switch the sender's copy took, the
-/// `nitro` level (1 ready, -1..0 burning, 0..1 refilling) and the `hydraulics` (0 off, 20..=59 on, 60 posed, 500..=504
-/// raised) with the pose axes (-128..=128 left-right and up-down, 0 while the pose control is off), and `pose_rev`, the
-/// last gamemode transform the sender's copy took (`VehicleTransform`). Fields of other classes are 0 (the nitro level
-/// 1). Relayed with the server's health, `health_rev`, `siren_rev`, nitro, hydraulics and `pose_rev`.
+/// Forklift's fork and Andromada's cargo door, 0 at rest ..= 2500 fully moved), gear (0 down ..= 255 up), the turret of
+/// a Rhino, Firetruck or SWAT van (yaw and pitch, radians, relative to the vehicle), a train's place on its track
+/// (`rail` distance in meters, `rail_speed` along the track in units per step, `track` 0..=3), the `rope` of a
+/// helicopter's winch (the game's rope length, 0.01 ..= 0.84 deployed), the `nitro` level (1 ready, -1..0 burning, 0..1
+/// refilling) and the `hydraulics` (0 off, 20..=59 on, 60 posed, 500..=504 raised) with the pose axes (-128..=128
+/// left-right and up-down, 0 while the pose control is off). Fields of other classes are 0 (the nitro level 1) and do
+/// not travel. Only `VehicleFrame` carries the controller's echoes: `health_rev`, `siren_rev` and `pose_rev`, the last
+/// gamemode health set, siren switch and transform its copy took, and the `wheels` on the ground (`VEHICLE_WHEELS_MASK`,
+/// `VEHICLE_WHEELS_KNOWN`); a decoded `RemoteVehicleFrame` has them 0. Relayed with the server's health, nitro and
+/// hydraulics. The wire is fixed point (`fixed`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VehicleState {
     pub pos: [f32; 3],
@@ -437,150 +508,240 @@ pub struct VehicleState {
     pub hydraulics: u16,
     pub hydraulic_axes: [i16; 2],
     pub pose_rev: u16,
+    pub wheels: u8,
 }
 
-impl VehicleState {
-    /// Wire size in bytes.
-    pub const SIZE: usize = 12
-        + 16
-        + 12
-        + 12
-        + 4 * 4
-        + 1
-        + 4
-        + 1
-        + 6
-        + 4
-        + 4
-        + 4
-        + 4
-        + 5 * 4
-        + 2
-        + 1
-        + 2
-        + 4
-        + 4
-        + 4
-        + 4
-        + 1
-        + 4
-        + 2
-        + 4
-        + 2
-        + 4
-        + 2;
+/// `VehicleState` blocks: bit i of the mask says block i follows the core, in this order. A block travels only while a
+/// field of it is not at its default (0; the nitro level 1).
+const BLOCK_DOORS: u16 = 1 << 0;
+const BLOCK_BIKE: u16 = 1 << 1;
+const BLOCK_PEDAL: u16 = 1 << 2;
+const BLOCK_FLIGHT: u16 = 1 << 3;
+const BLOCK_PART: u16 = 1 << 4;
+const BLOCK_TURRET: u16 = 1 << 5;
+const BLOCK_TRAIN: u16 = 1 << 6;
+const BLOCK_ROPE: u16 = 1 << 7;
+const BLOCK_NITRO: u16 = 1 << 8;
+const BLOCK_HYDRAULICS: u16 = 1 << 9;
+const BLOCKS: u16 = 0x03FF;
 
+/// The nitro level of a vehicle without the nitro block: ready, or no nitro.
+const NITRO_READY: f32 = 1.0;
+
+impl VehicleState {
+    /// Wire size of the core, the part every frame carries.
+    pub const CORE_SIZE: usize = 9 + 8 + 6 + 6 + 1 + 2 + 1 + 1 + 1 + 4 + 1 + 2;
+    /// Wire size of the controller's echoes, which only `VehicleFrame` carries.
+    pub const ECHO_SIZE: usize = 2 + 2 + 2 + 1;
+
+    /// The blocks that travel with this state.
+    fn blocks(&self) -> u16 {
+        let any = |values: &[f32]| values.iter().any(|&v| v != 0.0);
+        [
+            (self.doors != [0; 6], BLOCK_DOORS),
+            (any(&[self.lean, self.lean_angle]), BLOCK_BIKE),
+            (any(&[self.pedal, self.hop]), BLOCK_PEDAL),
+            (
+                any(&[self.yaw, self.pitch, self.roll, self.throttle, self.rotor]) || self.gear != 0,
+                BLOCK_FLIGHT,
+            ),
+            (self.part != 0, BLOCK_PART),
+            (any(&[self.turret_yaw, self.turret_pitch]), BLOCK_TURRET),
+            (any(&[self.rail, self.rail_speed]) || self.track != 0, BLOCK_TRAIN),
+            (self.rope != 0.0, BLOCK_ROPE),
+            (self.nitro != NITRO_READY, BLOCK_NITRO),
+            (self.hydraulics != 0 || self.hydraulic_axes != [0; 2], BLOCK_HYDRAULICS),
+        ]
+        .into_iter()
+        .fold(0, |acc, (set, bit)| if set { acc | bit } else { acc })
+    }
+
+    /// Appends the core and the blocks (field order = wire order), the part both directions carry.
     pub(super) fn encode_into(&self, b: &mut Writer) {
-        b.vec3(&self.pos);
+        b.position(&self.pos);
         for v in self.rot {
-            b.put(v);
+            b.fixed_i16(v, UNIT_SCALE);
         }
-        b.vec3(&self.move_speed);
-        b.vec3(&self.turn_speed);
-        for v in [self.raw_steer, self.steer, self.gas, self.brake] {
-            b.put(v);
+        for v in self.move_speed {
+            b.fixed_i16(v, VELOCITY_SCALE);
         }
+        for v in self.turn_speed {
+            b.fixed_i16(v, RADIAN_SCALE);
+        }
+        b.fixed_i8(self.raw_steer, INPUT_SCALE);
+        b.fixed_i16(self.steer, RADIAN_SCALE);
+        b.fixed_i8(self.gas, INPUT_SCALE);
+        b.fixed_u8(self.brake, BRAKE_SCALE);
         b.u8(self.flags);
         b.put(self.health);
         b.u8(self.epoch);
-        b.bytes(&self.doors);
-        b.put(self.lean);
-        b.put(self.lean_angle);
-        b.put(self.pedal);
-        b.put(self.hop);
-        for v in [self.yaw, self.pitch, self.roll, self.throttle, self.rotor] {
-            b.put(v);
+        let blocks = self.blocks();
+        b.put(blocks);
+        if blocks & BLOCK_DOORS != 0 {
+            b.bytes(&self.doors);
         }
-        b.put(self.part);
-        b.u8(self.gear);
-        b.put(self.health_rev);
-        b.put(self.turret_yaw);
-        b.put(self.turret_pitch);
-        b.put(self.rail);
-        b.put(self.rail_speed);
-        b.u8(self.track);
-        b.put(self.rope);
-        b.put(self.siren_rev);
-        b.put(self.nitro);
-        b.put(self.hydraulics);
-        for a in self.hydraulic_axes {
-            b.put(a);
+        if blocks & BLOCK_BIKE != 0 {
+            b.fixed_i16(self.lean, UNIT_SCALE);
+            b.fixed_i16(self.lean_angle, RADIAN_SCALE);
         }
-        b.put(self.pose_rev);
+        if blocks & BLOCK_PEDAL != 0 {
+            b.fixed_u16(self.pedal, PEDAL_SCALE);
+            b.fixed_u16(self.hop, PEDAL_SCALE);
+        }
+        if blocks & BLOCK_FLIGHT != 0 {
+            for v in [self.yaw, self.pitch, self.roll, self.throttle] {
+                b.fixed_i16(v, RADIAN_SCALE);
+            }
+            b.fixed_u16(self.rotor, ROTOR_SCALE);
+            b.u8(self.gear);
+        }
+        if blocks & BLOCK_PART != 0 {
+            b.put(self.part);
+        }
+        if blocks & BLOCK_TURRET != 0 {
+            b.fixed_i16(self.turret_yaw, WIDE_SCALE);
+            b.fixed_i16(self.turret_pitch, WIDE_SCALE);
+        }
+        if blocks & BLOCK_TRAIN != 0 {
+            b.put(self.rail);
+            b.fixed_i16(self.rail_speed, VELOCITY_SCALE);
+            b.u8(self.track);
+        }
+        if blocks & BLOCK_ROPE != 0 {
+            b.fixed_u16(self.rope, ROPE_SCALE);
+        }
+        if blocks & BLOCK_NITRO != 0 {
+            b.put(fixed::nitro_steps(self.nitro));
+        }
+        if blocks & BLOCK_HYDRAULICS != 0 {
+            b.put(self.hydraulics);
+            for a in self.hydraulic_axes {
+                b.put(a);
+            }
+        }
     }
 
-    /// Reads a state; `None` if any float is non-finite.
+    /// Appends the controller's echoes: the revisions its copy took and the wheels on the ground.
+    pub(super) fn encode_echo(&self, b: &mut Writer) {
+        b.put(self.health_rev);
+        b.put(self.siren_rev);
+        b.put(self.pose_rev);
+        b.u8(self.wheels);
+    }
+
+    /// Reads the core and the blocks; the echoes are 0. `None` for a non-finite `health` or `rail` or a mask bit outside
+    /// `BLOCKS`.
     pub(super) fn read(r: &mut Reader) -> Option<VehicleState> {
-        let s = VehicleState {
-            pos: r.vec3()?,
-            rot: [r.f32()?, r.f32()?, r.f32()?, r.f32()?],
-            move_speed: r.vec3()?,
-            turn_speed: r.vec3()?,
-            raw_steer: r.f32()?,
-            steer: r.f32()?,
-            gas: r.f32()?,
-            brake: r.f32()?,
+        let pos = r.position()?;
+        let rot = [
+            r.fixed_i16(UNIT_SCALE)?,
+            r.fixed_i16(UNIT_SCALE)?,
+            r.fixed_i16(UNIT_SCALE)?,
+            r.fixed_i16(UNIT_SCALE)?,
+        ];
+        let move_speed = [
+            r.fixed_i16(VELOCITY_SCALE)?,
+            r.fixed_i16(VELOCITY_SCALE)?,
+            r.fixed_i16(VELOCITY_SCALE)?,
+        ];
+        let turn_speed = [
+            r.fixed_i16(RADIAN_SCALE)?,
+            r.fixed_i16(RADIAN_SCALE)?,
+            r.fixed_i16(RADIAN_SCALE)?,
+        ];
+        let mut s = VehicleState {
+            pos,
+            rot,
+            move_speed,
+            turn_speed,
+            raw_steer: r.fixed_i8(INPUT_SCALE)?,
+            steer: r.fixed_i16(RADIAN_SCALE)?,
+            gas: r.fixed_i8(INPUT_SCALE)?,
+            brake: r.fixed_u8(BRAKE_SCALE)?,
             flags: r.u8()?,
-            health: r.f32()?,
+            health: r.f32().filter(|v| v.is_finite())?,
             epoch: r.u8()?,
-            doors: r.array()?,
-            lean: r.f32()?,
-            lean_angle: r.f32()?,
-            pedal: r.f32()?,
-            hop: r.f32()?,
-            yaw: r.f32()?,
-            pitch: r.f32()?,
-            roll: r.f32()?,
-            throttle: r.f32()?,
-            rotor: r.f32()?,
-            part: r.u16()?,
-            gear: r.u8()?,
-            health_rev: r.u16()?,
-            turret_yaw: r.f32()?,
-            turret_pitch: r.f32()?,
-            rail: r.f32()?,
-            rail_speed: r.f32()?,
-            track: r.u8()?,
-            rope: r.f32()?,
-            siren_rev: r.u16()?,
-            nitro: r.f32()?,
-            hydraulics: r.u16()?,
-            hydraulic_axes: [r.u16()? as i16, r.u16()? as i16],
-            pose_rev: r.u16()?,
+            doors: [0; 6],
+            lean: 0.0,
+            lean_angle: 0.0,
+            pedal: 0.0,
+            hop: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            throttle: 0.0,
+            rotor: 0.0,
+            part: 0,
+            gear: 0,
+            health_rev: 0,
+            turret_yaw: 0.0,
+            turret_pitch: 0.0,
+            rail: 0.0,
+            rail_speed: 0.0,
+            track: 0,
+            rope: 0.0,
+            siren_rev: 0,
+            nitro: NITRO_READY,
+            hydraulics: 0,
+            hydraulic_axes: [0; 2],
+            pose_rev: 0,
+            wheels: 0,
         };
-        let finite = s
-            .pos
-            .iter()
-            .chain(s.rot.iter())
-            .chain(s.move_speed.iter())
-            .chain(s.turn_speed.iter())
-            .chain(
-                [
-                    s.raw_steer,
-                    s.steer,
-                    s.gas,
-                    s.brake,
-                    s.health,
-                    s.lean,
-                    s.lean_angle,
-                    s.pedal,
-                    s.hop,
-                    s.yaw,
-                    s.pitch,
-                    s.roll,
-                    s.throttle,
-                    s.rotor,
-                    s.turret_yaw,
-                    s.turret_pitch,
-                    s.rail,
-                    s.rail_speed,
-                    s.rope,
-                    s.nitro,
-                ]
-                .iter(),
-            )
-            .all(|v| v.is_finite());
-        finite.then_some(s)
+        let blocks = r.u16()?;
+        if blocks & !BLOCKS != 0 {
+            return None;
+        }
+        if blocks & BLOCK_DOORS != 0 {
+            s.doors = r.array()?;
+        }
+        if blocks & BLOCK_BIKE != 0 {
+            s.lean = r.fixed_i16(UNIT_SCALE)?;
+            s.lean_angle = r.fixed_i16(RADIAN_SCALE)?;
+        }
+        if blocks & BLOCK_PEDAL != 0 {
+            s.pedal = r.fixed_u16(PEDAL_SCALE)?;
+            s.hop = r.fixed_u16(PEDAL_SCALE)?;
+        }
+        if blocks & BLOCK_FLIGHT != 0 {
+            s.yaw = r.fixed_i16(RADIAN_SCALE)?;
+            s.pitch = r.fixed_i16(RADIAN_SCALE)?;
+            s.roll = r.fixed_i16(RADIAN_SCALE)?;
+            s.throttle = r.fixed_i16(RADIAN_SCALE)?;
+            s.rotor = r.fixed_u16(ROTOR_SCALE)?;
+            s.gear = r.u8()?;
+        }
+        if blocks & BLOCK_PART != 0 {
+            s.part = r.u16()?;
+        }
+        if blocks & BLOCK_TURRET != 0 {
+            s.turret_yaw = r.fixed_i16(WIDE_SCALE)?;
+            s.turret_pitch = r.fixed_i16(WIDE_SCALE)?;
+        }
+        if blocks & BLOCK_TRAIN != 0 {
+            s.rail = r.f32().filter(|v| v.is_finite())?;
+            s.rail_speed = r.fixed_i16(VELOCITY_SCALE)?;
+            s.track = r.u8()?;
+        }
+        if blocks & BLOCK_ROPE != 0 {
+            s.rope = r.fixed_u16(ROPE_SCALE)?;
+        }
+        if blocks & BLOCK_NITRO != 0 {
+            s.nitro = r.fixed_i16(UNIT_SCALE)?;
+        }
+        if blocks & BLOCK_HYDRAULICS != 0 {
+            s.hydraulics = r.u16()?;
+            s.hydraulic_axes = [r.u16()? as i16, r.u16()? as i16];
+        }
+        Some(s)
+    }
+
+    /// Reads the controller's echoes into the state.
+    pub(super) fn read_echo(mut self, r: &mut Reader) -> Option<VehicleState> {
+        self.health_rev = r.u16()?;
+        self.siren_rev = r.u16()?;
+        self.pose_rev = r.u16()?;
+        self.wheels = r.u8()?;
+        Some(self)
     }
 }
 
@@ -649,7 +810,7 @@ impl Inbound {
                 let mut r = Reader::new(payload);
                 let seq = r.u32()?;
                 let vehicle_id = r.u32()?;
-                let state = VehicleState::read(&mut r)?;
+                let state = VehicleState::read(&mut r)?.read_echo(&mut r)?;
                 let packet = Inbound::VehicleFrame { seq, vehicle_id, state };
                 r.finish(packet)
             }
@@ -782,6 +943,7 @@ impl Inbound {
                 b.put(seq);
                 b.put(vehicle_id);
                 state.encode_into(&mut b);
+                state.encode_echo(&mut b);
                 b.finish()
             }
             Inbound::VehicleExplode {
@@ -897,6 +1059,7 @@ impl Outbound {
                 active,
                 model,
                 pos,
+                moved,
                 heading,
                 colors,
                 health,
@@ -916,6 +1079,8 @@ impl Outbound {
                 part,
                 siren_rev,
                 pose_rev,
+                variant,
+                dirt,
             } => {
                 let mut b = Writer::new(PKT_VEHICLE_SYNC);
                 b.put(event_id);
@@ -937,7 +1102,8 @@ impl Outbound {
                         VEHICLE_SYNC_FLAG_TRAIN_DERAILED
                     } else {
                         0
-                    });
+                    }
+                    | if moved { VEHICLE_SYNC_FLAG_MOVED } else { 0 });
                 b.u8(epoch);
                 damage.encode_into(&mut b);
                 b.put(params);
@@ -950,6 +1116,10 @@ impl Outbound {
                 b.put(part);
                 b.put(siren_rev);
                 b.put(pose_rev);
+                for extra in variant {
+                    b.u8(extra.unwrap_or(VEHICLE_NO_EXTRA));
+                }
+                b.u8(dirt);
                 b.finish()
             }
             Outbound::VehicleOccupancy {
@@ -975,7 +1145,6 @@ impl Outbound {
                 seq,
                 vehicle_id,
                 state,
-                relation,
             } => {
                 let mut b = Writer::new(PKT_REMOTE_VEHICLE_FRAME);
                 b.put(source_id);
@@ -983,7 +1152,6 @@ impl Outbound {
                 b.put(seq);
                 b.put(vehicle_id);
                 state.encode_into(&mut b);
-                wr_relation(&mut b, &relation);
                 b.finish()
             }
             Outbound::VehicleSyncer {
@@ -1116,7 +1284,6 @@ impl Outbound {
                 components,
                 paintjob,
                 plate,
-                dirt,
                 flags,
                 nitro,
             } => {
@@ -1128,7 +1295,6 @@ impl Outbound {
                 }
                 b.u8(paintjob);
                 b.bytes(&plate);
-                b.u8(dirt);
                 b.u8(flags);
                 b.u8(nitro);
                 b.finish()
@@ -1186,6 +1352,17 @@ impl Outbound {
                 b.bytes(&colors);
                 b.finish()
             }
+            Outbound::VehicleDirt {
+                event_id,
+                vehicle_id,
+                dirt,
+            } => {
+                let mut b = Writer::new(PKT_VEHICLE_DIRT);
+                b.put(event_id);
+                b.put(vehicle_id);
+                b.u8(dirt);
+                b.finish()
+            }
             _ => return None,
         })
     }
@@ -1225,6 +1402,7 @@ impl Outbound {
                     active,
                     model,
                     pos,
+                    moved: flags & VEHICLE_SYNC_FLAG_MOVED != 0,
                     heading,
                     colors,
                     health,
@@ -1244,6 +1422,8 @@ impl Outbound {
                     part: r.u16()?,
                     siren_rev: r.u16()?,
                     pose_rev: r.u16()?,
+                    variant: [r.extra()?, r.extra()?],
+                    dirt: r.u8().filter(|&d| d <= MAX_VEHICLE_DIRT)?,
                 };
                 r.finish(packet)
             }
@@ -1275,14 +1455,12 @@ impl Outbound {
                 let seq = r.u32()?;
                 let vehicle_id = r.u32()?;
                 let state = VehicleState::read(&mut r)?;
-                let relation = r.relation()?;
                 let packet = Outbound::RemoteVehicleFrame {
                     source_id,
                     source_token,
                     seq,
                     vehicle_id,
                     state,
-                    relation,
                 };
                 r.finish(packet)
             }
@@ -1438,10 +1616,9 @@ impl Outbound {
                 }
                 let paintjob = r.u8()?;
                 let plate: [u8; VEHICLE_PLATE_LEN] = r.array()?;
-                let (dirt, flags, nitro) = (r.u8()?, r.u8()?, r.u8()?);
+                let (flags, nitro) = (r.u8()?, r.u8()?);
                 if (paintjob != TUNING_UNSET && paintjob >= MAX_VEHICLE_PAINTJOBS)
                     || !plate_is_valid(&plate)
-                    || (dirt != TUNING_UNSET && dirt > MAX_VEHICLE_DIRT)
                     || flags & !VEHICLE_TUNING_TAXI_LIGHT != 0
                     || nitro > MAX_VEHICLE_NITRO
                 {
@@ -1453,7 +1630,6 @@ impl Outbound {
                     components,
                     paintjob,
                     plate,
-                    dirt,
                     flags,
                     nitro,
                 })
@@ -1472,6 +1648,18 @@ impl Outbound {
                     if (set && !handling_value_ok(i, *v)) || (!set && *v != 0.0) {
                         return None;
                     }
+                }
+                // The checks a recipient makes without the model's values: both limits, or the force with a limit.
+                let has = |i: usize| mask & (1 << i) != 0;
+                let limit = has(HANDLING_SUSPENSION_UPPER) || has(HANDLING_SUSPENSION_LOWER);
+                if (has(HANDLING_SUSPENSION_UPPER)
+                    && has(HANDLING_SUSPENSION_LOWER)
+                    && values[HANDLING_SUSPENSION_UPPER] - values[HANDLING_SUSPENSION_LOWER] < HANDLING_MIN_SPRING)
+                    || (limit
+                        && has(HANDLING_SUSPENSION_FORCE)
+                        && values[HANDLING_SUSPENSION_FORCE] < HANDLING_MIN_SUSPENSION_FORCE)
+                {
+                    return None;
                 }
                 r.finish(Outbound::VehicleHandling {
                     event_id,
@@ -1494,10 +1682,7 @@ impl Outbound {
                 let turn_speed = r.vec3()?;
                 let fields =
                     VEHICLE_TRANSFORM_POS | VEHICLE_TRANSFORM_ROT | VEHICLE_TRANSFORM_MOVE | VEHICLE_TRANSFORM_TURN;
-                let held = VEHICLE_TRANSFORM_POS | VEHICLE_TRANSFORM_ROT;
-                if flags & !(fields | VEHICLE_TRANSFORM_FROZEN) != 0
-                    || (flags & VEHICLE_TRANSFORM_FROZEN != 0 && flags & held != held)
-                {
+                if flags & !(fields | VEHICLE_TRANSFORM_FROZEN) != 0 {
                     return None;
                 }
                 if !pos
@@ -1537,6 +1722,20 @@ impl Outbound {
                     colors,
                 };
                 r.finish(packet)
+            }
+            PKT_VEHICLE_DIRT => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let vehicle_id = r.u32()?;
+                let dirt = r.u8()?;
+                if dirt > MAX_VEHICLE_DIRT {
+                    return None;
+                }
+                r.finish(Outbound::VehicleDirt {
+                    event_id,
+                    vehicle_id,
+                    dirt,
+                })
             }
             _ => None,
         }

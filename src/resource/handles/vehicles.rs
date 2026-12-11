@@ -1,10 +1,11 @@
 //! The vehicle handle.
 
-use mlua::{AnyUserData, MetaMethod, MultiValue, UserData, UserDataMethods, Value};
+use mlua::{AnyUserData, Lua, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value};
 
 use crate::resource::actions;
 use crate::resource::args;
 use crate::resource::dispatch::{self, SharedDispatch};
+use crate::roster::EntityKey;
 use crate::sdk::{TrainView, VehicleId, VehicleView};
 
 use super::players::{LuaPlayer, player_arg};
@@ -40,6 +41,34 @@ impl UserData for LuaVehicle {
         });
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(format!("vehicle:{}", this.id.0)));
         methods.add_method("id", |_, this, ()| Ok(this.id.0));
+        methods.add_method(
+            "set_texture",
+            |lua, this, (texture, image): (String, Option<String>)| {
+                super::set_entity_texture(lua, &this.ctx, EntityKey::Vehicle(this.id.0), texture, image)
+            },
+        );
+        methods.add_method("textures", |lua, this, ()| {
+            super::entity_textures(
+                lua,
+                &this.ctx,
+                EntityKey::Vehicle(this.id.0),
+                &format!("vehicle {}", this.id.0),
+            )
+        });
+        methods.add_method(
+            "set_effect",
+            |lua, this, (texture, effect): (String, Option<String>)| {
+                super::set_entity_effect(lua, &this.ctx, EntityKey::Vehicle(this.id.0), texture, effect)
+            },
+        );
+        methods.add_method("effects", |lua, this, ()| {
+            super::entity_effects(
+                lua,
+                &this.ctx,
+                EntityKey::Vehicle(this.id.0),
+                &format!("vehicle {}", this.id.0),
+            )
+        });
         methods.add_method("model", |lua, this, ()| {
             actions::read_or_gone(lua, &this.ctx, ("vehicle", this.id.0), |api| {
                 api.vehicle(this.id).map(|v| v.model)
@@ -122,6 +151,16 @@ impl UserData for LuaVehicle {
                 None => actions::fail(lua, &format!("vehicle {} not found", this.id.0)),
             }
         });
+        // The extras it shows, numbered from 1 ({} for none), or nil, err when the vehicle is gone.
+        methods.add_method("variant", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.vehicle(this.id))? {
+                Some(v) => {
+                    let extras = v.variant.iter().flatten().map(|&e| u16::from(e) + 1);
+                    Ok((Value::Table(lua.create_sequence_from(extras)?), Value::Nil))
+                }
+                None => actions::fail(lua, &format!("vehicle {} not found", this.id.0)),
+            }
+        });
         // Health as its controlling player reports it (0 once it blew up).
         methods.add_method("health", |lua, this, ()| {
             actions::read_or_gone(lua, &this.ctx, ("vehicle", this.id.0), |api| {
@@ -151,7 +190,7 @@ impl UserData for LuaVehicle {
                 })
             });
         }
-        // Tuning: the parts it carries (by kind), paintjob, plate and dirt (nil when the game's own), taxi light.
+        // Tuning: the parts it carries (by kind), paintjob and plate (nil when the game's own), taxi light.
         methods.add_method("components", |lua, this, ()| {
             match dispatch::read(&this.ctx, |api| api.vehicle(this.id))? {
                 Some(v) => {
@@ -181,8 +220,7 @@ impl UserData for LuaVehicle {
         });
         methods.add_method("dirt", |lua, this, ()| {
             actions::read_or_gone(lua, &this.ctx, ("vehicle", this.id.0), |api| {
-                api.vehicle(this.id)
-                    .map(|v| v.dirt.map_or(Value::Nil, |d| Value::Integer(d.into())))
+                api.vehicle(this.id).map(|v| v.dirt)
             })
         });
         methods.add_method("nitro_charges", |lua, this, ()| {
@@ -192,21 +230,7 @@ impl UserData for LuaVehicle {
         });
         methods.add_method("handling", |lua, this, ()| {
             match dispatch::read(&this.ctx, |api| api.vehicle(this.id))? {
-                Some(v) => {
-                    let t = lua.create_table()?;
-                    for (i, (&name, &value)) in crate::sdk::vehicle_handling_properties()
-                        .iter()
-                        .zip(v.handling.iter())
-                        .enumerate()
-                    {
-                        match i {
-                            crate::protocol::HANDLING_ABS => t.set(name, value != 0.0)?,
-                            crate::protocol::HANDLING_GEARS => t.set(name, value as i64)?,
-                            _ => t.set(name, value)?,
-                        }
-                    }
-                    Ok((Value::Table(t), Value::Nil))
-                }
+                Some(v) => Ok((Value::Table(handling_table(lua, &v.handling)?), Value::Nil)),
                 None => actions::fail(lua, &format!("vehicle {} not found", this.id.0)),
             }
         });
@@ -297,6 +321,20 @@ impl UserData for LuaVehicle {
                 None => actions::fail(lua, &format!("vehicle {} not found", this.id.0)),
             }
         });
+        // Which wheels are on the ground, a list of booleans; nil without a fresh report.
+        methods.add_method("wheels_on_ground", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.vehicle(this.id))? {
+                Some(VehicleView {
+                    wheels_on_ground: Some(w),
+                    ..
+                }) => Ok((
+                    Value::Table(lua.create_sequence_from(w.wheels().iter().copied())?),
+                    Value::Nil,
+                )),
+                Some(_) => Ok((Value::Nil, Value::Nil)),
+                None => actions::fail(lua, &format!("vehicle {} not found", this.id.0)),
+            }
+        });
     }
 }
 
@@ -305,4 +343,25 @@ pub(crate) fn vehicle_arg(ud: &AnyUserData) -> mlua::Result<VehicleId> {
     ud.borrow::<LuaVehicle>()
         .map(|v| v.id)
         .map_err(|_| mlua::Error::RuntimeError("expected a vehicle handle".into()))
+}
+
+/// A handling by property (`vehicle_handling_properties`) as Lua gets it: abs and the steering flags as booleans,
+/// drive_type by name, the number of gears as an integer.
+pub(crate) fn handling_table(lua: &Lua, values: &[f32; crate::protocol::HANDLING_PROPERTIES]) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    for (i, (&name, &value)) in crate::sdk::vehicle_handling_properties()
+        .iter()
+        .zip(values.iter())
+        .enumerate()
+    {
+        match crate::sdk::vehicle_handling_kind(i) {
+            crate::sdk::HandlingKind::Boolean => t.set(name, value != 0.0)?,
+            crate::sdk::HandlingKind::DriveType => {
+                t.set(name, crate::sdk::VEHICLE_DRIVE_TYPES.get(value as usize).copied())?
+            }
+            crate::sdk::HandlingKind::Number if i == crate::protocol::HANDLING_GEARS => t.set(name, value as i64)?,
+            crate::sdk::HandlingKind::Number => t.set(name, value)?,
+        }
+    }
+    Ok(t)
 }

@@ -161,6 +161,8 @@ fn an_effect_on_a_vehicle_goes_with_it() {
         heading: 0.0,
         colors: [0, 0],
         clockwise: false,
+        variant: None,
+        dirt: None,
     };
     let (car, _) = s.api().add_vehicle(spec).expect("created");
     s.tick();

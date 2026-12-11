@@ -242,6 +242,8 @@ fn a_vehicle_in_another_world_is_outside() {
         heading: 0.0,
         colors: [1, 1],
         clockwise: false,
+        variant: None,
+        dirt: None,
     };
     let elsewhere = WorldScope {
         virtual_world: 3,

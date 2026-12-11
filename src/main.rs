@@ -1,4 +1,4 @@
-use std::net::UdpSocket;
+use std::net::{Ipv4Addr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -64,16 +64,39 @@ fn disable_udp_conn_reset(socket: &UdpSocket) {
     }
 }
 
-// Room for the acks that come back at once after a step sent to every player: the kernel's default (208 KiB on Linux,
-// less on Windows) holds about 200 small datagrams and drops the rest, and each lost ack costs a resend after the RTO.
-const RECV_SOCKET_BUFFER: usize = 4 * 1024 * 1024;
+// The size of both buffers of the game socket; the kernel's default (208 KiB on Linux, less on Windows) holds about 200
+// small datagrams. The receive buffer takes the acks that come back at once after a step sent to every player, and a
+// lost ack costs a resend after the RTO. The send buffer holds what one step hands the kernel, up to a datagram per player
+// and event, until the network card has sent it; the kernel refuses the rest, the server drops it, and a dropped reliable
+// bundle waits for its resend.
+const SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 
-fn size_receive_buffer(socket: &UdpSocket) {
+fn size_socket_buffers(socket: &UdpSocket) {
     let sock = socket2::SockRef::from(socket);
-    if let Err(e) = sock.set_recv_buffer_size(RECV_SOCKET_BUFFER) {
-        warn!("cannot set the game socket's receive buffer: {e}");
-    }
-    match sock.recv_buffer_size() {
+    let receive = sock
+        .set_recv_buffer_size(SOCKET_BUFFER)
+        .and_then(|()| sock.recv_buffer_size());
+    report_buffer(
+        receive,
+        "receive",
+        "acks can be dropped when every player gets packets at once",
+        "rmem_max",
+    );
+    let send = sock
+        .set_send_buffer_size(SOCKET_BUFFER)
+        .and_then(|()| sock.send_buffer_size());
+    report_buffer(
+        send,
+        "send",
+        "packets can be dropped when a step sends to every player",
+        "wmem_max",
+    );
+}
+
+// Logs the size the OS gave one buffer of the game socket: `lost` is what a smaller one costs, `cap` the Linux setting
+// that limits it.
+fn report_buffer(granted: std::io::Result<usize>, which: &str, lost: &str, cap: &str) {
+    match granted {
         Ok(reported) => {
             // Linux reports twice the size it granted: the other half is for its own bookkeeping.
             let bytes = if cfg!(target_os = "linux") {
@@ -81,18 +104,17 @@ fn size_receive_buffer(socket: &UdpSocket) {
             } else {
                 reported
             };
-            if bytes >= RECV_SOCKET_BUFFER {
-                info!(bytes, "game socket receive buffer");
+            if bytes >= SOCKET_BUFFER {
+                info!(bytes, "game socket {which} buffer");
             } else {
                 warn!(
                     bytes,
-                    wanted = RECV_SOCKET_BUFFER,
-                    "the game socket's receive buffer is smaller than wanted - acks can be dropped when every player \
-                     gets packets at once; on Linux raise net.core.rmem_max"
+                    wanted = SOCKET_BUFFER,
+                    "the game socket's {which} buffer is smaller than wanted - {lost}; on Linux raise net.core.{cap}"
                 );
             }
         }
-        Err(e) => warn!("cannot read the game socket's receive buffer: {e}"),
+        Err(e) => warn!("cannot size the game socket's {which} buffer: {e}"),
     }
 }
 
@@ -103,6 +125,7 @@ fn main() {
         Some("operator-token") => std::process::exit(rcon::operator_token(&args[1..])),
         Some("rotate-identity") => std::process::exit(rotate_identity(&args[1..])),
         Some("import-map") => std::process::exit(import_map(&args[1..])),
+        Some("import-model") => std::process::exit(import_model(&args[1..])),
         Some("test") => std::process::exit(test_resource(&args[1..])),
         Some("check-map") => std::process::exit(check_map(&args[1..])),
         Some("mcp") => serve(Mode::Mcp, &args[1..]),
@@ -280,6 +303,127 @@ fn print_import_notes(report: &dlmp_server::map_import::Report) {
     }
 }
 
+const IMPORT_MODEL_USAGE: &str = "usage: darqlinemp-server import-model <dff> <resource> <model> [--txd <file>]...                                   [--col <file>] [--base <model>] [--replaces <model>]                                   [--siren <texture>]...";
+
+// `import-model`: converts a DFF with its TXD and COL files into the model `<model>` of a resource in the server folder
+// and prints what it left out. Returns the exit code.
+fn import_model(args: &[String]) -> i32 {
+    let (dff, resource, model) = match args {
+        [dff, resource, model, ..]
+            if !dff.starts_with("--") && !resource.starts_with("--") && !model.starts_with("--") =>
+        {
+            (dff, resource, model)
+        }
+        _ => {
+            eprintln!("{IMPORT_MODEL_USAGE}");
+            return 2;
+        }
+    };
+    let mut options = dlmp_server::model_import::Options::default();
+    let mut rest = args[3..].iter();
+    while let Some(flag) = rest.next() {
+        let Some(value) = rest.next() else {
+            eprintln!("{IMPORT_MODEL_USAGE}");
+            return 2;
+        };
+        let number = |what: &str| -> Option<u16> {
+            let n = value.parse::<u16>().ok();
+            if n.is_none() {
+                eprintln!("import-model: {what} takes a model number, not '{value}'");
+            }
+            n
+        };
+        match flag.as_str() {
+            "--txd" => options.txd.push(value.into()),
+            "--siren" => options.sirens.push(value.clone()),
+            "--col" if options.col.is_none() => options.col = Some(value.into()),
+            "--base" if options.base.is_none() => match number("--base") {
+                Some(n) => options.base = Some(n),
+                None => return 2,
+            },
+            "--replaces" if options.replaces.is_none() => match number("--replaces") {
+                Some(n) => options.replaces = Some(n),
+                None => return 2,
+            },
+            _ => {
+                eprintln!("{IMPORT_MODEL_USAGE}");
+                return 2;
+            }
+        }
+    }
+    let Some(resources_dir) = resources_root() else {
+        eprintln!("no 'resources' directory here: run this in the server folder");
+        return 1;
+    };
+    if !dlmp_server::protocol::resource_name_str_ok(resource)
+        || !resources_dir.join(resource).join("resource.toml").is_file()
+    {
+        eprintln!("import-model: no resource '{resource}' in {}", resources_dir.display());
+        return 1;
+    }
+    let cache = resources_dir
+        .parent()
+        .unwrap_or(std::path::Path::new(""))
+        .join("cache")
+        .join("images");
+    match dlmp_server::model_import::import(
+        &resources_dir,
+        resource,
+        model,
+        std::path::Path::new(dff),
+        &options,
+        Some(cache),
+    ) {
+        Ok(report) => {
+            println!("Wrote {}: {}.", report.files.join(", "), report.summary);
+            println!(
+                "Added to {resource}/resource.toml:
+"
+            );
+            for line in report.manifest.lines() {
+                println!("  {line}");
+            }
+            print_model_notes(&report);
+            0
+        }
+        Err(e) => {
+            if let Some(report) = &e.report {
+                print_model_notes(report);
+                println!();
+            }
+            eprintln!("import-model: {e}");
+            1
+        }
+    }
+}
+
+// What was read, then each reason left out or changed with its items.
+fn print_model_notes(report: &dlmp_server::model_import::Report) {
+    use dlmp_server::model_import::NoteKind;
+    if !report.sources.is_empty() {
+        println!();
+        report.sources.iter().for_each(|s| println!("{s}"));
+    }
+    for (kind, title) in [
+        (NoteKind::Skipped, "Not imported:"),
+        (NoteKind::Changed, "Imported with changes:"),
+    ] {
+        let notes: Vec<_> = report.notes.iter().filter(|n| n.kind == kind).collect();
+        if notes.is_empty() {
+            continue;
+        }
+        println!();
+        println!("{title}");
+        for note in notes {
+            if note.items.is_empty() {
+                println!("  {}", note.reason);
+            } else {
+                println!("  {} ({}): {}", note.reason, note.items.len(), note.items.join(", "));
+            }
+        }
+    }
+}
+
 // `rotate-identity`: gives the server in the working directory a new identity key and records, signed by the old key,
 // that the server moved to it. Run while the server is stopped. Returns the exit code.
 fn rotate_identity(args: &[String]) -> i32 {
@@ -419,7 +563,14 @@ async fn run_server(mode: Mode, ports: &[String]) {
     let control_port = cfg.control_port();
     info!(name = %cfg.name, max_players = cfg.max_players, password = cfg.password.is_some(), "server");
 
-    let socket = match UdpSocket::bind(("0.0.0.0", port)) {
+    // The developer server hands its log, players' chat included, to a coding agent that also runs its console: only
+    // players on this computer reach it.
+    let host = if mode == Mode::Mcp {
+        Ipv4Addr::LOCALHOST
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
+    let socket = match UdpSocket::bind((host, port)) {
         Ok(socket) => socket,
         Err(e) => {
             error!("cannot listen for the game on UDP :{port}: {e}; refusing to start (fail-closed)");
@@ -431,10 +582,10 @@ async fn run_server(mode: Mode, ports: &[String]) {
     // behavior.
     #[cfg(windows)]
     disable_udp_conn_reset(&socket);
-    size_receive_buffer(&socket);
+    size_socket_buffers(&socket);
 
     // Client files go over TCP, on the game's port number unless configured apart; ServerHello announces the port.
-    let http = match TcpListener::bind(("0.0.0.0", files_port)).await {
+    let http = match TcpListener::bind((host, files_port)).await {
         Ok(listener) => listener,
         Err(e) => {
             error!("cannot listen for client files on TCP :{files_port}: {e}; refusing to start (fail-closed)");
@@ -446,7 +597,7 @@ async fn run_server(mode: Mode, ports: &[String]) {
     let control_listener = if control_port == files_port {
         None
     } else {
-        match TcpListener::bind(("0.0.0.0", control_port)).await {
+        match TcpListener::bind((host, control_port)).await {
             Ok(listener) => Some(listener),
             Err(e) => {
                 error!(
@@ -458,8 +609,8 @@ async fn run_server(mode: Mode, ports: &[String]) {
     };
 
     info!(
-        "DarqlineMP server listening on UDP :{port} (game), TCP :{files_port} (client files) and TCP :{control_port} \
-         (control channel)"
+        "DarqlineMP server listening on UDP {host}:{port} (game), TCP {host}:{files_port} (client files) and TCP \
+         {host}:{control_port} (control channel)"
     );
     if cfg.voice_enabled {
         info!("voice chat on the game port, heard within {} m", cfg.voice_distance);
@@ -541,6 +692,11 @@ async fn run_server(mode: Mode, ports: &[String]) {
         None => info!("no auth resource: everyone joins as a guest"),
     }
     resources.set_auth_resource(cfg.auth_resource.clone());
+    resources.set_slow_lua_call(
+        (cfg.metrics_slow_lua_call_ms > 0).then(|| Duration::from_millis(u64::from(cfg.metrics_slow_lua_call_ms))),
+    );
+    // Compiled model images (ADR 0074), kept next to `resources` so a restart does not compress them again.
+    resources.set_image_cache(server_dir.join("cache").join("images"));
     // Resource storage (ADR 0054): one SQLite file per resource next to `resources`, or the database server the config
     // names (PostgreSQL: ADR 0069, MySQL and MariaDB: ADR 0070), checked before any resource starts.
     let (storage, storage_answers) = match &cfg.storage {

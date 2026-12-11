@@ -1,6 +1,7 @@
 # Login is decided in PreAuth by one auth resource named in the config
 
-Status: Accepted (2026-11-08)
+Status: Accepted (2026-11-08); a waiting connection also ends when a rejoin of the same device replaces it
+([ADR 0111](0111-rejoin-replaces-the-session-of-the-same-device.md))
 
 ## Context
 
@@ -24,8 +25,9 @@ Meanwhile, gameplay resources must not see a player whose login is not decided.
   `player`. A handler that decides nothing defers the decision; a handler error refuses the connection. Other resources
   learn about the player only from the normal `player_connect` after the accept.
 - **The auth resource hears every end it did not decide.** When a waiting connection leaves, goes silent, runs out of
-  time, falls under a ban or is refused after its `player_auth` handler failed, the auth resource alone gets `player_auth_disconnect(pending, reason)` and can drop what it
-  keeps for that connection (timers, an open login screen, tickets). Its own accept or reject, and its own stop, raise
+  time, falls under a ban, is refused after its `player_auth` handler failed or is replaced by a rejoin of the same
+  device, the auth resource alone gets `player_auth_disconnect(pending, reason)` and can drop what it keeps for that
+  connection (timers, an open login screen, tickets). Its own accept or reject, and its own stop, raise
   nothing.
 - **Fail-closed.** A decision must come within `[auth] timeout_seconds`. While the auth resource is not running, a new
   connection gets [`ConnectReject`](../protocol/connection.md#connectreject-0x76) `auth_unavailable`; stopping or

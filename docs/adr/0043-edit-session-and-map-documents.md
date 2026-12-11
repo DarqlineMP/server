@@ -1,8 +1,7 @@
 # Map editing proposes and the owning resource applies; maps are documents the core validates
 
-Status: Accepted (2026-11-02); clarified 2026-12-01: the game's buildings are picked with a ray, server entities still
-by their boxes; `load_map` reads the draft when asked, and entities may wait for `Map:spawn`
-([ADR 0077](0077-map-scenarios-run-in-the-loading-resource.md))
+Status: Accepted (2026-11-02); revised 2026-12-01: the game's buildings are picked with a ray, and a map loads its
+draft when asked and may hold entities for `Map:spawn`.
 
 ## Context
 

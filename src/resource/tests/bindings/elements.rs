@@ -1,4 +1,4 @@
-//! World element bindings: labels, blips, markers, gang zones, checkpoints and colshapes.
+//! World element bindings: labels, blips, objective markers, world markers, gang zones, checkpoints and colshapes.
 
 use super::*;
 use crate::test_support::Harness;
@@ -185,6 +185,105 @@ fn primitives_belong_to_their_resource_and_a_dialog_calls_back_its_shower() {
             .any(|s| matches!(s.packet, Outbound::Checkpoint { active: false, .. }))
     );
     assert!(h.session.api().checkpoint_inside(checkpoint).is_none());
+}
+
+#[test]
+fn a_world_marker_belongs_to_its_resource_and_raises_events_at_itself() {
+    use crate::protocol::{Outbound, WORLD_MARKER_RING};
+    use crate::sdk::{WorldMarkerEvent, WorldMarkerId};
+
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    let (id, log) = {
+        h.run_in_dispatch(|h| {
+            start_probed(
+                h,
+                "markers",
+                r#"
+                    function make()
+                        ring = assert(dlmp.create_world_marker({ kind = "ring", x = 1, y = 2, z = 3, size = 4,
+                            color = 0x00FF00, target_x = 9 }))
+                        return ring:kind() == "ring"
+                    end
+                    function edit()
+                        local bad, err = ring:set_size(0)
+                        return bad == nil and err ~= nil and ring:set_size(5) == true
+                            and ring:set_color(0xFF0000, 100) == true and ring:set_target(1, 9, 3) == true
+                            and ring:set_position(2, 2, 3) == true and #ring:players() == 0
+                    end
+                    function bad_kind() return (pcall(dlmp.create_world_marker, { x = 0, y = 0, z = 0, kind = "x" })) end
+                    function destroy_other()
+                        local other = assert(dlmp.create_world_marker({ kind = "corona", x = 0, y = 0, z = 3 }))
+                        local ok = dlmp.destroy_world_marker(other)
+                        local again, err = dlmp.destroy_world_marker(other)
+                        local read, read_err = other:players()
+                        return ok == true and again == nil and err ~= nil and read == nil and read_err ~= nil
+                    end
+                    dlmp.add_event_handler("world_marker_enter", dlmp.resource_root, function(p, m)
+                        probe("enter " .. p:id() .. " " .. tostring(m == ring) .. " " .. tostring(m))
+                    end)
+                    "#,
+            )
+        })
+        .0
+    };
+    let call = |h: &mut Harness, f: &str| {
+        let code = format!("return {f}()");
+        h.run_in_dispatch(|h| {
+            h.vm_of(id)
+                .expect("vm")
+                .load(code.as_str())
+                .eval::<bool>()
+                .expect("eval")
+        })
+    };
+
+    let (made, sends) = call(&mut h, "make");
+    assert!(made);
+    assert!(sends.iter().any(|s| matches!(
+        s.packet,
+        Outbound::WorldMarker {
+            active: true,
+            kind: WORLD_MARKER_RING,
+            size: 4.0,
+            alpha: 255,
+            target: [9.0, 2.0, 3.0],
+            ..
+        }
+    )));
+    let (edited, sends) = call(&mut h, "edit");
+    assert!(edited);
+    assert!(sends.iter().any(|s| matches!(
+        s.packet,
+        Outbound::WorldMarker {
+            active: true,
+            size: 5.0,
+            color: 0xFF0000,
+            alpha: 100,
+            ..
+        }
+    )));
+    assert!(!call(&mut h, "bad_kind").0, "an unknown kind is a Lua error");
+    assert!(call(&mut h, "destroy_other").0);
+
+    let marker = h.host.registries.borrow().owned.every::<WorldMarkerId>()[0];
+    h.run_in_dispatch(|h| {
+        h.dispatch_world_marker_event(&WorldMarkerEvent {
+            player: PlayerId(0),
+            marker,
+            entered: true,
+        });
+    });
+    let expected = format!("enter 0 true world_marker:{}", marker.0);
+    assert!(log.borrow().contains(&expected), "{:?}", log.borrow());
+
+    let (_, sends) = h.run_in_dispatch(|h| h.stop_resource(id));
+    assert!(
+        sends
+            .iter()
+            .any(|s| matches!(s.packet, Outbound::WorldMarker { active: false, .. }))
+    );
+    assert!(h.session.api().world_marker(marker).is_none());
 }
 
 #[test]

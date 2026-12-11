@@ -1,0 +1,38 @@
+name = "screen_showcase"
+type = "gamemode"
+
+[server]
+scripts = ["server.lua"]
+
+[client]
+files = ["screens/"]
+
+# The race's board on a scoreboard that the script places: Object:set_texture puts it on the scoreboard's face.
+[screens.scoreboard]
+page = "screens/scoreboard.html"
+width = 512
+height = 256
+
+# A news ticker that animates on its own.
+[screens.news]
+page = "screens/news.html"
+width = 256
+height = 192
+
+# The views of two cameras the script places: one over the square looking at its entrance, on a large TV, and one high
+# over downtown, on a scoreboard.
+[screens.square]
+camera = true
+width = 512
+height = 256
+
+[screens.city]
+camera = true
+width = 512
+height = 256
+
+# Every TV of the game's model 1429 shows the news, the one the script places among them.
+[textures.tvs]
+model = 1429
+texture = "cj_tv_screen"
+screen = "news"

@@ -1,6 +1,7 @@
 //! `dlmp` bindings: labels, blips, markers, gang zones, checkpoints and colshapes.
 
 use super::*;
+use crate::sdk::WorldGravityId;
 
 pub(super) fn install(
     lua: &Lua,
@@ -70,7 +71,7 @@ pub(super) fn install(
     let ctx = dispatch.clone();
     let reg = registries.clone();
     dlmp.set(
-        "create_marker",
+        "create_objective_marker",
         lua.create_function(move |lua, t: Table| {
             let params = args::parse_marker(&t)?;
             let result = dispatch::access_deferred(&ctx, |api, sends| {
@@ -91,7 +92,7 @@ pub(super) fn install(
     let ctx = dispatch.clone();
     let reg = registries.clone();
     dlmp.set(
-        "destroy_marker",
+        "destroy_objective_marker",
         lua.create_function(move |lua, m: AnyUserData| destroy_owned(lua, &ctx, &reg, handles::marker_arg(&m)?))?,
     )?;
 
@@ -177,6 +178,78 @@ pub(super) fn install(
     dlmp.set(
         "reset_sea_level",
         lua.create_function(move |lua, s: AnyUserData| destroy_owned(lua, &ctx, &reg, handles::sea_level_arg(&s)?))?,
+    )?;
+
+    // dlmp.set_world_gravity({gravity, virtual_world?, interior?}) -> world_gravity | nil, err;
+    // dlmp.reset_world_gravity(world_gravity) gives the scope the gravity set before it, or the game's own. Owned like the
+    // rest: stop resets. A resource holds one gravity per scope (ADR 0092): a new call gives its own a new value and
+    // returns its handle.
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "set_world_gravity",
+        lua.create_function(move |lua, t: Table| {
+            let params = args::parse_world_gravity(&t)?;
+            let own: Vec<WorldGravityId> = reg
+                .borrow()
+                .owned
+                .of(id)
+                .into_iter()
+                .filter_map(WorldGravityId::of)
+                .collect();
+            let result = dispatch::access_deferred(&ctx, |api, sends| {
+                let mine = own
+                    .into_iter()
+                    .find(|&g| api.world_gravity_scope(g) == Some(params.scope));
+                let (gid, v) = match mine {
+                    Some(g) => (g, api.replace_world_gravity(g, params.gravity)),
+                    None => match api.set_world_gravity(params) {
+                        Ok((g, v)) => (g, Ok(v)),
+                        Err(e) => return Err(e.to_string()),
+                    },
+                };
+                sends.extend(v.map_err(|e| e.to_string())?);
+                Ok(gid)
+            })?;
+            created(lua, &reg, id, result, |gid| LuaWorldGravity { id: gid })
+        })?,
+    )?;
+
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "reset_world_gravity",
+        lua.create_function(move |lua, g: AnyUserData| {
+            destroy_owned(lua, &ctx, &reg, handles::world_gravity_arg(&g)?)
+        })?,
+    )?;
+
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "create_world_marker",
+        lua.create_function(move |lua, t: Table| {
+            let params = args::parse_world_marker(&t)?;
+            let result = dispatch::access_deferred(&ctx, |api, sends| {
+                api.add_world_marker(params)
+                    .map(|(marker, v)| {
+                        sends.extend(v);
+                        marker
+                    })
+                    .map_err(|e| e.to_string())
+            })?;
+            created(lua, &reg, id, result, |marker| LuaWorldMarker {
+                id: marker,
+                ctx: ctx.clone(),
+            })
+        })?,
+    )?;
+
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "destroy_world_marker",
+        lua.create_function(move |lua, m: AnyUserData| destroy_owned(lua, &ctx, &reg, handles::world_marker_arg(&m)?))?,
     )?;
 
     let ctx = dispatch.clone();

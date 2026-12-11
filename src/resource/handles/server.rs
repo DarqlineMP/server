@@ -79,7 +79,7 @@ impl UserData for LuaPending {
         // The opaque server-scoped credential id, nil without one: the pending handle is the only place it shows.
         methods.add_method("credential", |lua, this, ()| this.read(lua, |v| v.credential));
         methods.add_method("accept", |lua, this, ()| {
-            let answer = actions::act(lua, &this.ctx, |api| api.accept_pending(this.id, this.token))?;
+            let answer = actions::act_deferred(lua, &this.ctx, |api| api.accept_pending(this.id, this.token))?;
             this.decided(&answer);
             Ok(answer)
         });

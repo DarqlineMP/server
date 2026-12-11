@@ -5,10 +5,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use crate::object_models::{model_breakable, model_reach, model_scalable, scale_fits};
+use crate::footprints::{Footprint, Footprints, Kind};
+use crate::grid::Grid;
+use crate::id_hash::{IdMap, IdSet};
+use crate::object_models::{is_weapon_model, model_breakable, model_reach, model_scalable, scale_fits};
 use crate::player_set::PlayerSet;
 use crate::protocol::{
-    ATTACH_NONE, ATTACH_OBJECT, ATTACH_PLAYER, ATTACH_VEHICLE, ObjectMaterial, Outbound, object_offset_ok,
+    ATTACH_NONE, ATTACH_OBJECT, ATTACH_PLAYER, ATTACH_VEHICLE, ObjectMaterial, Outbound, SATCHEL_OBJECT_MODEL,
+    object_offset_ok,
 };
 use crate::reliable::ReliableEndpoint;
 use crate::roster::{euler_of_rotation, rotation_of_euler};
@@ -147,6 +151,8 @@ pub struct ObjectSpec {
     pub viewer: Option<u32>, // None = everyone
     pub scope: WorldScope,
     pub scale: f32, // times the model's size, collision included; 1 = its own size
+    // False: players, vehicles and shots pass through it on every copy.
+    pub collision: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -175,7 +181,7 @@ impl Movement {
 
 const NO_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
-fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
     let [x, y, z, w] = q;
     let cross = |a: [f32; 3], b: [f32; 3]| {
         [
@@ -244,8 +250,8 @@ struct Object {
     former: Vec<FormerRoot>,
     // Since when it is broken: every copy shows it gone, without collision.
     broken: Option<Instant>,
-    // Since when it is whole again: a shot claim never reaches into the time it was broken.
-    whole_since: Option<Instant>,
+    // Since when it is whole and collides again: a shot claim never reaches into the time it had no collision.
+    solid_since: Option<Instant>,
     // Since when it has its current size: a shot claim reaches by it only from then.
     sized_since: Option<Instant>,
     // The slots it wears differently from its model, by ascending slot.
@@ -275,9 +281,14 @@ struct FormerRoot {
 const FORMER_MAX: usize = 8;
 
 impl Object {
-    // Since when its current reach holds: whole again and at its current size.
+    // Whole, with its collision on and of a model that has one: a shot can stop at it and a player can stand on it.
+    fn solid(&self) -> bool {
+        self.broken.is_none() && self.spec.collision && !is_weapon_model(self.spec.model.into())
+    }
+
+    // Since when its current reach holds: solid again and at its current size.
     fn reach_since(&self) -> Option<Instant> {
-        self.whole_since.max(self.sized_since)
+        self.solid_since.max(self.sized_since)
     }
 
     fn pose(&self, now: Instant) -> ([f32; 3], [f32; 3]) {
@@ -408,8 +419,8 @@ impl ParentPlace {
 /// Where the parents an object may follow are now.
 #[derive(Default)]
 pub(crate) struct ObjectParents {
-    pub players: HashMap<u32, ParentPlace>,
-    pub vehicles: HashMap<u32, ParentPlace>,
+    pub players: IdMap<u32, ParentPlace>,
+    pub vehicles: IdMap<u32, ParentPlace>,
 }
 
 /// One object as this pass sees it: where it stands in the world and in which scope.
@@ -437,7 +448,7 @@ pub(crate) struct ObjectViewer<'a> {
     pub pos: [f32; 3],
     pub scope: WorldScope,
     pub streamed_players: &'a PlayerSet,
-    pub streamed_vehicles: &'a HashSet<u32>,
+    pub streamed_vehicles: &'a IdSet<u32>,
 }
 
 /// What a viewer holds of an object: a change of either sends it again. The interior can change with the parent alone.
@@ -462,6 +473,8 @@ pub(crate) enum ObjectEditError {
     OnBone,
     /// A broken object goes on no bone, and one on a bone does not break: clients hold it there without collision.
     Broken,
+    /// The satchel's model hangs on no object: clients drop it from an object without collision.
+    SatchelOnObject,
     /// The game never breaks this model.
     Unbreakable,
     /// The model keeps its own size.
@@ -477,10 +490,20 @@ pub(crate) enum ObjectEditError {
 /// Where every object is in one pass, and a grid to find those near a point.
 pub(crate) struct ObjectPlaces {
     by_id: HashMap<u32, Placement>,
-    // By scope too: instanced maps at the same coordinates in other worlds are not walked.
-    cells: HashMap<(WorldScope, i32, i32), Vec<u32>>,
+    // Ids by scope too: instanced maps at the same coordinates in other worlds are not walked.
+    grid: Grid,
     // The longest stream distance of any object: a viewer looks this far around it.
     reach: f32,
+}
+
+impl Default for ObjectPlaces {
+    fn default() -> Self {
+        Self {
+            by_id: HashMap::new(),
+            grid: Grid::new(PLACE_CELL),
+            reach: 0.0,
+        }
+    }
 }
 
 impl ObjectPlaces {
@@ -489,20 +512,11 @@ impl ObjectPlaces {
     }
 
     // The objects placed in `scope` within `reach` of `pos` across the ground, and some farther.
-    fn near(&self, scope: WorldScope, pos: [f32; 3]) -> impl Iterator<Item = u32> + '_ {
-        let (x0, y0) = cell_of([pos[0] - self.reach, pos[1] - self.reach]);
-        let (x1, y1) = cell_of([pos[0] + self.reach, pos[1] + self.reach]);
-        (x0..=x1)
-            .flat_map(move |x| (y0..=y1).map(move |y| (scope, x, y)))
-            .filter_map(|cell| self.cells.get(&cell))
-            .flatten()
-            .copied()
+    fn near(&self, scope: WorldScope, pos: [f32; 3]) -> Vec<u32> {
+        let mut ids = Vec::new();
+        self.grid.near(scope, pos, self.reach, &mut ids);
+        ids
     }
-}
-
-fn cell_of(at: [f32; 2]) -> (i32, i32) {
-    // Saturating casts: a place far outside the world still falls in an edge cell.
-    ((at[0] / PLACE_CELL).floor() as i32, (at[1] / PLACE_CELL).floor() as i32)
 }
 
 #[derive(Default)]
@@ -517,27 +531,49 @@ pub(crate) struct Objects {
     sources: HashMap<u16, usize>,
     next_id: u32,
     move_ends: Vec<u32>,
-    // The models of the running resources (ADR 0074) and how far each reaches; the game's own are in object_models.
-    resource_models: std::collections::HashMap<u16, f32>,
+    // The object models of the running resources (ADR 0074); the game's own are in object_models.
+    resource_models: std::collections::HashMap<u16, ResourceObjectModel>,
+    // The reach of the replacement of each replaced game number (ADR 0081).
+    replaced_reach: std::collections::HashMap<u16, f32>,
+}
+
+/// An object model of a running resource: how far it reaches, whether it breaks: it has a broken look (ADR 0083) or
+/// pieces (ADR 0083), and the game model it replaces (ADR 0081).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ResourceObjectModel {
+    pub reach: f32,
+    pub breakable: bool,
+    /// It has hours of the day (ADR 0083).
+    pub timed: bool,
+    pub replaces: Option<u16>,
 }
 
 impl Objects {
-    /// Makes `model` a resource model that reaches `reach` meters, or no model with None. Objects of a model that goes
-    /// must have gone first.
-    pub(crate) fn set_resource_model(&mut self, model: u16, reach: Option<f32>) {
-        match reach {
-            Some(reach) => {
-                self.resource_models.insert(model, reach);
+    /// Makes `model` the resource model `m`, or no model with None. Objects of a model that goes must have gone first.
+    pub(crate) fn set_resource_model(&mut self, model: u16, m: Option<ResourceObjectModel>) {
+        match m {
+            Some(m) => {
+                if let Some(replaced) = m.replaces {
+                    self.replaced_reach.insert(replaced, m.reach);
+                }
+                self.resource_models.insert(model, m);
             }
             None => {
                 debug_assert!(self.items.values().all(|o| o.spec.model != model));
-                self.resource_models.remove(&model);
+                if let Some(replaced) = self.resource_models.remove(&model).and_then(|m| m.replaces) {
+                    self.replaced_reach.remove(&replaced);
+                }
             }
         }
     }
 
     pub(crate) fn is_resource_model(&self, model: u16) -> bool {
         self.resource_models.contains_key(&model)
+    }
+
+    /// True if `model` is a resource object model with hours of the day (ADR 0083).
+    pub(crate) fn is_timed_resource_model(&self, model: u16) -> bool {
+        self.resource_models.get(&model).is_some_and(|m| m.timed)
     }
 
     /// The objects of the models `models`.
@@ -549,8 +585,11 @@ impl Objects {
             .collect()
     }
 
+    // A replaced number reaches as far as the larger of its two models: a client that has not loaded the replacement
+    // collides with the game's model.
     fn reach_of(&self, model: u16) -> Option<f32> {
-        model_reach(model).or_else(|| self.resource_models.get(&model).copied())
+        let reach = model_reach(model).or_else(|| self.resource_models.get(&model).map(|m| m.reach))?;
+        Some(self.replaced_reach.get(&model).map_or(reach, |&r| reach.max(r)))
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -584,7 +623,7 @@ impl Objects {
             trail: Vec::new(),
             former: Vec::new(),
             broken: None,
-            whole_since: None,
+            solid_since: None,
             sized_since: None,
             materials: Vec::new(),
             pose_rev: 1,
@@ -667,7 +706,7 @@ impl Objects {
         if o.broken.is_some() == on {
             return Ok(false);
         }
-        if !model_breakable(o.spec.model) {
+        if !model_breakable(o.spec.model) && !self.resource_models.get(&o.spec.model).is_some_and(|m| m.breakable) {
             return Err(ObjectEditError::Unbreakable);
         }
         if on_bone(o) {
@@ -680,7 +719,30 @@ impl Objects {
         let o = self.find_mut(id).ok_or(ObjectEditError::NotFound)?;
         o.broken = on.then_some(now);
         if !on {
-            o.whole_since = Some(now);
+            o.solid_since = Some(now);
+        }
+        o.rev = o.rev.wrapping_add(1);
+        Ok(true)
+    }
+
+    pub(crate) fn has_collision(&self, id: u32) -> Option<bool> {
+        self.find(id).map(|o| o.spec.collision)
+    }
+
+    /// Turns the object's collision on or off on every copy. Ok(false) when it already is so.
+    pub(crate) fn set_collision(&mut self, id: u32, on: bool, now: Instant) -> Result<bool, ObjectEditError> {
+        let o = self.find(id).ok_or(ObjectEditError::NotFound)?;
+        if o.spec.collision == on {
+            return Ok(false);
+        }
+        // Where it stood solid up to now stays a target over the shooter's view, as when it breaks.
+        if !on {
+            self.keep_former_root(id, now);
+        }
+        let o = self.find_mut(id).ok_or(ObjectEditError::NotFound)?;
+        o.spec.collision = on;
+        if on {
+            o.solid_since = Some(now);
         }
         o.rev = o.rev.wrapping_add(1);
         Ok(true)
@@ -822,8 +884,50 @@ impl Objects {
         Ok(true)
     }
 
+    /// Gives the object `model` (the caller checks it is one an object can have), whole and in its model's material
+    /// looks, at the scale it has (ADR 0105). Ok(false) when it already has that model.
+    pub(crate) fn set_model(&mut self, id: u32, model: u16, now: Instant) -> Result<bool, ObjectEditError> {
+        let o = self.find(id).ok_or(ObjectEditError::NotFound)?;
+        if o.spec.model == model {
+            return Ok(false);
+        }
+        if model == SATCHEL_OBJECT_MODEL && matches!(o.spec.parent, Some(ObjectParent::Object(_))) {
+            return Err(ObjectEditError::SatchelOnObject);
+        }
+        let scale = o.spec.scale;
+        if scale != 1.0 {
+            // A resource model keeps its own size (ADR 0074).
+            if self.resource_models.contains_key(&model) || !model_scalable(model) {
+                return Err(ObjectEditError::FixedSize);
+            }
+            if !scale_fits(model, scale) {
+                return Err(ObjectEditError::TooLarge);
+            }
+            if !self.size_room(model, scale, Some(id)) {
+                return Err(ObjectEditError::TooManySizes);
+            }
+        }
+        // A shot claim from before the change reaches as far as the old model did.
+        self.keep_former_root(id, now);
+        let o = self.items.get_mut(&id).ok_or(ObjectEditError::NotFound)?;
+        if scale != 1.0 {
+            forget(&mut self.sizes, (o.spec.model, scale.to_bits()));
+            *self.sizes.entry((model, scale.to_bits())).or_default() += 1;
+        }
+        for (source, _) in o.materials.drain(..).filter_map(|m| m.source) {
+            forget(&mut self.sources, source);
+        }
+        if o.broken.take().is_some() {
+            o.solid_since = Some(now);
+        }
+        o.spec.model = model;
+        o.sized_since = Some(now);
+        o.rev = o.rev.wrapping_add(1);
+        Ok(true)
+    }
+
     /// The speed of the fastest object moving within `radius` of `pos` in `scope`, m/s (0 with none): a player or vehicle
-    /// on it goes along.
+    /// on it or on what hangs on it goes along. One that is not solid and carries nothing solid carries no one.
     pub(crate) fn moving_speed_near(&self, pos: [f32; 3], scope: WorldScope, radius: f32, now: Instant) -> f32 {
         self.moving
             .iter()
@@ -834,21 +938,21 @@ impl Objects {
                 let at = lerp(m.from, m.to, m.progress(now));
                 let near = (0..3).map(|i| (at[i] - pos[i]).powi(2)).sum::<f32>() <= radius * radius;
                 let way = (0..3).map(|i| (m.to[i] - m.from[i]).powi(2)).sum::<f32>().sqrt();
-                near.then(|| way / m.duration.as_secs_f32())
+                (near && self.solid_below(o, MAX_ATTACH_DEPTH)).then(|| way / m.duration.as_secs_f32())
             })
             .fold(0.0, f32::max)
     }
 
     /// What a shot that claims to have hit the object over `since..=now` may have ended near, and how near: the model's
-    /// reach and every offset up to the root of its chain, now and before a parent change or a break within the view,
-    /// each only while the object was whole. Never on a bone: clients hold it there without collision.
+    /// reach and every offset up to the root of its chain, now and before a parent change, a break or a loss of collision
+    /// within the view, each only while the object was whole and collided. Never on a bone: clients hold it there without
+    /// collision.
     pub(crate) fn shot_marks(&self, id: u32, since: Instant, now: Instant) -> Vec<(ShotMark, f32)> {
         let Some(object) = self.find(id) else {
             return Vec::new();
         };
         let current = object
-            .broken
-            .is_none()
+            .solid()
             .then(|| self.root_of(object, now))
             .flatten()
             .map(|(root, reach)| FormerRoot {
@@ -920,10 +1024,10 @@ impl Objects {
         }
     }
 
-    // Before what the chain of `id` leads to changes, or it breaks: where it led while whole up to now. A broken object
-    // left its mark when it broke.
+    // Before what the chain of `id` leads to changes, or it breaks or loses its collision: where it led while solid up to
+    // now. An object without collision left its mark when it lost it.
     fn keep_former_root(&mut self, id: u32, now: Instant) {
-        let Some(object) = self.find(id).filter(|o| o.broken.is_none()) else {
+        let Some(object) = self.find(id).filter(|o| o.solid()) else {
             return;
         };
         let from = object.reach_since();
@@ -1125,6 +1229,11 @@ impl Objects {
         depth
     }
 
+    // Whether it or something up to `limit` levels below it is solid.
+    fn solid_below(&self, object: &Object, limit: usize) -> bool {
+        object.solid() || (limit > 0 && self.children_of(object.id).any(|o| self.solid_below(o, limit - 1)))
+    }
+
     // How many levels hang below this object, itself not counted.
     fn levels_below(&self, id: u32, limit: usize) -> usize {
         if limit == 0 {
@@ -1136,12 +1245,15 @@ impl Objects {
             .unwrap_or(0)
     }
 
-    /// Whether `parent` can carry a new object: a parent object exists and has room in the chain.
-    pub(crate) fn check_new_parent(&self, parent: Option<ObjectParent>) -> Result<(), ObjectEditError> {
+    /// Whether `parent` can carry a new object of `model`: a parent object exists and has room in the chain.
+    pub(crate) fn check_new_parent(&self, model: u16, parent: Option<ObjectParent>) -> Result<(), ObjectEditError> {
         if let Some(ObjectParent::Object(id)) = parent {
             let above = self.find(id).ok_or(ObjectEditError::ParentNotFound)?;
             if on_bone(above) {
                 return Err(ObjectEditError::OnBone);
+            }
+            if model == SATCHEL_OBJECT_MODEL {
+                return Err(ObjectEditError::SatchelOnObject);
             }
         }
         if self.chain_len(parent) >= MAX_ATTACH_DEPTH {
@@ -1166,6 +1278,11 @@ impl Objects {
             && self.find(up).is_some_and(on_bone)
         {
             return Err(ObjectEditError::OnBone);
+        }
+        if matches!(parent, ObjectParent::Object(_))
+            && self.find(id).is_some_and(|o| o.spec.model == SATCHEL_OBJECT_MODEL)
+        {
+            return Err(ObjectEditError::SatchelOnObject);
         }
         if matches!(parent, ObjectParent::PlayerBone(..)) && self.levels_below(id, 1) > 0 {
             return Err(ObjectEditError::OnBone);
@@ -1320,23 +1437,54 @@ impl Objects {
         Some(Placement { pos, scope })
     }
 
+    /// Where object `id` is in the world and which way it faces; None while it or a parent of it is unknown. One on a
+    /// bone counts as at its player's origin.
+    pub(crate) fn world_place(&self, id: u32, parents: &ObjectParents, now: Instant) -> Option<ParentPlace> {
+        let object = self.find(id)?;
+        let place = self.place(object, parents, now)?;
+        let rot = self.world_rotation(object, parents, now)?;
+        Some(ParentPlace {
+            pos: place.pos,
+            scope: place.scope,
+            rot,
+        })
+    }
+
     /// Every object's place of this pass, with the grid to find them by. An object whose parent is unknown has none.
     pub(crate) fn places(&self, parents: &ObjectParents, now: Instant) -> ObjectPlaces {
-        let mut places = ObjectPlaces {
-            by_id: HashMap::with_capacity(self.items.len()),
-            cells: HashMap::new(),
-            reach: 0.0,
-        };
+        let mut places = ObjectPlaces::default();
+        self.places_into(parents, now, &mut places);
+        places
+    }
+
+    /// `places` into the buffers of an earlier pass.
+    pub(crate) fn places_into(&self, parents: &ObjectParents, now: Instant, places: &mut ObjectPlaces) {
+        places.by_id.clear();
+        places.grid.clear();
+        places.reach = 0.0;
         for o in self.items.values() {
             let Some(place) = self.place(o, parents, now) else {
                 continue;
             };
             places.reach = places.reach.max(o.spec.stream_distance);
-            let (x, y) = cell_of([place.pos[0], place.pos[1]]);
-            places.cells.entry((place.scope, x, y)).or_default().push(o.id);
+            places.grid.insert(place.scope, place.pos, o.id);
             places.by_id.insert(o.id, place);
         }
-        places
+    }
+
+    /// The footprints of the objects as `placed` placed them.
+    pub(crate) fn footprints(&self, placed: &ObjectPlaces, out: &mut Footprints) {
+        for o in self.items.values() {
+            if let Some(place) = placed.get(&o.id) {
+                let footprint = Footprint {
+                    scope: place.scope,
+                    pos: place.pos,
+                    reach: o.spec.stream_distance,
+                    stamp: u64::from(o.rev),
+                };
+                out.add(Kind::Object, o.id, footprint);
+            }
+        }
     }
 
     fn may_show(&self, object: &Object, viewer: &ObjectViewer<'_>, placed: &ObjectPlaces) -> bool {
@@ -1389,6 +1537,7 @@ impl Objects {
     fn visible_to(&self, viewer: &ObjectViewer<'_>, placed: &ObjectPlaces) -> Vec<(&Object, f32)> {
         let mut visible: Vec<(&Object, f32)> = placed
             .near(viewer.scope, viewer.pos)
+            .into_iter()
             .filter_map(|id| self.items.get(&id))
             .filter(|o| self.may_show(o, viewer, placed))
             .filter_map(|o| Some((o, dist2(placed.get(&o.id)?.pos, viewer.pos))))
@@ -1552,6 +1701,7 @@ fn show(
             rev: o.rev,
             bone,
             broken: o.broken.is_some(),
+            collision: o.spec.collision,
             scale: o.spec.scale,
             pose_rev: o.pose_rev,
             materials: o.materials.clone(),
@@ -1591,6 +1741,7 @@ fn object_hide(event_id: u32, object_id: u32) -> Outbound {
         rev: 0,
         bone: 0,
         broken: false,
+        collision: false,
         scale: 1.0,
         pose_rev: 0,
         materials: Vec::new(),
@@ -1620,6 +1771,7 @@ mod tests {
             viewer: None,
             scope: WORLD,
             scale: 1.0,
+            collision: true,
         }
     }
 
@@ -1778,6 +1930,37 @@ mod tests {
             objects.set_scale(99, 2.0, Instant::now()),
             Err(ObjectEditError::NotFound)
         );
+    }
+
+    #[test]
+    fn a_new_model_comes_whole_at_the_same_size_without_the_old_looks() {
+        let mut objects = Objects::default();
+        let now = Instant::now();
+        let id = objects.add(barrel()).expect("room");
+        objects.set_scale(id, 2.0, now).expect("scalable");
+        objects.set_broken(id, true, now).expect("breakable");
+        let look = ObjectMaterial {
+            slot: 0,
+            color: Some(0xFF0000),
+            source: Some((3095, 0)),
+        };
+        objects.set_material(id, 0, Some(look)).expect("room");
+        let rev = objects.rev(id);
+        assert_eq!(objects.set_model(id, 3095, now), Ok(true));
+        assert_ne!(objects.rev(id), rev, "viewers get it again");
+        assert_eq!(objects.spec(id).map(|s| (s.model, s.scale)), Some((3095, 2.0)));
+        assert_eq!(objects.is_broken(id), Some(false));
+        assert_eq!(objects.material(id, 0), Some(None));
+        assert!(objects.sources.is_empty(), "the old look's source model is free again");
+        assert_eq!(objects.sizes.get(&(1225, 2.0f32.to_bits())), None);
+        assert_eq!(objects.sizes.get(&(3095, 2.0f32.to_bits())), Some(&1));
+        assert_eq!(objects.set_model(id, 3095, now), Ok(false), "a repeat sends nothing");
+        assert_eq!(
+            objects.set_model(id, 738, now),
+            Err(ObjectEditError::FixedSize),
+            "a model that keeps its own size takes no other"
+        );
+        assert_eq!(objects.set_model(99, 3095, now), Err(ObjectEditError::NotFound));
     }
 
     #[test]
@@ -1984,6 +2167,32 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_object_reaches_as_far_as_the_larger_of_its_models() {
+        let mut objects = Objects::default();
+        let now = Instant::now();
+        let id = objects.add(barrel()).expect("room");
+        let replacement = |reach| {
+            Some(ResourceObjectModel {
+                reach,
+                breakable: false,
+                timed: false,
+                replaces: Some(1225),
+            })
+        };
+        // The barrel reaches 1.1 m; a replacement of 3 m reaches past it, one of 0.5 m keeps the barrel's reach.
+        objects.set_resource_model(18000, replacement(3.0));
+        assert!(on_way(&objects, id, [2.5, 0.0, 0.0], now, now));
+        assert!(!on_way(&objects, id, [3.5, 0.0, 0.0], now, now));
+        objects.set_resource_model(18000, None);
+        assert!(
+            !on_way(&objects, id, [2.5, 0.0, 0.0], now, now),
+            "the game's reach again"
+        );
+        objects.set_resource_model(18000, replacement(0.5));
+        assert!(on_way(&objects, id, [1.0, 0.0, 0.0], now, now));
+    }
+
+    #[test]
     fn only_a_model_the_game_breaks_breaks_and_once() {
         let mut objects = Objects::default();
         let slab = objects.add(spec()).expect("room");
@@ -2005,6 +2214,27 @@ mod tests {
         assert_eq!(objects.rev(id), broken_rev, "a repeat sends nothing");
         assert_eq!(objects.set_broken(id, false, Instant::now()), Ok(true));
         assert_eq!(objects.is_broken(id), Some(false));
+    }
+
+    #[test]
+    fn a_resource_model_breaks_only_with_a_broken_look() {
+        let mut objects = Objects::default();
+        let look = |breakable| {
+            Some(ResourceObjectModel {
+                reach: 2.0,
+                breakable,
+                timed: false,
+                replaces: None,
+            })
+        };
+        objects.set_resource_model(1194, look(true));
+        objects.set_resource_model(1195, look(false));
+        let [breaks, stays] = [1194, 1195].map(|model| objects.add(ObjectSpec { model, ..spec() }).expect("room"));
+        assert_eq!(objects.set_broken(breaks, true, Instant::now()), Ok(true));
+        assert_eq!(
+            objects.set_broken(stays, true, Instant::now()),
+            Err(ObjectEditError::Unbreakable)
+        );
     }
 
     #[test]
@@ -2114,6 +2344,139 @@ mod tests {
         assert_eq!(
             objects.set_broken(held, true, Instant::now()),
             Err(ObjectEditError::Broken)
+        );
+    }
+
+    #[test]
+    fn collision_goes_off_and_on_once_and_shows_again() {
+        let mut objects = Objects::default();
+        let id = objects.add(spec()).expect("room");
+        let now = Instant::now();
+        assert_eq!(objects.has_collision(id), Some(true));
+        let rev = objects.rev(id);
+        assert_eq!(objects.set_collision(id, false, now), Ok(true));
+        assert_eq!(objects.has_collision(id), Some(false));
+        let off_rev = objects.rev(id);
+        assert_ne!(rev, off_rev, "viewers get it again");
+        assert_eq!(objects.set_collision(id, false, now), Ok(false));
+        assert_eq!(objects.rev(id), off_rev, "a repeat sends nothing");
+        assert_eq!(objects.set_collision(id, true, now), Ok(true));
+        assert_eq!(objects.set_collision(99, true, now), Err(ObjectEditError::NotFound));
+        let off = objects
+            .add(ObjectSpec {
+                collision: false,
+                ..spec()
+            })
+            .expect("room");
+        assert_eq!(objects.has_collision(off), Some(false));
+    }
+
+    #[test]
+    fn a_shot_claim_holds_an_object_only_while_it_had_collision() {
+        let mut objects = Objects::default();
+        let id = objects.add(spec()).expect("room");
+        let start = Instant::now();
+        let view = Duration::from_millis(700);
+        let off = start + Duration::from_secs(3);
+        objects.set_collision(id, false, off).expect("there");
+        let now = off + Duration::from_millis(300);
+        assert!(
+            on_way(&objects, id, [0.0; 3], now - view, now),
+            "fired before its collision went off"
+        );
+        let later = off + Duration::from_secs(1);
+        assert!(!on_way(&objects, id, [0.0; 3], later - view, later));
+        // Moved without collision, then on again: the claim reaches only from then, where it stands now.
+        objects.set_position(id, [50.0, 0.0, 0.0], later);
+        let on = later + Duration::from_secs(1);
+        objects.set_position(id, [80.0, 0.0, 0.0], on - Duration::from_millis(100));
+        objects.set_collision(id, true, on).expect("there");
+        let after = on + Duration::from_millis(100);
+        assert!(on_way(&objects, id, [80.0, 0.0, 0.0], after - view, after));
+        assert!(!on_way(&objects, id, [50.0, 0.0, 0.0], after - view, after));
+    }
+
+    #[test]
+    fn a_whole_object_without_collision_takes_no_shot_until_it_collides() {
+        let mut objects = Objects::default();
+        let id = objects.add(barrel()).expect("room");
+        let start = Instant::now();
+        objects.set_collision(id, false, start).expect("there");
+        objects.set_broken(id, true, start).expect("breakable");
+        let fixed = start + Duration::from_secs(1);
+        objects.set_broken(id, false, fixed).expect("breakable");
+        let now = fixed + Duration::from_millis(100);
+        assert!(objects.shot_marks(id, now - Duration::from_millis(700), now).is_empty());
+        let on = now + Duration::from_secs(1);
+        objects.set_collision(id, true, on).expect("there");
+        let marks = objects.shot_marks(id, on - Duration::from_millis(700), on);
+        assert!(matches!(marks.as_slice(), [(ShotMark::Path(_), _)]), "{marks:?}");
+    }
+
+    #[test]
+    fn an_object_without_collision_carries_no_one() {
+        let mut objects = Objects::default();
+        let now = Instant::now();
+        let id = objects.add(spec()).expect("room");
+        objects
+            .start_move(id, [10.0, 0.0, 0.0], [0.0; 3], Duration::from_secs(1), now)
+            .expect("free");
+        objects.set_collision(id, false, now).expect("there");
+        assert_eq!(objects.moving_speed_near([0.0; 3], WORLD, 5.0, now), 0.0);
+        objects.set_collision(id, true, now).expect("there");
+        assert_eq!(objects.moving_speed_near([0.0; 3], WORLD, 5.0, now), 10.0);
+        // A platform that collides goes with a mover that does not, and carries whoever stands on it.
+        objects.set_collision(id, false, now).expect("there");
+        let platform = objects.add(spec()).expect("room");
+        objects
+            .attach(platform, ObjectParent::Object(id), [0.0, 0.0, 1.0], [0.0; 3], now)
+            .expect("free");
+        assert_eq!(objects.moving_speed_near([0.0; 3], WORLD, 5.0, now), 10.0);
+        objects.set_collision(platform, false, now).expect("there");
+        assert_eq!(objects.moving_speed_near([0.0; 3], WORLD, 5.0, now), 0.0);
+        // A weapon's model has no collision whatever its flag says.
+        let gun = objects.add(ObjectSpec { model: 355, ..spec() }).expect("room");
+        objects
+            .attach(gun, ObjectParent::Object(id), [0.0; 3], [0.0; 3], now)
+            .expect("free");
+        assert_eq!(objects.has_collision(gun), Some(true));
+        assert_eq!(objects.moving_speed_near([0.0; 3], WORLD, 5.0, now), 0.0);
+    }
+
+    #[test]
+    fn the_satchel_hangs_on_no_object() {
+        let mut objects = Objects::default();
+        let now = Instant::now();
+        let crate_ = objects.add(spec()).expect("room");
+        let on_crate = Some(ObjectParent::Object(crate_));
+        assert_eq!(
+            objects.check_new_parent(SATCHEL_OBJECT_MODEL, on_crate),
+            Err(ObjectEditError::SatchelOnObject)
+        );
+        assert_eq!(
+            objects.check_new_parent(SATCHEL_OBJECT_MODEL, Some(ObjectParent::Player(1))),
+            Ok(())
+        );
+        let satchel = objects
+            .add(ObjectSpec {
+                model: SATCHEL_OBJECT_MODEL,
+                ..spec()
+            })
+            .expect("room");
+        assert_eq!(
+            objects.attach(satchel, ObjectParent::Object(crate_), [0.0; 3], [0.0; 3], now),
+            Err(ObjectEditError::SatchelOnObject)
+        );
+        objects
+            .attach(satchel, ObjectParent::Vehicle(1), [0.0; 3], [0.0; 3], now)
+            .expect("on a vehicle");
+        let hung = objects.add(spec()).expect("room");
+        objects
+            .attach(hung, ObjectParent::Object(crate_), [0.0; 3], [0.0; 3], now)
+            .expect("free");
+        assert_eq!(
+            objects.set_model(hung, SATCHEL_OBJECT_MODEL, now),
+            Err(ObjectEditError::SatchelOnObject)
         );
     }
 
@@ -2363,7 +2726,7 @@ mod tests {
             Err(ObjectEditError::TooDeep)
         );
         assert_eq!(
-            objects.check_new_parent(Some(ObjectParent::Object(last))),
+            objects.check_new_parent(3095, Some(ObjectParent::Object(last))),
             Err(ObjectEditError::TooDeep)
         );
         assert_eq!(
@@ -2469,9 +2832,9 @@ mod tests {
             .attach(id, ObjectParent::Player(1), [0.0; 3], [0.0; 3], Instant::now())
             .expect("free");
         let players = PlayerSet::default();
-        let vehicles = HashSet::new();
+        let vehicles = IdSet::default();
         let mut shown = HashMap::new();
-        let mut reliable = ReliableEndpoint::new(Instant::now());
+        let mut reliable = ReliableEndpoint::detached(Instant::now());
         let addr: SocketAddr = "127.0.0.1:1".parse().expect("valid");
         let now = Instant::now();
         let mut pass = |scope: WorldScope, shown: &mut HashMap<u32, ShownObject>| {
@@ -2539,7 +2902,7 @@ mod tests {
             .map(|i| (1_000_000 + i, ShownObject { rev: 1, interior: 0 }))
             .collect();
         let players = PlayerSet::default();
-        let vehicles = HashSet::new();
+        let vehicles = IdSet::default();
         let viewer = ObjectViewer {
             id: 1,
             pos: place.pos,
@@ -2547,7 +2910,7 @@ mod tests {
             streamed_players: &players,
             streamed_vehicles: &vehicles,
         };
-        let mut reliable = ReliableEndpoint::new(Instant::now());
+        let mut reliable = ReliableEndpoint::detached(Instant::now());
         let mut out = Vec::new();
         objects.reconcile(
             viewer,
@@ -2832,7 +3195,7 @@ mod tests {
             Err(ObjectEditError::OnBone)
         );
         assert_eq!(
-            objects.check_new_parent(Some(ObjectParent::Object(hat))),
+            objects.check_new_parent(3095, Some(ObjectParent::Object(hat))),
             Err(ObjectEditError::OnBone)
         );
         // Carrying a child, an object does not go onto a bone.
@@ -2906,7 +3269,7 @@ mod tests {
             });
         }
         let viewers: Vec<[f32; 3]> = (0..VIEWERS).map(|_| [next(), next(), 10.0]).collect();
-        let (players, vehicles) = (PlayerSet::default(), HashSet::new());
+        let (players, vehicles) = (PlayerSet::default(), IdSet::default());
         let now = Instant::now();
         let started = Instant::now();
         let placed = objects.places(&ObjectParents::default(), now);

@@ -5,10 +5,11 @@ use crate::event::StudioValueArg;
 use crate::protocol::{
     COLSHAPE_BOX, COLSHAPE_SPHERE, EDIT_COMMIT, EDIT_KIND_COLSHAPE, EDIT_KIND_GANG_ZONE, EDIT_KIND_OBJECT,
     EDIT_KIND_VEHICLE, EDIT_SELECT, STUDIO_CATALOG_GAME, STUDIO_CATALOG_NONE, STUDIO_CATALOG_VEHICLE,
-    STUDIO_FORM_ATTRS, STUDIO_FORM_DETACH, STUDIO_OPEN, STUDIO_PICK, STUDIO_PICKING, STUDIO_ROWS, STUDIO_SET_ATTR,
-    STUDIO_SET_FIELD, STUDIO_SETTING, STUDIO_SOURCE_BUILDING, STUDIO_SOURCE_EFFECT, STUDIO_SOURCE_GAME,
-    STUDIO_SOURCE_LOGIC, STUDIO_SOURCE_PICKUP, STUDIO_SOURCE_VEHICLE, STUDIO_UNSAVED, StudioFieldValue, StudioFormHead,
-    StudioItem, StudioModels, StudioRow, StudioRowsHead, StudioState, StudioText, StudioValue,
+    STUDIO_FORM_ATTRS, STUDIO_FORM_DETACH, STUDIO_OPEN, STUDIO_PICK, STUDIO_PICKING, STUDIO_PLACE_AREA, STUDIO_ROWS,
+    STUDIO_SELECT_GROUP, STUDIO_SET_ATTR, STUDIO_SET_FIELD, STUDIO_SETTING, STUDIO_SOURCE_BUILDING,
+    STUDIO_SOURCE_EFFECT, STUDIO_SOURCE_GAME, STUDIO_SOURCE_LOGIC, STUDIO_SOURCE_PICKUP, STUDIO_SOURCE_VEHICLE,
+    STUDIO_UNSAVED, StudioEntities, StudioFieldValue, StudioFormHead, StudioItem, StudioModels, StudioRow,
+    StudioRowsHead, StudioState, StudioText, StudioValue,
 };
 use crate::test_support::Harness;
 
@@ -207,6 +208,271 @@ fn the_editor_shows_the_gang_zones_of_a_map_to_its_player_and_takes_them_at_the_
 }
 
 #[test]
+fn the_zone_map_draws_new_zones_and_sets_several_in_one_step() {
+    let (mut h, dir, _) = map_editor_world("zone_map");
+    std::fs::write(
+        dir.join("maps").join("zones.toml"),
+        "version = 1\n[[gang_zone]]\nid = \"z1\"\nmin = [10.0, 20.0]\nmax = [110.0, 70.0]\ncolor = 0xFF40A0\n\
+         [[gang_zone]]\nid = \"z2\"\nmin = [200.0, 20.0]\nmax = [300.0, 70.0]\n",
+    )
+    .expect("fixture");
+    // Zone id, min, max, color, alpha.
+    type Shown = (u32, [f32; 2], [f32; 2], u32, u8);
+    let shown = |sends: &[crate::session::Send]| -> Vec<Shown> {
+        sends
+            .iter()
+            .filter_map(|send| match send.packet {
+                Outbound::GangZone {
+                    active: true,
+                    zone_id,
+                    min,
+                    max,
+                    color,
+                    alpha,
+                    ..
+                } => Some((zone_id, min, max, color, alpha)),
+                _ => None,
+            })
+            .collect()
+    };
+    let sends = open_editor(&mut h, "zones");
+    let zones = shown(&sends);
+    let id_at = |x: f32| zones.iter().find(|z| z.1[0] == x).expect("shown").0;
+    let (z1, z2) = (id_at(10.0), id_at(200.0));
+    let event_id = std::cell::Cell::new(0);
+    let send = |h: &mut Harness,
+                action: u8,
+                rev: u32,
+                target: &str,
+                key: &str,
+                value: StudioValue,
+                ids: &[u32],
+                area: [f32; 4]| {
+        event_id.set(event_id.get() + 1);
+        let mut sends = h.session.handle(
+            Inbound::StudioAction {
+                event_id: event_id.get(),
+                action,
+                rev,
+                target: StudioText::new(target).expect("text"),
+                key: StudioText::new(key).expect("text"),
+                value,
+                models: StudioModels::default(),
+                entities: if ids.is_empty() {
+                    StudioEntities::default()
+                } else {
+                    StudioEntities::new(EDIT_KIND_GANG_ZONE, ids).expect("entities")
+                },
+                pos: [area[0], area[1], 0.0],
+                rot: [area[2], area[3], 0.0],
+            },
+            host_addr(1),
+        );
+        sends.extend(crate::event_dispatch::after_packet(&mut h.session, &mut h.host));
+        sends
+    };
+    let colors = |sends: &[crate::session::Send]| {
+        let mut out: Vec<(u32, u32)> = shown(sends).iter().map(|z| (z.0, z.3)).collect();
+        out.sort();
+        out
+    };
+
+    // A rule selected on the Logic tab gives way to the group.
+    assert_eq!(answer_of(&place(&mut h, "logic:rule")).map(|a| a.1), Some(true));
+    let sends = send(
+        &mut h,
+        STUDIO_SELECT_GROUP,
+        0,
+        "",
+        "",
+        StudioValue::None,
+        &[z1, z2],
+        [0.0; 4],
+    );
+    let (head, items) = form_of(&sends).expect("the group's form");
+    assert_eq!(head.title, "2 gang zones");
+    let group = head.id.clone();
+    assert!(group.starts_with("group_"), "{group}");
+    assert!(field(&items, "color").is_some() && field(&items, "alpha").is_some());
+    assert!(
+        field(&items, "name").is_none() && field(&items, "min_x").is_none(),
+        "only what they share"
+    );
+    assert!(state_of(&sends).is_none_or(|s| s.selected.is_empty()), "no single row");
+    assert!(
+        items
+            .iter()
+            .any(|i| matches!(i, StudioItem::Note { text, .. } if text.starts_with("Color differs"))),
+        "colors that differ are named"
+    );
+    let form_rev = head.rev;
+
+    let green = StudioValue::Number(f64::from(0x00FF00u32));
+    let sends = send(
+        &mut h,
+        STUDIO_SET_FIELD,
+        form_rev,
+        &group,
+        "color",
+        green,
+        &[],
+        [0.0; 4],
+    );
+    assert_eq!(answer_of(&sends).map(|a| (a.0, a.1)), Some(("color".into(), true)));
+    assert_eq!(
+        colors(&sends),
+        [(z1, 0x00FF00), (z2, 0x00FF00)],
+        "both change in place and keep their ids"
+    );
+    let state = state_of(&sends).expect("a state");
+
+    let ballas = StudioValue::Text(StudioText::new("ballas").expect("text"));
+    let sends = send(&mut h, STUDIO_SET_ATTR, 0, &group, "gang", ballas, &[], [0.0; 4]);
+    assert_eq!(answer_of(&sends).map(|a| (a.0, a.1)), Some(("attr:gang".into(), true)));
+    assert!(
+        form_of(&sends)
+            .expect("the form again")
+            .1
+            .contains(&StudioItem::Attribute {
+                key: "gang".into(),
+                value: "ballas".into()
+            }),
+        "an attribute all of them hold"
+    );
+    assert_eq!(state_of(&sends).expect("a state").undo, state.undo + 1, "one step");
+
+    let sends = act(&mut h, "undo");
+    assert!(
+        !form_of(&sends)
+            .expect("the form")
+            .1
+            .iter()
+            .any(|i| matches!(i, StudioItem::Attribute { .. })),
+        "one undo takes it from both"
+    );
+    let sends = act(&mut h, "undo");
+    assert_eq!(
+        colors(&sends),
+        [(z1, 0xFF40A0), (z2, 0xFFFFFF)],
+        "one undo takes both colors back"
+    );
+    let sends = act(&mut h, "redo");
+    assert_eq!(colors(&sends), [(z1, 0x00FF00), (z2, 0x00FF00)]);
+    act(&mut h, "redo");
+
+    let sends = send(
+        &mut h,
+        STUDIO_SELECT_GROUP,
+        0,
+        "",
+        "",
+        StudioValue::None,
+        &[z2, z1],
+        [0.0; 4],
+    );
+    let again = form_of(&sends).expect("the group's form").0.id.clone();
+    assert_ne!(again, group, "a new group, a new id");
+    let grove = StudioValue::Text(StudioText::new("grove").expect("text"));
+    let sends = send(&mut h, STUDIO_SET_ATTR, 0, &group, "gang", grove, &[], [0.0; 4]);
+    assert!(
+        answer_of(&sends).is_none(),
+        "the form of the group before edits nothing"
+    );
+    event_id.set(event_id.get() + 1);
+    let mut sends = h.session.handle(
+        Inbound::EntityEdit {
+            event_id: event_id.get(),
+            action: EDIT_SELECT,
+            kind: EDIT_KIND_GANG_ZONE,
+            id: z1,
+            rev: 0,
+            pos: [0.0; 3],
+            rot: [0.0; 3],
+        },
+        host_addr(1),
+    );
+    sends.extend(crate::event_dispatch::after_packet(&mut h.session, &mut h.host));
+    assert_eq!(
+        form_of(&sends).expect("the zone's form").0.id,
+        "z1",
+        "a plain selection ends the group"
+    );
+
+    let sends = send(
+        &mut h,
+        STUDIO_SELECT_GROUP,
+        0,
+        "",
+        "",
+        StudioValue::None,
+        &[z1, 9999],
+        [0.0; 4],
+    );
+    assert_eq!(
+        answer_of(&sends),
+        Some(("select_group".into(), false, crate::roster::STUDIO_NOT_SHOWN.into())),
+        "a zone not shown refuses it whole, and the core says so"
+    );
+
+    let sends = send(
+        &mut h,
+        STUDIO_PLACE_AREA,
+        0,
+        "",
+        "logic:gang_zone",
+        StudioValue::None,
+        &[],
+        [-100.0, -100.0, -50.0, -60.0],
+    );
+    assert_eq!(answer_of(&sends).map(|a| (a.0, a.1)), Some(("place_area".into(), true)));
+    let new_zone = shown(&sends);
+    assert!(
+        new_zone
+            .iter()
+            .any(|z| z.1 == [-100.0, -100.0] && z.2 == [-50.0, -60.0]),
+        "{new_zone:?}"
+    );
+    let new_id = state_of(&sends).expect("a state").selected;
+    assert!(new_id.starts_with('z'), "the new zone is selected: {new_id}");
+
+    assert!(notes(&act(&mut h, "save")).iter().any(|n| n.starts_with("saved")));
+    let saved = std::fs::read_to_string(dir.join("maps").join("zones.toml")).expect("saved");
+    let doc = crate::maps::parse_document(&saved.parse::<toml::Table>().expect("toml")).expect("valid");
+    let zone = |id: &str| doc.gang_zones.iter().find(|z| z.id == id).expect("saved");
+    for id in ["z1", "z2"] {
+        assert_eq!(zone(id).color, 0x00FF00, "{saved}");
+        assert_eq!(
+            zone(id).attrs.get("gang").and_then(|v| v.as_str()),
+            Some("ballas"),
+            "{saved}"
+        );
+    }
+    assert_eq!(
+        (zone(&new_id).min, zone(&new_id).max),
+        ([-100.0, -100.0], [-50.0, -60.0])
+    );
+
+    // A group that loses a zone to an undo takes a new id: the form before it edits nothing.
+    let z3 = new_zone.iter().find(|z| z.1 == [-100.0, -100.0]).expect("shown").0;
+    let sends = send(
+        &mut h,
+        STUDIO_SELECT_GROUP,
+        0,
+        "",
+        "",
+        StudioValue::None,
+        &[z1, z2, z3],
+        [0.0; 4],
+    );
+    let (head, _) = form_of(&sends).expect("the group's form");
+    assert_eq!(head.title, "3 gang zones");
+    let sends = act(&mut h, "undo");
+    let (shrunk, _) = form_of(&sends).expect("the group's form again");
+    assert_eq!(shrunk.title, "2 gang zones");
+    assert_ne!(shrunk.id, head.id, "a group that lost a zone is another group");
+}
+
+#[test]
 fn the_editor_shows_the_colshapes_of_a_map_to_its_player_and_takes_them_at_the_end() {
     let (mut h, dir, _) = map_editor_world("shapes");
     std::fs::write(
@@ -399,6 +665,7 @@ fn studio_do(
             key: key.into(),
             value,
             models: Vec::new(),
+            entities: Vec::new(),
             pos: [0.0; 3],
             rot: [0.0; 3],
         },
@@ -438,6 +705,7 @@ fn place(h: &mut Harness, key: &str) -> Vec<crate::session::Send> {
             key: key.into(),
             value: StudioValueArg::None,
             models: Vec::new(),
+            entities: Vec::new(),
             pos: [pos[0] + 5.0, pos[1], pos[2]],
             rot: [0.0, 0.0, 90.0],
         },
@@ -737,6 +1005,68 @@ fn a_resource_model_opens_places_and_saves_by_its_name() {
     assert!(rows.iter().any(|r| r.id == "o2"), "the attached record stays");
 }
 
+#[test]
+fn the_studio_reloads_a_resource_s_models_and_the_scene_stays() {
+    let (mut h, dir, _) = map_editor_world("reload_models");
+    let props = dir.parent().expect("tag").join("props");
+    std::fs::create_dir_all(&props).expect("fixture");
+    std::fs::write(
+        props.join("resource.toml"),
+        "name = \"props\"\ntype = \"gamemode\"\n\n[server]\nscripts = [\"s.lua\"]\n\n[models.crate]\nmesh = \"crate.glb\"\nbase = 3095\n",
+    )
+    .expect("fixture");
+    std::fs::write(props.join("s.lua"), "").expect("fixture");
+    std::fs::write(props.join("crate.glb"), crate::resource_models::sample_glb()).expect("fixture");
+    h.run_in_dispatch(|h| h.start_resource_from_dir(&props))
+        .0
+        .expect("props starts");
+    let number = h.session.api().resource_model("props", "crate").expect("running");
+    let [x, y, z] = h.session.api().player(PlayerId(0)).expect("player").pos;
+    std::fs::write(
+        dir.join("maps").join("yard.toml"),
+        format!("version = 1\n[[object]]\nid = \"o1\"\nmodel = \"props/crate\"\npos = [{x}, {y}, {z}]\nrot = [0.0, 0.0, 0.0]\n"),
+    )
+    .expect("fixture");
+    open_editor(&mut h, "yard");
+
+    let sends = studio_do(&mut h, "reload_models", "", "props", StudioValueArg::None);
+    assert!(answer_of(&sends).is_none(), "answered when the models are read");
+    let asked = h.host.take_model_reloads();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].1, "props");
+    std::fs::write(
+        props.join("crate.glb"),
+        crate::resource_models::textured_glb("Wood", &crate::resource_models::images::encode_png(1, 1, &[9; 4])),
+    )
+    .expect("edit");
+    let prepared =
+        ResourceHost::prepare_models(&props, &h.host.prepare_options(), &h.host.client_store()).expect("compiles");
+    let (changed, sends) = h.run_in_dispatch(|h| h.reload_models_prepared("props", prepared));
+    assert_eq!(changed.expect("reloads"), ["crate"]);
+    assert!(
+        !objects_shown(&sends).contains(&(number, false)),
+        "the object of the model stays"
+    );
+    let sends = h
+        .run_in_dispatch(|h| h.deliver_model_reload(asked[0].0, Ok(vec!["crate".to_string()])))
+        .1;
+    assert_eq!(
+        answer_of(&sends),
+        Some(("reload_models".into(), true, "reloaded crate".into()))
+    );
+
+    studio_do(&mut h, "reload_models", "", "props", StudioValueArg::None);
+    let asked = h.host.take_model_reloads();
+    let sends = h
+        .run_in_dispatch(|h| h.deliver_model_reload(asked[0].0, Err("model 'crate': its base changed".into())))
+        .1;
+    assert_eq!(
+        answer_of(&sends),
+        Some(("reload_models".into(), false, "model 'crate': its base changed".into()))
+    );
+    assert_eq!(h.session.api().resource_model("props", "crate"), Some(number));
+}
+
 // `n` traffic cones, the second hanging on the first.
 fn cones_map(dir: &std::path::Path, map: &str, n: usize) {
     let mut text = String::from("version = 1\n");
@@ -813,6 +1143,7 @@ fn the_studio_scene_list_comes_in_bounded_pages() {
                 key: String::new(),
                 value: StudioValueArg::Text(text.into()),
                 models,
+                entities: Vec::new(),
                 pos: [0.0; 3],
                 rot: [0.0; 3],
             },
@@ -1441,6 +1772,7 @@ fn the_core_checks_a_studio_action_against_what_its_resource_sent() {
                 key: StudioText::new(key).expect("text"),
                 value,
                 models: StudioModels::default(),
+                entities: StudioEntities::default(),
                 pos: [0.0; 3],
                 rot: [0.0; 3],
             },
@@ -1526,6 +1858,7 @@ fn an_edit_on_the_last_form_is_refused_when_the_next_form_did_not_go() {
             key: StudioText::new("slot_color").expect("text"),
             value: StudioValue::Number(f64::from(0xFF0000u32)),
             models: StudioModels::default(),
+            entities: StudioEntities::default(),
             pos: [0.0; 3],
             rot: [0.0; 3],
         },
@@ -1542,7 +1875,7 @@ fn an_edit_on_the_last_form_is_refused_when_the_next_form_did_not_go() {
 }
 
 #[test]
-fn the_studio_sizes_an_object_and_dresses_its_slots_and_the_map_keeps_them() {
+fn the_studio_sizes_an_object_turns_its_collision_and_dresses_its_slots_and_the_map_keeps_them() {
     let (mut h, dir, _) = map_editor_world("studio_look");
     cones_map(&dir, "look", 3);
     open_editor(&mut h, "look");
@@ -1567,6 +1900,22 @@ fn the_studio_sizes_an_object_and_dresses_its_slots_and_the_map_keeps_them() {
     assert!(matches!(field(&items, "look_slot"), Some(StudioFieldValue::Number { value, .. }) if *value == 2.0));
     let look = h.session.api().object_material(object, 2).flatten().expect("dressed");
     assert_eq!(look.color, Some(0xFF0000));
+    let sends = set_field(&mut h, "o3", "collision", StudioValueArg::Toggle(false));
+    assert_eq!(answer_of(&sends).map(|a| a.1), Some(true));
+    assert_eq!(h.session.api().object_has_collision(object), Some(false));
+    let (_, items) = form_of(&sends).expect("its form");
+    assert!(matches!(
+        field(&items, "collision"),
+        Some(StudioFieldValue::Toggle(false))
+    ));
+    act(&mut h, "undo");
+    assert_eq!(
+        h.session.api().object_has_collision(object),
+        Some(true),
+        "undone in place"
+    );
+    act(&mut h, "redo");
+    assert_eq!(h.session.api().object_has_collision(object), Some(false));
     let sends = set_field(&mut h, "o3", "scale", StudioValueArg::Number(9.9));
     assert!(
         answer_of(&sends).is_some(),
@@ -1581,6 +1930,8 @@ fn the_studio_sizes_an_object_and_dresses_its_slots_and_the_map_keeps_them() {
     assert_eq!(o3.scale, 2.0);
     assert_eq!(o3.materials.len(), 1);
     assert_eq!((o3.materials[0].slot, o3.materials[0].color), (2, Some(0xFF0000)));
+    assert!(!o3.collision);
+    assert!(doc.objects.iter().filter(|o| o.id != "o3").all(|o| o.collision));
 
     // A mode loads the map with them.
     let (loaded, _) = h
@@ -1590,6 +1941,7 @@ fn the_studio_sizes_an_object_and_dresses_its_slots_and_the_map_keeps_them() {
         .expect("fits");
     let loaded_o3 = loaded.objects[doc.objects.iter().position(|o| o.id == "o3").expect("o3")];
     assert_eq!(h.session.api().object_scale(loaded_o3), Some(2.0));
+    assert_eq!(h.session.api().object_has_collision(loaded_o3), Some(false));
     assert_eq!(
         h.session
             .api()
@@ -1605,6 +1957,10 @@ fn the_studio_sizes_an_object_and_dresses_its_slots_and_the_map_keeps_them() {
     let (head, items) = form_of(&on(&mut h, "select", "o3")).expect("its form");
     assert_eq!(head.id, "o3");
     assert!(matches!(field(&items, "scale"), Some(StudioFieldValue::Number { value, .. }) if *value == 2.0));
+    assert!(matches!(
+        field(&items, "collision"),
+        Some(StudioFieldValue::Toggle(false))
+    ));
 }
 
 // The removals shown to the player in this sends: (removal id, active).
@@ -1738,6 +2094,90 @@ dlmp.add_event_handler('studio_action', dlmp.root, function() heard = heard + 1 
         })
         .0;
     assert_eq!(heard, 0);
+}
+
+#[test]
+fn a_group_with_a_zone_of_another_resource_is_dropped_whole() {
+    let (mut h, dir, _) = map_editor_world("studio_group_foreign");
+    std::fs::write(
+        dir.join("maps").join("zones.toml"),
+        "version = 1\n[[gang_zone]]\nid = \"z1\"\nmin = [10.0, 20.0]\nmax = [110.0, 70.0]\n\
+         [[gang_zone]]\nid = \"z2\"\nmin = [200.0, 20.0]\nmax = [300.0, 70.0]\n",
+    )
+    .expect("fixture");
+    let other = dir.parent().expect("tag dir").join("zones_owner");
+    std::fs::create_dir_all(&other).expect("fixture");
+    std::fs::write(
+        other.join("resource.toml"),
+        "name = \"zones_owner\"\ntype = \"gamemode\"\n\n[server]\nscripts = [\"s.lua\"]\n",
+    )
+    .expect("fixture");
+    std::fs::write(
+        other.join("s.lua"),
+        "dlmp.add_event_handler('resource_start', dlmp.resource_root, function()\n\
+         zone = dlmp.create_gang_zone({ min_x = 400, min_y = 0, max_x = 500, max_y = 100 })\n\
+         end)\n",
+    )
+    .expect("fixture");
+    let owner = h
+        .run_in_dispatch(|h| h.start_resource_from_dir(&other))
+        .0
+        .expect("started");
+    let foreign = h
+        .run_in_dispatch(|h| {
+            h.vm_of(owner)
+                .expect("vm")
+                .load("return zone:id()")
+                .eval::<u32>()
+                .expect("id")
+        })
+        .0;
+    let sends = open_editor(&mut h, "zones");
+    let mut ids: Vec<u32> = sends
+        .iter()
+        .filter_map(|send| match send.packet {
+            Outbound::GangZone {
+                active: true, zone_id, ..
+            } if zone_id != foreign => Some(zone_id),
+            _ => None,
+        })
+        .collect();
+    ids.sort();
+    ids.dedup();
+    let group = |h: &mut Harness, ids: &[u32]| {
+        studio_event(
+            h,
+            crate::event::StudioAction {
+                action: "select_group",
+                target: String::new(),
+                key: String::new(),
+                value: StudioValueArg::None,
+                models: Vec::new(),
+                entities: ids
+                    .iter()
+                    .map(|id| crate::event::EditEntity::GangZone(crate::ids::GangZoneId(*id)))
+                    .collect(),
+                pos: [0.0; 3],
+                rot: [0.0; 3],
+            },
+        )
+    };
+    let sends = group(&mut h, &[ids[0], foreign]);
+    assert!(form_of(&sends).is_none(), "the session's resource never hears it");
+    assert_eq!(
+        answer_of(&sends),
+        Some(("select_group".into(), false, "only zones of this map".into())),
+        "the core refuses it, so the map ends its group"
+    );
+    let sends = group(&mut h, &ids);
+    assert_eq!(form_of(&sends).expect("the group's form").0.title, "2 gang zones");
+    // Another interior takes the zones off the map, and the group with them.
+    let sends = studio_do(&mut h, "setting", "", "interior", StudioValueArg::Integer(3));
+    assert_eq!(answer_of(&sends).map(|a| a.1), Some(true));
+    assert!(
+        form_of(&sends).expect("the form goes").0.id.is_empty(),
+        "no zone of the group is on the map"
+    );
 }
 
 #[test]
@@ -2109,6 +2549,7 @@ fn the_core_checks_a_block_and_a_pick_against_the_rule_s_last_form() {
                 key: StudioText::new(key).expect("text"),
                 value,
                 models: StudioModels::default(),
+                entities: StudioEntities::default(),
                 pos: [0.0; 3],
                 rot: [0.0; 3],
             },
@@ -2578,6 +3019,7 @@ fn a_rule_picks_any_variable_or_timer_from_its_row() {
                 key: String::new(),
                 value: StudioValueArg::Text(text.into()),
                 models: Vec::new(),
+                entities: Vec::new(),
                 pos: [0.0; 3],
                 rot: [0.0; 3],
             },
@@ -2664,6 +3106,7 @@ fn only_a_reference_that_may_name_nothing_takes_no_value() {
                 key: StudioText::new(key).expect("text"),
                 value: StudioValue::None,
                 models: StudioModels::default(),
+                entities: StudioEntities::default(),
                 pos: [0.0; 3],
                 rot: [0.0; 3],
             },

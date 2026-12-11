@@ -1,6 +1,7 @@
 # The server loop is a library type; the binary only wires it
 
-Status: Accepted (2026-11-26)
+Status: Accepted (2026-11-26); revised 2026-12-11: the game socket's send side belongs to sender threads
+([ADR 0112](0112-overload-sheds-frames-not-players.md))
 
 ## Context
 
@@ -13,9 +14,10 @@ console had to copy the branch it exercised, so the test and the real loop could
 
 ## Decision
 
-- **`ServerLoop` lives in the library (`src/server_loop/`).** It owns the game socket's send side, the `Session`, the
+- **`ServerLoop` lives in the library (`src/server_loop/`).** It owns the game listener, which hands the loop's
+  datagrams to its sender threads ([ADR 0112](0112-overload-sheds-frames-not-players.md)), the `Session`, the
   `ResourceHost`, the control hub and the performance counters. Voice rides the game connection's listener
-  ([ADR 0067](0067-voice-on-the-game-connection.md)).
+  ([ADR 0051](0051-server-relayed-voice-chat.md)).
 - **One step function.** A private `step` sets the time, runs the input, counts the step and processes the outputs of
   voice chat and the control channel. Each input has its own method, and every `select!` branch calls one of them. A
   server-list query is counted for the report but opens no step: it reads no state the step time moves.

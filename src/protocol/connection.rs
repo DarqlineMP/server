@@ -180,6 +180,8 @@ const PKT_AUTH_ACCEPTED: u8 = 0xA1;
 
 const PKT_AUTH_ASSERTION: u8 = 0xA2;
 
+const PKT_JOIN_QUEUED: u8 = 0xC5;
+
 /// A nickname is 3..=32 Unicode scalar values (and at most `NAME_LEN` bytes of UTF-8).
 pub const MIN_NAME_CHARS: usize = 3;
 
@@ -430,6 +432,11 @@ impl Outbound {
                 b.u8(u8::from(voice));
                 b.finish()
             }
+            Outbound::JoinQueued { ahead } => {
+                let mut b = Writer::new(PKT_JOIN_QUEUED);
+                b.put(ahead);
+                b.finish()
+            }
             Outbound::PlayerLeave { id, player_token } => {
                 let mut b = Writer::new(PKT_PLAYER_LEAVE);
                 b.put(id);
@@ -504,6 +511,11 @@ impl Outbound {
                     nonce: r.u32()?,
                     rtt_ms: r.u16()?,
                 };
+                r.finish(packet)
+            }
+            PKT_JOIN_QUEUED => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::JoinQueued { ahead: r.u16()? };
                 r.finish(packet)
             }
             PKT_PLAYER_LEAVE => {

@@ -42,6 +42,7 @@ impl Roster {
                 self.push_syncer_change(v.id, syncer, v.syncer);
             }
         }
+        self.drop_stale_wheel_sources();
     }
 
     // One syncer change per vehicle and step: its first previous and its last syncer; a vehicle back with the syncer it
@@ -95,8 +96,10 @@ impl Roster {
         }
         let r2 = VEHICLE_SYNCER_DISTANCE * VEHICLE_SYNCER_DISTANCE;
         let dist2 = |c: &Client| (0..3).map(|i| (c.player.last_pos[i] - v.pos[i]).powi(2)).sum::<f32>();
+        // Its viewers rather than every client: the vehicle is streamed to each candidate.
         let candidates = || {
-            self.clients.values().filter(|c| {
+            let viewers = self.viewers.of_vehicle(v.id);
+            viewers.iter().filter_map(|id| self.clients.by_id(id)).filter(|c| {
                 c.player.is_spawned()
                     && c.player.is_alive()
                     && !c.player.inactive()
@@ -153,7 +156,7 @@ impl Roster {
 
     /// The RC player `player_id` drives remotely, if any.
     pub(crate) fn remote_vehicle_of(&self, player_id: u32) -> Option<u32> {
-        self.vehicles.iter().find(|v| v.remote == Some(player_id)).map(|v| v.id)
+        self.vehicles.remote_of(player_id)
     }
 
     /// Hands RC `vehicle_id` to `player_id` to drive remotely (any RC it drove before is let go). The player stands on
@@ -173,9 +176,7 @@ impl Roster {
         if !self.send_remote(player_id, Some(vehicle_id), detonation, now, &mut out) {
             return Err(RemoteError::QueueFull);
         }
-        if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vehicle_id) {
-            v.remote = Some(player_id);
-        }
+        self.vehicles.set_remote(vehicle_id, Some(player_id));
         out.extend(self.reconcile_streaming());
         Ok(out)
     }
@@ -227,9 +228,7 @@ impl Roster {
     /// Takes back the RC `player_id` drives remotely: its id and the sends, None when it drives none.
     pub(crate) fn release_remote(&mut self, player_id: u32) -> Option<(u32, Vec<Send>)> {
         let vehicle_id = self.remote_vehicle_of(player_id)?;
-        if let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vehicle_id) {
-            v.remote = None;
-        }
+        self.vehicles.set_remote(vehicle_id, None);
         let mut out = Vec::new();
         self.send_remote(player_id, None, false, self.now, &mut out);
         out.extend(self.reconcile_streaming());
@@ -246,10 +245,8 @@ impl Roster {
     // Takes RC `vehicle_id` back from whoever drives it, without a streaming pass (its caller makes one).
     pub(super) fn release_remote_vehicle(&mut self, vehicle_id: u32) -> Vec<Send> {
         let mut out = Vec::new();
-        let Some(v) = self.vehicles.iter_mut().find(|v| v.id == vehicle_id) else {
-            return out;
-        };
-        if let Some(driver) = v.remote.take() {
+        if let Some(driver) = self.vehicles.get(vehicle_id).and_then(|v| v.remote) {
+            self.vehicles.set_remote(vehicle_id, None);
             self.send_remote(driver, None, false, self.now, &mut out);
         }
         out
@@ -258,7 +255,7 @@ impl Roster {
     /// Whether the fire key and a crash blow RC `vehicle_id` up; its driver takes the change at once. None if no such
     /// vehicle.
     pub(crate) fn set_rc_detonation(&mut self, vehicle_id: u32, on: bool) -> Option<Vec<Send>> {
-        let v = self.vehicles.iter_mut().find(|v| v.id == vehicle_id)?;
+        let v = self.vehicles.get_mut(vehicle_id)?;
         let mut out = Vec::new();
         if v.rc_detonation == on {
             return Some(out);
@@ -282,10 +279,10 @@ impl Roster {
     /// Takes RC `vehicle_id` back from its driver when it got farther from the driver's body than the RC range: the
     /// driver and the sends, None while in range (or nobody drives it).
     pub(crate) fn release_remote_out_of_range(&mut self, vehicle_id: u32) -> Option<(u32, Vec<Send>)> {
-        let v = self.vehicle(vehicle_id)?;
-        let driver = v.remote?;
+        let v = self.vehicles.get(vehicle_id)?;
+        let (driver, pos) = (v.remote?, v.pos);
         let body = self.clients.by_id(driver)?.player.last_pos;
-        if dist2(body, v.pos) <= self.rc_range * self.rc_range {
+        if dist2(body, pos) <= self.rc_range * self.rc_range {
             return None;
         }
         self.release_remote(driver).map(|(_, out)| (driver, out))

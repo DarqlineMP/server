@@ -1,0 +1,54 @@
+[package]
+name = "darqlinemp-fuzz"
+version = "0.0.0"
+edition = "2024"
+description = "Fuzz targets for what the server reads from the network: the game connection's datagrams and the packets"
+license = "MPL-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
+darqlinemp-game = { path = "../game", features = ["test-support"] }
+darqlinemp-server = { path = ".." }
+
+# A workspace of its own: cargo-fuzz builds it with coverage instrumentation, apart from the server's.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "handshake_request"
+path = "fuzz_targets/handshake_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "handshake_answer"
+path = "fuzz_targets/handshake_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session_datagram"
+path = "fuzz_targets/session_datagram.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "query_request"
+path = "fuzz_targets/query_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inbound"
+path = "fuzz_targets/inbound.rs"
+test = false
+doc = false
+bench = false

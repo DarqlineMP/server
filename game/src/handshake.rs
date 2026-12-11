@@ -8,47 +8,48 @@ use std::time::{Duration, Instant};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use snow::{Builder, HandshakeState};
+use snow::HandshakeState;
 
-use crate::mask::{self, Mask, random, random_len};
+use crate::mask::{self, Mask};
+use crate::random::Random;
 use crate::session::{Connection, MASK_KEY_LEN};
 use crate::{BINDING_LEN, IDENTITY_LEN};
 
-const NOISE: &str = "Noise_NN_25519_ChaChaPoly_BLAKE2s";
+const NOISE: &str = "Noise_NN_25519_AESGCM_BLAKE2s";
 /// Mixed into the handshake hash with the server's identity key.
 const PROLOGUE: &[u8] = b"DarqlineMP game\0";
 /// What the server's signature covers before the handshake hash.
 const SIGNATURE_CONTEXT: &[u8] = b"DarqlineMP game handshake\0";
 
-const COOKIE_REQUEST: u8 = 1;
-const COOKIE: u8 = 2;
-const INIT: u8 = 3;
-const RESPONSE: u8 = 4;
+pub const COOKIE_REQUEST: u8 = 1;
+pub const COOKIE: u8 = 2;
+pub const INIT: u8 = 3;
+pub const RESPONSE: u8 = 4;
 
-const NONCE_LEN: usize = 16;
-const COOKIE_LEN: usize = 16;
+pub const NONCE_LEN: usize = 16;
+pub const COOKIE_LEN: usize = 16;
 /// Noise NN's first message: the client's ephemeral key.
-const FIRST_LEN: usize = 32;
+pub(crate) const FIRST_LEN: usize = 32;
 /// The payload of Noise NN's second message: the packet number mask keys, client's then server's.
-const KEYS_LEN: usize = 2 * MASK_KEY_LEN;
+pub(crate) const KEYS_LEN: usize = 2 * MASK_KEY_LEN;
 /// Noise NN's second message: the server's ephemeral key and the sealed keys.
-const SECOND_LEN: usize = 32 + KEYS_LEN + 16;
-const SIGNATURE_LEN: usize = 64;
+pub(crate) const SECOND_LEN: usize = 32 + KEYS_LEN + 16;
+pub(crate) const SIGNATURE_LEN: usize = 64;
 
-const COOKIE_REPLY_LEN: usize = mask::OVERHEAD + NONCE_LEN + COOKIE_LEN;
-const RESPONSE_LEN: usize = mask::OVERHEAD + SECOND_LEN + SIGNATURE_LEN;
+pub(crate) const COOKIE_REPLY_LEN: usize = mask::OVERHEAD + NONCE_LEN + COOKIE_LEN;
+pub(crate) const RESPONSE_LEN: usize = mask::OVERHEAD + SECOND_LEN + SIGNATURE_LEN;
 /// The lengths a client pads its cookie request and its handshake to: never shorter than the answers.
-const COOKIE_REQUEST_LENS: (usize, usize) = (96, 192);
-const INIT_LENS: (usize, usize) = (256, 384);
+pub(crate) const COOKIE_REQUEST_LENS: (usize, usize) = (96, 192);
+pub(crate) const INIT_LENS: (usize, usize) = (256, 384);
 
 /// A cookie stays valid for one to two of these from when the server gave it.
 const COOKIE_ROTATION: Duration = Duration::from_secs(60);
 
-fn noise() -> Builder<'static> {
-    Builder::new(NOISE.parse().expect("a valid Noise pattern"))
+pub(crate) fn noise(random: &Random) -> snow::Builder<'static> {
+    random.noise(NOISE.parse().expect("a valid Noise pattern"))
 }
 
-fn prologue(identity: &[u8; IDENTITY_LEN]) -> Vec<u8> {
+pub(crate) fn prologue(identity: &[u8; IDENTITY_LEN]) -> Vec<u8> {
     [PROLOGUE, identity.as_slice()].concat()
 }
 
@@ -71,6 +72,7 @@ pub enum ClientStep {
 
 /// The client's end of a handshake with the holder of one identity key.
 pub struct ClientHandshake {
+    random: Random,
     mask: Mask,
     identity: VerifyingKey,
     prologue: Vec<u8>,
@@ -82,8 +84,19 @@ pub struct ClientHandshake {
 impl ClientHandshake {
     /// None when `identity` is no Ed25519 key.
     pub fn new(identity: &[u8; IDENTITY_LEN]) -> Option<ClientHandshake> {
+        Self::drawing(identity, Random::OS)
+    }
+
+    /// `new` with its randomness from `random`.
+    #[cfg(feature = "test-support")]
+    pub fn with_random(identity: &[u8; IDENTITY_LEN], random: Random) -> Option<ClientHandshake> {
+        Self::drawing(identity, random)
+    }
+
+    fn drawing(identity: &[u8; IDENTITY_LEN], random: Random) -> Option<ClientHandshake> {
         let verifying = VerifyingKey::from_bytes(identity).ok()?;
         let mut handshake = ClientHandshake {
+            random,
             mask: Mask::new(identity),
             identity: verifying,
             prologue: prologue(identity),
@@ -97,12 +110,13 @@ impl ClientHandshake {
 
     // Back to the cookie request, with a new nonce.
     fn restart(&mut self) {
-        random(&mut self.nonce);
+        self.random.fill(&mut self.nonce);
         self.noise = None;
         self.datagram = self.mask.seal(
+            &self.random,
             COOKIE_REQUEST,
             &self.nonce,
-            random_len(COOKIE_REQUEST_LENS.0, COOKIE_REQUEST_LENS.1),
+            self.random.between(COOKIE_REQUEST_LENS.0, COOKIE_REQUEST_LENS.1),
         );
     }
 
@@ -125,7 +139,7 @@ impl ClientHandshake {
     }
 
     fn start(&mut self, cookie: &[u8]) -> ClientStep {
-        let Ok(mut noise) = noise()
+        let Ok(mut noise) = noise(&self.random)
             .prologue(&self.prologue)
             .and_then(|builder| builder.build_initiator())
         else {
@@ -137,9 +151,12 @@ impl ClientHandshake {
             return ClientStep::Ignored;
         }
         let first = &first[..FIRST_LEN];
-        self.datagram = self
-            .mask
-            .seal(INIT, &[cookie, first].concat(), random_len(INIT_LENS.0, INIT_LENS.1));
+        self.datagram = self.mask.seal(
+            &self.random,
+            INIT,
+            &[cookie, first].concat(),
+            self.random.between(INIT_LENS.0, INIT_LENS.1),
+        );
         self.noise = Some(noise);
         ClientStep::Send
     }
@@ -188,6 +205,7 @@ pub enum Request {
 
 /// The server's end of every handshake.
 pub struct Responder {
+    random: Random,
     mask: Mask,
     signing: SigningKey,
     prologue: Vec<u8>,
@@ -202,11 +220,22 @@ pub struct Responder {
 impl Responder {
     /// The responder for the holder of the Ed25519 secret key `seed`.
     pub fn new(seed: &[u8; 32], now: Instant) -> Responder {
+        Self::drawing(seed, now, Random::OS)
+    }
+
+    /// `new` with its randomness from `random`.
+    #[cfg(feature = "test-support")]
+    pub fn with_random(seed: &[u8; 32], now: Instant, random: Random) -> Responder {
+        Self::drawing(seed, now, random)
+    }
+
+    fn drawing(seed: &[u8; 32], now: Instant, random: Random) -> Responder {
         let signing = SigningKey::from_bytes(seed);
         let identity = signing.verifying_key().to_bytes();
         let mut secret = [0u8; 32];
-        random(&mut secret);
+        random.fill(&mut secret);
         Responder {
+            random,
             mask: Mask::new(&identity),
             signing,
             prologue: prologue(&identity),
@@ -240,9 +269,10 @@ impl Responder {
         self.rotate(now);
         let cookie = cookie(&self.secret, from);
         self.mask.seal(
+            &self.random,
             COOKIE,
             &[nonce.as_slice(), cookie.as_slice()].concat(),
-            random_len(COOKIE_REPLY_LEN, len),
+            self.random.between(COOKIE_REPLY_LEN, len),
         )
     }
 
@@ -267,13 +297,13 @@ impl Responder {
         if !self.knows(cookie, from, now) {
             return None;
         }
-        let mut noise = noise()
+        let mut noise = noise(&self.random)
             .prologue(&self.prologue)
             .and_then(|builder| builder.build_responder())
             .ok()?;
         noise.read_message(first, &mut []).ok()?;
         let mut keys = [0u8; KEYS_LEN];
-        random(&mut keys);
+        self.random.fill(&mut keys);
         let mut second = [0u8; SECOND_LEN];
         if noise.write_message(&keys, &mut second).ok()? != SECOND_LEN {
             return None;
@@ -284,9 +314,10 @@ impl Responder {
         let transport = noise.into_stateless_transport_mode().ok()?;
         let (theirs, mine) = split_keys(&keys);
         let answer = self.mask.seal(
+            &self.random,
             RESPONSE,
             &[second.as_slice(), signature.as_slice()].concat(),
-            random_len(RESPONSE_LEN, len),
+            self.random.between(RESPONSE_LEN, len),
         );
         Some((Connection::new(transport, mine, theirs, binding), answer))
     }
@@ -295,7 +326,7 @@ impl Responder {
         if now.saturating_duration_since(self.rotated) >= COOKIE_ROTATION {
             self.previous = self.secret;
             self.previous_made = self.rotated;
-            random(&mut self.secret);
+            self.random.fill(&mut self.secret);
             self.rotated = now;
         }
     }
@@ -342,6 +373,7 @@ fn valid(secret: &[u8; 32], from: SocketAddr, cookie: &[u8; COOKIE_LEN]) -> bool
 mod tests {
     use super::*;
     use crate::Frame;
+    use crate::session::{CLOSE_AT, SEAL_LIMIT};
 
     const SEED: [u8; 32] = [3; 32];
 
@@ -383,6 +415,22 @@ mod tests {
         assert_eq!(s.opener.open(&up), Some((Frame::Hello, b"hello".to_vec())));
         let down = s.sealer.seal(Frame::Packet, b"answer").unwrap();
         assert_eq!(c.opener.open(&down), Some((Frame::Packet, b"answer".to_vec())));
+    }
+
+    #[test]
+    fn a_key_seals_up_to_its_limit_and_asks_for_the_close_before() {
+        let mut server = Responder::new(&SEED, Instant::now());
+        let mut client = ClientHandshake::new(&identity()).unwrap();
+        let (mut c, s) = handshake(&mut server, &mut client);
+        s.sealer.skip_to(CLOSE_AT - 1);
+        assert!(!s.sealer.spent());
+        let last_before = s.sealer.seal(Frame::Packet, b"x").unwrap();
+        assert!(s.sealer.spent());
+        assert_eq!(c.opener.open(&last_before), Some((Frame::Packet, b"x".to_vec())));
+        s.sealer.skip_to(SEAL_LIMIT - 1);
+        let last = s.sealer.seal(Frame::Close, b"\x08").unwrap();
+        assert_eq!(c.opener.open(&last), Some((Frame::Close, b"\x08".to_vec())));
+        assert_eq!(s.sealer.seal(Frame::Close, b"\x08"), None, "past the limit");
     }
 
     #[test]
@@ -479,9 +527,9 @@ mod tests {
     #[test]
     fn a_short_request_gets_no_answer() {
         let server = Responder::new(&SEED, Instant::now());
-        let short = Mask::new(&identity()).seal(COOKIE_REQUEST, &[0; NONCE_LEN], 0);
+        let short = Mask::new(&identity()).seal(&Random::OS, COOKIE_REQUEST, &[0; NONCE_LEN], 0);
         assert_eq!(server.open(&short), None);
-        let short = Mask::new(&identity()).seal(INIT, &[0; COOKIE_LEN + FIRST_LEN], 0);
+        let short = Mask::new(&identity()).seal(&Random::OS, INIT, &[0; COOKIE_LEN + FIRST_LEN], 0);
         assert_eq!(server.open(&short), None);
     }
 
@@ -490,7 +538,7 @@ mod tests {
         let mut client = ClientHandshake::new(&identity()).unwrap();
         let mask = Mask::new(&identity());
         assert!(matches!(
-            client.handle(&mask.seal(COOKIE, &[0; NONCE_LEN + COOKIE_LEN], 0)),
+            client.handle(&mask.seal(&Random::OS, COOKIE, &[0; NONCE_LEN + COOKIE_LEN], 0)),
             ClientStep::Ignored
         ));
         assert!(matches!(client.handle(&[0u8; 120]), ClientStep::Ignored));
