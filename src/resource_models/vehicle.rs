@@ -2090,11 +2090,14 @@ mod tests {
 
     #[test]
     fn frames_within_the_triangle_limit_each_but_over_it_together_are_refused() {
-        // One triangle repeated 13200 times on each of five frames: 66000 in all.
+        // One triangle repeated 13200 times on each of five frames: 66000 in all. The glb brings its normals and
+        // tangents: MikkTSpace takes time with the square of the triangles around a vertex.
         let mut bin = Vec::new();
         [[0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
             .iter()
+            .chain(&[[0f32, 0.0, 1.0]; 3])
             .flatten()
+            .chain([[1f32, 0.0, 0.0, 1.0]; 3].iter().flatten())
             .for_each(|f| bin.extend_from_slice(&f.to_le_bytes()));
         for _ in 0..13200 {
             [0u16, 1, 2]
@@ -2105,10 +2108,14 @@ mod tests {
             r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0,1,2,3,4]}}],
             "nodes":[{{"name":"chassis","mesh":0}},{{"name":"wheel_lf","mesh":0}},{{"name":"wheel_rf","mesh":0}},
                      {{"name":"wheel_lb","mesh":0}},{{"name":"wheel_rb","mesh":0}}],
-            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TANGENT":2}},"indices":3}}]}}],
             "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
-                         {{"bufferView":1,"componentType":5123,"count":39600,"type":"SCALAR"}}],
-            "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":79200}}],
+                         {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},
+                         {{"bufferView":2,"componentType":5126,"count":3,"type":"VEC4"}},
+                         {{"bufferView":3,"componentType":5123,"count":39600,"type":"SCALAR"}}],
+            "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":36}},
+                           {{"buffer":0,"byteOffset":72,"byteLength":48}},
+                           {{"buffer":0,"byteOffset":120,"byteLength":79200}}],
             "buffers":[{{"byteLength":{}}}]}}"#,
             bin.len()
         );

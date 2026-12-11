@@ -113,7 +113,10 @@ jobs:
       # The server user and database the operator would make (docs/server/configuration.md).
       - env:
           SERVER: ${{ matrix.server }}
-        run: echo "DLMP_TEST_MYSQL=$(sh scripts/mysql-for-tests.sh start $SERVER)" >> "$GITHUB_ENV"
+        # The assignment fails the step when the database does not start, instead of testing against none.
+        run: |
+          url=$(sh scripts/mysql-for-tests.sh start $SERVER)
+          echo "DLMP_TEST_MYSQL=$url" >> "$GITHUB_ENV"
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

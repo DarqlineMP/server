@@ -29,9 +29,23 @@ esac
 name="darqlinemp-test-$product-$version"
 port=${4:-$((55500 + offset))}
 
+# Docker Hub fails a pull now and then: try a few times before giving up.
+pull() {
+	tries=0
+	until docker pull -q "$1" >/dev/null; do
+		tries=$((tries + 1))
+		if [ "$tries" -ge 5 ]; then
+			echo "could not pull $1" >&2
+			exit 1
+		fi
+		sleep $((tries * 15))
+	done
+}
+
 case "$command" in
 start)
 	docker rm -f "$name" >/dev/null 2>&1 || true
+	pull "$product:$version"
 	if [ "$product" = mysql ]; then
 		docker run -d --rm --name "$name" -e MYSQL_ROOT_PASSWORD=root -p "127.0.0.1:$port:3306" "mysql:$version" >/dev/null
 		client=mysql

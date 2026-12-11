@@ -559,9 +559,11 @@ mod tests {
 
     #[tokio::test]
     async fn silent_connections_hold_no_slot_and_lose_their_place() {
+        // The listener takes connections in the order they were made, so the places fill without waiting; the request
+        // time only has to outlast the checks below on a loaded machine.
         let limits = Limits {
             waiting_per_ip: 6,
-            request: Duration::from_millis(400),
+            request: Duration::from_secs(2),
             ..Limits::SERVER
         };
         let addr = start(limits).await;
@@ -570,17 +572,15 @@ mod tests {
         for _ in 0..5 {
             silent.push(TcpStream::connect(addr).await.unwrap());
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(status(&get(addr, INDEX).await), "HTTP/1.1 200 OK");
         // Past the address's waiting places a connection is closed unanswered; another address is served.
         silent.push(TcpStream::connect(addr).await.unwrap());
-        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(get(addr, INDEX).await.is_empty());
         assert_eq!(status(&get_from(OTHER, addr, INDEX).await), "HTTP/1.1 200 OK");
         // A silent connection is closed when its request time is over, and its place goes back.
         for mut stream in silent {
             let mut byte = [0u8; 1];
-            let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut byte)).await;
+            let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut byte)).await;
             assert!(matches!(read, Ok(Ok(0) | Err(_))), "{read:?}");
         }
         assert_eq!(status(&get(addr, INDEX).await), "HTTP/1.1 200 OK");
