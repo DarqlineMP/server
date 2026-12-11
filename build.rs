@@ -10,7 +10,12 @@ fn main() {
     let build_id = env::var("DARQLINEMP_BUILD_ID").unwrap_or_else(|_| "dev".to_string());
     println!("cargo:rustc-env=DARQLINEMP_BUILD_ID={build_id}");
 
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "linux" {
+        // intel_tex_2 links its prebuilt C++ ASTC encoder without the C++ runtime on Linux.
+        println!("cargo:rustc-link-lib=stdc++");
+    }
+    if target_os != "windows" {
         return;
     }
     let version = env::var("CARGO_PKG_VERSION").expect("cargo sets CARGO_PKG_VERSION");

@@ -299,7 +299,7 @@ pub(crate) fn level_distances(levels: usize, radius: f32, declared: Option<&[f32
         return Ok(Vec::new());
     }
     // Clients switch levels by how large the intact look's bounding sphere looks: one without size never switches.
-    if !(radius > 0.0) {
+    if radius.is_nan() || radius <= 0.0 {
         return Err(bad(
             "the glb has levels of detail, but its intact look has no size to switch them by",
         ));
@@ -2910,9 +2910,12 @@ mod tests {
         )
     }
 
-    /// Each level of a model file: its vertex and triangle counts, its distance and each triangle's corners, material
-    /// and group. Checks that the levels end the file.
-    fn levels_of(b: &[u8]) -> Vec<(u16, u16, f32, Vec<([u16; 3], u8, u8)>)> {
+    /// A level of a model file: its vertex and triangle counts, its distance and each triangle's corners, material and
+    /// group.
+    type Level = (u16, u16, f32, Vec<([u16; 3], u8, u8)>);
+
+    /// Each level of a model file. Checks that the levels end the file.
+    fn levels_of(b: &[u8]) -> Vec<Level> {
         let n = |at: usize| usize::from(read_u16(b, at));
         let mut at = HEADER
             + n(8) * VERTEX
