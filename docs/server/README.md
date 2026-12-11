@@ -218,7 +218,7 @@ time they start the launcher. From then on they can't join a server on the old r
 as incompatible.
 
 The server prints its version and protocol revision when it starts and on the `version` command:
-`DarqlineMP server v0.1.0-alpha.3 (build …), protocol v186`. In the launcher, **Settings** shows the revision of the
+`DarqlineMP server v0.1.0-alpha.4 (build …), protocol v240`. In the launcher, **Settings** shows the revision of the
 installed client, and a server's details show the server's revision next to it. The [protocol](../protocol/README.md)
 documents the current revision.
 

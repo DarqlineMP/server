@@ -608,7 +608,7 @@ fn add_mikk_tangents(
         return Ok(());
     }
     let mut tris: Vec<[u16; 3]> = computed.iter().map(|&k| triangles[k].0).collect();
-    let corners = tangents::corner_tangents(|i| (vertices[i].position, vertices[i].normal, vertices[i].uv), &tris)?;
+    let corners = tangents::corner_tangents(|i| (vertices[i].position, vertices[i].normal, vertices[i].uv), &tris);
     tangents::place_tangents(&mut tris, &corners, |v, tangent, first| {
         let v = usize::from(v);
         if first {

@@ -1406,7 +1406,7 @@ impl<'a> Glb<'a> {
                 )
             },
             &tris,
-        )?;
+        );
         let corners: Vec<[f32; 4]> = corners
             .into_iter()
             .zip(tris.iter().flatten())

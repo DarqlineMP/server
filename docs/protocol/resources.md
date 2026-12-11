@@ -214,9 +214,12 @@ map. The server takes the glb's `NORMAL` and `TANGENT`, turned with their node; 
 direction takes the area-weighted normal of the triangles around it. The primitives of a mesh without tangents, or
 without normals, take MikkTSpace tangents computed over all of them together, as Blender bakes a mesh across its
 materials, in the mesh's own space before its node's transform (a ped's in its rest pose) and with `1 - v` (texture
-coordinates with V up, as Blender bakes against). A vertex whose corners take different tangents is written once for
-each. The client refuses a file with a normal or tangent whose squared length is 0.001 or more from 1, a tangent whose
-dot product with the normal is 0.001 or more from 0, or a sign of another value, and draws the frames as they are.
+coordinates with V up, as Blender bakes against). MikkTSpace splits apart the triangles around a vertex whose tangents
+or bitangents point opposite ways to within 32-bit float rounding; where more than 64 triangles around a vertex would
+share its tangent, the server does not, since that split takes time with the square of the triangles, and such
+triangles there share one tangent. A vertex whose corners take different tangents is written once for each.
+The client refuses a file with a normal or tangent whose squared length is 0.001 or more from 1, a tangent whose dot
+product with the normal is 0.001 or more from 0, or a sign of another value, and draws the frames as they are.
 
 ### Moving parts
 

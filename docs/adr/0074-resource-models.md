@@ -1,8 +1,8 @@
 # Resources ship models as glTF files the server compiles and numbers, and clients load them on demand
 
-Status: Accepted (2026-11-30); revised 2026-12-11: numbers and loading at scale, compiled images, budgets, reload
-and levels of detail for every kind of resource model. Vehicle and ped models add their own rules in
-[ADR 0079](0079-resource-vehicles.md) and [ADR 0080](0080-resource-peds.md).
+Status: Accepted (2026-11-30); revised 2026-12-11: numbers and loading at scale, compiled images, budgets, reload and
+levels of detail for every kind of resource model; MikkTSpace tangents without quadratic time. Vehicle and ped models
+add their own rules in [ADR 0079](0079-resource-vehicles.md) and [ADR 0080](0080-resource-peds.md).
 
 ## Context
 
@@ -55,8 +55,10 @@ Further facts shaped the design:
   material that does not emit draws by its metallic and roughness factors without their image. The model file carries
   each vertex's normal and tangent: the glb's own, turned with their node; a vertex without a normal takes the normal of
   the faces around it, and a primitive without tangents takes MikkTSpace's, as Blender and the usual bakers compute
-  them, so a normal map baked against them lights the model as it did there. Model files carry the names of their
-  materials.
+  them, so a normal map baked against them lights the model as it did there. The one exception is MikkTSpace's split of
+  the triangles around a vertex whose tangents or bitangents point opposite ways: where more than 64 triangles around a
+  vertex would share its tangent, the server skips that split, since its time grows with the square of the triangles,
+  and such triangles there share one tangent. Model files carry the names of their materials.
 
 ### Images
 

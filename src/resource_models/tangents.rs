@@ -4,16 +4,14 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use bevy_mikktspace::{Geometry, TangentSpace, generate_tangents};
+use super::Writer;
 
-use super::{MAX_TRIANGLES, Writer};
+mod mikktspace;
+
+use mikktspace::Corner;
 
 /// A snorm16 component of a model file: -32767..=32767 for -1..=1.
 const SNORM: f32 = 32767.0;
-
-/// The stack MikkTSpace runs on. It follows the triangles around a vertex recursively, one call of under 512 bytes in a
-/// debug build per triangle, so a fan of every triangle a model may have around one vertex goes MAX_TRIANGLES calls deep.
-const MIKK_STACK: usize = MAX_TRIANGLES * 1024;
 
 /// `v` scaled to length 1; None for a vector that is not finite or has no length.
 pub(super) fn unit(v: [f32; 3]) -> Option<[f32; 3]> {
@@ -81,69 +79,24 @@ pub(super) fn face_normals(
     sums.into_iter().map(|s| unit(s).unwrap_or([0.0, 0.0, 1.0])).collect()
 }
 
-/// A vertex as MikkTSpace reads it: position, unit normal and glTF texture coordinate.
-type Corner = ([f32; 3], [f32; 3], [f32; 2]);
-
-struct Mikk<'a, F: Fn(usize) -> Corner> {
-    vertex: &'a F,
-    triangles: &'a [[u16; 3]],
-    out: Vec<[f32; 4]>,
-}
-
-impl<F: Fn(usize) -> Corner> Geometry for Mikk<'_, F> {
-    fn num_faces(&self) -> usize {
-        self.triangles.len()
-    }
-    fn num_vertices_of_face(&self, _face: usize) -> usize {
-        3
-    }
-    fn position(&self, face: usize, vert: usize) -> [f32; 3] {
-        (self.vertex)(usize::from(self.triangles[face][vert])).0
-    }
-    fn normal(&self, face: usize, vert: usize) -> [f32; 3] {
-        (self.vertex)(usize::from(self.triangles[face][vert])).1
-    }
+/// The MikkTSpace tangent of each corner of `triangles`, three a triangle; `vertex` gives the position, unit normal and
+/// glTF texture coordinate of the vertices they name.
+pub(super) fn corner_tangents(vertex: impl Fn(usize) -> Corner, triangles: &[[u16; 3]]) -> Vec<[f32; 4]> {
     // glTF's V runs down the image and the bakers' up: as they read it, the bitangent runs toward the top row, which is
     // +Y of a glTF normal map.
-    fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
-        let [u, v] = (self.vertex)(usize::from(self.triangles[face][vert])).2;
-        [u, 1.0 - v]
-    }
-    fn set_tangent(&mut self, tangent_space: Option<TangentSpace>, face: usize, vert: usize) {
-        let normal = self.normal(face, vert);
-        let tangent = tangent_space.map_or([1.0, 0.0, 0.0, 1.0], |t| t.tangent_encoded());
-        self.out[face * 3 + vert] = square(normal, tangent);
-    }
-}
-
-/// The MikkTSpace tangent of each corner of `triangles`, three a triangle; `vertex` gives the vertices they name. Fails
-/// only when the thread it runs on cannot start.
-pub(super) fn corner_tangents(
-    vertex: impl Fn(usize) -> Corner + Sync,
-    triangles: &[[u16; 3]],
-) -> Result<Vec<[f32; 4]>, String> {
-    std::thread::scope(|s| {
-        let run = || {
-            let out = triangles
-                .iter()
-                .flat_map(|t| t.map(|i| square(vertex(usize::from(i)).1, [1.0, 0.0, 0.0, 1.0])))
-                .collect();
-            let mut mikk = Mikk {
-                vertex: &vertex,
-                triangles,
-                out,
-            };
-            // The error type has no values yet; one would leave the corners as they start.
-            let _ = generate_tangents(&mut mikk);
-            mikk.out
-        };
-        let thread = std::thread::Builder::new()
-            .name("mikktspace".to_string())
-            .stack_size(MIKK_STACK)
-            .spawn_scoped(s, run)
-            .map_err(|e| format!("the tangents could not be computed: {e}"))?;
-        Ok(thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-    })
+    let corners: Vec<Corner> = triangles
+        .iter()
+        .flatten()
+        .map(|&i| {
+            let (position, normal, [u, v]) = vertex(usize::from(i));
+            (position, normal, [u, 1.0 - v])
+        })
+        .collect();
+    mikktspace::tangents(&corners)
+        .into_iter()
+        .zip(&corners)
+        .map(|(tangent, &(_, normal, _))| square(normal, tangent.unwrap_or([1.0, 0.0, 0.0, 1.0])))
+        .collect()
 }
 
 fn snorm(c: f32) -> i16 {
@@ -188,6 +141,7 @@ pub(super) fn write_frame(w: &mut Writer, normal: [f32; 3], tangent: [f32; 4]) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::MAX_TRIANGLES;
     use super::*;
 
     /// Positions, texture coordinates and triangles.
@@ -203,7 +157,7 @@ mod tests {
 
     fn tangents_of(positions: &[[f32; 3]], uvs: &[[f32; 2]], triangles: &[[u16; 3]]) -> Vec<[f32; 4]> {
         let normals = face_normals(|i| positions[i], 0..positions.len(), triangles);
-        corner_tangents(|i| (positions[i], normals[i], uvs[i]), triangles).unwrap()
+        corner_tangents(|i| (positions[i], normals[i], uvs[i]), triangles)
     }
 
     #[test]
@@ -266,21 +220,59 @@ mod tests {
     }
 
     #[test]
-    fn a_fan_deeper_than_a_thread_stack_holds_is_computed() {
-        // MikkTSpace follows all the fan's triangles around the middle vertex, past the 2 MiB of a test thread in a
-        // debug build. Its time grows with the square of the fan, so the test stops short of MAX_TRIANGLES.
-        let n = 8192;
+    fn a_fan_of_every_triangle_a_model_may_have_is_computed() {
+        // Every triangle around the middle vertex: the time grows with the triangles, not with their square. U runs
+        // along +Y, so a corner left with the fallback tangent along +X fails.
+        let n = MAX_TRIANGLES;
         let mut positions = vec![[0.0f32, 0.0, 0.0]];
         let mut uvs = vec![[0.5f32, 0.5]];
-        for i in 0..=n {
-            let a = i as f32 / n as f32 * 6.0;
+        for i in 0..n {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            positions.push([a.cos(), a.sin(), 0.0]);
+            uvs.push([0.5 + 0.5 * a.sin(), 0.5 + 0.5 * a.cos()]);
+        }
+        let triangles: Vec<[u16; 3]> = (0..n).map(|i| [0, (1 + i) as u16, (1 + (i + 1) % n) as u16]).collect();
+        let tangents = tangents_of(&positions, &uvs, &triangles);
+        assert_eq!(tangents.len(), 3 * n);
+        assert!(tangents.iter().all(|t| (t[1] - 1.0).abs() < 1e-3 && t[3] == 1.0));
+    }
+
+    #[test]
+    fn a_triangle_repeated_to_the_limit_is_computed() {
+        // Each side is shared by every copy: the sides pair in time with the copies, not with their square. U runs
+        // along +Y, so a corner left with the fallback tangent along +X fails.
+        let positions = [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let uvs = [[0.0f32, 0.0], [0.0, 1.0], [1.0, 0.0]];
+        let triangles = vec![[0u16, 1, 2]; MAX_TRIANGLES];
+        let tangents = tangents_of(&positions, &uvs, &triangles);
+        assert!(tangents.iter().all(|t| (t[1] - 1.0).abs() < 1e-5 && t[3] == 1.0));
+    }
+
+    #[test]
+    fn points_and_a_vertex_with_a_texture_coordinate_for_each_triangle_are_computed() {
+        // A fan whose middle takes another texture coordinate in each triangle, and as many triangles that are points,
+        // each in its own place: welding and the points take time with the corners, not with their square.
+        let n = MAX_TRIANGLES / 3;
+        let mut positions = Vec::new();
+        let mut uvs = Vec::new();
+        let mut triangles = Vec::new();
+        for i in 0..n {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
             positions.push([a.cos(), a.sin(), 0.0]);
             uvs.push([0.5 + 0.5 * a.cos(), 0.5 - 0.5 * a.sin()]);
         }
-        let triangles: Vec<[u16; 3]> = (0..n).map(|i| [0, (i + 1) as u16, (i + 2) as u16]).collect();
+        for i in 0..n {
+            positions.push([0.0, 0.0, 0.0]);
+            uvs.push([i as f32 / n as f32, 0.0]);
+            triangles.push([(n + i) as u16, i as u16, ((i + 1) % n) as u16]);
+        }
+        for i in 0..n {
+            positions.push([i as f32, 0.0, 5.0]);
+            uvs.push([0.0, 0.0]);
+            triangles.push([(2 * n + i) as u16; 3]);
+        }
         let tangents = tangents_of(&positions, &uvs, &triangles);
-        assert_eq!(tangents.len(), 3 * n);
-        assert!(tangents.iter().all(|t| t[2].abs() < 1e-3 && t[3] == 1.0));
+        assert_eq!(tangents.len(), 3 * triangles.len());
     }
 
     #[test]
