@@ -254,6 +254,105 @@ pub fn audio_stream_url_ok(field: &[u8; AUDIO_STREAM_URL_LEN]) -> bool {
     padded_text(field).is_some_and(audio_stream_url_str_ok)
 }
 
+/// `AudioStreamPlay.source` / `SoundState.source`: a URL the client fetches itself, or an audio client file of a
+/// resource start, which the client has from the server.
+pub const AUDIO_SOURCE_URL: u8 = 0;
+
+pub const AUDIO_SOURCE_FILE: u8 = 1;
+
+/// Where the bytes of an audio stream come from: a URL (`audio_stream_url_ok`), or the audio client file `path`
+/// (`client_audio_path_str_ok`) of the start `generation` of resource `name`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AudioSource {
+    Url(Box<[u8; AUDIO_STREAM_URL_LEN]>),
+    File {
+        name: [u8; RESOURCE_NAME_LEN],
+        generation: u32,
+        path: [u8; CLIENT_PATH_LEN],
+    },
+}
+
+impl AudioSource {
+    /// What a hidden `SoundState` carries: no source.
+    pub fn none() -> Self {
+        AudioSource::Url(Box::new([0; AUDIO_STREAM_URL_LEN]))
+    }
+
+    pub fn url(url: &str) -> Option<Self> {
+        if !audio_stream_url_str_ok(url) {
+            return None;
+        }
+        let mut field = Box::new([0u8; AUDIO_STREAM_URL_LEN]);
+        field[..url.len()].copy_from_slice(url.as_bytes());
+        Some(AudioSource::Url(field))
+    }
+
+    pub fn file(name: &str, generation: u32, path: &str) -> Option<Self> {
+        if !resource_name_str_ok(name) || !client_audio_path_str_ok(path) {
+            return None;
+        }
+        let mut name_field = [0u8; RESOURCE_NAME_LEN];
+        name_field[..name.len()].copy_from_slice(name.as_bytes());
+        let mut path_field = [0u8; CLIENT_PATH_LEN];
+        path_field[..path.len()].copy_from_slice(path.as_bytes());
+        Some(AudioSource::File {
+            name: name_field,
+            generation,
+            path: path_field,
+        })
+    }
+
+    /// Whether a client may play it: a URL or a file by their rules.
+    pub fn ok(&self) -> bool {
+        match self {
+            AudioSource::Url(url) => audio_stream_url_ok(url),
+            AudioSource::File { name, path, .. } => {
+                resource_name_ok(name) && padded_text(path).is_some_and(client_audio_path_str_ok)
+            }
+        }
+    }
+
+    // `[u8 source] [u8 name[32]] [u32 generation] [u8 location[256]]`: the name and generation are zeros for a URL.
+    fn put(&self, b: &mut Writer) {
+        match self {
+            AudioSource::Url(url) => {
+                b.u8(AUDIO_SOURCE_URL);
+                b.bytes(&[0; RESOURCE_NAME_LEN]);
+                b.put(0u32);
+                b.bytes(&url[..]);
+            }
+            AudioSource::File { name, generation, path } => {
+                b.u8(AUDIO_SOURCE_FILE);
+                b.bytes(name);
+                b.put(*generation);
+                let mut location = [0u8; AUDIO_STREAM_URL_LEN];
+                location[..CLIENT_PATH_LEN].copy_from_slice(path);
+                b.bytes(&location);
+            }
+        }
+    }
+
+    // A source of an unknown kind, a URL with a name or generation and a path past its field fail; the rules of each
+    // kind are `ok`'s.
+    fn read(r: &mut Reader) -> Option<Self> {
+        let kind = r.u8()?;
+        let name: [u8; RESOURCE_NAME_LEN] = r.array()?;
+        let generation = r.u32()?;
+        let location: [u8; AUDIO_STREAM_URL_LEN] = r.array()?;
+        match kind {
+            AUDIO_SOURCE_URL if name == [0; RESOURCE_NAME_LEN] && generation == 0 => {
+                Some(AudioSource::Url(Box::new(location)))
+            }
+            AUDIO_SOURCE_FILE if location[CLIENT_PATH_LEN..].iter().all(|&b| b == 0) => Some(AudioSource::File {
+                name,
+                generation,
+                path: location[..CLIENT_PATH_LEN].try_into().ok()?,
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// Special actions (`Frame.special_action`, `SetSpecialAction`): none, wearing a jetpack, hands up, on the phone, or one
 /// of four dances (`SPECIAL_ACTION_DANCE1 + style - 1`), or carrying.
 pub const SPECIAL_ACTION_NONE: u8 = 0;
@@ -377,6 +476,13 @@ pub const ANIM_FLAG_RETAIN_STATE: u8 = 0x20;
 /// `Frame::aim_target` of a player aiming at no other player.
 pub const NO_AIM_TARGET: u16 = 0xFFFF;
 
+/// `Frame::keys` bits with a meaning (forward .. nitro, docs/protocol/player.md §The keys bitmask); the rest are noise
+/// from a hostile client.
+pub const FRAME_KEYS: u32 = 0x0003_FFFF;
+
+/// `Frame::keys` bits a receiver replays on its copy (forward .. aim); the relay carries only these.
+pub const REPLAYED_KEYS: u32 = 0x0000_01FF;
+
 /// `Frame` flags byte: the booleans and whether the jetpack block follows; the other bits are 0.
 const FRAME_DUCKED: u8 = 0x01;
 const FRAME_ON_GROUND: u8 = 0x02;
@@ -396,7 +502,7 @@ const FRAME_FLAGS: u8 = 0x3F;
 pub struct Frame {
     pub pos: [f32; 3],
     pub yaw: f32,
-    pub keys: u16,
+    pub keys: u32,
     pub ducked: bool,
     pub cam: [f32; 3],
     pub vel: [f32; 3],
@@ -485,9 +591,18 @@ impl Default for Frame {
     }
 }
 
+/// Width of `keys` in a frame's motion: the owner sends every key (u32), the relay only the replayed ones (u16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FrameKeys {
+    Owner,
+    Relay,
+}
+
 impl Frame {
-    /// Wire size of the motion without the jetpack block.
-    pub const MOTION_SIZE: usize = 9 + 2 + 2 + 1 + 6 + 6 + 1 + 2 + 2 + 1 + 2 + 2 + 2 + 1;
+    /// Wire size of the owner's motion without the jetpack block.
+    pub const MOTION_SIZE: usize = 9 + 2 + 4 + 1 + 6 + 6 + 1 + 2 + 2 + 1 + 2 + 2 + 2 + 1;
+    /// Wire size of the relayed motion without the jetpack block: `keys` is a u16.
+    pub const RELAY_MOTION_SIZE: usize = Self::MOTION_SIZE - 2;
     /// Wire size of the jetpack block.
     pub const JETPACK_SIZE: usize = 1 + 1 + 2 + 2;
     /// Wire size of the owner's echoes.
@@ -498,12 +613,16 @@ impl Frame {
         self.jet_thrust != 0 || self.jet_stop || self.jet_strafe != 0.0 || self.jet_angle != 0.0
     }
 
-    /// Appends the motion, the part both directions carry (field order = wire order).
-    pub(super) fn encode_motion(&self, b: &mut Writer) {
+    /// Appends the motion, the part both directions carry (field order = wire order). The relay keeps only the replayed
+    /// keys.
+    pub(super) fn encode_motion(&self, b: &mut Writer, keys: FrameKeys) {
         let jetpack = self.has_jetpack_block();
         b.position(&self.pos);
         b.turn(self.yaw, TURN_DEGREES);
-        b.put(self.keys);
+        match keys {
+            FrameKeys::Owner => b.put(self.keys),
+            FrameKeys::Relay => b.put((self.keys & REPLAYED_KEYS) as u16),
+        }
         let flags = [
             (self.ducked, FRAME_DUCKED),
             (self.on_ground, FRAME_ON_GROUND),
@@ -548,10 +667,13 @@ impl Frame {
     }
 
     /// Reads the motion; the echoes keep their defaults. `None` for a flags bit outside `FRAME_FLAGS`.
-    pub(super) fn read_motion(r: &mut Reader) -> Option<Frame> {
+    pub(super) fn read_motion(r: &mut Reader, keys: FrameKeys) -> Option<Frame> {
         let pos = r.position()?;
         let yaw = r.turn(TURN_DEGREES)?;
-        let keys = r.u16()?;
+        let keys = match keys {
+            FrameKeys::Owner => r.u32()?,
+            FrameKeys::Relay => u32::from(r.u16()?),
+        };
         let flags = r.u8()?;
         if flags & !FRAME_FLAGS != 0 {
             return None;
@@ -654,7 +776,7 @@ impl Inbound {
             PKT_PLAYER_SYNC => {
                 let mut r = Reader::new(payload);
                 let seq = r.u32()?;
-                let frame = Frame::read_motion(&mut r)?.read_echo(&mut r)?;
+                let frame = Frame::read_motion(&mut r, FrameKeys::Owner)?.read_echo(&mut r)?;
                 let packet = Inbound::PlayerSync { seq, frame };
                 r.finish(packet)
             }
@@ -678,7 +800,7 @@ impl Inbound {
             Inbound::PlayerSync { seq, frame } => {
                 let mut b = Writer::new(PKT_PLAYER_SYNC);
                 b.put(seq);
-                frame.encode_motion(&mut b);
+                frame.encode_motion(&mut b, FrameKeys::Owner);
                 frame.encode_echo(&mut b);
                 b.finish()
             }
@@ -715,7 +837,7 @@ impl Outbound {
                 b.put(id);
                 b.put(player_token);
                 b.put(seq);
-                frame.encode_motion(&mut b);
+                frame.encode_motion(&mut b, FrameKeys::Relay);
                 b.finish()
             }
             Outbound::PlayerTraits {
@@ -1062,7 +1184,7 @@ impl Outbound {
                 event_id,
                 volume,
                 at,
-                ref url,
+                ref source,
             } => {
                 let mut b = Writer::new(PKT_AUDIO_STREAM_PLAY);
                 b.put(event_id);
@@ -1071,7 +1193,7 @@ impl Outbound {
                 let (pos, distance) = at.unwrap_or_default();
                 b.vec3(&pos);
                 b.put(distance);
-                b.bytes(&url[..]);
+                source.put(&mut b);
                 b.finish()
             }
             Outbound::AudioStreamStop { event_id } => {
@@ -1088,7 +1210,7 @@ impl Outbound {
                 distance,
                 attach_kind,
                 attach_id,
-                ref url,
+                ref source,
             } => {
                 let mut b = Writer::new(PKT_SOUND_STATE);
                 b.put(event_id);
@@ -1099,7 +1221,7 @@ impl Outbound {
                 b.put(distance);
                 b.u8(attach_kind);
                 b.put(attach_id);
-                b.bytes(&url[..]);
+                source.put(&mut b);
                 b.finish()
             }
             Outbound::ScopeChanged { event_id } => {
@@ -1129,7 +1251,7 @@ impl Outbound {
                     id: r.u32()?,
                     player_token: r.u32()?,
                     seq: r.u32()?,
-                    frame: Frame::read_motion(&mut r)?,
+                    frame: Frame::read_motion(&mut r, FrameKeys::Relay)?,
                 };
                 r.finish(packet)
             }
@@ -1512,15 +1634,12 @@ impl Outbound {
                     None if distance == 0.0 => None,
                     _ => return None,
                 };
-                let url: [u8; AUDIO_STREAM_URL_LEN] = r.array()?;
-                if !audio_stream_url_ok(&url) {
-                    return None;
-                }
+                let source = AudioSource::read(&mut r).filter(AudioSource::ok)?;
                 let packet = Outbound::AudioStreamPlay {
                     event_id,
                     volume,
                     at,
-                    url: Box::new(url),
+                    source,
                 };
                 r.finish(packet)
             }
@@ -1537,8 +1656,8 @@ impl Outbound {
                 let pos = r.vec3()?;
                 let distance = r.f32()?;
                 let (attach_kind, attach_id) = (r.u8()?, r.u32()?);
-                let url: [u8; AUDIO_STREAM_URL_LEN] = r.array()?;
-                if active && !(sound_state_ok(volume, pos, distance, attach_kind) && audio_stream_url_ok(&url)) {
+                let source = AudioSource::read(&mut r)?;
+                if active && !(sound_state_ok(volume, pos, distance, attach_kind) && source.ok()) {
                     return None;
                 }
                 let packet = Outbound::SoundState {
@@ -1550,7 +1669,7 @@ impl Outbound {
                     distance,
                     attach_kind,
                     attach_id,
-                    url: Box::new(url),
+                    source,
                 };
                 r.finish(packet)
             }

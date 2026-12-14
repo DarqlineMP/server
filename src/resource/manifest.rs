@@ -264,6 +264,11 @@ pub(crate) struct ClientSection {
     /// client downloads is still an explicit list.
     #[serde(default)]
     pub files: Vec<String>,
+    /// The HUD page (ADR 0123): an `.html` page among the files, on every player's screen while the resource runs.
+    pub hud: Option<String>,
+    /// The HUD page draws the chat in place of the client's (ADR 0123); needs `hud`.
+    #[serde(default)]
+    pub chat: bool,
 }
 
 #[derive(Debug, Deserialize)]

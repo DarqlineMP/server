@@ -299,12 +299,14 @@ impl ResourceHost {
 
         // Base library is always loaded; everything else is opt-in. No os/io/package/debug; `coroutine` only for the
         // bindings, which take it out of the globals.
-        let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::COROUTINE;
+        let libs = StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH | StdLib::COROUTINE;
         let lua =
             Lua::new_with(libs, LuaOptions::default()).map_err(|e| ResourceError::Script(format!("vm init: {e}")))?;
         lua.set_memory_limit(dispatch::memory_limit())
             .map_err(|e| ResourceError::Script(format!("vm init: {e}")))?;
-        lua.gc_inc(dispatch::VM_GC_PAUSE, 0, 0);
+        lua.gc_set_mode(mlua::state::GcMode::Incremental(
+            mlua::state::GcIncParams::default().pause(dispatch::VM_GC_PAUSE),
+        ));
         let watchdog = Watchdog::metered(self.lua_clock.meter(name));
         bindings::install(
             &lua,
@@ -367,7 +369,7 @@ impl ResourceHost {
             lua,
             running: false,
             watchdog,
-            dependencies: spec.dependencies,
+            dependencies: spec.dependencies.clone(),
             dir: spec.dir,
         });
 
@@ -408,6 +410,13 @@ impl ResourceHost {
                 return Err(ResourceError::Script(format!("client files: {e}")));
             }
         }
+
+        // A resource it depends on may import it from here on: its exports exist, and its `resource_start` handlers can
+        // announce it. A failed start takes the entry back with the rest.
+        self.registries
+            .borrow_mut()
+            .dependencies
+            .push((id, name.to_string(), spec.dependencies));
 
         // A broken resource_start fails the start; the rollback removes what it created through the facade, so nothing
         // outlives its owner.
@@ -1002,7 +1011,7 @@ impl ResourceHost {
             if tasks::may_resume(&owner, &task) {
                 set_context(&entry.lua, None, None);
                 let answer = args(&entry.lua, answer);
-                tasks::resume(&entry.lua, &owner, task, answer, kind);
+                tasks::resume(&owner, task, answer, kind);
                 if let Some(entry) = self.entry_of(owner.resource) {
                     clear_context(&entry.lua);
                 }
@@ -1221,6 +1230,15 @@ fn compile_client(
             height: s.height,
         })
         .collect();
+    if manifest.client.chat && manifest.client.hud.is_none() {
+        return Err(ResourceError::Manifest(
+            "[client].chat needs a [client].hud page".into(),
+        ));
+    }
+    let hud = manifest.client.hud.clone().map(|page| crate::client_files::ClientHud {
+        page,
+        chat: manifest.client.chat,
+    });
     if manifest.client.files.is_empty()
         && models.is_empty()
         && textures.is_empty()
@@ -1229,6 +1247,7 @@ fn compile_client(
         && animations.is_empty()
         && screens.is_empty()
         && effects.is_empty()
+        && hud.is_none()
     {
         return Ok(None);
     }
@@ -1247,6 +1266,7 @@ fn compile_client(
             image_files,
             screens,
             effects,
+            hud,
         },
     )
     .map(Some)

@@ -20,7 +20,7 @@ use crate::event::{
 use crate::event::{EditEvent, EditEventKind};
 use crate::handshake::Handshake;
 use crate::identity::Identity;
-use crate::ids::{PlayerId, VehicleId};
+use crate::ids::{ActorId, PlayerId, VehicleId};
 pub use dlmp_game::CloseCode;
 
 use crate::protocol::{
@@ -883,6 +883,7 @@ impl Session {
         self.roster.push_event(GameEvent::Death(PlayerDeath {
             player: PlayerId(player_id),
             killer: ctx.killer.map(PlayerId),
+            actor: ctx.actor.map(ActorId),
             weapon: ctx.weapon,
             body_part: ctx.body_part,
         }));

@@ -37,6 +37,10 @@ const PKT_RESOURCE_EFFECTS: u8 = 0xCB;
 
 const PKT_EFFECT_VALUES: u8 = 0xCC;
 
+const PKT_RESOURCE_HUD: u8 = 0xCF;
+
+const PKT_HUD_DATA: u8 = 0xD0;
+
 /// Bytes of a resource name with a client part, NUL-padded.
 pub const RESOURCE_NAME_LEN: usize = 32;
 
@@ -53,10 +57,15 @@ pub const MAX_CLIENT_FILE_SIZE: u32 = 4 * 1024 * 1024;
 /// An image file (ADR 0074) holds a 2048 x 2048 image with all its mips.
 pub const MAX_IMAGE_FILE_SIZE: u32 = 8 * 1024 * 1024;
 
-/// The largest client file at `path`: an image file may be larger than the rest.
+/// An audio file holds a whole music track.
+pub const MAX_AUDIO_FILE_SIZE: u32 = 16 * 1024 * 1024;
+
+/// The largest client file at `path`: an image or audio file may be larger than the rest.
 pub fn client_file_size_limit(path: &str) -> u32 {
     if path.ends_with(".image") {
         MAX_IMAGE_FILE_SIZE
+    } else if client_audio_path_str_ok(path) {
+        MAX_AUDIO_FILE_SIZE
     } else {
         MAX_CLIENT_FILE_SIZE
     }
@@ -574,6 +583,15 @@ pub const MAX_SCREEN_CAMERA_FOV: f32 = 170.0;
 
 pub const DEFAULT_SCREEN_CAMERA_FOV: f32 = 70.0;
 
+/// Running resources with a HUD page (ADR 0123).
+pub const MAX_HUD_PAGES: usize = 4;
+
+/// Topics of a HUD page whose latest snapshots the server keeps for all players, and as many more of each player's own.
+pub const MAX_HUD_TOPICS: usize = 8;
+
+/// `ResourceHud` flag: the HUD page draws the chat in place of the client's.
+pub const HUD_FLAG_CHAT: u8 = 0x01;
+
 /// The bit of a `ResourceTextures` file that names screen `file & !TEXTURE_SCREEN` of the start's `ResourceScreens` in
 /// place of an image file.
 pub const TEXTURE_SCREEN: u16 = 0x8000;
@@ -601,6 +619,12 @@ pub const VIEW_INPUT_NONE: u8 = 0;
 pub const VIEW_INPUT_FULL: u8 = 1;
 
 pub const VIEW_INPUT_REGIONS: u8 = 2;
+
+/// `ViewOpen` flag: the view is the start's HUD page given the input (ADR 0123); `entry` names that page.
+pub const VIEW_FLAG_HUD: u8 = 0x01;
+
+/// `ViewOpen` flag, only with `VIEW_FLAG_HUD`: the HUD page is drawn where a view is while it has the input.
+pub const VIEW_FLAG_VIEW_LAYER: u8 = 0x02;
 
 /// Bytes of a snapshot topic or an action name, NUL-padded: `[a-z0-9_]`, 1..31.
 pub const VIEW_NAME_LEN: usize = 32;
@@ -685,8 +709,8 @@ pub fn read_view_fields(bytes: &[u8], count: u8) -> Option<Vec<(&str, ViewFieldV
     r.rest().iter().all(|&b| b == 0).then_some(out)
 }
 
-/// Appends one `ViewAction` field as `read_view_fields` reads it (tests write actions with it).
-#[cfg(test)]
+/// Appends one `ViewAction` field as `read_view_fields` reads it (tests and the developer kit's virtual client write
+/// actions with it).
 pub fn put_view_field(out: &mut Vec<u8>, name: &str, value: ViewFieldValue) {
     let mut w = Writer(std::mem::take(out));
     w.u8(name.len() as u8);
@@ -775,8 +799,19 @@ pub fn client_file_mime(path: &str) -> Option<&'static str> {
         "ttf" => "font/ttf",
         "glb" => "model/gltf-binary",
         "model" | "ifp" | "image" => "application/octet-stream",
+        "mp3" => "audio/mpeg",
+        "aac" => "audio/aac",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "wma" => "audio/x-ms-wma",
         _ => return None,
     })
+}
+
+/// A client file path of an audio file, which the client plays as an audio stream and gives no page.
+pub fn client_audio_path_str_ok(path: &str) -> bool {
+    client_path_str_ok(path) && client_file_mime(path).is_some_and(|mime| mime.starts_with("audio/"))
 }
 
 /// A relative path of `[a-z0-9_.-]` segments joined by `/`, 1..95 bytes, no empty, `.` or `..` segment, with an allowed
@@ -1362,6 +1397,7 @@ impl Outbound {
                 generation,
                 entry,
                 input,
+                flags,
                 ref origins,
             } => {
                 let mut b = Writer::new(PKT_VIEW_OPEN);
@@ -1371,6 +1407,7 @@ impl Outbound {
                 b.put(generation);
                 b.bytes(&entry);
                 b.u8(input);
+                b.u8(flags);
                 b.bytes(&origins[..]);
                 b.finish()
             }
@@ -1403,6 +1440,39 @@ impl Outbound {
                 let mut b = Writer::new(PKT_SCREEN_DATA);
                 b.put(event_id);
                 b.put(screen);
+                b.bytes(&topic);
+                b.bytes(&[part, parts]);
+                b.put(len);
+                b.bytes(&data[..]);
+                b.finish()
+            }
+            Outbound::ResourceHud {
+                event_id,
+                name,
+                generation,
+                page,
+                flags,
+            } => {
+                let mut b = Writer::new(PKT_RESOURCE_HUD);
+                b.put(event_id);
+                b.bytes(&name);
+                b.put(generation);
+                b.bytes(&page);
+                b.u8(flags);
+                b.finish()
+            }
+            Outbound::HudData {
+                event_id,
+                name,
+                topic,
+                part,
+                parts,
+                len,
+                ref data,
+            } => {
+                let mut b = Writer::new(PKT_HUD_DATA);
+                b.put(event_id);
+                b.bytes(&name);
                 b.bytes(&topic);
                 b.bytes(&[part, parts]);
                 b.put(len);
@@ -1670,11 +1740,15 @@ impl Outbound {
                 let generation = r.u32()?;
                 let entry: [u8; CLIENT_PATH_LEN] = r.array()?;
                 let input = r.u8()?;
+                let flags = r.u8()?;
                 let origins: [u8; VIEW_ORIGINS_LEN] = r.array()?;
+                // A HUD page is never a sign-in screen: it has no auth sites. Only a HUD page has a layer.
                 if !resource_name_ok(&name)
                     || !client_path_ok(&entry)
                     || input > VIEW_INPUT_REGIONS
-                    || view_origins(&origins).is_none()
+                    || flags & !(VIEW_FLAG_HUD | VIEW_FLAG_VIEW_LAYER) != 0
+                    || flags & (VIEW_FLAG_HUD | VIEW_FLAG_VIEW_LAYER) == VIEW_FLAG_VIEW_LAYER
+                    || view_origins(&origins).is_none_or(|o| flags & VIEW_FLAG_HUD != 0 && !o.is_empty())
                 {
                     return None;
                 }
@@ -1685,6 +1759,7 @@ impl Outbound {
                     generation,
                     entry,
                     input,
+                    flags,
                     origins: Box::new(origins),
                 };
                 r.finish(packet)
@@ -1738,6 +1813,56 @@ impl Outbound {
                 r.finish(Outbound::ScreenData {
                     event_id,
                     screen,
+                    topic,
+                    part,
+                    parts,
+                    len,
+                    data: Box::new(data),
+                })
+            }
+            PKT_RESOURCE_HUD => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let name = r.array()?;
+                let generation = r.u32()?;
+                let page: [u8; CLIENT_PATH_LEN] = r.array()?;
+                let flags = r.u8()?;
+                if !resource_name_ok(&name)
+                    || !client_path_ok(&page)
+                    || !padded_text(&page).is_some_and(|p| p.ends_with(".html"))
+                    || flags & !HUD_FLAG_CHAT != 0
+                {
+                    return None;
+                }
+                r.finish(Outbound::ResourceHud {
+                    event_id,
+                    name,
+                    generation,
+                    page,
+                    flags,
+                })
+            }
+            PKT_HUD_DATA => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let name = r.array()?;
+                let topic = r.array()?;
+                let (part, parts) = (r.u8()?, r.u8()?);
+                let len = r.u16()?;
+                let data: [u8; VIEW_DATA_LEN] = r.array()?;
+                if !resource_name_ok(&name)
+                    || !view_name_ok(&topic)
+                    || parts == 0
+                    || usize::from(parts) > MAX_VIEW_DATA_PARTS
+                    || part >= parts
+                    || usize::from(len) > VIEW_DATA_LEN
+                    || data[usize::from(len)..].iter().any(|&b| b != 0)
+                {
+                    return None;
+                }
+                r.finish(Outbound::HudData {
+                    event_id,
+                    name,
                     topic,
                     part,
                     parts,

@@ -1,6 +1,6 @@
 [package]
 name = "darqlinemp-server"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 edition = "2024"
 # The toolchain CI builds and tests on; raised on purpose, never guessed lower.
 rust-version = "1.96"
@@ -29,7 +29,7 @@ tokio            = { version = "1", features = ["rt-multi-thread", "net", "macro
 tracing          = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
 # Lua resource runtime: one sandboxed Lua 5.4 VM per server resource.
-mlua             = { version = "0.10", features = ["lua54", "vendored"] }
+mlua             = { version = "0.12", features = ["lua54", "vendored"] }
 # Strict resource.toml manifest parsing.
 toml             = "0.8"
 serde            = { version = "1", features = ["derive"] }
@@ -57,7 +57,8 @@ mysql_async      = { version = "0.37", default-features = false, features = ["mi
 mysql_common     = { version = "0.37", default-features = false }
 # The password hash the server sets for a MariaDB resource user, so the password never reaches the database's log.
 sha1             = "0.11"
-serde_json = "1.0.154"
+# Correctly rounded float parsing, so `dlmp.json` gives back the float it wrote.
+serde_json       = { version = "1.0.154", features = ["float_roundtrip"] }
 # The game socket's receive and send buffer sizes (std has no setters); tokio already builds it.
 socket2          = "0.6"
 # The secure control channel: its frames and pinned TLS client, shared with the game client.

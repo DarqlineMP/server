@@ -1,17 +1,19 @@
 //! The shipped sandbox: the commands that try the SDK by hand.
 
 use super::{reply_text, run_command, run_event, spawned_id, world_with};
+use crate::event::PlayerDeath;
+use crate::event::{ViewActionEvent, ViewClosed};
 use crate::protocol::{
     Outbound, SPECIAL_ACTION_CARRY, SPECIAL_ACTION_DANCE4, SPECIAL_ACTION_HANDS_UP, SPECIAL_ACTION_JETPACK,
-    SPECIAL_ACTION_NONE, SPECIAL_ACTION_PHONE,
+    SPECIAL_ACTION_NONE, SPECIAL_ACTION_PHONE, VIEW_FLAG_HUD, VIEW_FLAG_VIEW_LAYER,
 };
-use crate::sdk::{ActorAimTarget, ActorId, PlayerId, SpecialAction, VehicleId};
+use crate::sdk::{ActorAimTarget, ActorId, PlayerId, SpecialAction, VehicleId, ViewCloseReason, ViewId};
 use crate::session::{Send, Session};
 use crate::test_support::{Harness, connect};
 
 // The sandbox's surface: every module's handlers and commands.
-const SANDBOX_EVENT_HANDLERS: usize = 58;
-const SANDBOX_COMMANDS: usize = 159;
+const SANDBOX_EVENT_HANDLERS: usize = 65;
+const SANDBOX_COMMANDS: usize = 162;
 
 #[test]
 fn rmb_removes_buildings_around_the_caller_and_off_brings_them_back() {
@@ -698,7 +700,13 @@ fn mystats_counts_kills_and_deaths_from_the_death_context() {
     run_event(&mut h, |h| h.dispatch_player_connect(PlayerId(0)));
     run_event(&mut h, |h| h.dispatch_player_connect(PlayerId(1)));
     run_event(&mut h, |h| {
-        h.dispatch_player_death(PlayerId(1), Some(PlayerId(0)), 24, 3)
+        h.dispatch_player_death(&PlayerDeath {
+            player: PlayerId(1),
+            killer: Some(PlayerId(0)),
+            actor: None,
+            weapon: 24,
+            body_part: 3,
+        })
     });
 
     let contains = |sends: &[Send], needle: &str| {
@@ -761,4 +769,106 @@ fn the_raid_puts_seated_drivers_and_officers_aiming_at_the_caller() {
     run_command(&mut h, 0, "raid clear");
     assert_eq!(h.host.owned_vehicle_count(id), 0);
     assert_eq!(h.session.api().actor(ActorId(1)), None);
+}
+
+#[test]
+fn hudmenu_gives_the_hud_page_the_input_and_its_actions_change_the_counter() {
+    let (mut h, _token) = world_with("sandbox");
+    let menu = |sends: &[Send]| {
+        sends
+            .iter()
+            .filter_map(|s| match &s.packet {
+                Outbound::ViewData {
+                    revision, data, len, ..
+                } => Some((
+                    *revision,
+                    String::from_utf8_lossy(&data[..usize::from(*len)]).into_owned(),
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "hudmenu"));
+    let view = sends
+        .iter()
+        .find_map(|s| match s.packet {
+            Outbound::ViewOpen {
+                view_id,
+                flags: VIEW_FLAG_HUD,
+                ..
+            } => Some(ViewId(view_id)),
+            _ => None,
+        })
+        .expect("a focus of the HUD page");
+    assert_eq!(menu(&sends), vec![(1, r#"{"count":0}"#.to_string())]);
+    let act = |h: &mut Harness, action: &str| {
+        let event = ViewActionEvent {
+            player: PlayerId(0),
+            view,
+            action: action.into(),
+            args: vec![],
+            revision: 1,
+        };
+        h.run_in_dispatch(|h| h.dispatch_view_action(&event)).1
+    };
+    assert_eq!(menu(&act(&mut h, "add")), vec![(2, r#"{"count":1}"#.to_string())]);
+    let sends = act(&mut h, "close");
+    assert!(
+        sends
+            .iter()
+            .any(|s| matches!(s.packet, Outbound::ViewClose { view_id, .. } if view_id == view.0))
+    );
+}
+
+#[test]
+fn hudmenu_top_draws_the_hud_page_where_a_view_is() {
+    let (mut h, _token) = world_with("sandbox");
+    let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "hudmenu top"));
+    assert!(sends.iter().any(|s| matches!(
+        s.packet,
+        Outbound::ViewOpen { flags, .. } if flags == VIEW_FLAG_HUD | VIEW_FLAG_VIEW_LAYER
+    )));
+}
+
+#[test]
+fn hudmenu_over_an_open_menu_keeps_the_new_menu_when_the_old_one_hears_replaced() {
+    let (mut h, _token) = world_with("sandbox");
+    let focus = |sends: &[Send]| {
+        sends
+            .iter()
+            .find_map(|s| match s.packet {
+                Outbound::ViewOpen {
+                    view_id,
+                    flags: VIEW_FLAG_HUD,
+                    ..
+                } => Some(ViewId(view_id)),
+                _ => None,
+            })
+            .expect("a focus of the HUD page")
+    };
+    let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "hudmenu"));
+    let old = focus(&sends);
+    let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "hudmenu"));
+    let new = focus(&sends);
+    // The old menu hears of its replacement after the new one opened.
+    h.run_in_dispatch(|h| {
+        h.dispatch_view_closed(&ViewClosed {
+            player: PlayerId(0),
+            view: old,
+            reason: ViewCloseReason::Replaced,
+        })
+    });
+    let event = ViewActionEvent {
+        player: PlayerId(0),
+        view: new,
+        action: "add".into(),
+        args: vec![],
+        revision: 1,
+    };
+    let (_, sends) = h.run_in_dispatch(|h| h.dispatch_view_action(&event));
+    assert!(sends.iter().any(|s| matches!(
+        &s.packet,
+        Outbound::ViewData { view_id, revision: 2, data, len, .. }
+            if *view_id == new.0 && &data[..usize::from(*len)] == br#"{"count":1}"#
+    )));
 }

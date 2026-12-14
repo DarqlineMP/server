@@ -113,6 +113,44 @@ fn a_dirt_level_is_given_set_and_read_from_lua() {
 }
 
 #[test]
+fn nitro_burning_reads_false_until_a_frame_burns_it() {
+    let mut h = Harness::new();
+    let script = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                local v = assert(dlmp.create_vehicle({ model = 411, x = 1.0, y = 2.0, z = 3.0 }))
+                assert(v:nitro_burning() == false)
+                assert(dlmp.add_vehicle_component(v, 1010))
+                assert(v:nitro_burning() == false, "a full tank waits for its driver")
+                probe("ok")
+            end)
+        "#;
+    let (_id, log) = start_with_probe(&mut h, "nitro", script);
+    assert_eq!(*log.borrow(), vec!["ok"]);
+}
+
+#[test]
+fn nitro_mode_from_lua_is_charges_or_hold() {
+    let mut h = Harness::new();
+    let script = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                local v = assert(dlmp.create_vehicle({ model = 411, x = 1.0, y = 2.0, z = 3.0 }))
+                assert(v:nitro_mode() == "charges")
+                assert(dlmp.set_vehicle_nitro_mode(v, "hold"), "without the part too")
+                assert(v:nitro_mode() == "hold")
+                assert(dlmp.add_vehicle_component(v, 1010))
+                assert(v:nitro_mode() == "hold", "a part fitted later burns as set")
+                local no, why = dlmp.set_vehicle_nitro_mode(v, "endless")
+                assert(no == nil and why:find("charges"), why)
+                assert(dlmp.set_vehicle_nitro_mode(v, "charges"))
+                assert(v:nitro_mode() == "charges")
+                probe("ok")
+            end)
+        "#;
+    let (_id, log) = start_with_probe(&mut h, "nitro_mode", script);
+    assert_eq!(*log.borrow(), vec!["ok"]);
+}
+
+#[test]
 fn handling_from_lua_takes_each_property_in_its_own_type() {
     let mut h = Harness::new();
     let script = r#"

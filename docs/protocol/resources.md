@@ -1,6 +1,6 @@
 # Resource files and views
 
-Resources ship client files (HTML, scripts, styles, images, fonts, glTF models) that the client downloads over HTTP and checks
+Resources ship client files (HTML, scripts, styles, images, fonts, glTF models, audio) that the client downloads over HTTP and checks
 against a manifest received in the game session, and open views: pages built from those files that receive JSON
 snapshots from the resource and send named actions back. The design is in
 [ADR 0049](../adr/0049-resource-client-files-and-views.md). Screens are pages of the same files that surfaces in the
@@ -11,8 +11,9 @@ world show in place of a texture ([ADR 0108](../adr/0108-pages-and-cameras-on-su
 
 A resource declares the files of its views in `resource.toml` as the list `[client].files`. A path is segments of
 `[a-z0-9_.-]` joined by `/`, 1..95 bytes, with no empty, `.` or `..` segment; the extension is one of `html`, `js`,
-`css`, `json`, `png`, `jpg`, `webp`, `svg`, `woff2`, `ttf`, `glb`, `model`, `ifp`, `image`. A resource has up to 4096
-files, each up to 4 MiB (an `image` file up to 8 MiB) and all together up to 256 MiB; up to 64 running resources have client files, with up to 16 384 files and
+`css`, `json`, `png`, `jpg`, `webp`, `svg`, `woff2`, `ttf`, `glb`, `model`, `ifp`, `image`, or of an audio file: `mp3`,
+`aac`, `m4a`, `wav`, `flac`, `wma`. A resource has up to 4096 files, each up to 4 MiB (an `image` file up to 8 MiB, an
+audio file up to 16 MiB) and all together up to 256 MiB; up to 64 running resources have client files, with up to 16 384 files and
 1 GiB together; the resource name is `[a-z0-9_-]`, 1..31 bytes. A violation refuses the resource's start. The server
 reads and hashes the files when the resource starts; every start of a resource gets a `generation`, a counter
 shared by the whole server process, and a reload gets a new one. A reload of the start's models
@@ -54,6 +55,12 @@ method other than `GET` gets `405`, and a request that cannot be parsed (includi
 | `model` | `application/octet-stream` |
 | `ifp` | `application/octet-stream` |
 | `image` | `application/octet-stream` |
+| `mp3` | `audio/mpeg` |
+| `aac` | `audio/aac` |
+| `m4a` | `audio/mp4` |
+| `wav` | `audio/wav` |
+| `flac` | `audio/flac` |
+| `wma` | `audio/x-ms-wma` |
 
 - `Range` is accepted only as a single header of the form `bytes=N-` with `N` below the file size: the answer is `206`
   with `Content-Range: bytes N-<size-1>/<size>` and the bytes from `N`. Any other `Range` (beyond the size, with an end
@@ -898,6 +905,74 @@ the surfaces show their own look until the client has the camera again and it re
 
 Example: [`screen_camera.bin`](../fixtures/protocol/screen_camera.bin).
 
+### ResourceHud (0xCF)
+
+The HUD page of start `generation` of resource `name` ([ADR 0123](../adr/0123-resource-hud-pages.md)): a page of the
+start's client files that every player's client keeps over the game while the start runs. Server → Client, reliable
+event lane, critical. It follows the start's [ResourceFiles](#resourcefiles-0x96) on the same lane, now and for a new
+connection, and comes before the start's [HudData](#huddata-0xd0). The start's [ResourceRemove](#resourceremove-0x97)
+withdraws the page. A connection waiting for sign-in gets none.
+
+```
+[u8  packet_id = 0xCF]
+[u32 event_id]
+[u8  name[32]]         // resource name, NUL-terminated
+[u32 generation]
+[u8  page[96]]         // an .html path of the start's manifest, NUL-terminated
+[u8  flags]            // bit 0: the page draws the chat in place of the client's; other bits zero
+```
+
+Total: 138 bytes. The decoder rejects a bad name, a page that is not an `.html` client path and an unknown flag. A new
+`ResourceHud` of the same resource replaces its page.
+
+The client loads the page in a browser of its own, on the start's origin as a [view](#viewopen-0x98) does, once the
+start's files are verified, at the size of the game's window, and draws its frames over the game with their
+transparency: over the world and its labels, under the client's own HUD widgets and chat, views, dialogs and menus,
+unless a [ViewOpen](#viewopen-0x98) that gives it the input raises it. The
+pages of several resources stack in the order of their `ResourceHud`, the earliest at the bottom; a client shows at most
+4. The page takes no input, and nothing it would send reaches the server, unless a [ViewOpen](#viewopen-0x98) makes it
+the recipient's view. It gets the client's UI theme, voice transmit state and HUD readout as a view does, and the latest
+snapshot of each topic of its [HudData](#huddata-0xd0) with revision 0, those that arrived before it loaded included,
+and again after every load. The client hides the page, and the page stops painting, while the pause menu is open, while
+the player hides the interface and while the client's HUD widgets are off. A page that fails to load, a start whose files did not arrive and a client without a browser show
+nothing.
+
+With bit 0 of `flags`, once the page has loaded, the client stops drawing its own chat and hands the page every chat
+line it gets ([ChatMessage](ui.md#chatmessage-0x08), [ServerMessage](ui.md#servermessage-0x1a) and its own lines),
+those it keeps included. The chat key then opens the page's chat input instead of the client's: the page has the
+keyboard and the game no input until the page or Esc closes it, and a line the page sends meanwhile goes as
+[ClientChat](ui.md#clientchat-0x07), or as [ClientCommand](ui.md#clientcommand-0x19) when it starts with `/`, as the
+client's own input sends it. A page that fails gives the client its chat back.
+
+Example: [`resource_hud.bin`](../fixtures/protocol/resource_hud.bin).
+
+### HudData (0xD0)
+
+A part of the JSON snapshot of topic `topic` for the HUD page of resource `name`. Server → Client, reliable event lane,
+droppable: the server queues either all parts of a snapshot or none, and sends a client the latest snapshot of each
+topic it does not have yet once its lane has room, the longest-waiting first, so a newer snapshot replaces one that has
+not left and a topic that changes often does not hold back the others.
+
+```
+[u8  packet_id = 0xD0]
+[u32 event_id]
+[u8  name[32]]         // resource name, NUL-terminated
+[u8  topic[32]]        // [a-z0-9_], 1..31 bytes, NUL-terminated
+[u8  part]             // 0..parts-1, parts arrive in order
+[u8  parts]            // 1..16
+[u16 len]              // bytes of data, 0..1024
+[u8  data[1024]]       // the rest zeros
+```
+
+Total: 1097 bytes. A snapshot is UTF-8 JSON of up to 16 KiB, with object keys sorted and an empty table as `[]`, as a
+view's. The server keeps the latest snapshot of up to 8 topics for all players, which a new connection gets after the
+page, and of up to 8 topics of each player's own; for one player the newer of the two of a topic is the one sent. The
+client assembles the parts of one snapshot in order; a part out of order drops the snapshot, and a 17th topic of a page
+is dropped. The decoder rejects a bad name, a bad topic, `parts` outside 1..16, `part` past `parts`, `len` over 1024
+and a nonzero byte after `len`.
+
+Example: [`hud_data.bin`](../fixtures/protocol/hud_data.bin).
+
 ### ResourceEffects (0xCB)
 
 The effects of start `generation` of resource `name` ([ADR 0107](../adr/0107-surface-effects.md)): tints, glows,
@@ -1043,8 +1118,8 @@ Example: [`resource_animations.bin`](../fixtures/protocol/resource_animations.bi
 
 ### ResourceRemove (0x97)
 
-The start `generation` of resource `name` has stopped: its manifest, its screens with their snapshots and cameras and
-an open view of this resource are dropped. Server → Client, reliable event lane, critical, to everyone.
+The start `generation` of resource `name` has stopped: its manifest, its screens with their snapshots and cameras, its
+HUD page with its snapshots and an open view of this resource are dropped. Server → Client, reliable event lane, critical, to everyone.
 
 ```
 [u8  packet_id = 0x97]
@@ -1071,11 +1146,25 @@ state, including PreSpawn. The manifest of that start arrives earlier on the sam
 [u32 generation]
 [u8  entry[96]]        // an .html path from the manifest, NUL-terminated
 [u8  input]            // 0 display only, 1 all input, 2 page rectangles
+[u8  flags]            // bit 0: the view is the start's HUD page; bit 1: drawn where a view is; other bits zero
 [u8  origins[256]]     // auth sites of the sign-in screen separated by \n, NUL-terminated; empty for any other view
 ```
 
-Total: 398 bytes. The page opens only from files checked against the manifest. A view runs on an origin of its own
-resource; requests outside it and to the external network are blocked.
+Total: 399 bytes. The page opens only from files checked against the manifest. A view runs on an origin of its own
+resource; requests outside it and to the external network are blocked. A page plays no sound: it gets no audio file of
+the manifest, and the browser's output is muted. A resource plays its audio files as audio streams
+([AudioStreamPlay](player.md#audiostreamplay-0xa5), [SoundState](player.md#soundstate-0xc0)), under the player's stream
+settings.
+
+With bit 0 of `flags` ([ADR 0123](../adr/0123-resource-hud-pages.md)), `entry` names the start's HUD page from its
+[ResourceHud](#resourcehud-0xcf), and the view opens no page of its own: the HUD page the client keeps takes the input
+by `input`, the view's snapshots and actions, and the client answers with [ViewStatus](#viewstatus-0x9b) once that
+page has loaded, at once when it has. The page learns that it has the focus, and starts its revision at 0; snapshots
+of [HudData](#huddata-0xd0) do not change the revision its actions carry. Without bit 1 the page keeps its place among
+the HUD pages; with bit 1 the client draws it where it draws a view, over the other HUD pages, its own HUD widgets,
+notifications and chat, for as long as the view is open. Either way the page stays visible while the player hides the
+interface or the HUD widgets are off. When the view closes, the page goes back to its place without input. The decoder
+rejects an unknown flag, bit 1 without bit 0 and a HUD page with origins.
 
 The exception is the sign-in screen ([ADR 0055](../adr/0055-web-auth-assertion.md)): a view opened to a connection in
 PreAuth carries up to 4 origins from `[[auth.providers]]`. An origin is `https://<host>[:port]` with a lowercase DNS

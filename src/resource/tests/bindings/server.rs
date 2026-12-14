@@ -62,6 +62,108 @@ fn the_world_clock_modes_are_switched_from_lua() {
 }
 
 #[test]
+fn the_calendar_is_the_step_time_in_unix_seconds() {
+    let mut h = Harness::new();
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            local function note()
+                probe(math.type(dlmp.unix_time()) .. " " .. dlmp.unix_time())
+            end
+            dlmp.set_timer(50, 1, note)
+            dlmp.set_timer(2500, 1, note)
+            "#,
+    );
+    let start = h.session.now();
+    h.tick_timers(start + Duration::from_millis(60));
+    h.tick_timers(start + Duration::from_millis(2_550));
+    let unix = crate::test_support::UNIX_START;
+    assert_eq!(
+        *log.borrow(),
+        vec![format!("integer {unix}"), format!("integer {}", unix + 2)]
+    );
+}
+
+#[test]
+fn uptime_is_the_step_time_in_milliseconds() {
+    let mut h = Harness::new();
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            local function note()
+                probe(math.type(dlmp.uptime_ms()) .. " " .. dlmp.uptime_ms())
+            end
+            dlmp.set_timer(50, 1, note)
+            dlmp.set_timer(2500, 1, note)
+            "#,
+    );
+    let start = h.session.now();
+    h.tick_timers(start + Duration::from_millis(60));
+    h.tick_timers(start + Duration::from_millis(2_550));
+    assert_eq!(*log.borrow(), vec!["integer 60", "integer 2550"]);
+}
+
+#[test]
+fn dates_are_read_from_the_step_calendar_and_turned_back_into_unix_time() {
+    // The test calendar starts at 2026-01-01 00:00 UTC, a Thursday.
+    let mut h = Harness::new();
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            local function show(d)
+                return string.format("%04d-%02d-%02d %02d:%02d:%02d wd%d yd%d", d.year, d.month, d.day, d.hour,
+                    d.minute, d.second, d.weekday, d.yearday)
+            end
+            local function result(value, err)
+                return value == nil and ("nil " .. err) or tostring(value)
+            end
+            dlmp.set_timer(50, 1, function()
+                probe(show(dlmp.date()))
+                probe(show(dlmp.date(nil, -300)))
+                probe(show(dlmp.date(1709208000, 180)))
+                local now = dlmp.unix_time()
+                probe(tostring(dlmp.time(dlmp.date(now, 330), 330) == now))
+                probe(result(dlmp.time({ year = 2026, month = 1, day = 32, hour = 2.0 })))
+                probe(math.type(dlmp.time({ year = 2026, month = 1, day = 1 })))
+                probe(result(dlmp.date(0, 841)))
+                probe(result(dlmp.date(253402300800)))
+                probe(result(dlmp.time({ year = 2026, month = 1 })))
+                probe(result(dlmp.time({ year = 2026, month = 1, day = 1.5 })))
+                probe(result(dlmp.time({ year = 2026, month = "1", day = 1 })))
+                probe(result(dlmp.time({ year = 2026, month = 1, day = 1 }, -721)))
+                probe(result(dlmp.time({ year = 10000, month = 1, day = 1 })))
+                probe(tostring(pcall(dlmp.date, nil, 1.5)))
+                probe(tostring(pcall(dlmp.time, nil)))
+            end)
+            "#,
+    );
+    h.tick_timers(h.session.now() + Duration::from_millis(60));
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            "2026-01-01 00:00:00 wd4 yd1",
+            "2025-12-31 19:00:00 wd3 yd365",
+            "2024-02-29 15:00:00 wd4 yd60",
+            "true",
+            "1769911200",
+            "integer",
+            "nil utc offset 841 out of range (-720..=840 minutes)",
+            "nil the date is outside years 1 to 9999",
+            "nil day is required",
+            "nil day is an integer",
+            "nil month is an integer",
+            "nil utc offset -721 out of range (-720..=840 minutes)",
+            "nil the date is outside years 1 to 9999",
+            "false",
+            "false",
+        ]
+    );
+}
+
+#[test]
 fn player_list_scope_is_set_and_read_from_lua() {
     let mut h = Harness::new();
     let (_id, log) = start_with_probe(

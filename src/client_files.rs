@@ -46,6 +46,8 @@ pub struct ClientResource {
     pub screens: Vec<ClientScreen>,
     /// The run's effects (ADR 0107).
     pub effects: Vec<ClientEffect>,
+    /// The run's HUD page (ADR 0123), a page among `files`.
+    pub hud: Option<ClientHud>,
     /// How many of `files`, from the first, the resource lists under `[client].files`; the compiled ones follow.
     pub declared_files: usize,
 }
@@ -107,6 +109,14 @@ impl TextureSource {
             TextureSource::Screen(index) => TEXTURE_SCREEN | u16::from(index),
         }
     }
+}
+
+/// The HUD page of a resource run (ADR 0123): its page among the run's files, and whether it draws the chat in place of
+/// the client's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientHud {
+    pub page: String,
+    pub chat: bool,
 }
 
 /// A screen of a resource run (ADR 0108): its page among the run's files, none for a camera, and its size in pixels.
@@ -191,6 +201,7 @@ pub(crate) struct DeclaredParts {
     pub image_files: Vec<crate::resource_models::images::ImageFile>,
     pub screens: Vec<ClientScreen>,
     pub effects: Vec<ClientEffect>,
+    pub hud: Option<ClientHud>,
 }
 
 /// Where a run serves the mesh of its clothing item `name`.
@@ -276,6 +287,7 @@ impl ClientResource {
             animations: Vec::new(),
             screens: Vec::new(),
             effects: Vec::new(),
+            hud: None,
         })
     }
 
@@ -318,7 +330,16 @@ impl ClientResource {
             image_files,
             screens,
             effects,
+            hud,
         } = parts;
+        if let Some(h) = &hud
+            && (!h.page.ends_with(".html") || !files.iter().any(|(p, _)| *p == h.page))
+        {
+            return Err(format!(
+                "[client].hud: '{}' is not an .html page among the resource's client files",
+                h.page
+            ));
+        }
         for screen in &screens {
             if let Some(page) = &screen.page
                 && !files.iter().any(|(p, _)| p == page)
@@ -451,6 +472,7 @@ impl ClientResource {
         res.animations = blocks;
         res.screens = screens;
         res.effects = effects;
+        res.hud = hud;
         res.declared_files = declared_files;
         Ok(res)
     }
@@ -645,6 +667,7 @@ impl ClientResource {
             animations: self.animations.clone(),
             screens: self.screens.clone(),
             effects: self.effects.clone(),
+            hud: self.hud.clone(),
             declared_files: self.declared_files,
         };
         Ok((reloaded, changed))

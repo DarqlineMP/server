@@ -39,6 +39,38 @@ pub fn distance_ok(distance: f32) -> bool {
     (MIN_DISTANCE..=MAX_DISTANCE).contains(&distance)
 }
 
+/// How a listener plays the voices of a channel. The listener's client processes the decoded audio; the frames are the
+/// same for every sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChannelSound {
+    /// The voice as it was captured.
+    #[default]
+    Normal,
+    /// A narrow band with light distortion and hiss, and a click when a transmission starts and ends.
+    Radio,
+    /// A narrow band without noise or clicks.
+    Phone,
+}
+
+impl ChannelSound {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            ChannelSound::Normal => 0,
+            ChannelSound::Radio => 1,
+            ChannelSound::Phone => 2,
+        }
+    }
+
+    pub fn from_u8(value: u8) -> Option<ChannelSound> {
+        match value {
+            0 => Some(ChannelSound::Normal),
+            1 => Some(ChannelSound::Radio),
+            2 => Some(ChannelSound::Phone),
+            _ => None,
+        }
+    }
+}
+
 /// Non-empty, at most `MAX_CHANNEL_NAME` bytes, no control characters.
 pub fn channel_name_ok(name: &str) -> bool {
     !name.is_empty() && name.len() <= MAX_CHANNEL_NAME && !name.chars().any(char::is_control)

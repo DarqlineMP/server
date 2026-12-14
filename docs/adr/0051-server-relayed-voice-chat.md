@@ -1,7 +1,8 @@
 # Voice chat travels inside the game connection, relayed by the game server
 
-Status: Accepted (2026-11-06); revised 2026-12-11: voice travels inside the game connection, and routes name
-listeners only for speakers. The wire is in [Voice](../protocol/voice.md).
+Status: Accepted (2026-11-06); revised 2026-12-13: voice travels inside the game connection, routes name listeners
+only for speakers, a channel has a radio or telephone sound, and the listener's client muffles a voice behind an
+obstacle. The wire is in [Voice](../protocol/voice.md).
 
 ## Context
 
@@ -50,8 +51,8 @@ fingerprint.
   per frame.
 - **First scope: proximity push-to-talk.** Living, spawned players the server allows may talk; only players in the same
   world and interior within a server-side radius hear them, with hysteresis at the edge so a listener on the boundary
-  does not flicker in and out. The client fades and positions each speaker in 3D. Open mic, occlusion by walls,
-  recording, transcription and media moderation APIs are outside this scope.
+  does not flicker in and out. The client fades and positions each speaker in 3D and muffles it behind obstacles
+  (below). Open mic, recording, transcription and media moderation APIs are outside this scope.
 - **Channels: team and radio.** A channel is a server object a resource creates, with the players it adds; it goes
   away with that resource. A frame into a channel reaches every other member at any distance, in any world and
   interior, and the listener plays it without a position, at a volume of its own. The decisions:
@@ -72,6 +73,13 @@ fingerprint.
     by its members, and a listener that falls behind loses old frames in its send queue as it does nearby.
   - The client learns the names of its channels from the server so that it can show which one its key talks into. A
     membership belongs to a game connection, so a reused player id inherits none.
+  - *Sound.* A resource chooses how a channel sounds when it creates it: normal, a radio (a narrow band, light
+    distortion, hiss, and a click when a transmission starts and ends) or a telephone (a narrow band only). The server
+    tells the sound with the channel's name and still never decodes a frame; the listener's client processes the
+    decoded audio with sounds of its own, and plays a value it does not know as normal. Resources choose from this
+    closed set and pass no filter parameters or sound files: a filter a server could tune would be one more input to
+    validate on every client for little gain. The voice of the same speaker heard nearby has no effect, and a player
+    can turn the effects off.
 - **Codec.** Opus, mono, 48 kHz, with a base frame of 20 ms.
 - **Untrusted input.** One Opus frame fits one datagram. The relay validates the sequence and timestamp, flags, size,
   the codec profile and the rate; stale, duplicate, oversized and flooding frames are dropped. Queues are bounded: when
@@ -127,6 +135,12 @@ each of its channels. With push-to-talk few players speak at once, so routes are
   may transmit on the frame's channel, whether or not anyone hears them, so they cannot be faked by a client that
   sends nothing or may not transmit, and they run once per transmission, never per frame. The event carries no audio
   and says nothing about who hears the speaker.
+- **Occlusion is presentation, not hearing.** The server turns muffling behind walls and in closed cars on or off and
+  sets its strength for everyone; the listener's client decides from what it shows whether a speaker is hidden, by
+  casting a ray from its camera to the speaker's head and by the speaker's seat in a closed car. The server keeps
+  sending frames to everyone in range, as before. Deciding on the server would need the world's collision there, which
+  the server does not hold, and would gain nothing a listener could not undo by turning its volume up: the frames a
+  player receives are those it may hear in any case, so a client that skips the muffling only hears them clearly.
 
 ## Consequences
 
@@ -142,7 +156,7 @@ each of its channels. With push-to-talk few players speak at once, so routes are
 - The relay keeps the routes as a table it changes in place; the routes it holds are as current as the last change the
   loop handed it.
 - Metrics cover only bytes and packets, loss, late and dropped frames and latency; payload and decoded audio are never
-  logged. A radio or telephone sound for a channel and channels that span servers are not part of this decision.
+  logged. Channels that span servers are not part of this decision.
 
 ## Alternatives considered
 

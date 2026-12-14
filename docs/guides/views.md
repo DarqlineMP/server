@@ -8,6 +8,11 @@ covers the manifest, [`dlmp.open_view`](../../resources/.types/dlmp.lua#dlmp.ope
 A page can be three hand-written files, as in the [`sandbox`](../../resources/sandbox/) resource, or the output of a
 build tool. The platform does not depend on any framework.
 
+Everything here also applies to a [HUD page](../scripting/resources.md#hud-pages): a page of your resource that stays
+over the game on every player's screen, for a logo, counters or a custom chat, and takes the input only while the
+resource gives it the focus (`dlmp.focus_hud`). The `sandbox` resource has one as well, `ui/hud.html`, shown with
+`/hudpage`, with a menu that `/hudmenu` gives the input.
+
 ## Start from the template
 
 [`resources/view_preact`](../../resources/view_preact/) is a complete view resource: Vite, TypeScript and Preact, with
@@ -94,7 +99,8 @@ Two things help when a page misbehaves in the game:
   `%LOCALAPPDATA%\DarqlineMP\Logs\darqlinemp.log` as `[VIEW] <resource> console.error: ...`. A page gets 20 lines at
   once and one per second after that; a line holds the first 300 bytes of the message.
 - **DevTools.** Add `cef_devtools=1` to `Documents\DarqlineMP\darqlinemp.cfg` and restart the client. While a view is
-  open, F12 opens Chromium DevTools for it in a separate window, so run the game windowed or borderless. The client
+  open, F12 opens Chromium DevTools for it in a separate window, so run the game windowed or borderless; without a
+  view, F12 opens them for the HUD page on top. The client
   shows a notice on the screen for as long as the setting is on. Turn it off when you are done: DevTools can read
   everything a page holds, a sign-in page included. The client never opens a remote debugging port.
 

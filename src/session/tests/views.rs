@@ -2,15 +2,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
-use crate::client_files::ClientResource;
+use crate::client_files::{ClientHud, ClientResource};
 use crate::event::{ViewActionEvent, ViewClosed};
 use crate::ids::ViewId;
 use crate::protocol::{
-    CLIENT_FILE_ENTRY_LEN, MAX_VIEW_DATA_PARTS, VIEW_DATA_LEN, VIEW_FIELD_NUMBER, VIEW_FIELDS_LEN, VIEW_INPUT_REGIONS,
-    VIEW_NAME_LEN, VIEW_ORIGINS_LEN, VIEW_STATUS_INTEGRITY, VIEW_STATUS_READY,
+    CLIENT_FILE_ENTRY_LEN, MAX_VIEW_DATA_PARTS, VIEW_DATA_LEN, VIEW_FIELD_NUMBER, VIEW_FIELDS_LEN, VIEW_FLAG_HUD,
+    VIEW_FLAG_VIEW_LAYER, VIEW_INPUT_FULL, VIEW_INPUT_REGIONS, VIEW_NAME_LEN, VIEW_ORIGINS_LEN, VIEW_STATUS_INTEGRITY,
+    VIEW_STATUS_READY, padded_text,
 };
 use crate::reliable::MAX_PENDING_RELIABLE;
-use crate::sdk::{ApiError, ViewAction, ViewCloseReason, ViewField, ViewFieldKind, ViewInput, ViewParams, ViewValue};
+use crate::sdk::{
+    ApiError, HudLayer, ViewAction, ViewCloseReason, ViewField, ViewFieldKind, ViewInput, ViewPage, ViewParams,
+    ViewValue,
+};
 use crate::test_support::{addr, connect, drain, join, session};
 use crate::views::put_field;
 
@@ -23,7 +27,7 @@ fn ui(name: &str, generation: u32, files: usize) -> Arc<ClientResource> {
 fn params() -> ViewParams {
     ViewParams {
         resource: "ui".into(),
-        entry: "index.html".into(),
+        page: ViewPage::Entry("index.html".into()),
         input: ViewInput::Regions,
         actions: vec![
             ViewAction {
@@ -223,13 +227,13 @@ fn a_view_opens_only_on_a_running_resource_entry_and_replaces_the_open_one() {
     );
     s.api().add_client_resource(ui("ui", 1, 1)).unwrap();
     let mut missing = params();
-    missing.entry = "other.html".into();
+    missing.page = ViewPage::Entry("other.html".into());
     assert_eq!(
         s.api().open_view(PlayerId(0), missing).unwrap_err(),
         ApiError::NoClientFile
     );
     let mut script = params();
-    script.entry = "f1.js".into();
+    script.page = ViewPage::Entry("f1.js".into());
     assert!(matches!(
         s.api().open_view(PlayerId(0), script).unwrap_err(),
         ApiError::InvalidView(_)
@@ -460,4 +464,115 @@ fn a_snapshot_goes_in_parts_all_or_none() {
         s.api().send_view(PlayerId(0), view, "tree", &json, None).unwrap_err(),
         ApiError::ReliableQueueFull
     );
+}
+
+// Resource "ui" with `index.html` as its HUD page (ADR 0123).
+fn hud_ui(generation: u32) -> Arc<ClientResource> {
+    let mut list = vec![("index.html".to_string(), b"<html></html>".to_vec())];
+    list.push(("hud.html".to_string(), b"<html></html>".to_vec()));
+    let mut res = ClientResource::from_files("ui", generation, list).unwrap();
+    res.hud = Some(ClientHud {
+        page: "hud.html".into(),
+        chat: false,
+    });
+    Arc::new(res)
+}
+
+fn focus_params() -> ViewParams {
+    ViewParams {
+        page: ViewPage::Hud(HudLayer::Hud),
+        input: ViewInput::Full,
+        ..params()
+    }
+}
+
+// A ready focus of the HUD page of resource "ui" for player 0 at revision 0.
+fn ready_focus(s: &mut Session, c: &mut Client) -> ViewId {
+    let (view, _) = s.api().open_view(PlayerId(0), focus_params()).expect("focus");
+    c.status(s, view.0, VIEW_STATUS_READY);
+    assert_eq!(drain!(s, ViewReady).len(), 1);
+    view
+}
+
+#[test]
+fn a_focus_opens_the_hud_page_as_a_view_of_a_resource_that_has_one() {
+    let mut s = session();
+    let _c = client(&mut s, 1);
+    s.api().add_client_resource(ui("ui", 1, 1)).unwrap();
+    assert_eq!(
+        s.api().open_view(PlayerId(0), focus_params()).unwrap_err(),
+        ApiError::Hud(crate::roster::HudError::NoHudPage)
+    );
+    s.api().remove_client_resource("ui");
+    s.api().add_client_resource(hud_ui(2)).unwrap();
+    let (focus, sends) = s.api().open_view(PlayerId(0), focus_params()).unwrap();
+    assert_eq!(sends.len(), 1);
+    assert!(matches!(
+        sends[0].packet,
+        Outbound::ViewOpen {
+            input: VIEW_INPUT_FULL,
+            flags: VIEW_FLAG_HUD,
+            generation: 2,
+            ref entry,
+            ref origins,
+            ..
+        } if padded_text(entry) == Some("hud.html") && **origins == [0; VIEW_ORIGINS_LEN]
+    ));
+    // On the view's layer, and a view opened later takes the focus's place, as it takes any view's.
+    let raised = ViewParams {
+        page: ViewPage::Hud(HudLayer::View),
+        ..focus_params()
+    };
+    let (raised, sends) = s.api().open_view(PlayerId(0), raised).unwrap();
+    assert!(matches!(
+        sends[0].packet,
+        Outbound::ViewOpen { flags, .. } if flags == VIEW_FLAG_HUD | VIEW_FLAG_VIEW_LAYER
+    ));
+    let (view, sends) = s.api().open_view(PlayerId(0), params()).unwrap();
+    assert!(matches!(sends[0].packet, Outbound::ViewOpen { flags: 0, .. }));
+    let replaced = |view| ViewClosed {
+        player: PlayerId(0),
+        view,
+        reason: ViewCloseReason::Replaced,
+    };
+    assert_eq!(drain!(s, ViewClosed), vec![replaced(focus), replaced(raised)]);
+    assert!(s.api().view_is_open(PlayerId(0), view));
+}
+
+#[test]
+fn a_focus_takes_only_its_own_actions_at_its_revision_while_it_lasts() {
+    let mut s = session();
+    let mut c = client(&mut s, 1);
+    s.api().add_client_resource(hud_ui(1)).unwrap();
+    let focus = ready_focus(&mut s, &mut c);
+    s.api().send_view(PlayerId(0), focus, "menu", "{}", Some(4)).unwrap();
+    c.act(&mut s, focus.0, 4, "save", &[]);
+    // A stale revision, and an action without the focus: after its close and from the focus before.
+    c.act(&mut s, focus.0, 3, "save", &[]);
+    assert!(s.api().close_view(PlayerId(0), focus).is_some());
+    c.act(&mut s, focus.0, 4, "save", &[]);
+    let again = ready_focus(&mut s, &mut c);
+    assert_ne!(again, focus);
+    c.act(&mut s, focus.0, 0, "save", &[]);
+    c.act(&mut s, again.0, 0, "save", &[]);
+    // A view of another page in its place takes the focus away.
+    s.api().open_view(PlayerId(0), params()).unwrap();
+    c.act(&mut s, again.0, 0, "save", &[]);
+    let got: Vec<(ViewId, u32)> = drain!(s, ViewAction)
+        .into_iter()
+        .map(|a| (a.view, a.revision))
+        .collect();
+    assert_eq!(got, vec![(focus, 4), (again, 0)]);
+}
+
+#[test]
+fn a_stop_ends_the_focus_with_the_page() {
+    let mut s = session();
+    let mut c = client(&mut s, 1);
+    s.api().add_client_resource(hud_ui(1)).unwrap();
+    let focus = ready_focus(&mut s, &mut c);
+    s.api().remove_client_resource("ui");
+    assert!(!s.api().view_is_open(PlayerId(0), focus));
+    c.act(&mut s, focus.0, 0, "save", &[]);
+    assert!(drain!(s, ViewAction).is_empty());
 }

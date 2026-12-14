@@ -2308,6 +2308,7 @@ fn death_surfaces_to_gamemode_once_per_accepted_death() {
         vec![PlayerDeath {
             player: PlayerId(0),
             killer: None,
+            actor: None,
             weapon: 24,
             body_part: 0,
         }],

@@ -308,6 +308,8 @@ fn a_client_folder_stands_for_every_file_under_it() {
             ("ui/assets/fonts/a.woff2", 3),
             ("ui/app.css", 4),
             ("ui/models/ship.glb", 7),
+            ("ui/music/theme.mp3", 5 * 1024 * 1024),
+            ("ui/music/rain.flac", 8),
             ("logo.png", 5),
             ("notes.txt", 6),
         ],
@@ -326,6 +328,8 @@ fn a_client_folder_stands_for_every_file_under_it() {
             "ui/assets/fonts/a.woff2",
             "ui/index.html",
             "ui/models/ship.glb",
+            "ui/music/rain.flac",
+            "ui/music/theme.mp3",
             "logo.png"
         ]
     );
@@ -335,7 +339,7 @@ fn a_client_folder_stands_for_every_file_under_it() {
 fn a_client_folder_is_held_to_the_rules_of_listed_files() {
     // Tag, `[client].files`, files as (path, size), and what the error says.
     type Case = (&'static str, &'static str, Vec<(String, usize)>, &'static str);
-    let cases: [Case; 7] = [
+    let cases: [Case; 9] = [
         (
             "extension",
             "\"ui/\"",
@@ -359,6 +363,18 @@ fn a_client_folder_is_held_to_the_rules_of_listed_files() {
             "\"ui/\"",
             vec![("ui/big.js".into(), 4 * 1024 * 1024 + 1)],
             "'ui/big.js' is over",
+        ),
+        (
+            "audio_size",
+            "\"ui/\"",
+            vec![("ui/theme.mp3".into(), 16 * 1024 * 1024 + 1)],
+            "'ui/theme.mp3' is over",
+        ),
+        (
+            "ogg",
+            "\"ui/\"",
+            vec![("ui/theme.ogg".into(), 1)],
+            "'ui/theme.ogg' must be",
         ),
         (
             "total_size",

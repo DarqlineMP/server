@@ -3,7 +3,7 @@
 
 use std::ffi::c_int;
 
-use mlua::{Function, Lua, MultiValue, String as LuaString, Value, ffi};
+use mlua::{Function, Lua, LuaString, MultiValue, Value, ffi};
 
 use super::dispatch::{self, Watchdog};
 use super::patterns::{self, Capture, Found, Stop};
@@ -47,7 +47,7 @@ pub(crate) fn install(lua: &Lua, watchdog: &Watchdog) -> mlua::Result<()> {
     // `arg_message(level, arg, name, problem)`: luaL_argerror's message for the library function running at stack
     // `level`, named as its caller called it; `name` (such as `string.find`) when the call gives no name.
     let arg_message = lua.create_function(|lua, (level, arg, name, problem): (usize, i64, String, String)| {
-        let Some(names) = lua.inspect_stack(level).map(|frame| {
+        let Some(names) = lua.inspect_stack(level, |frame| {
             let names = frame.names();
             (names.name.map(|n| n.into_owned()), names.name_what)
         }) else {

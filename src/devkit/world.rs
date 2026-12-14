@@ -111,10 +111,11 @@ impl World {
         for client in &mut self.clients {
             client.begin_delivery();
         }
+        let now = self.session.now();
         for send in sends {
             for to in &send.to {
                 if let Some(client) = self.clients.iter_mut().find(|c| c.addr == *to && c.closed.is_none()) {
-                    client.receive(&send.packet);
+                    client.receive(&send.packet, now);
                 }
             }
         }
@@ -313,6 +314,17 @@ impl World {
 
     pub(super) fn client_count(&self) -> usize {
         self.clients.len()
+    }
+
+    /// The world's clock.
+    pub(super) fn now(&self) -> Instant {
+        self.session.now()
+    }
+
+    /// Makes the calendar read `unix` seconds now, as a change of the OS clock would; it runs on from there.
+    pub(super) fn set_unix_time(&mut self, unix: u64) {
+        let now = self.session.now();
+        self.session.set_wall_clock(now, unix);
     }
 
     pub(super) fn client(&self, index: usize) -> &Client {

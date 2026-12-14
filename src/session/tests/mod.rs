@@ -12,8 +12,8 @@ use crate::players::PlayerLifeState;
 use crate::protocol::OCCUPANCY_ENTER;
 use crate::protocol::{
     CAMERA_FIXED, CAMERA_OWN, CAMERA_SPECTATE, CAMERA_SPECTATE_VEHICLE, CHAT_LEN, DEFAULT_DEATH_POSE,
-    DEFAULT_FIGHTING_STYLE, DEFAULT_GRAVITY, DIALOG_INPUT, DIALOG_LIST, DIALOG_NO_ITEM, DamageReportBody, Frame,
-    Inbound, JET_STRAFE_MAX, KEY_FIRE, MAX_EXTINGUISH_RADIUS, MAX_FIRE_SIZE, MAX_SPECIAL_ACTION, MAX_VITAL_SET,
+    DEFAULT_FIGHTING_STYLE, DEFAULT_GRAVITY, DIALOG_INPUT, DIALOG_LIST, DIALOG_NO_ITEM, DamageReportBody, FRAME_KEYS,
+    Frame, Inbound, JET_STRAFE_MAX, KEY_FIRE, MAX_EXTINGUISH_RADIUS, MAX_FIRE_SIZE, MAX_SPECIAL_ACTION, MAX_VITAL_SET,
     MENU_INPUT_HOVER, MIN_FIRE_SIZE, NO_AIM_TARGET, NO_PLAYER, PLAYER_COLOR_DEFAULT, PlayerTraits, Ray,
     SPECIAL_ACTION_DANCE1, SPECIAL_ACTION_DANCE3, SPECIAL_ACTION_HANDS_UP, SPECIAL_ACTION_JETPACK, SPECIAL_ACTION_NONE,
     SPECIAL_ACTION_PHONE, ShotHit, ShotRewind, VehicleDamageStatus, VehicleState, WEAPON_EXPLOSION,
@@ -35,6 +35,7 @@ use crate::vehicle_models;
 use crate::world_scope::WorldScope;
 use std::time::{Duration, Instant};
 
+mod actor_combat;
 mod actors;
 mod animations;
 mod bundles;
@@ -60,6 +61,7 @@ mod rc;
 mod resource_models;
 mod shots;
 mod sounds;
+mod step_time;
 mod streaming;
 mod surface_properties;
 mod towing;
@@ -174,6 +176,7 @@ fn report(seq: u32, atk_id: u32, atk_token: u32, order: u32, weapon: u32) -> Inb
         hp_after: 75.0,
         armor_after: 50.0,
         vital_rev: 0,
+        attacker_kind: 0,
     })
 }
 
@@ -475,6 +478,7 @@ fn env_report(seq: u32, weapon: u32) -> Inbound {
         hp_after: 75.0,
         armor_after: 0.0,
         vital_rev: 0,
+        attacker_kind: 0,
     })
 }
 

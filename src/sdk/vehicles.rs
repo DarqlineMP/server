@@ -15,7 +15,7 @@ use crate::roster::{
     TowError, TrainEdit, TuningEdit, VehicleEdit, VehicleEditError, VehiclePose, euler_of_rotation, rotation_of_euler,
 };
 use crate::send::Send;
-use crate::vehicles::{PlayerVehicleParams, VehicleParam, VehicleSpec, VehicleVariant, Winch};
+use crate::vehicles::{NitroMode, PlayerVehicleParams, VehicleParam, VehicleSpec, VehicleVariant, Winch};
 use crate::world_scope::WorldScope;
 use crate::{vehicle_handling, vehicle_models, vehicle_tuning};
 
@@ -81,6 +81,12 @@ pub struct VehicleView {
     pub plate: Option<[u8; VEHICLE_PLATE_LEN]>,
     pub taxi_light: bool,
     pub nitro: u8,
+    /// How its nitro burns, kept without the part.
+    pub nitro_mode: NitroMode,
+    /// Whether its nitro burns, by the level of its controller's last accepted frame; a charge counts as burnt out after
+    /// the longest it burns, frames or not, and held nitro burns only under a live driver (not paused), from that
+    /// driver's own frames.
+    pub nitro_burning: bool,
     /// Its handling by property (`vehicle_handling_properties`, HANDLING.CFG units): the gamemode's where set, else
     /// its model's own.
     pub handling: [f32; HANDLING_PROPERTIES],
@@ -639,7 +645,7 @@ impl ServerApi<'_> {
     }
 
     /// Sets the nitro charges left on `vehicle` (0..=`MAX_VEHICLE_NITRO`; `VehicleNoNitro` without a nitro part). Its
-    /// driver lights one at a time; the part goes with the last one burnt out.
+    /// driver lights one at a time; the part goes with the last one burnt out. Held nitro spends none.
     pub fn set_vehicle_nitro_charges(&mut self, vehicle: VehicleId, charges: u8) -> Result<Vec<Send>, ApiError> {
         if charges > MAX_VEHICLE_NITRO {
             return Err(ApiError::InvalidVehicleNitro(charges));
@@ -729,6 +735,12 @@ impl ServerApi<'_> {
             }
         }
         Some(values)
+    }
+
+    /// Sets how the nitro of `vehicle` burns, on every copy: charge by charge (the default) or while its driver holds
+    /// the Nitro key. The mode stays without the part, for a part fitted later; a respawn and a model change keep it.
+    pub fn set_vehicle_nitro_mode(&mut self, vehicle: VehicleId, mode: NitroMode) -> Result<Vec<Send>, ApiError> {
+        self.edit_vehicle(vehicle, VehicleEdit::Tuning(TuningEdit::NitroMode(mode)))
     }
 
     /// Switches the taxi light of a taxi (420, 438; `VehicleNotTaxi` otherwise).
@@ -876,6 +888,8 @@ impl ServerApi<'_> {
             plate: v.tuning.plate,
             taxi_light: v.tuning.taxi_light,
             nitro: v.tuning.nitro,
+            nitro_mode: v.tuning.nitro_mode,
+            nitro_burning: crate::roster::nitro_burning(&v, self.roster.driver_inactive(v.id), self.now()),
             handling: {
                 let mut h = vehicle_handling::defaults(v.model).unwrap_or([0.0; HANDLING_PROPERTIES]);
                 for (value, set) in h.iter_mut().zip(v.handling.effective()) {

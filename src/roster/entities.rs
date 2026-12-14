@@ -496,6 +496,43 @@ impl Roster {
         Ok(self.reconcile_streaming())
     }
 
+    pub(crate) fn actor_life(&self, id: u32) -> Option<ActorLife> {
+        self.actors.life(id)
+    }
+
+    /// Sets the health and armor of living actor `id`; health 0 kills it, raising `actor_death` with the last damage of
+    /// its life. None for no such actor, Some(None) for a dead one.
+    pub(crate) fn set_actor_vitals(
+        &mut self,
+        id: u32,
+        health: Option<f32>,
+        armor: Option<f32>,
+    ) -> Option<Option<Vec<Send>>> {
+        let Some(died) = self.actors.set_vitals(id, health, armor)? else {
+            return Some(None);
+        };
+        if !died {
+            return Some(Some(Vec::new()));
+        }
+        let last = self.actors.life(id).and_then(|life| life.last_damage);
+        let killer = last
+            .map(|d| d.attacker)
+            .filter(|&(attacker, token)| self.clients.by_id(attacker).is_some_and(|c| c.conn.token == token))
+            .map(|(attacker, _)| PlayerId(attacker));
+        self.push_event(GameEvent::ActorDeath(ActorDeath {
+            actor: ActorId(id),
+            killer,
+            weapon: last.map_or(0, |d| d.weapon),
+            body_part: last.map_or(0, |d| d.body_part),
+        }));
+        Some(Some(self.reconcile_streaming()))
+    }
+
+    /// Stands actor `id` up with full health, or restores a living one's. None for no such actor.
+    pub(crate) fn respawn_actor(&mut self, id: u32) -> Option<Vec<Send>> {
+        self.actors.respawn(id, self.now).then(|| self.reconcile_streaming())
+    }
+
     /// The animation actor `id` still plays. The outer None is no such actor.
     pub(crate) fn actor_anim(&self, id: u32) -> Option<Option<ActorAnim>> {
         self.actors.anim(id, self.now)

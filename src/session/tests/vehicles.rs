@@ -1,5 +1,5 @@
 use super::*;
-use crate::sdk::VehicleDamage;
+use crate::sdk::{NitroMode, VehicleDamage};
 
 // --- vehicle weapons ------------------------------------------------------------------------------------
 
@@ -3440,8 +3440,11 @@ fn nitro_burns_only_with_the_part_one_charge_each_time_and_goes_with_the_last() 
 
     s.api().add_vehicle_component(VehicleId(vid), 1009).unwrap();
     assert_eq!(s.api().vehicle(VehicleId(vid)).unwrap().nitro, 2, "the part comes full");
+    let burning = |s: &mut Session| s.api().vehicle(VehicleId(vid)).unwrap().nitro_burning;
+    assert!(!burning(&mut s));
     let (st, sends) = nitro_frame(&mut s, addr(1), vid, -0.01);
     assert_eq!(st.nitro, -0.01);
+    assert!(burning(&mut s));
     assert_eq!(
         nitro_sent(&sends, vid),
         vec![1, 1],
@@ -3455,18 +3458,62 @@ fn nitro_burns_only_with_the_part_one_charge_each_time_and_goes_with_the_last() 
     );
     let (st, sends) = nitro_frame(&mut s, addr(1), vid, 0.2);
     assert_eq!((st.nitro, nitro_sent(&sends, vid).len()), (0.2, 0), "refilling");
+    assert!(!burning(&mut s));
     // The next charge lights only once the tank has had time to refill.
     let (st, sends) = nitro_frame(&mut s, addr(1), vid, -0.01);
     assert_eq!((st.nitro, nitro_sent(&sends, vid).len()), (0.2, 0), "not refilled yet");
+    assert!(!burning(&mut s), "a charge the server did not take does not burn");
     s.advance(Duration::from_secs(20));
     assert_eq!(nitro_frame(&mut s, addr(1), vid, -0.01).0.nitro, -0.01);
     assert_eq!(s.api().vehicle(VehicleId(vid)).unwrap().nitro, 0);
+    assert!(burning(&mut s));
 
     // The last charge burnt out: the part goes.
     let (st, sends) = nitro_frame(&mut s, addr(1), vid, 0.01);
     assert_eq!(st.nitro, 1.0);
     assert_eq!(tuning_of(&sends, vid)[0].1[crate::vehicle_tuning::NITRO_KIND], 0);
     assert_eq!(nitro_frame(&mut s, addr(1), vid, -0.1).0.nitro, 1.0);
+    assert!(!burning(&mut s));
+}
+
+#[test]
+fn nitro_left_burning_without_frames_burns_out_in_its_time() {
+    let (mut s, _, _, vid) = nitro_setup();
+    s.api().add_vehicle_component(VehicleId(vid), 1010).unwrap();
+    nitro_frame(&mut s, addr(1), vid, -0.1);
+    s.advance(Duration::from_secs(20));
+    assert!(
+        s.api().vehicle(VehicleId(vid)).unwrap().nitro_burning,
+        "within a charge"
+    );
+    s.advance(Duration::from_secs(6));
+    assert!(
+        !s.api().vehicle(VehicleId(vid)).unwrap().nitro_burning,
+        "past the longest charge"
+    );
+}
+
+#[test]
+fn nitro_taken_off_while_burning_stops_burning_at_once() {
+    let (mut s, _, _, vid) = nitro_setup();
+    s.api().add_vehicle_component(VehicleId(vid), 1010).unwrap();
+    nitro_frame(&mut s, addr(1), vid, -0.1);
+    assert!(s.api().vehicle(VehicleId(vid)).unwrap().nitro_burning);
+    s.api().remove_vehicle_component(VehicleId(vid), 1010).unwrap();
+    assert!(
+        !s.api().vehicle(VehicleId(vid)).unwrap().nitro_burning,
+        "before the next frame"
+    );
+    s.api().add_vehicle_component(VehicleId(vid), 1010).unwrap();
+    assert!(
+        !s.api().vehicle(VehicleId(vid)).unwrap().nitro_burning,
+        "a part fitted again starts full"
+    );
+    // The full tank lights at once, a new charge.
+    nitro_frame(&mut s, addr(1), vid, -0.1);
+    let v = s.api().vehicle(VehicleId(vid)).unwrap();
+    assert!(v.nitro_burning);
+    assert_eq!(v.nitro, 9);
 }
 
 #[test]
@@ -3555,6 +3602,156 @@ fn a_wreck_lights_no_nitro_and_moves_no_hydraulics() {
     let st = relayed_state(&vehicle_frame(&mut s, addr(1), vid, st));
     assert_eq!((st.nitro, st.hydraulics, st.hydraulic_axes), (1.0, 0, [0, 0]));
     assert_eq!(s.api().vehicle(VehicleId(vid)).unwrap().nitro, 10);
+}
+
+// The `VEHICLE_TUNING_*` flags of every VehicleTuning of `vid` in `sends`.
+fn tuning_flags_sent(sends: &[Send], vid: u32) -> Vec<u8> {
+    sends
+        .iter()
+        .filter_map(|x| match x.packet {
+            Outbound::VehicleTuning { vehicle_id, flags, .. } if vehicle_id == vid => Some(flags),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn held_nitro_burns_while_its_pilot_says_so_and_spends_no_charge() {
+    use crate::protocol::VEHICLE_TUNING_NITRO_HOLD;
+    let (mut s, _, _, vid) = nitro_setup();
+    let v = VehicleId(vid);
+    let sends = s.api().set_vehicle_nitro_mode(v, NitroMode::Hold).unwrap();
+    assert_eq!(
+        tuning_flags_sent(&sends, vid),
+        vec![VEHICLE_TUNING_NITRO_HOLD; 2],
+        "the mode goes to every copy, without the part too"
+    );
+    assert_eq!(
+        nitro_frame(&mut s, addr(1), vid, -0.1).0.nitro,
+        1.0,
+        "no part, no nitro"
+    );
+    s.api().add_vehicle_component(v, 1010).unwrap();
+    assert_eq!(s.api().vehicle(v).unwrap().nitro_mode, NitroMode::Hold);
+    let burning = |s: &mut Session| s.api().vehicle(v).unwrap().nitro_burning;
+
+    let (st, sends) = nitro_frame(&mut s, addr(1), vid, -0.01);
+    assert_eq!(
+        (st.nitro, nitro_sent(&sends, vid).len()),
+        (-0.01, 0),
+        "lit, no charge spent"
+    );
+    assert!(burning(&mut s));
+    assert_eq!(
+        nitro_frame(&mut s, addr(1), vid, 1.0).0.nitro,
+        1.0,
+        "out on the release"
+    );
+    assert!(!burning(&mut s));
+    assert_eq!(
+        nitro_frame(&mut s, addr(1), vid, -0.01).0.nitro,
+        -0.01,
+        "lit again at once: no tank to refill"
+    );
+    s.advance(Duration::from_secs(60));
+    let (st, sends) = nitro_frame(&mut s, addr(1), vid, -0.5);
+    assert_eq!(
+        (st.nitro, nitro_sent(&sends, vid).len()),
+        (-0.5, 0),
+        "longer than any charge"
+    );
+    assert!(burning(&mut s));
+    assert_eq!(s.api().vehicle(v).unwrap().nitro, 10);
+    assert_eq!(
+        s.api().vehicle(v).unwrap().components[crate::vehicle_tuning::NITRO_KIND],
+        1010
+    );
+}
+
+#[test]
+fn held_nitro_burns_only_under_a_live_pilot() {
+    let (mut s, _, _, vid) = nitro_setup();
+    let v = VehicleId(vid);
+    s.api().add_vehicle_component(v, 1010).unwrap();
+    s.api().set_vehicle_nitro_mode(v, NitroMode::Hold).unwrap();
+    nitro_frame(&mut s, addr(1), vid, -0.2);
+
+    // Paused: the bystander syncs, and its copy lights no nitro.
+    let mut f = test_frame();
+    f.pos = s.api().vehicle(v).unwrap().pos;
+    f.paused = true;
+    s.handle(Inbound::PlayerSync { seq: 3, frame: f }, addr(1));
+    assert_eq!(s.api().vehicle_syncer(v), Some(PlayerId(1)));
+    assert!(
+        !s.api().vehicle(v).unwrap().nitro_burning,
+        "out before any frame of the syncer"
+    );
+    assert_eq!(nitro_frame(&mut s, addr(2), vid, -0.2).0.nitro, 1.0);
+    assert!(!s.api().vehicle(v).unwrap().nitro_burning);
+}
+
+#[test]
+fn held_nitro_left_burning_goes_out_with_its_driver() {
+    let (mut s, _, _, vid) = nitro_setup();
+    let v = VehicleId(vid);
+    s.api().add_vehicle_component(v, 1010).unwrap();
+    s.api().set_vehicle_nitro_mode(v, NitroMode::Hold).unwrap();
+    nitro_frame(&mut s, addr(1), vid, -0.2);
+    assert!(s.api().vehicle(v).unwrap().nitro_burning);
+    s.handle(
+        Inbound::VehicleExit {
+            event_id: 2,
+            vehicle_id: vid,
+        },
+        addr(1),
+    );
+    s.tick();
+    assert!(!s.api().vehicle(v).unwrap().nitro_burning);
+    enter(&mut s, addr(2), 1, vid, 0);
+    assert_eq!(s.api().vehicle_occupant(v, 0), Some(PlayerId(1)));
+    assert!(
+        !s.api().vehicle(v).unwrap().nitro_burning,
+        "the next driver holds no key yet"
+    );
+}
+
+#[test]
+fn nitro_back_to_charges_spends_a_charge_to_burn_on() {
+    let (mut s, _, _, vid) = nitro_setup();
+    let v = VehicleId(vid);
+    s.api().add_vehicle_component(v, 1009).unwrap();
+    s.api().set_vehicle_nitro_mode(v, NitroMode::Hold).unwrap();
+    nitro_frame(&mut s, addr(1), vid, -0.2);
+    let sends = s.api().set_vehicle_nitro_mode(v, NitroMode::Charges).unwrap();
+    assert_eq!(tuning_flags_sent(&sends, vid), vec![0; 2]);
+    let (st, sends) = nitro_frame(&mut s, addr(1), vid, -0.3);
+    assert_eq!((st.nitro, nitro_sent(&sends, vid)), (-0.3, vec![1, 1]));
+    // The charge burns out in its time, as any.
+    s.advance(Duration::from_secs(30));
+    assert!(!s.api().vehicle(v).unwrap().nitro_burning);
+    assert_eq!(
+        nitro_frame(&mut s, addr(1), vid, -0.9).0.nitro,
+        0.0,
+        "burnt out, refilling"
+    );
+}
+
+#[test]
+fn held_nitro_burning_relays_none_once_back_to_charges_without_one() {
+    let (mut s, _, _, vid) = nitro_setup();
+    let v = VehicleId(vid);
+    s.api().add_vehicle_component(v, 1009).unwrap();
+    s.api().set_vehicle_nitro_charges(v, 0).unwrap();
+    s.api().set_vehicle_nitro_mode(v, NitroMode::Hold).unwrap();
+    assert_eq!(nitro_frame(&mut s, addr(1), vid, -0.2).0.nitro, -0.2);
+    s.api().set_vehicle_nitro_mode(v, NitroMode::Charges).unwrap();
+    let (st, sends) = nitro_frame(&mut s, addr(1), vid, -1.0);
+    assert_eq!(
+        (st.nitro, nitro_sent(&sends, vid).len()),
+        (1.0, 0),
+        "no charge, no burning"
+    );
+    assert!(!s.api().vehicle(v).unwrap().nitro_burning);
 }
 
 #[test]

@@ -24,7 +24,7 @@
 
 /// Wire protocol revision, bumped on any layout change and checked only at handshake: a strict match, unrelated to the
 /// component versions. Older revisions are not supported. The current layout is docs/protocol/README.md.
-pub const PROTOCOL_VERSION: u16 = 240;
+pub const PROTOCOL_VERSION: u16 = 250;
 
 mod combat;
 mod connection;
@@ -44,29 +44,31 @@ pub use fixed::{
 pub(crate) use player::camera_point_ok;
 pub use player::{MAX_CAMERA_COORD, MAX_CAMERA_TRANSITION_MS, MIN_CAMERA_LOOK_DISTANCE};
 pub(crate) use ui::{
-    KEY_BACKSPACE, KEY_CAPSLOCK, KEY_DOWN, KEY_ENTER, KEY_F1, KEY_F5, KEY_F7, KEY_F8, KEY_F11, KEY_F12, KEY_LEFT,
-    KEY_LEFT_ALT, KEY_LEFT_CTRL, KEY_LEFT_SHIFT, KEY_SPACE, KEY_TAB, MOD_ALT, MOD_CTRL, MOD_SHIFT, NAMED_KEYS,
+    KEY_BACKSPACE, KEY_CAPSLOCK, KEY_DOWN, KEY_ENTER, KEY_F1, KEY_F2, KEY_F5, KEY_F7, KEY_F8, KEY_F11, KEY_F12,
+    KEY_LEFT, KEY_LEFT_ALT, KEY_LEFT_CTRL, KEY_LEFT_SHIFT, KEY_MOUSE_LEFT, KEY_MOUSE_MIDDLE, KEY_MOUSE_RIGHT,
+    KEY_SPACE, KEY_TAB, MOD_ALT, MOD_CTRL, MOD_SHIFT, NAMED_KEYS,
 };
 pub use ui::{key_is_bindable, mods_fit_key};
-pub use voice::{MAX_VOICE_CHANNELS, VoiceChannel};
+pub use voice::{MAX_VOICE_CHANNELS, MAX_VOICE_OCCLUSION, VoiceChannel};
 pub(crate) use world::{
     WORLD_HALF_EXTENT, WORLD_MAX_Z, WORLD_MIN_Z, gang_zone_area_ok, pickup_pos_in_world, pos_in_world,
 };
 
 pub use combat::{
-    DAMAGE_MULTIPLIER_COUNT, DAMAGE_MULTIPLIER_WEAPONS, DEFAULT_DEATH_POSE, DRIVEBY_FIRST_WEAPON, DRIVEBY_ON_FOOT,
-    DamageReportBody, GAME_DAMAGE_MULTIPLIER, KEY_FIRE, MAX_DAMAGE_MULTIPLIER, MAX_DRIVEBY_INTERVAL_MS,
-    MAX_EXPLOSION_TYPE, MAX_EXTINGUISH_RADIUS, MAX_FIRE_SIZE, MAX_MONEY, MAX_VITAL_REWARD, MAX_VITAL_SET,
-    MAX_WEAPON_AMMO, MAX_WEAPON_SKILL, MAX_WEAPON_TYPE, MIN_DRIVEBY_INTERVAL_MS, MIN_FIRE_SIZE, MIN_MONEY,
-    MODEL_HUNTER, MODEL_HYDRA, NO_PLAYER, ShotHit, WEAPON_DROWNING, WEAPON_EXPLOSION, WEAPON_EXTINGUISHER, WEAPON_FALL,
-    WEAPON_FLAMETHROWER, WEAPON_FLARE, WEAPON_MOVE_SPEED_MAX, WEAPON_PROPERTIES, WEAPON_PROPERTY_CLIP,
-    WEAPON_PROPERTY_DAMAGE, WEAPON_PROPERTY_ENTRIES, WEAPON_PROPERTY_FIRST_FLAG, WEAPON_PROPERTY_HEAVY,
-    WEAPON_PROPERTY_LOOPS, WEAPON_PROPERTY_RANGE, WEAPON_PROPERTY_RANGES, WEAPON_RAMMED_BY_VEHICLE, WEAPON_ROCKET,
-    WEAPON_ROCKET_HS, WEAPON_RUN_OVER_BY_VEHICLE, WEAPON_SKILL_COUNT, WEAPON_SKILL_POOR, WEAPON_SKILL_PRO,
-    WEAPON_SKILL_STD, WEAPON_SPRAYCAN, damage_multiplier_index, damage_multiplier_ok, extinguish_radius_ok,
-    fire_size_ok, is_area_damage_weapon, is_continuous_damage_weapon, is_death_pose, is_environment_damage_weapon,
-    is_hitscan_weapon, is_melee_weapon, is_projectile_weapon, is_valid_weapon_type, is_vehicle_damage_weapon,
-    is_vehicle_ordnance, weapon_has_properties, weapon_property_tier_ok, weapon_property_value_ok,
+    DAMAGE_ATTACKER_ACTOR, DAMAGE_ATTACKER_PLAYER, DAMAGE_MULTIPLIER_COUNT, DAMAGE_MULTIPLIER_WEAPONS,
+    DEFAULT_DEATH_POSE, DRIVEBY_FIRST_WEAPON, DRIVEBY_ON_FOOT, DamageReportBody, GAME_DAMAGE_MULTIPLIER, KEY_FIRE,
+    MAX_DAMAGE_MULTIPLIER, MAX_DRIVEBY_INTERVAL_MS, MAX_EXPLOSION_TYPE, MAX_EXTINGUISH_RADIUS, MAX_FIRE_SIZE,
+    MAX_MONEY, MAX_VITAL_REWARD, MAX_VITAL_SET, MAX_WEAPON_AMMO, MAX_WEAPON_SKILL, MAX_WEAPON_TYPE,
+    MIN_DRIVEBY_INTERVAL_MS, MIN_FIRE_SIZE, MIN_MONEY, MODEL_HUNTER, MODEL_HYDRA, NO_PLAYER, ShotHit, WEAPON_DROWNING,
+    WEAPON_EXPLOSION, WEAPON_EXTINGUISHER, WEAPON_FALL, WEAPON_FLAMETHROWER, WEAPON_FLARE, WEAPON_MOVE_SPEED_MAX,
+    WEAPON_PROPERTIES, WEAPON_PROPERTY_CLIP, WEAPON_PROPERTY_DAMAGE, WEAPON_PROPERTY_ENTRIES,
+    WEAPON_PROPERTY_FIRST_FLAG, WEAPON_PROPERTY_HEAVY, WEAPON_PROPERTY_LOOPS, WEAPON_PROPERTY_RANGE,
+    WEAPON_PROPERTY_RANGES, WEAPON_RAMMED_BY_VEHICLE, WEAPON_ROCKET, WEAPON_ROCKET_HS, WEAPON_RUN_OVER_BY_VEHICLE,
+    WEAPON_SKILL_COUNT, WEAPON_SKILL_POOR, WEAPON_SKILL_PRO, WEAPON_SKILL_STD, WEAPON_SPRAYCAN,
+    damage_multiplier_index, damage_multiplier_ok, extinguish_radius_ok, fire_size_ok, is_area_damage_weapon,
+    is_continuous_damage_weapon, is_death_pose, is_environment_damage_weapon, is_hitscan_weapon, is_melee_weapon,
+    is_projectile_weapon, is_valid_weapon_type, is_vehicle_damage_weapon, is_vehicle_ordnance, weapon_has_properties,
+    weapon_property_tier_ok, weapon_property_value_ok,
 };
 pub use connection::{
     AUTH_ASSERTION_LEN, BINDING_LEN, CONNECT_REJECT_TEXT_LEN, CREDENTIAL_CONTEXT, CREDENTIAL_KEY_LEN, ConnectRefusal,
@@ -96,27 +98,27 @@ pub use editor::{
     StudioState, StudioText, StudioValue, edit_camera_ok, edit_kind_ok, edit_snap_ok, studio_attr_key_ok,
     studio_catalog_source, studio_id_ok, studio_items_ok, studio_key_ok, studio_text_ok,
 };
-#[cfg(test)]
-use player::PKT_REMOTE_PLAYER_SYNC;
 pub use player::{
     ANIM_FLAG_DONT_INTERRUPT, ANIM_FLAG_FREEZE, ANIM_FLAG_LOCK_X, ANIM_FLAG_LOCK_Y, ANIM_FLAG_LOOP,
-    ANIM_FLAG_RETAIN_STATE, AUDIO_STREAM_URL_LEN, CAMERA_FIXED, CAMERA_FREE, CAMERA_OWN, CAMERA_SPECTATE,
-    CAMERA_SPECTATE_VEHICLE, DEFAULT_AUDIO_STREAM_DISTANCE, DEFAULT_FIGHTING_STYLE, DEFAULT_GRAVITY, Frame,
-    JET_ANGLE_MAX, JET_STRAFE_MAX, MAX_ANIM_SPEED, MAX_AREA, MAX_AUDIO_STREAM_DISTANCE, MAX_AUDIO_STREAM_URL_LEN,
-    MAX_GRAVITY, MAX_PARACHUTE_STAGE, MAX_PLAYER_STAT, MAX_SET_VELOCITY, MAX_SOUND_OFFSET, MAX_SPECIAL_ACTION,
-    MAX_WANTED_LEVEL, MAX_WEAPON_STATE, MAX_WORLD_BOUND, NO_AIM_TARGET, PlayerTraits, SOUNDS, SPECIAL_ACTION_CARRY,
-    SPECIAL_ACTION_DANCE1, SPECIAL_ACTION_DANCE2, SPECIAL_ACTION_DANCE3, SPECIAL_ACTION_DANCE4,
-    SPECIAL_ACTION_HANDS_UP, SPECIAL_ACTION_JETPACK, SPECIAL_ACTION_NONE, SPECIAL_ACTION_PHONE, WORLD_SOUNDS,
-    audio_stream_distance_ok, audio_stream_url_ok, audio_stream_url_str_ok, audio_stream_volume_ok, gravity_ok,
-    is_fighting_style, padded_text, set_velocity_ok, sound_ok, sound_state_ok, world_bounds_ok, world_sound_ok,
+    ANIM_FLAG_RETAIN_STATE, AUDIO_SOURCE_FILE, AUDIO_SOURCE_URL, AUDIO_STREAM_URL_LEN, AudioSource, CAMERA_FIXED,
+    CAMERA_FREE, CAMERA_OWN, CAMERA_SPECTATE, CAMERA_SPECTATE_VEHICLE, DEFAULT_AUDIO_STREAM_DISTANCE,
+    DEFAULT_FIGHTING_STYLE, DEFAULT_GRAVITY, FRAME_KEYS, Frame, JET_ANGLE_MAX, JET_STRAFE_MAX, MAX_ANIM_SPEED,
+    MAX_AREA, MAX_AUDIO_STREAM_DISTANCE, MAX_AUDIO_STREAM_URL_LEN, MAX_GRAVITY, MAX_PARACHUTE_STAGE, MAX_PLAYER_STAT,
+    MAX_SET_VELOCITY, MAX_SOUND_OFFSET, MAX_SPECIAL_ACTION, MAX_WANTED_LEVEL, MAX_WEAPON_STATE, MAX_WORLD_BOUND,
+    NO_AIM_TARGET, PlayerTraits, REPLAYED_KEYS, SOUNDS, SPECIAL_ACTION_CARRY, SPECIAL_ACTION_DANCE1,
+    SPECIAL_ACTION_DANCE2, SPECIAL_ACTION_DANCE3, SPECIAL_ACTION_DANCE4, SPECIAL_ACTION_HANDS_UP,
+    SPECIAL_ACTION_JETPACK, SPECIAL_ACTION_NONE, SPECIAL_ACTION_PHONE, WORLD_SOUNDS, audio_stream_distance_ok,
+    audio_stream_url_ok, audio_stream_url_str_ok, audio_stream_volume_ok, gravity_ok, is_fighting_style, padded_text,
+    set_velocity_ok, sound_ok, sound_state_ok, world_bounds_ok, world_sound_ok,
 };
 pub use player::{CLOTHING_SLOTS, FIRST_RESOURCE_ITEM, MAX_RESOURCE_ITEMS, outfit_ok, resource_item_number_ok};
+#[cfg(test)]
+use player::{FrameKeys, PKT_REMOTE_PLAYER_SYNC};
 
 /// Whether `image` is a number a resource image of entity textures takes (ADR 0087): any but 0.
 pub fn resource_image_number_ok(image: u16) -> bool {
     image != 0
 }
-#[cfg(test)]
 pub(crate) use resources::put_view_field;
 pub use resources::{
     CLIENT_FILE_ENTRY_LEN, CLIENT_FILE_HASH_LEN, CLIENT_PATH_LEN, MAX_CLIENT_FILE_SIZE, MAX_CLIENT_FILES,
@@ -127,14 +129,14 @@ pub use resources::{
     RESOURCE_CLOTHING_ENTRY_LEN, RESOURCE_IMAGE_ENTRY_LEN, RESOURCE_IMAGES_BODY_LEN, RESOURCE_IMAGES_PER_PACKET,
     RESOURCE_LOOKS_BITS_LEN, RESOURCE_MODEL_ENTRY_LEN, RESOURCE_MODEL_NUMBERS, RESOURCE_MODELS_BODY_LEN,
     RESOURCE_MODELS_PER_PACKET, RESOURCE_NAME_LEN, RESOURCE_TEXTURES_BODY_LEN, TEXTURE_NAME_LEN, VIEW_DATA_LEN,
-    VIEW_FIELD_BOOLEAN, VIEW_FIELD_NUMBER, VIEW_FIELD_STRING, VIEW_FIELDS_LEN, VIEW_INPUT_FULL, VIEW_INPUT_NONE,
-    VIEW_INPUT_REGIONS, VIEW_NAME_LEN, VIEW_ORIGINS_LEN, VIEW_STATUS_DOWNLOAD, VIEW_STATUS_INTEGRITY, VIEW_STATUS_PAGE,
-    VIEW_STATUS_READY, VIEW_STATUS_UNAVAILABLE, ViewFieldValue, client_file_mime, client_path_ok, client_path_str_ok,
-    material_name_str_ok, put_client_file_entry, put_resource_clothing_entry, put_resource_image_entry,
-    put_resource_model_entry, put_resource_texture_entry, read_client_manifest, read_view_fields,
-    resource_model_number_ok, resource_name_ok, resource_name_str_ok, resource_texture_entries,
-    resource_texture_entry_len, texture_name_str_ok, texture_pattern_str_ok, view_name_ok, view_name_str_ok,
-    view_origins, web_origin_str_ok,
+    VIEW_FIELD_BOOLEAN, VIEW_FIELD_NUMBER, VIEW_FIELD_STRING, VIEW_FIELDS_LEN, VIEW_FLAG_HUD, VIEW_FLAG_VIEW_LAYER,
+    VIEW_INPUT_FULL, VIEW_INPUT_NONE, VIEW_INPUT_REGIONS, VIEW_NAME_LEN, VIEW_ORIGINS_LEN, VIEW_STATUS_DOWNLOAD,
+    VIEW_STATUS_INTEGRITY, VIEW_STATUS_PAGE, VIEW_STATUS_READY, VIEW_STATUS_UNAVAILABLE, ViewFieldValue,
+    client_file_mime, client_path_ok, client_path_str_ok, material_name_str_ok, put_client_file_entry,
+    put_resource_clothing_entry, put_resource_image_entry, put_resource_model_entry, put_resource_texture_entry,
+    read_client_manifest, read_view_fields, resource_model_number_ok, resource_name_ok, resource_name_str_ok,
+    resource_texture_entries, resource_texture_entry_len, texture_name_str_ok, texture_pattern_str_ok, view_name_ok,
+    view_name_str_ok, view_origins, web_origin_str_ok,
 };
 pub use resources::{
     DEFAULT_SCREEN_CAMERA_FOV, MAX_RESOURCE_SCREENS, MAX_SCREEN_CAMERA_FOV, MAX_SCREEN_SIZE, MAX_SCREEN_TOPICS,
@@ -148,11 +150,12 @@ pub use resources::{
     RESOURCE_LOOKS_EFFECT_BITS_LEN, ResourceEffectEntry, effect_properties_error, put_resource_effect_entry,
     resource_effect_entries, resource_effect_entry_len,
 };
+pub use resources::{HUD_FLAG_CHAT, MAX_HUD_PAGES, MAX_HUD_TOPICS};
 pub use resources::{
     MAX_ANIMATION_BLOCK_CLIPS, MAX_RESOURCE_ANIMATION_BLOCKS, MAX_RUNNING_ANIMATION_CLIPS,
     RESOURCE_ANIMATION_ENTRY_LEN, RESOURCE_ANIMATIONS_BODY_LEN, put_resource_animation_entry,
 };
-pub use resources::{MAX_IMAGE_FILE_SIZE, client_file_size_limit};
+pub use resources::{MAX_AUDIO_FILE_SIZE, MAX_IMAGE_FILE_SIZE, client_audio_path_str_ok, client_file_size_limit};
 pub use ui::{
     ACTION_DESCRIPTION_LEN, ACTION_NAME_LEN, ACTION_PROMPT_TEXT_LEN, CHAT_BUBBLE_MAX_MS, CHAT_BUBBLE_TEXT_LEN,
     CHAT_COLOR_DEFAULT, CHAT_SEGMENTS, ChatSegment, DIALOG_BODY_LEN, DIALOG_BUTTON_LEN, DIALOG_FORM,
@@ -203,29 +206,30 @@ pub use vehicles::{
     VEHICLE_PARAM_HAS_SIREN, VEHICLE_PARAM_LIGHTS, VEHICLE_PARAM_LOCKED, VEHICLE_PARAM_MAGNET, VEHICLE_PARAM_OBJECTIVE,
     VEHICLE_PARAM_SIREN, VEHICLE_PARAM_SMALL_MAGNET, VEHICLE_PLATE_LEN, VEHICLE_ROT_NORM_TOLERANCE,
     VEHICLE_TRANSFORM_FROZEN, VEHICLE_TRANSFORM_MOVE, VEHICLE_TRANSFORM_POS, VEHICLE_TRANSFORM_ROT,
-    VEHICLE_TRANSFORM_TURN, VEHICLE_TUNING_TAXI_LIGHT, VEHICLE_WHEELS_KNOWN, VehicleDamageStatus, VehicleState,
-    handling_suspension_ok, handling_value_ok, handling_whole, plate_is_valid, vehicle_health_ok, vehicle_max_part,
-    vehicle_state_ok,
+    VEHICLE_TRANSFORM_TURN, VEHICLE_TUNING_NITRO_HOLD, VEHICLE_TUNING_TAXI_LIGHT, VEHICLE_WHEELS_KNOWN,
+    VehicleDamageStatus, VehicleState, handling_suspension_ok, handling_value_ok, handling_whole, plate_is_valid,
+    vehicle_health_ok, vehicle_max_part, vehicle_state_ok,
 };
 pub use world::{
-    ACTOR_AIM_NONE, ACTOR_AIM_PLAYER, ACTOR_AIM_POINT, AMMO_CLIP_UNSET, ATTACH_ACTOR, ATTACH_NONE, ATTACH_OBJECT,
-    ATTACH_PLAYER, BLIP_PULSE, BLIP_SHORT_RANGE, BUILDING_ANY_MODEL, CHECKPOINT_AIR, CHECKPOINT_AIR_FINISH,
-    CHECKPOINT_NORMAL, CHECKPOINT_RACE, CHECKPOINT_RACE_FINISH, COLSHAPE_BOX, COLSHAPE_CYLINDER, COLSHAPE_MAX_SIZE,
-    COLSHAPE_SPHERE, DEFAULT_MINUTE_MS, ENTITY_ACTOR, ENTITY_OBJECT, ENTITY_PLAYER, ENTITY_TEXTURE_ENTRY_LEN,
-    ENTITY_TEXTURES_BODY_LEN, ENTITY_VEHICLE, GAME_DRAW_DISTANCE, GAME_MODEL_HOURS, GARAGE_COUNT, LABEL_TEXT_LEN,
-    MAX_ACTOR_HEADING, MAX_ANY_MODEL_REMOVAL_RADIUS, MAX_BLIP_SIZE, MAX_BLIP_SPRITE, MAX_BUILDING_MODEL,
-    MAX_BUILDING_REMOVAL_RADIUS, MAX_CHECKPOINT_RADIUS, MAX_EFFECT, MAX_EFFECT_DURATION_MS, MAX_EFFECT_OFFSET,
-    MAX_ENTITY_EFFECTS, MAX_ENTITY_TEXTURES, MAX_LABEL_DRAW_DISTANCE, MAX_MINUTE_MS, MAX_MODEL_DRAW_DISTANCE,
-    MAX_MODEL_DRAW_DISTANCES, MAX_MODEL_HOUR_OFF, MAX_MODEL_HOUR_ON, MAX_MODEL_HOURS, MAX_MODEL_MATERIALS,
-    MAX_MODEL_PHYSICS, MAX_OBJECT_BONE, MAX_OBJECT_MATERIAL_SLOT, MAX_OBJECT_MATERIALS, MAX_OBJECT_MODEL,
-    MAX_OBJECT_MOVE_MS, MAX_OBJECT_OFFSET, MAX_OBJECT_RADIUS, MAX_OBJECT_ROTATION, MAX_OBJECT_SCALE, MAX_SEA_LEVEL,
-    MAX_TIME_HOURS, MAX_TIME_MINUTES, MAX_WAYPOINT_COORD, MAX_WEATHER, MAX_WORLD_MARKER_SIZE, MIN_BLIP_SIZE,
-    MIN_MINUTE_MS, MIN_MODEL_DRAW_DISTANCE, MIN_OBJECT_SCALE, MIN_SEA_LEVEL, MODEL_DRAW_DISTANCE_ENTRY_LEN,
-    MODEL_DRAW_DISTANCES_BODY_LEN, MODEL_DRAW_DISTANCES_PER_PACKET, MODEL_HOURS_BODY_LEN, MODEL_HOURS_ENTRY_LEN,
-    MODEL_HOURS_PER_PACKET, MODEL_PHYSICS_BODY_LEN, MODEL_PHYSICS_ENTRY_LEN, MODEL_PHYSICS_FIXED, MODEL_PHYSICS_MASS,
-    MODEL_PHYSICS_PER_PACKET, MODEL_PHYSICS_PROPERTIES, MODEL_PHYSICS_VALUES, ModelPhysics, ObjectMaterial,
-    SATCHEL_OBJECT_MODEL, TEXTURE_TARGET_MATERIAL, TEXTURE_TARGET_NAME, TEXTURE_TARGET_PAINTJOB, actor_heading_ok,
-    blip_ok, building_removal_ok, checkpoint_ok, colshape_shape_ok, effect_ok, gang_zone_ok, is_actor_weapon, label_ok,
+    ACTOR_AIM_NONE, ACTOR_AIM_PLAYER, ACTOR_AIM_POINT, ACTOR_DEAD, ACTOR_FIRING, ACTOR_VULNERABLE, AMMO_CLIP_UNSET,
+    ATTACH_ACTOR, ATTACH_NONE, ATTACH_OBJECT, ATTACH_PLAYER, BLIP_PULSE, BLIP_SHORT_RANGE, BUILDING_ANY_MODEL,
+    CHECKPOINT_AIR, CHECKPOINT_AIR_FINISH, CHECKPOINT_NORMAL, CHECKPOINT_RACE, CHECKPOINT_RACE_FINISH, COLSHAPE_BOX,
+    COLSHAPE_CYLINDER, COLSHAPE_MAX_SIZE, COLSHAPE_SPHERE, DEFAULT_MINUTE_MS, ENTITY_ACTOR, ENTITY_OBJECT,
+    ENTITY_PLAYER, ENTITY_TEXTURE_ENTRY_LEN, ENTITY_TEXTURES_BODY_LEN, ENTITY_VEHICLE, GAME_DRAW_DISTANCE,
+    GAME_MODEL_HOURS, GARAGE_COUNT, LABEL_TEXT_LEN, MAX_ACTOR_HEADING, MAX_ANY_MODEL_REMOVAL_RADIUS, MAX_BLIP_SIZE,
+    MAX_BLIP_SPRITE, MAX_BUILDING_MODEL, MAX_BUILDING_REMOVAL_RADIUS, MAX_CHECKPOINT_RADIUS, MAX_EFFECT,
+    MAX_EFFECT_DURATION_MS, MAX_EFFECT_OFFSET, MAX_ENTITY_EFFECTS, MAX_ENTITY_TEXTURES, MAX_LABEL_DRAW_DISTANCE,
+    MAX_MINUTE_MS, MAX_MODEL_DRAW_DISTANCE, MAX_MODEL_DRAW_DISTANCES, MAX_MODEL_HOUR_OFF, MAX_MODEL_HOUR_ON,
+    MAX_MODEL_HOURS, MAX_MODEL_MATERIALS, MAX_MODEL_PHYSICS, MAX_OBJECT_BONE, MAX_OBJECT_MATERIAL_SLOT,
+    MAX_OBJECT_MATERIALS, MAX_OBJECT_MODEL, MAX_OBJECT_MOVE_MS, MAX_OBJECT_OFFSET, MAX_OBJECT_RADIUS,
+    MAX_OBJECT_ROTATION, MAX_OBJECT_SCALE, MAX_SEA_LEVEL, MAX_TIME_HOURS, MAX_TIME_MINUTES, MAX_WAYPOINT_COORD,
+    MAX_WEATHER, MAX_WORLD_MARKER_SIZE, MIN_BLIP_SIZE, MIN_MINUTE_MS, MIN_MODEL_DRAW_DISTANCE, MIN_OBJECT_SCALE,
+    MIN_SEA_LEVEL, MODEL_DRAW_DISTANCE_ENTRY_LEN, MODEL_DRAW_DISTANCES_BODY_LEN, MODEL_DRAW_DISTANCES_PER_PACKET,
+    MODEL_HOURS_BODY_LEN, MODEL_HOURS_ENTRY_LEN, MODEL_HOURS_PER_PACKET, MODEL_PHYSICS_BODY_LEN,
+    MODEL_PHYSICS_ENTRY_LEN, MODEL_PHYSICS_FIXED, MODEL_PHYSICS_MASS, MODEL_PHYSICS_PER_PACKET,
+    MODEL_PHYSICS_PROPERTIES, MODEL_PHYSICS_VALUES, ModelPhysics, ObjectMaterial, SATCHEL_OBJECT_MODEL,
+    TEXTURE_TARGET_MATERIAL, TEXTURE_TARGET_NAME, TEXTURE_TARGET_PAINTJOB, actor_heading_ok, blip_ok,
+    building_removal_ok, checkpoint_ok, colshape_shape_ok, effect_ok, gang_zone_ok, is_actor_weapon, label_ok,
     model_draw_distance_ok, model_hours_ok, object_materials_ok, object_offset_ok, object_rotation_ok, object_scale_ok,
     put_entity_texture_entry, put_model_draw_distance_entry, put_model_hours_entry, put_model_physics_entry,
     sea_level_ok, waypoint_ok, world_marker_ok,
@@ -930,6 +934,16 @@ pub enum Inbound {
         event_id: u32,
         report: DamageReportBody,
     },
+    // The attacker's own hit on a vulnerable static actor: `amount` is what its game computed, before armor. A bullet
+    // names the `WeaponShot` it came from (`shot_order >= 1`), anything else 0. The server validates it and keeps the
+    // actor's health.
+    ActorDamage {
+        actor_id: u32,
+        shot_order: u32,
+        weapon: u8,
+        body_part: u8,
+        amount: f32,
+    },
     // A local projectile (see `is_projectile_weapon`, `is_vehicle_ordnance`) on the C->S reliable lane. The server
     // validates lifecycle, weapon, inventory or vehicle, origin, velocity, target and cadence, decrements ammo and relays
     // it. `velocity` is the client-resolved move speed, replayed verbatim so arcs match.
@@ -1544,10 +1558,13 @@ pub enum Outbound {
         event_id: u32,
         theme: UiTheme,
     },
-    // Whether the game mode lets the player transmit voice; on joining and on every change.
+    // Whether the game mode lets the player transmit voice, and how strongly voices behind obstacles are muffled; on
+    // joining and on every change.
     VoicePolicy {
         event_id: u32,
         may_transmit: bool,
+        // 0: off; otherwise the strength in percent, up to MAX_VOICE_OCCLUSION.
+        occlusion: u8,
     },
     // The voice channels the player is a member of now, in id order; on every change.
     VoiceChannels {
@@ -1842,6 +1859,26 @@ pub enum Outbound {
         len: u16,
         data: Box<[u8; VIEW_DATA_LEN]>,
     },
+    // The HUD page `page` of run `generation` of resource `name` (ADR 0123) with its `flags` (HUD_FLAG_*), after the
+    // run's manifest; it goes with the run's `ResourceRemove`.
+    ResourceHud {
+        event_id: u32,
+        name: [u8; RESOURCE_NAME_LEN],
+        generation: u32,
+        page: [u8; CLIENT_PATH_LEN],
+        flags: u8,
+    },
+    // Part `part` of `parts` of the JSON snapshot of `topic` for the HUD page of resource `name`; `len` bytes of
+    // `data`, the rest zeros.
+    HudData {
+        event_id: u32,
+        name: [u8; RESOURCE_NAME_LEN],
+        topic: [u8; VIEW_NAME_LEN],
+        part: u8,
+        parts: u8,
+        len: u16,
+        data: Box<[u8; VIEW_DATA_LEN]>,
+    },
     // The camera of screen `screen` (ADR 0108) while the recipient is in its world scope: at `pos`, looking at
     // `look_at`, `fov` degrees wide. `active` false: the recipient has none for the screen, the rest zeros.
     ScreenCamera {
@@ -1867,8 +1904,10 @@ pub enum Outbound {
         name: [u8; RESOURCE_NAME_LEN],
         generation: u32,
     },
-    // Opens the player's view on page `entry` of run `generation` of resource `name`, replacing the open view. `origins`
-    // (ADR 0055) are the auth sites it may `fetch` while the connection waits in PreAuth; empty otherwise.
+    // Opens the player's view on page `entry` of run `generation` of resource `name`, replacing the open view; with
+    // `VIEW_FLAG_HUD` the view is the run's HUD page, which takes the input (ADR 0123), drawn where a view is with
+    // `VIEW_FLAG_VIEW_LAYER`. `origins` (ADR 0055) are the auth
+    // sites it may `fetch` while the connection waits in PreAuth; empty otherwise.
     ViewOpen {
         event_id: u32,
         view_id: u32,
@@ -1876,6 +1915,7 @@ pub enum Outbound {
         generation: u32,
         entry: [u8; CLIENT_PATH_LEN],
         input: u8,
+        flags: u8,
         origins: Box<[u8; VIEW_ORIGINS_LEN]>,
     },
     ViewClose {
@@ -1926,7 +1966,7 @@ pub enum Outbound {
     // A static actor shown, changed or hidden. `model` and `variant` are a skin as in `SetSkin`; `heading` is in
     // degrees. An empty `lib` is no animation; `anim_rev` changes when the animation is set or cleared, and `elapsed_ms`
     // is how long it has played by now. `aim_player_token` is the generation of `aim_player`; `on_ground` stands the
-    // actor on the surface under `pos`.
+    // actor on the surface under `pos`; `combat` holds the `ACTOR_VULNERABLE` / `ACTOR_DEAD` / `ACTOR_FIRING` bits.
     ActorState {
         event_id: u32,
         actor_id: u32,
@@ -1952,6 +1992,7 @@ pub enum Outbound {
         seat: u8,
         on_ground: bool,
         clothes: [u16; CLOTHING_SLOTS], // `outfit_ok`; worn while `model` is 0
+        combat: u8,
     },
     // A preset visual effect shown or hidden. `effect` is a preset id; `pos` is the offset from the entity when attached;
     // `remaining_ms` is how long it plays from now, 0 until hidden.
@@ -2259,7 +2300,7 @@ pub enum Outbound {
         open: u64,
     },
     // A vehicle's whole tuning: its part of each kind (index = kind, 0 = none), paintjob (`TUNING_UNSET` = plain
-    // colors), plate (all zero = the game's own), `VEHICLE_TUNING_*` flags and nitro charges (0 without nitro). Sent
+    // colors), plate (all zero = the game's own), `VEHICLE_TUNING_*` flags (the taxi light, the nitro mode) and nitro charges (0 without nitro). Sent
     // after a show of a tuned vehicle and on every change.
     VehicleTuning {
         event_id: u32,
@@ -2510,20 +2551,20 @@ pub enum Outbound {
         attach_kind: u8,
         attach_id: u32,
     },
-    // The recipient's client plays the audio stream at `url` (`audio_stream_url_ok`) at `volume`, 0..=1, in place of
+    // The recipient's client plays the audio stream from `source` (`AudioSource::ok`) at `volume`, 0..=1, in place of
     // the one it had: everywhere, or at `at`, a point and the distance it is heard from. A command: nothing is stored.
     AudioStreamPlay {
         event_id: u32,
         volume: f32,
         at: Option<([f32; 3], f32)>,
-        url: Box<[u8; AUDIO_STREAM_URL_LEN]>,
+        source: AudioSource,
     },
     // The recipient's client stops its audio stream.
     AudioStreamStop {
         event_id: u32,
     },
-    // An audio stream placed in the world, shown or hidden (`sound_state_ok` when shown): at `pos`, or at the offset
-    // `pos` from the entity `attach_kind` / `attach_id`, heard up to `distance` away at `volume`.
+    // An audio stream placed in the world, shown or hidden (`sound_state_ok` and `AudioSource::ok` when shown): at
+    // `pos`, or at the offset `pos` from the entity `attach_kind` / `attach_id`, heard up to `distance` away at `volume`.
     SoundState {
         event_id: u32,
         sound_id: u32,
@@ -2533,7 +2574,7 @@ pub enum Outbound {
         distance: f32,
         attach_kind: u8,
         attach_id: u32,
-        url: Box<[u8; AUDIO_STREAM_URL_LEN]>,
+        source: AudioSource,
     },
     // An explosion the gamemode made at `pos`: every recipient blows it up natively, credited to `creator` (id, token)
     // when set.
@@ -2660,6 +2701,7 @@ impl Inbound {
             | Inbound::WeaponShot { .. }
             | Inbound::VehicleShot { .. }
             | Inbound::DamageReport(_)
+            | Inbound::ActorDamage { .. }
             | Inbound::RespawnRequest
             | Inbound::RequestSpawn
             | Inbound::VehicleFrame { .. }
@@ -2743,6 +2785,8 @@ impl Outbound {
             | Outbound::ResourceImages { event_id, .. }
             | Outbound::ResourceScreens { event_id, .. }
             | Outbound::ScreenData { event_id, .. }
+            | Outbound::ResourceHud { event_id, .. }
+            | Outbound::HudData { event_id, .. }
             | Outbound::ScreenCamera { event_id, .. }
             | Outbound::ResourceAnimations { event_id, .. }
             | Outbound::AnimationReplacements { event_id, .. }

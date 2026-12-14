@@ -7,32 +7,36 @@ server's commands to a player: teleport, appearance, animations, styles, camera,
 
 ### The keys bitmask
 
-`Frame.keys` (u16) has bit `i` set while the key of action `i` is pressed. The bit order is part of the protocol.
+`Frame.keys` (u32) has bit `i` set while the key of action `i` is pressed. The bit order is part of the protocol. An
+action is a game control as the player bound it, with any of its keys or mouse buttons; the sender reports it wherever
+the player is, so a vehicle control is reported on foot too, and one key bound to two controls sets both bits.
 
-| Bit | Action        |
-|-----|---------------|
-| 0   | forward       |
-| 1   | backward      |
-| 2   | left          |
-| 3   | right         |
-| 4   | sprint        |
-| 5   | jump          |
-| 6   | sneak / walk  |
-| 7   | fire          |
-| 8   | aim           |
+| Bit | Action       | Bit | Action                                                               |
+|-----|--------------|-----|----------------------------------------------------------------------|
+| 0   | forward      | 9   | crouch                                                               |
+| 1   | backward     | 10  | enter / exit vehicle                                                 |
+| 2   | left         | 11  | look behind: the on-foot control on foot, the vehicle control seated |
+| 3   | right        | 12  | look left (vehicle)                                                  |
+| 4   | sprint       | 13  | look right (vehicle)                                                 |
+| 5   | jump         | 14  | handbrake                                                            |
+| 6   | sneak / walk | 15  | horn                                                                 |
+| 7   | fire         | 16  | vehicle fire                                                         |
+| 8   | aim          | 17  | nitro                                                                |
 
-Bits 9..15 are unused; the server keeps only bits 0..8 (`player:keys()`).
+Bits 18..31 are unused. The server keeps bits 0..17 (`player:keys()`) and relays only bits 0..8, which receivers replay
+on the copy; bits 9..17 are for the server alone.
 
-- Held keys (movement, sprint, walk, aim) are sampled as their state at the moment the frame is sent, so a release goes
-  out at once.
-- Momentary keys (jump, fire) are latched between sends and cleared on send, so a tap between two frames is not lost.
+- Held keys (movement, sprint, walk, aim, the looks, handbrake) are sampled as their state at the moment the frame is
+  sent, so a release goes out at once.
+- Momentary keys (jump, fire, crouch, enter / exit, horn, vehicle fire, nitro) are latched between sends and cleared on
+  send, so a tap between two frames is not lost.
 - The aim bit is set while the sender actually aims, not only while it holds the aim key: the game enters aiming by
   itself when the player fires without the aim key, and receivers raise the weapon and play the shot by this bit. In a
   vehicle the aim bit means a passenger leaning out for a drive-by, and `cam` is the direction of that aim; receivers
   hold the drive-by pose by these two fields.
-- Crouch is not a key: it is the `ducked` pose of the frame. Crouching in the game is a toggle, so replaying the key
-  would lose its parity. The sender reports its pose; the receiver brings the copy to that pose through the game's own
-  crouch and stand-up transitions.
+- The copy crouches by the `ducked` pose of the frame, not by the crouch key. Crouching in the game is a toggle, so
+  replaying the key would lose its parity. The sender reports its pose; the receiver brings the copy to that pose
+  through the game's own crouch and stand-up transitions.
 
 ### Player streaming
 
@@ -119,11 +123,11 @@ sampled about every 16 ms:
 ```
 [u8  packet_id = 0x03]
 [u32 seq]               // monotonic per connection; stale and out-of-order frames are dropped
-[i24 x]                 // ─┐ motion (39 bytes + 6 with the jetpack block): world position, 1/1024 m
+[i24 x]                 // ─┐ motion (41 bytes + 6 with the jetpack block): world position, 1/1024 m
 [i24 y]                 //  │
 [i24 z]                 //  │
 [u16 yaw]               //  │ body heading, turn in degrees, -180..<180
-[u16 keys]              //  │ the keys bitmask, see "The keys bitmask"
+[u32 keys]              //  │ the keys bitmask, see "The keys bitmask"
 [u8  flags]             //  │ bit0 ducked (crouched, a pose, not a key), bit1 on_ground (standing on ground, not in the
                         //  │ air), bit2 alive, bit3 paused (the sender's game menu is open), bit4 on_fire (the
                         //  │ sender's body burns), bit5 the jetpack block follows; bits 6..7 are 0
@@ -155,7 +159,7 @@ sampled about every 16 ms:
 [u32 damage_seq]        // ─┘ seq of the last DamageReport sent
 ```
 
-Total: 58 bytes, 64 with the jetpack block. The sender is identified by its game connection; there is no player id in
+Total: 60 bytes, 66 with the jetpack block. The sender is identified by its game connection; there is no player id in
 the packet. The sender writes the jetpack block while a jetpack control is not 0.
 
 Example: [`player_sync.bin`](../fixtures/protocol/player_sync.bin).
@@ -191,7 +195,7 @@ carries.
 |-------|-------------|
 | `x`, `y`, `z` | The owner's, after world bounds, freeze and the movement check. While the server holds the player dead: the server's last position of the player. |
 | `yaw`, `ducked`, `move_state`, `on_ground`, `cam_yaw`, `parachute_stage` | The owner's. |
-| `keys` | The owner's; 0 while paused or frozen; the fire bit is cleared for a weapon that uses ammo when the server's inventory has none. |
+| `keys` | The owner's bits 0..8; 0 while paused or frozen; the fire bit is cleared for a weapon that uses ammo when the server's inventory has none. |
 | `cam` | Normalized by the server. |
 | `vel` | The owner's, capped to a length of 5 units per step (250 m/s). |
 | `hp`, `armor` | The server's ledger, not the owner's values. |
@@ -331,7 +335,7 @@ client applied (or dropped by its own rules), in reliable lane order.
 
 - From the frame of a living player the server keeps the velocity (`player:velocity()`, m/s, at most 250 long),
   `ducked`, `on_ground`, the camera direction (`player:camera_front()`, normalized; a zero direction is not taken) and
-  `keys` (bits 0..8 only, `player:keys()`).
+  `keys` (bits 0..17 only, `player:keys()`).
 - Freezing and death release the keys and the aim target on the server: the release event fires once, with the next
   frame or server pass. Unfreezing restores nothing until a fresh frame.
 - `player_key_change(player, key, pressed)` fires for every changed key; the next change of the same key counts after
@@ -354,7 +358,7 @@ owner's echoes.
 [u32 player_id]
 [u32 player_token]     // the sender's generation: guards against a reused player_id
 [u32 seq]              // relayed from PlayerSync; the receiver drops stale and out-of-order frames
-[motion]               // 39 bytes, 45 with the jetpack block: as in PlayerSync, with the relay values
+[motion]               // 39 bytes, 45 with the jetpack block: as in PlayerSync with `keys` a u16, with the relay values
 ```
 
 Total: 52 bytes, 58 with the jetpack block. The receiver is generation-aware (see
@@ -1152,14 +1156,16 @@ Example: [`play_sound.bin`](../fixtures/protocol/play_sound.bin), [`play_sound_i
 
 ### AudioStreamPlay (0xA5)
 
-Server → Client, reliable event lane. The recipient's client plays an audio stream from a URL in place of the stream it
-was playing. A command: the server stores nothing, and the client reports nothing back. With a point, the stream is
-heard from that point and fades to silence at `distance`; without one it sounds the same everywhere.
+Server → Client, reliable event lane. The recipient's client plays an audio stream in place of the stream it was
+playing: from a URL, or from an audio file of a resource's [client files](resources.md#resource-client-files). A
+command: the server stores nothing, and the client reports nothing back. With a point, the stream is heard from that
+point and fades to silence at `distance`; without one it sounds the same everywhere.
 
-Connecting to the stream's host shows that host the player's IP address, so the player decides whether the stream
+Connecting to the host of a URL shows that host the player's IP address, so the player decides whether the stream
 plays: the client asks about each host once a session until the player answers, remembers the answer, and asks
-about at most three hosts a session; a client setting turns streams off as a whole. A stream the player has not allowed
-does not play.
+about at most three hosts a session. A stream the player has not allowed does not play. A file comes from the server
+the player is connected to, so the client plays it without asking. A client setting turns streams off as a whole, files
+included.
 
 ```
 [u8  packet_id = 0xA5]
@@ -1170,10 +1176,19 @@ does not play.
 [f32 pos_y]            //  │ with positional = 0: zeros; otherwise the packet fails decoding
 [f32 pos_z]            // ─┘
 [f32 distance]         // meters; with positional = 1: above 0, at most 500; with positional = 0: 0
-[u8  url[256]]         // UTF-8, zero-padded, at most 255 bytes of text
+[u8  source]           // 0 a URL, 1 a resource's audio file; > 1 fails decoding
+[u8  name[32]]         // with source = 1: the resource, NUL-terminated; with source = 0: zeros
+[u32 generation]       // with source = 1: the resource start; with source = 0: 0
+[u8  location[256]]    // UTF-8, zero-padded: the URL, at most 255 bytes of text, or the file's path, at most 95
 ```
 
-Total: 282 bytes. The URL must satisfy all of the following, otherwise the packet fails decoding:
+Total: 319 bytes. A file's path follows the rules of a [client file](resources.md#resource-client-files) and has an
+audio extension (`mp3`, `aac`, `m4a`, `wav`, `flac`, `wma`), and `name` is a resource name; otherwise the packet fails
+decoding. The client plays the file of that path in the manifest of start `generation` once every file of the start
+has arrived and checked out, and stops it when the start is removed ([ResourceRemove](resources.md#resourceremove-0x97)).
+A resource plays only its own files.
+
+A URL must satisfy all of the following, otherwise the packet fails decoding:
 
 - the scheme is `http://` or `https://`;
 - the host is a lowercase DNS name under a top-level domain, or an IPv4 address in dotted decimal that is not private,
@@ -1189,10 +1204,10 @@ The client fetches the stream itself, without a proxy, cookies or sign-in, and r
 - a redirect leads to an address that fails the rules above, to a host the player has not allowed, or past the fifth;
 - the first bytes are not MP3, AAC (ADTS), WAV, FLAC, MP4 audio or WMA.
 
-A stream with a known length whose host serves byte ranges can be read out of order; any other stream is read once,
-front to end.
+The same check of the first bytes applies to a file. A stream with a known length whose host serves byte ranges, and a
+file, can be read out of order; any other stream is read once, front to end.
 
-Example: [`audio_stream_play.bin`](../fixtures/protocol/audio_stream_play.bin), [`audio_stream_play_everywhere.bin`](../fixtures/protocol/audio_stream_play_everywhere.bin).
+Example: [`audio_stream_play.bin`](../fixtures/protocol/audio_stream_play.bin), [`audio_stream_play_everywhere.bin`](../fixtures/protocol/audio_stream_play_everywhere.bin), [`audio_stream_play_file.bin`](../fixtures/protocol/audio_stream_play_file.bin).
 
 ### AudioStreamStop (0xA6)
 
@@ -1229,14 +1244,18 @@ A sound never changes: the server only shows and hides it.
 [f32 distance]         // meters, above 0, at most 500
 [u8  attach_kind]      // 0 none, 1 player, 2 vehicle, 3 object, 4 actor
 [u32 attach_id]
-[u8  url[256]]         // UTF-8, zero-padded, at most 255 bytes of text
+[u8  source]           // ─┐
+[u8  name[32]]         //  │ as in AudioStreamPlay
+[u32 generation]       //  │
+[u8  location[256]]    // ─┘
 ```
 
-Total: 291 bytes. With `active = 1` the decoder rejects a volume or distance out of range, a non-finite position, a
-position outside the world bounds without an entity, an offset above 50 on any axis with one, an `attach_kind` above 4
-and a URL that breaks the rules of [AudioStreamPlay](#audiostreamplay-0xa5).
+Total: 328 bytes. The decoder rejects a `source` above 1, a URL with a name or generation and a path past its 95 bytes;
+with `active = 1` it also rejects a volume or distance out of range, a non-finite position, a position outside the
+world bounds without an entity, an offset above 50 on any axis with one, an `attach_kind` above 4 and a source that
+breaks the rules of [AudioStreamPlay](#audiostreamplay-0xa5).
 
-- The client fetches and plays the stream as it does that of [AudioStreamPlay](#audiostreamplay-0xa5), under the same
+- The client plays the stream as it does that of [AudioStreamPlay](#audiostreamplay-0xa5), a URL under the same
   consent of its player, and reports nothing back. The command stream and up to 4 sounds play at once.
 - The level falls from full at the sound's position to silence at `distance`. The offset turns with the entity; while
   the entity is not on the client, the sound is silent.

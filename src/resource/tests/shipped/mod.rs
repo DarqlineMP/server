@@ -12,6 +12,7 @@ use crate::spawn::SpawnPoint;
 use crate::test_support::{Harness, connect};
 
 mod accounts;
+mod chat_page;
 mod demo;
 mod hello;
 mod local_chat;

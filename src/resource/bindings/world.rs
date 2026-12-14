@@ -163,13 +163,13 @@ pub(super) fn install(
         })?,
     )?;
 
-    // dlmp.create_sound({url, x, y, z, attach_to?, volume?, distance?, player?, ...}) -> sound | nil, err
+    // dlmp.create_sound({url | file, x, y, z, attach_to?, volume?, distance?, player?, ...}) -> sound | nil, err
     let ctx = dispatch.clone();
     let reg = registries.clone();
     dlmp.set(
         "create_sound",
         lua.create_function(move |lua, t: Table| {
-            let params = args::parse_sound(&t)?;
+            let params = args::parse_sound(lua, &t)?;
             let result = dispatch::access_deferred(&ctx, |api, sends| {
                 api.add_sound(params)
                     .map(|(sid, v)| {

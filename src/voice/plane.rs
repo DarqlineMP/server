@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use super::channels::{Channel, Channels, JoinError};
 use crate::grid::Grid;
 use crate::id_hash::{IdMap, IdSet};
-use crate::protocol::BINDING_LEN;
+use crate::protocol::{BINDING_LEN, VoiceChannel};
 use crate::world_scope::WorldScope;
+use dlmp_voice::wire::ChannelSound;
 
 /// How far a voice carries unless the config says otherwise, world units.
 pub const DEFAULT_DISTANCE: f32 = 40.0;
@@ -65,10 +66,10 @@ pub(crate) enum Membership {
 pub enum Output {
     /// Whether the game mode lets the player of `key` transmit: when it joins voice and on every change.
     Policy { key: (u32, u32), may_transmit: bool },
-    /// The channels the player of `key` is a member of now, as (id, name) in id order.
+    /// The channels the player of `key` is a member of now, in id order.
     Channels {
         key: (u32, u32),
-        channels: Vec<(u32, String)>,
+        channels: Vec<VoiceChannel>,
     },
 }
 
@@ -129,7 +130,7 @@ type Key = (u32, u32);
 #[derive(Debug, Clone, PartialEq)]
 struct Told {
     may_transmit: bool,
-    channels: Vec<(u32, String)>,
+    channels: Vec<VoiceChannel>,
 }
 
 // A joined game connection.
@@ -377,8 +378,14 @@ impl Plane {
     }
 
     /// A new channel without members; None when the name is not valid or there are too many channels.
-    pub(crate) fn create_channel(&mut self, name: &str, nearby: bool, anyone_speaks: bool) -> Option<u32> {
-        self.channels.create(name, nearby, anyone_speaks)
+    pub(crate) fn create_channel(
+        &mut self,
+        name: &str,
+        nearby: bool,
+        anyone_speaks: bool,
+        sound: ChannelSound,
+    ) -> Option<u32> {
+        self.channels.create(name, nearby, anyone_speaks, sound)
     }
 
     /// The channel with its members, if it was there; the next pass tells them.
@@ -497,7 +504,15 @@ impl Plane {
                 continue;
             };
             let may_transmit = !self.silenced.contains(&key);
-            let channels: Vec<(u32, String)> = self.channels.of(key).map(|(id, c)| (id, c.name.clone())).collect();
+            let channels: Vec<VoiceChannel> = self
+                .channels
+                .of(key)
+                .map(|(id, c)| VoiceChannel {
+                    id,
+                    sound: c.sound,
+                    name: c.name.clone(),
+                })
+                .collect();
             let told = member.told.get_or_insert_with(|| {
                 out.push(Output::Policy { key, may_transmit });
                 Told {
@@ -790,7 +805,9 @@ mod tests {
     // The channel lists of `out`, by player id.
     fn told_channels(out: &[Output], id: u32) -> Option<Vec<(u32, String)>> {
         out.iter().find_map(|o| match o {
-            Output::Channels { key, channels } if key.0 == id => Some(channels.clone()),
+            Output::Channels { key, channels } if key.0 == id => {
+                Some(channels.iter().map(|c| (c.id, c.name.clone())).collect())
+            }
             _ => None,
         })
     }
@@ -965,8 +982,14 @@ mod tests {
         players[1].scope.virtual_world = 7;
         players[1].scope.interior = 2;
         let mut f = Fixture::new();
-        let team = f.plane.create_channel("Team", false, false).expect("valid");
-        let radio = f.plane.create_channel("Radio", true, false).expect("valid");
+        let team = f
+            .plane
+            .create_channel("Team", false, false, ChannelSound::Normal)
+            .expect("valid");
+        let radio = f
+            .plane
+            .create_channel("Radio", true, false, ChannelSound::Radio)
+            .expect("valid");
         for key in [(1, 101), (2, 102)] {
             f.plane.join_channel(team, key).expect("room");
             f.plane.join_channel(radio, key).expect("room");
@@ -993,7 +1016,11 @@ mod tests {
             out,
             [Output::Channels {
                 key: (2, 102),
-                channels: vec![(radio, "Radio".to_owned())]
+                channels: vec![VoiceChannel {
+                    id: radio,
+                    sound: ChannelSound::Radio,
+                    name: "Radio".to_owned()
+                }]
             }]
         );
         assert_eq!(f.in_channel(1, team), Some(Some((vec![], vec![]))));
@@ -1012,8 +1039,14 @@ mod tests {
         let now = Instant::now();
         let players = [player(1, 0.0), player(2, 3000.0), player(3, 6000.0)];
         let mut f = Fixture::new();
-        let team = f.plane.create_channel("Team", false, false).expect("valid");
-        let radio = f.plane.create_channel("Radio", false, false).expect("valid");
+        let team = f
+            .plane
+            .create_channel("Team", false, false, ChannelSound::Normal)
+            .expect("valid");
+        let radio = f
+            .plane
+            .create_channel("Radio", false, false, ChannelSound::Radio)
+            .expect("valid");
         for key in [(1, 101), (2, 102)] {
             f.plane.join_channel(team, key).expect("room");
             f.plane.join_channel(radio, key).expect("room");
@@ -1050,8 +1083,14 @@ mod tests {
         players[2].talks = false;
         players[2].hears = false;
         let mut f = Fixture::new();
-        let team = f.plane.create_channel("Team", true, false).expect("valid");
-        let admins = f.plane.create_channel("Admins", false, true).expect("valid");
+        let team = f
+            .plane
+            .create_channel("Team", true, false, ChannelSound::Normal)
+            .expect("valid");
+        let admins = f
+            .plane
+            .create_channel("Admins", false, true, ChannelSound::Normal)
+            .expect("valid");
         for key in [(1, 101), (2, 102), (3, 103)] {
             f.plane.join_channel(team, key).expect("room");
             f.plane.join_channel(admins, key).expect("room");
@@ -1077,7 +1116,10 @@ mod tests {
         let now = Instant::now();
         let players = [player(1, 0.0), player(2, 1.0)];
         let mut f = Fixture::new();
-        let team = f.plane.create_channel("Team", false, false).expect("valid");
+        let team = f
+            .plane
+            .create_channel("Team", false, false, ChannelSound::Normal)
+            .expect("valid");
         f.plane.join_channel(team, (1, 101)).expect("room");
         f.plane.join_channel(team, (2, 102)).expect("room");
         f.pass(now, &players);

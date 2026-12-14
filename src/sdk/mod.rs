@@ -52,6 +52,7 @@ pub use dialogs::{
     DialogParams, FormField, FormFieldKind, FormParams, MAX_MENU_DEPTH, MAX_MENU_TREE_ITEMS, MenuItem, MenuParams,
     OfferParams, TableCell, TableColumn, TableParams,
 };
+pub use dlmp_voice::wire::ChannelSound;
 pub use editing::{EditParams, LoadedMap};
 pub use effects::EffectParams;
 pub use elements::{
@@ -66,7 +67,7 @@ pub use hud::{
 pub use players::{ChatRecipients, PLAYER_KEY_NAMES, PlayerView, TeamView};
 pub(crate) use players::{is_ped_base, is_retexturable_skin};
 pub use server::PendingPlayerView;
-pub use sounds::SoundParams;
+pub use sounds::{SoundParams, StreamSource};
 pub use surface_effects::EffectPatch;
 pub use vehicles::{
     HandlingKind, HandlingOwner, HandlingProfile, MAX_VEHICLE_MODEL, MAX_VEHICLE_TURN_VELOCITY, MAX_VEHICLE_VELOCITY,
@@ -79,7 +80,7 @@ pub use weapons::{
     DEFAULT_EXTINGUISH_RADIUS, DEFAULT_FIRE_SIZE, EffectScope, weapon_property_index, weapon_property_names,
 };
 pub use world::{
-    ActorAimTarget, ActorAnimation, ActorParams, DEFAULT_OBJECT_STREAM_DISTANCE, HoursOwner,
+    ActorAimTarget, ActorAnimation, ActorParams, ActorVitals, DEFAULT_OBJECT_STREAM_DISTANCE, HoursOwner,
     MAX_OBJECT_STREAM_DISTANCE, MaterialLook, ObjectParams, ObjectParentId, PICKUP_SCALES, PhysicsOwner, SurfaceOwner,
 };
 
@@ -122,8 +123,12 @@ pub use crate::protocol::{MODEL_PHYSICS_PROPERTIES, ModelPhysics, SurfacePropert
 pub use crate::roster::screens::ScreenCamera;
 pub use crate::sounds::{MAX_SHOWN_SOUNDS, MAX_SOUNDS, MAX_SOUNDS_PER_ENTITY, SoundEntity, SoundLimit, SoundPlace};
 pub use crate::spawn::SpawnPoint;
-pub use crate::vehicles::{PlayerVehicleParams, VehicleDoor, VehicleParam, VehicleSpec, VehicleVariant, Winch};
-pub use crate::views::{ViewAction, ViewCloseReason, ViewField, ViewFieldKind, ViewInput, ViewParams, ViewValue};
+pub use crate::vehicles::{
+    NitroMode, PlayerVehicleParams, VehicleDoor, VehicleParam, VehicleSpec, VehicleVariant, Winch,
+};
+pub use crate::views::{
+    HudLayer, ViewAction, ViewCloseReason, ViewField, ViewFieldKind, ViewInput, ViewPage, ViewParams, ViewValue,
+};
 pub use crate::weapons::WEAPON_SLOT_COUNT;
 pub use crate::weapons::WeaponSlot;
 pub use crate::web_auth::Provider;
@@ -165,6 +170,11 @@ impl<'a> ServerApi<'a> {
     /// The time of the current server step (ADR 0046).
     pub(crate) fn now(&self) -> Instant {
         self.roster.now()
+    }
+
+    /// The time of the current server step in whole milliseconds since the server started (ADR 0046).
+    pub(crate) fn uptime_ms(&self) -> u64 {
+        self.roster.uptime_ms()
     }
 
     /// The calendar of the current server step in unix seconds (ADR 0046).

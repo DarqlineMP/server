@@ -157,8 +157,12 @@ function Player:is_on_ground() end
 function Player:camera_front() end
 
 ---The names of the keys the player holds: "forward", "backward", "left", "right", "sprint", "jump", "walk", "fire",
----"aim" (also reported while the game aims without the key). A dead, frozen or paused player holds none. Consistent
----with `player_key_change`.
+---"aim" (also reported while the game aims without the key), "crouch", "enter_exit", "look_behind", "look_left",
+---"look_right", "handbrake", "horn", "vehicle_fire" and "nitro". A key is the game control of that name as the player
+---bound it, reported whatever the player is doing: "horn" and "nitro" are reported on foot too, and "look_behind"
+---follows the on-foot control on foot and the vehicle control in a vehicle. A dead, frozen or paused player holds none.
+---The client reports the keys, so treat them as input, not as proof of what the game did. Consistent with
+---`player_key_change`.
 ---@return string[]|nil keys, string|nil err
 function Player:keys() end
 
@@ -168,6 +172,11 @@ function Player:keys() end
 ---advisory. `nil` without `err` before the first sample.
 ---@return integer|nil ping, string|nil err
 function Player:ping() end
+
+---The IP address of the player's connection, in the same text form as the `ip` of `player_connecting` and
+---`Pending:ip`. A rejoin of the same device is a new connection with a new handle, which returns the new address.
+---@return string|nil ip, string|nil err
+function Player:ip() end
 
 ---What the player is doing in the world: "pre_spawn" (until its first spawn is confirmed), "on_foot", "driver",
 ---"passenger", "dead" (until the next spawn is confirmed), "spectating" (its camera follows a player wherever its body
@@ -795,15 +804,17 @@ function Player:clear_world_bounds() end
 ---@return boolean|nil ok, string|nil err
 function Player:play_sound(sound, x, y, z) end
 
----Plays an audio stream from a URL on the player's client, replacing the stream it was playing. With a position, the
----stream comes from that point and fades to silence at `distance`; without one it sounds the same everywhere. The URL
----is `http://` or `https://` with a DNS name or a public IPv4 address, at most 255 characters; the client plays MP3,
----AAC, WAV, FLAC and WMA. The client asks its player before it first connects to a host, and the player can turn
----streams off, so a successful call does not mean that the stream is heard.
----@param url string
+---Plays an audio stream on the player's client, replacing the stream it was playing. With a position, the stream comes
+---from that point and fades to silence at `distance`; without one it sounds the same everywhere. `source` is a URL,
+---`http://` or `https://` with a DNS name or a public IPv4 address, at most 255 characters, or the path of an audio file
+---(`mp3`, `aac`, `m4a`, `wav`, `flac`, `wma`) among this resource's client files. The client plays MP3, AAC, WAV, FLAC
+---and WMA. It asks its player before it first connects to the host of a URL; a file comes from this server, so it plays
+---without a question once the resource's client files have arrived. The player can turn streams off, so a successful
+---call does not mean that the stream is heard.
+---@param source string
 ---@param opts? AudioStreamOpts
 ---@return boolean|nil ok, string|nil err
-function Player:play_audio_stream(url, opts) end
+function Player:play_audio_stream(source, opts) end
 
 ---Stops the audio stream on the player's client.
 ---@return boolean|nil ok, string|nil err
@@ -1105,6 +1116,10 @@ function VoiceChannel:nearby() end
 ---the world speak. Every member hears the channel in any state.
 ---@return boolean|nil anyone_speaks, string|nil err
 function VoiceChannel:anyone_speaks() end
+
+---How members hear the channel's voices, as set at creation.
+---@return VoiceChannelSound|nil sound, string|nil err
+function VoiceChannel:sound() end
 
 ---Adds the player and raises `voice_channel_join`; a member already is left as it is. The player hears the channel
 ---within a tenth of a second. Fails when the channel has 128 members or the player is in 8 channels. Membership ends
@@ -1541,6 +1556,17 @@ function Vehicle:handling() end
 ---@return integer|nil charges, string|nil err
 function Vehicle:nitro_charges() end
 
+---How its nitro burns (`dlmp.set_vehicle_nitro_mode`).
+---@return NitroMode|nil mode, string|nil err
+function Vehicle:nitro_mode() end
+
+---Whether its nitro burns, as the last frame the server accepted from its driver shows. False without nitro and at once
+---when the nitro component is removed. A charge counts as burnt out 25 s after it was lit (the longest a charge burns),
+---even if no frame came since; held nitro burns only while the vehicle has a driver whose game is not paused, and a new
+---driver's nitro burns from that driver's first frame.
+---@return boolean|nil burning, string|nil err
+function Vehicle:nitro_burning() end
+
 ---Whether it is locked for this player: the per-player lock (`dlmp.set_vehicle_locked_for`) if set, otherwise the
 ---vehicle's lock.
 ---@param player Player
@@ -1849,8 +1875,13 @@ local Sound = {}
 ---@return integer id
 function Sound:id() end
 
+---The URL it plays; nil for a sound that plays a file.
 ---@return string|nil url, string|nil err
 function Sound:url() end
+
+---The path of the client file it plays; nil for a sound that plays a URL.
+---@return string|nil file, string|nil err
+function Sound:file() end
 
 ---@return number|nil volume, string|nil err
 function Sound:volume() end
@@ -1868,8 +1899,9 @@ function Sound:position() end
 function Sound:attached_to() end
 
 ---A character placed in the world by the server. It stands where the server puts it or sits in a vehicle, plays the
----animation the server sets, holds and aims a weapon without firing and takes no damage. It is removed when its creating
----resource stops. Reads and actions return `nil, err` once it is gone.
+---animation the server sets, and holds, aims and fires a weapon. It takes no damage until `Actor:set_vulnerable` makes it
+---vulnerable; the server keeps its health and armor. It is removed when its creating resource stops. Reads and actions
+---return `nil, err` once it is gone.
 ---@class Actor
 local Actor = {}
 
@@ -1919,10 +1951,61 @@ function Actor:clear_animations() end
 function Actor:weapon() end
 
 ---Puts a weapon in the actor's hands, 0 for none. Melee weapons (1-15) and hand guns up to the rifle (22-33) are
----allowed. The actor never fires.
+---allowed. It fires only while `Actor:set_firing` says so.
 ---@param weapon integer
 ---@return boolean|nil ok, string|nil err
 function Actor:set_weapon(weapon) end
+
+---Health, 0 once dead. A new actor has 100.
+---@return number|nil health, string|nil err
+function Actor:health() end
+
+---Armor, which a hit takes first. A new actor has none.
+---@return number|nil armor, string|nil err
+function Actor:armor() end
+
+---Sets the health of a living actor, 0 to 200; 0 kills it, and `actor_death` names the player of its last damage, if
+---any. Fails on a dead actor: `Actor:respawn` stands it up.
+---@param health number
+---@return boolean|nil ok, string|nil err
+function Actor:set_health(health) end
+
+---Sets the armor of a living actor, 0 to 200. Fails on a dead actor.
+---@param armor number
+---@return boolean|nil ok, string|nil err
+function Actor:set_armor(armor) end
+
+---Whether the actor lies dead. A dead actor stays where it fell, for players who come into range later too, until
+---`Actor:respawn` or removal.
+---@return boolean|nil dead, string|nil err
+function Actor:is_dead() end
+
+---Stands the actor up where it is with 100 health and no armor, its weapon, aim, firing and animation kept; on a living
+---actor it only restores its health and armor.
+---@return boolean|nil ok, string|nil err
+function Actor:respawn() end
+
+---Whether players' weapons, blows, explosions and fire hurt the actor.
+---@return boolean|nil vulnerable, string|nil err
+function Actor:is_vulnerable() end
+
+---Makes the actor take damage, or none (the default). The client of the player who dealt a hit reports it, and the
+---server takes it only from a shot, a blow, an explosion or a fire of that player near the actor, capped by what that
+---cause can deal; `actor_damage` and `actor_death` follow. A vehicle running into it does not hurt it.
+---@param vulnerable boolean
+---@return boolean|nil ok, string|nil err
+function Actor:set_vulnerable(vulnerable) end
+
+---Whether the actor fires at its aim target.
+---@return boolean|nil firing, string|nil err
+function Actor:is_firing() end
+
+---Makes the actor fire its hand gun (22-33) at its aim target at the weapon's own pace, or stop. It fires while it
+---stands, lives and aims, with unlimited rounds. Every client fires its own copy of each shot, with a small spread, and
+---a player it hits confirms the damage: `player_damage` and `player_death` name the actor.
+---@param firing boolean
+---@return boolean|nil ok, string|nil err
+function Actor:set_firing(firing) end
 
 ---What the actor wears while its model is 0, as `Player:clothes` gives it.
 ---@return table<string, string>|nil clothes, string|nil err
@@ -2048,6 +2131,7 @@ function ObjectiveMarker:set_position(x, y, z) end
 ---@field this_resource Element The resource whose callback is running.
 ---@field db DlmpDb|nil This resource's storage; present only when `resource.toml` has `[storage]`.
 ---@field http DlmpHttp HTTPS requests to other services.
+---@field json DlmpJson JSON text to Lua values and back.
 dlmp = {}
 
 ---Loads a resource-local Lua module by name and returns its value.
@@ -2062,13 +2146,13 @@ dlmp = {}
 ---@return any module
 function require(name) end
 
----Imports another resource's exports as a reload-safe proxy. Allowed
----only for resources listed in this resource's `[server] dependencies`; the
----returned proxy resolves each `<function>` lazily by name at call time, so it
----keeps working across a reload of the imported resource. A call into an unknown
----or not-running target, or a callee error, raises a Lua error (catch with
----`pcall`). Arguments and results must be plain data (no functions/userdata):
----handles do not cross VM boundaries, so pass ids.
+---Imports another resource's exports as a reload-safe proxy. Allowed for a resource listed in this resource's
+---`[server] dependencies`, and for a running resource that lists this one in its own `[server] dependencies`; any other
+---name raises a Lua error. The proxy resolves each `<function>` lazily by name at call time, so it keeps working across
+---a reload of the imported resource; a proxy to a resource that depends on this one also checks on each call that it
+---runs and still declares the dependency. A call into an unknown or not-running target, or a callee error, raises a Lua
+---error (catch with `pcall`). Arguments and results must be plain data (no functions/userdata): handles do not cross VM
+---boundaries, so pass ids.
 ---@param resource string
 ---@return table<string, fun(...):...> exports
 function dlmp.import(resource) end
@@ -2322,7 +2406,7 @@ function dlmp.async(fn, ...) end
 -- --- HTTP ---
 
 ---@class DlmpHttpRequest
----@field url string `https://host[:port]/path?query`, at most 2048 bytes. The path and query are ASCII, percent-encoded where needed; the fragment is not sent.
+---@field url string `https://host[:port]/path?query`, at most 2048 bytes. The path and query are ASCII, percent-encoded where needed (`dlmp.url_encode` encodes one value); the fragment is not sent.
 ---@field method? "GET"|"HEAD"|"POST"|"PUT"|"PATCH"|"DELETE" Defaults to `"GET"`.
 ---@field headers? table<string, string> Up to 32 headers by name, each of printable ASCII and at most 4 KiB. `User-Agent` defaults to `DarqlineMP-server/<version>`.
 ---@field body? string Up to 1 MiB of bytes; GET and HEAD take none.
@@ -2365,6 +2449,94 @@ function DlmpHttp.request(request, callback) end
 ---@return string|nil err
 function DlmpHttp.request_await(request) end
 
+---Encodes `bytes` as Base64 (RFC 4648): the standard alphabet with `=` padding, or with `url` the URL-safe alphabet
+---(`-` and `_` for `+` and `/`) without padding, as in JWT and many web APIs. For `Authorization: Basic`, encode
+---`"user:password"`.
+---@param bytes string Any bytes, up to 4 MiB.
+---@param url? boolean
+---@return string|nil text, string|nil err When `bytes` is over 4 MiB.
+function dlmp.base64_encode(bytes, url) end
+
+---Decodes Base64 `text` in the form `dlmp.base64_encode` writes, strictly: the standard alphabet needs its `=` padding
+---to a multiple of 4 characters, the URL-safe one (`url`) takes no `=`, and a character of the other alphabet,
+---whitespace or a line break is an error. Strip line breaks first (`text:gsub("%s", "")`) when an API wraps its
+---Base64.
+---@param text string Up to 4 MiB.
+---@param url? boolean
+---@return string|nil bytes, string|nil err The first invalid character and its byte position, or what is wrong.
+function dlmp.base64_decode(text, url) end
+
+---Percent-encodes `text` as one query value or path segment (RFC 3986): letters, digits, `-`, `.`, `_` and `~` stay,
+---and every other byte becomes `%XX`, so `&`, `=`, `/`, `+` and space are encoded and UTF-8 text is encoded byte by
+---byte. Encode each name and value of a query on its own, then join them with `=` and `&`.
+---@param text string Up to 4 MiB.
+---@return string|nil encoded, string|nil err When `text` is over 4 MiB.
+function dlmp.url_encode(text) end
+
+---Returns the SHA-256 hash of `bytes`: 64 characters of lowercase hex, or with `raw` the 32 bytes themselves. For a
+---checksum or a signature an API asks for; to store passwords, use `dlmp.hash_password`.
+---@param bytes string Up to 4 MiB.
+---@param raw? boolean
+---@return string|nil hash, string|nil err When `bytes` is over 4 MiB.
+function dlmp.sha256(bytes, raw) end
+
+---Returns the HMAC-SHA256 of `bytes` under `key` (RFC 2104): lowercase hex, or with `raw` the 32 bytes, which a signing
+---scheme that derives keys step by step passes as the next `key`.
+---@param key string Up to 4 MiB; any length works.
+---@param bytes string Up to 4 MiB.
+---@param raw? boolean
+---@return string|nil mac, string|nil err When `key` or `bytes` is over 4 MiB.
+function dlmp.hmac_sha256(key, bytes, raw) end
+
+-- --- JSON ---
+
+---JSON text to Lua values and back: bodies of `dlmp.http`, tables in a `dlmp.db` column. Both functions are plain
+---computation: they work at load time, and a value that does not convert returns `nil, err` with the reason.
+---
+---Lua to JSON (`encode`):
+---
+---- `nil` is `null`; `true` and `false` are themselves; a string must be valid UTF-8.
+---- An integer is written as is. A float must be finite (NaN and infinities fail); one with no fractional part and
+---  below 10^15 in magnitude is written as an integer, the rest in the shortest form that reads back to the same float.
+---- A table with keys `1..n` and no others is an array. A table whose keys are all strings is an object, with its keys
+---  sorted by bytes, so equal tables give equal text. An empty table is `[]`.
+---- A table that mixes integer and string keys, a list with holes or not starting at 1, a key of any other type, a
+---  table that contains itself, and a function, userdata (handles included) or thread fail. A table reached twice
+---  without a cycle is written twice.
+---- `<`, `>`, `&`, U+2028 and U+2029 are written as `\u` escapes, so the text is safe inside an HTML `<script>`
+---  element. In an HTML attribute it still needs HTML escaping, as its quotes are not escaped.
+---
+---JSON to Lua (`decode`):
+---
+---- `null` is `nil`: an object drops the key, and an array keeps a hole at that index, so the items after it keep
+---  their positions (`#t` is unreliable for such an array).
+---- A number without a fraction or exponent that fits in a 64-bit integer is an integer, except `-0`, which is the
+---  float negative zero; any other number is a float. A number beyond the float range fails.
+---- An array is a table with keys from 1; an object is a table with string keys (`"1"` stays a string); a repeated key
+---  keeps its last value. `[]` and `{}` both give an empty table, which encodes back as `[]`.
+---- Any top-level value works: `decode("5")` returns `5`. Surrounding whitespace is allowed, anything else after the
+---  value fails, as does invalid UTF-8.
+---
+---So a round trip keeps every value except: an integral float comes back an integer (`==` still holds), and an empty
+---object comes back as an empty array.
+---
+---Limits, both ways: at most 4 MiB (4 194 304 bytes) of JSON, enough for any `dlmp.http` response body, and 32
+---nested tables, arrays or objects. A body for `dlmp.http` or a `dlmp.db` value has its own limit of 1 MiB.
+---@class DlmpJson
+local DlmpJson = {}
+
+---Encodes `value` as JSON text.
+---@param value nil|boolean|number|string|table
+---@return string|nil text
+---@return string|nil err What in `value` does not encode, or that the text would be over 4 MiB.
+function DlmpJson.encode(value) end
+
+---Decodes JSON `text`. As `null` decodes to `nil`, check `err`, not the value, to tell a failure.
+---@param text string Raises an error when not a string.
+---@return any value
+---@return string|nil err The parser's reason with its line and column, or the limit `text` exceeds.
+function DlmpJson.decode(text) end
+
 -- --- Events, commands and timers ---
 
 ---@class EventHandlerOpts
@@ -2393,10 +2565,11 @@ function DlmpHttp.request_await(request) end
 --- `player_key_change(player, key, pressed)`,
 --- `player_state_change(player, state, previous)`, `player_interior_change(player, interior, previous)`,
 --- `player_stealth_kill(player, victim)`,
---- `player_death(player, killer, weapon, body_part)`,
+--- `player_death(player, killer, weapon, body_part, actor)`,
 --- `player_weapon_fire(player, weapon, x, y, z, hit_player, hit_vehicle, hit_object)`,
 --- `player_projectile_create(player, weapon)`,
---- `player_damage(victim, attacker, weapon, body_part, amount)`,
+--- `player_damage(victim, attacker, weapon, body_part, amount, actor)`,
+--- `actor_damage(actor, attacker, weapon, body_part, amount)`, `actor_death(actor, killer, weapon, body_part)`,
 --- `pickup_interact(player, pickup, info)`, `checkpoint_enter(player, checkpoint)`, `checkpoint_leave(player, checkpoint)`,
 --- `world_marker_enter(player, marker)`, `world_marker_leave(player, marker)`,
 --- `colshape_enter(colshape, player, vehicle)`, `colshape_leave(colshape, player, vehicle)` (one of the two is set),
@@ -2507,7 +2680,12 @@ function DlmpHttp.request_await(request) end
 ---`false` to refuse it, otherwise it is applied like `dlmp.set_vehicle_*`.
 ---For `player_death`/`player_damage`, `killer`/`attacker` is a `Player`
 ---or `nil` (environmental damage / unattributed death / departed attacker);
----`weapon`/`body_part` are integers and `amount` is the total hp+armor loss.
+---`weapon`/`body_part` are integers and `amount` is the total hp+armor loss. A static actor's shot gives `nil` as the
+---`attacker` or `killer` and the `Actor` as the last argument, only to the resource that created the actor (`nil` for
+---the others).
+---`actor_damage` and `actor_death` reach only the resource that created the actor, on its `resource_root`: `amount` is
+---the health and armor a player's hit took, `killer` the player of the actor's last damage (`nil` for a death by
+---`Actor:set_health(0)` with no damage, or when that player left). Both are observe-only.
 ---For an explosion or fire, `weapon` is what started it: 16 grenade, 19 rocket,
 ---39 satchel, 18 molotov, 37 flamethrower or `dlmp.create_fire`, 51 a vehicle explosion or `dlmp.create_explosion`.
 ---Environmental damage (no attacker) carries its cause: 53 drowning, 54 fall,
@@ -2665,6 +2843,50 @@ function dlmp.freeze_clock(hour, minute) end
 ---@param utc_offset_min integer
 ---@return boolean|nil ok, string|nil err
 function dlmp.realtime_clock(utc_offset_min) end
+
+---The server's calendar in whole unix seconds (UTC), for dating things on the calendar: a season's end, a cooldown that
+---outlives a restart. Every call within one server step returns the same value, so the calendar does not measure how
+---long code runs; it follows the computer's clock, which may be set back. Use `dlmp.set_timer` for delays. In a
+---headless test the calendar moves with the test's clock.
+---@return integer unix
+function dlmp.unix_time() end
+
+---@class DlmpDate
+---@field year integer
+---@field month integer 1..12
+---@field day integer 1..31
+---@field hour integer 0..23
+---@field minute integer 0..59
+---@field second integer 0..59
+---@field weekday integer 1..7, Monday is 1
+---@field yearday integer 1..366
+
+---The calendar date and time of day of `unix` seconds at a fixed UTC offset in minutes (-720..840, so 180 is UTC+3 and
+---330 is UTC+5:30). `unix` defaults to `dlmp.unix_time()` and the offset to 0. Daylight saving is not applied. The
+---date at the offset must lie in years 1 through 9999. Returns `nil, err` for an offset or a date out of range.
+---@param unix? integer
+---@param utc_offset_min? integer
+---@return DlmpDate|nil date, string|nil err
+function dlmp.date(unix, utc_offset_min) end
+
+---The unix seconds of a calendar date at a fixed UTC offset in minutes (-720..840, 0 by default). `year`, `month` and
+---`day` are required; `hour`, `minute` and `second` default to 0; other fields, such as the `weekday` of a `dlmp.date`
+---table, are ignored. A field out of its range carries into the next one: day 32 of January is February 1, day 0 of
+---March is the last day of February, and month 13 is January of the next year. The date after the carry must lie in
+---years 1 through 9999. Returns `nil, err` for a missing field, a field that is not an integer, an offset out of range
+---or a date out of range.
+---@param fields { year: integer, month: integer, day: integer, hour?: integer, minute?: integer, second?: integer }
+---@param utc_offset_min? integer
+---@return integer|nil unix, string|nil err
+function dlmp.time(fields, utc_offset_min) end
+
+---The time of the current server step in whole milliseconds since the server started, for measuring how long something
+---in the game took: a lap, a cooldown within one run of the server. It never goes back, even when the computer's clock
+---is set back, and every call within one server step returns the same value, so it does not measure how long code
+---runs. Use `dlmp.set_timer` for delays and `dlmp.unix_time` for what outlives a restart. In a headless test it moves
+---with the test's clock.
+---@return integer ms
+function dlmp.uptime_ms() end
 
 ---Sets which players the built-in player list shows on every client: `"all"` (everyone on the server, the default),
 ---`"world"` (the viewer's virtual world, in any interior) or `"stream"` (the players shown to the viewer). The server
@@ -2927,6 +3149,12 @@ function dlmp.destroy_team(team) end
 ---@field name string 1..32 bytes, no control characters; players see it when they choose a channel to talk into
 ---@field nearby? boolean players near a member who talks into the channel hear that member too; false by default
 ---@field anyone_speaks? boolean dead, not yet spawned and spectating members may speak too; false by default
+---@field sound? VoiceChannelSound how members hear the channel's voices; "normal" by default
+
+---How a member's client plays a channel's voices. `"radio"` narrows the band, adds light distortion and hiss, and
+---clicks when a speaker starts and stops talking; `"phone"` narrows the band without noise or clicks. Players hear
+---the speaker's voice nearby without the effect, and each player can turn the effects off in its settings.
+---@alias VoiceChannelSound "normal"|"radio"|"phone"
 
 ---Creates a voice chat channel owned by this resource, with no members. Works on a server without voice chat too; the
 ---channel then carries nothing.
@@ -3093,10 +3321,10 @@ function dlmp.play_sound(player, sound, x, y, z) end
 
 ---Same as `Player:play_audio_stream`.
 ---@param player Player
----@param url string
+---@param source string
 ---@param opts? AudioStreamOpts
 ---@return boolean|nil ok, string|nil err
-function dlmp.play_audio_stream(player, url, opts) end
+function dlmp.play_audio_stream(player, source, opts) end
 
 ---Same as `Player:stop_audio_stream`.
 ---@param player Player
@@ -3667,8 +3895,10 @@ function dlmp.create_effect(spec) end
 function dlmp.destroy_effect(effect) end
 
 ---@class SoundSpec
----@field url string `http://` or `https://` with a DNS name or a public IPv4 address, at most 255 characters; the client
----plays MP3, AAC, WAV, FLAC and WMA.
+---@field url? string `http://` or `https://` with a DNS name or a public IPv4 address, at most 255 characters; the client
+---plays MP3, AAC, WAV, FLAC and WMA. A sound takes either `url` or `file`.
+---@field file? string The path of an audio file (`mp3`, `aac`, `m4a`, `wav`, `flac`, `wma`) among this resource's client
+---files.
 ---@field x? number Required without `attach_to`, within the world: |x|, |y| <= 6650, -200 <= z <= 4000. With it, the
 ---offset from that entity's origin, default 0 and at most 50 on each axis, which turns with the entity.
 ---@field y? number
@@ -3682,9 +3912,10 @@ function dlmp.destroy_effect(effect) end
 
 ---Places an audio stream in the world. Players in its virtual world and interior hear it within its `distance` (of the
 ---entity when attached, and only while that entity is streamed to them); each player hears the nearest 4. A player who
----comes into earshot starts the stream from where its host is now. The client asks its player before it first connects
----to a host, and the player can turn streams off, so a created sound is not always heard. The server holds up to 1024
----sounds, and an entity up to 4.
+---comes into earshot starts the stream from where its host is now, and a file from its start. The client asks its player
+---before it first connects to the host of a URL; a file plays without a question once the resource's client files have
+---arrived. The player can turn streams off, so a created sound is not always heard. The server holds up to 1024 sounds,
+---and an entity up to 4.
 ---@param spec SoundSpec
 ---@return Sound|nil sound, string|nil err
 function dlmp.create_sound(spec) end
@@ -4114,6 +4345,25 @@ function dlmp.hide_offer(player) end
 ---@return View|nil view, string|nil err
 function dlmp.open_view(player, spec, callbacks) end
 
+---@class HudFocusSpec
+---@field input? "full"|"regions"|"none" As `ViewSpec.input`; defaults to `full`.
+---@field actions? table<string, table<string, ViewFieldRule>> As `ViewSpec.actions`.
+---@field layer? "hud"|"view" Where the page is drawn while it has the input: `hud`, the default, keeps it in its place
+---among the HUD pages, under the client's HUD widgets and chat; `view` draws it where a view is, over them.
+
+---Gives this resource's HUD page (`[client].hud` in resource.toml) the player's input, as a view: the page already on
+---the player's screen becomes the player's view, with no page load, and gets `darqlinemp.onFocus(true)`. It replaces the
+---player's open view, and a view opened later replaces it. The view handle works as any view's: `view:send` snapshots
+---reach the page with the view's revision, which starts at 0 with each focus, and actions arrive at `on_action` by their
+---declared fields. `on_ready` is called once the page has loaded, at once when it has already. Closing the view, or
+---replacing it, leaves the page on the screen without input, back in its place among the HUD pages. Fails for a
+---resource without a HUD page; invalid arguments raise an error.
+---@param player Player
+---@param spec? HudFocusSpec
+---@param callbacks? ViewCallbacks
+---@return View|nil view, string|nil err
+function dlmp.focus_hud(player, spec, callbacks) end
+
 ---Sends `data` as the latest snapshot of `topic` for screen `screen` of this resource (`[screens]` in resource.toml). Every
 ---player's client hands it to the screen's page, as `view:send` hands a snapshot to a view; a player who joins later gets
 ---the latest snapshot of each topic, and a snapshot that has not reached a player yet is replaced by a newer one of its
@@ -4125,6 +4375,23 @@ function dlmp.open_view(player, spec, callbacks) end
 ---@param data any
 ---@return boolean|nil ok, string|nil err
 function dlmp.send_screen(screen, topic, data) end
+
+---Sends `data` as the latest snapshot of `topic` for this resource's HUD page (`[client].hud` in resource.toml), to every
+---player, or to `player` alone when given. Every client hands it to the page through `darqlinemp.on`, with revision 0. A
+---player who joins later gets the latest snapshot for all players of each topic; a player's own snapshots last until the
+---player leaves, and for one player the newer of the two snapshots of a topic wins. A snapshot that has not reached a
+---player yet is replaced by a newer one of its topic. Snapshots last until the resource stops. They leave the revision
+---a focused page's actions carry (`dlmp.focus_hud`), so keep them on other topics than the focus's snapshots. `data` is
+---encoded as JSON like a view's snapshot, up to 16 KiB; a topic is 1..31 bytes of `[a-z0-9_]`. Fails for a resource
+---without a HUD page,
+---a bad topic, a ninth topic for all players and a ninth of one player's own. A snapshot that does not fit or cannot be
+---encoded raises an error.
+---@overload fun(topic: string, data: any): boolean|nil, string|nil
+---@param player Player
+---@param topic string
+---@param data any
+---@return boolean|nil ok, string|nil err
+function dlmp.send_hud(player, topic, data) end
 
 ---@class EffectGlow
 ---@field color? number[] Red, green and blue of 0..1 the surface emits times its own color.
@@ -4411,16 +4678,20 @@ function dlmp.ui_theme() end
 ---Declares an input action on every client. The player binds its key on the keys screen; `default_key` is only a
 ---suggestion: a key name (`"A"`..`"Z"`, `"0"`..`"9"`, `"F1"`..`"F12"`, `"Space"`, `"Enter"`, `"Backspace"`, `"Tab"`,
 ---`"CapsLock"`, `"PageUp"`, `"PageDown"`, `"Home"`, `"End"`, `"Insert"`, `"Delete"`, `"Left"`, `"Up"`, `"Right"`,
----`"Down"`, `"LeftShift"`, `"RightShift"`, `"LeftCtrl"`, `"RightCtrl"`, `"LeftAlt"`, `"RightAlt"`), optionally
----prefixed with any of `Ctrl+`, `Shift+`, `Alt+` (`"Ctrl+Z"`; such a chord may use a key that the core or the game
----uses without modifiers), or nil for none. The server receives only `player_action(player, name, pressed)`, never the
+---`"Down"`, `"LeftShift"`, `"RightShift"`, `"LeftCtrl"`, `"RightCtrl"`, `"LeftAlt"`, `"RightAlt"`, `"Numpad0"`..
+---`"Numpad9"`, `"NumpadMultiply"`, `"NumpadAdd"`, `"NumpadSubtract"`, `"NumpadDecimal"`, `"NumpadDivide"`,
+---`"Semicolon"`, `"Equals"`, `"Comma"`, `"Minus"`, `"Period"`, `"Slash"`, `"Backquote"`, `"LeftBracket"`,
+---`"Backslash"`, `"RightBracket"`, `"Apostrophe"` (punctuation keys by their place on a US keyboard), `"MouseLeft"`,
+---`"MouseRight"`, `"MouseMiddle"`, `"MouseX1"`, `"MouseX2"`), optionally prefixed with any of `Ctrl+`, `Shift+`, `Alt+`
+---(`"Ctrl+Z"`; such a chord may use a key that the core or the game uses without modifiers), or nil for none. The server receives only `player_action(player, name, pressed)`, never the
 ---key. The client suppresses the action while the player is typing or in a menu, but the server cannot verify this; the
 ---action also fires before spawn and while dead, so check the player before acting on it. Unregistering a held action
 ---fires its release; a disconnect does not, so clear a player's held actions on `player_disconnect`. If a client's
 ---controls already use the key, that client leaves the action unbound until the player binds a key. Fails with
 ---`nil, err` for a name that is not lowercase letters, digits and `_` up to 32 bytes, a description over 64 bytes or
 ---longer than one line, an already declared name, more than 64 actions, or a default key used by the client (T, Y,
----B, O, CapsLock, Tab, F1, F5, F7, F8, F11, F12, Backspace), by the game's stock controls, by a platform action's stock
+---B, O, CapsLock, Tab, F1, F2, F5, F7, F8, F11, F12, Backspace), by the game's stock controls (the left, right and middle
+---mouse buttons among them), by a platform action's stock
 ---key (K, L, G, even while that action is moved or off) or by another action. The calling resource owns the action until
 ---`dlmp.unregister_action` or until the resource stops.
 ---@param name string
@@ -4895,11 +5166,22 @@ function dlmp.reset_model_handling(model) end
 function dlmp.model_handling(model) end
 
 ---Sets the remaining nitro charges of a vehicle with nitro, 0 .. 100. Installing a nitro part again refills them, and
----so does a respawn. Not for wrecks.
+---so does a respawn. Held nitro (`dlmp.set_vehicle_nitro_mode`) spends none. Not for wrecks.
 ---@param vehicle Vehicle
 ---@param charges integer
 ---@return boolean|nil ok, string|nil err
 function dlmp.set_vehicle_nitro_charges(vehicle, charges) end
+
+---How the nitro of a vehicle burns: `"charges"` as the game burns it, one 20 s charge per press with a refill between
+---charges, or `"hold"` while the driver holds the Nitro key, going out on release, with no charges spent and no refill.
+---@alias NitroMode "charges"|"hold"
+
+---Sets how the nitro of a vehicle burns, on every copy; vehicles start in `"charges"`. The mode stays on a vehicle
+---without a nitro component and applies to one installed later; a respawn and a model change keep it. Not for wrecks.
+---@param vehicle Vehicle
+---@param mode NitroMode
+---@return boolean|nil ok, string|nil err
+function dlmp.set_vehicle_nitro_mode(vehicle, mode) end
 
 ---Switches the taxi light of a taxi (420, 438) on or off. Not for wrecks.
 ---@param vehicle Vehicle

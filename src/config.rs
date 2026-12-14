@@ -41,6 +41,8 @@ const ENV_AUTH_RESOURCE: &str = "DARQLINEMP_AUTH_RESOURCE";
 const ENV_AUTH_TIMEOUT: &str = "DARQLINEMP_AUTH_TIMEOUT_SECONDS";
 const ENV_VOICE_ENABLED: &str = "DARQLINEMP_VOICE_ENABLED";
 const ENV_VOICE_DISTANCE: &str = "DARQLINEMP_VOICE_DISTANCE";
+const ENV_VOICE_OCCLUSION: &str = "DARQLINEMP_VOICE_OCCLUSION";
+const ENV_VOICE_OCCLUSION_STRENGTH: &str = "DARQLINEMP_VOICE_OCCLUSION_STRENGTH";
 const ENV_METRICS_INTERVAL: &str = "DARQLINEMP_METRICS_LOG_INTERVAL_SECONDS";
 const METRICS_INTERVAL_MAX: u32 = 3600;
 const ENV_SLOW_LUA_CALL: &str = "DARQLINEMP_METRICS_SLOW_LUA_CALL_MS";
@@ -53,6 +55,9 @@ pub const MAX_OPERATORS: usize = 16;
 /// How far a voice carries when nothing sets a distance, world units.
 pub const DEFAULT_VOICE_DISTANCE: u16 = 40;
 const VOICE_DISTANCE_RANGE: std::ops::RangeInclusive<u16> = 5..=200;
+/// How strongly a voice behind an obstacle is muffled when nothing sets it, in percent.
+pub const DEFAULT_VOICE_OCCLUSION_STRENGTH: u8 = 80;
+const VOICE_OCCLUSION_STRENGTH_RANGE: std::ops::RangeInclusive<u8> = 10..=100;
 
 /// The time a connection may wait for the auth resource's decision when nothing sets one.
 pub const DEFAULT_AUTH_TIMEOUT_SECONDS: u32 = 120;
@@ -95,6 +100,10 @@ pub struct ServerConfig {
     pub voice_enabled: bool,
     /// How far a voice carries, world units.
     pub voice_distance: u16,
+    /// Whether players hear a voice behind an obstacle or in a closed car muffled.
+    pub voice_occlusion: bool,
+    /// How strongly such a voice is muffled, in percent.
+    pub voice_occlusion_strength: u8,
     /// Seconds between the performance report lines in the log; 0 writes none.
     pub metrics_log_interval_seconds: u32,
     /// Milliseconds of its own time past which a call into a resource's Lua is logged; 0 logs none.
@@ -134,6 +143,8 @@ impl Default for ServerConfig {
             auth_providers: Vec::new(),
             voice_enabled: true,
             voice_distance: DEFAULT_VOICE_DISTANCE,
+            voice_occlusion: true,
+            voice_occlusion_strength: DEFAULT_VOICE_OCCLUSION_STRENGTH,
             metrics_log_interval_seconds: 0,
             metrics_slow_lua_call_ms: DEFAULT_SLOW_LUA_CALL_MS,
             storage: StorageBackend::Sqlite,
@@ -183,6 +194,8 @@ struct File {
 struct VoiceTable {
     enabled: Option<bool>,
     distance: Option<u16>,
+    occlusion: Option<bool>,
+    occlusion_strength: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -370,6 +383,13 @@ fn apply_file(config: &mut ServerConfig, text: &str) -> Result<storage::StorageT
     if let Some(distance) = file.voice.distance {
         config.voice_distance = check_voice_distance(distance).map_err(|e| format!("voice.distance: {e}"))?;
     }
+    if let Some(occlusion) = file.voice.occlusion {
+        config.voice_occlusion = occlusion;
+    }
+    if let Some(strength) = file.voice.occlusion_strength {
+        config.voice_occlusion_strength =
+            check_voice_occlusion_strength(strength).map_err(|e| format!("voice.occlusion_strength: {e}"))?;
+    }
     if let Some(seconds) = file.metrics.log_interval_seconds {
         config.metrics_log_interval_seconds =
             check_metrics_interval(seconds).map_err(|e| format!("metrics.log_interval_seconds: {e}"))?;
@@ -498,6 +518,14 @@ fn apply_env(config: &mut ServerConfig, env: &dyn Fn(&str) -> Result<Option<Stri
         let distance = parse(&value).map_err(|e| format!("{ENV_VOICE_DISTANCE}: {e}"))?;
         config.voice_distance = check_voice_distance(distance).map_err(|e| format!("{ENV_VOICE_DISTANCE}: {e}"))?;
     }
+    if let Some(value) = env(ENV_VOICE_OCCLUSION)? {
+        config.voice_occlusion = parse_bool(ENV_VOICE_OCCLUSION, &value)?;
+    }
+    if let Some(value) = env(ENV_VOICE_OCCLUSION_STRENGTH)? {
+        let strength = parse(&value).map_err(|e| format!("{ENV_VOICE_OCCLUSION_STRENGTH}: {e}"))?;
+        config.voice_occlusion_strength =
+            check_voice_occlusion_strength(strength).map_err(|e| format!("{ENV_VOICE_OCCLUSION_STRENGTH}: {e}"))?;
+    }
     if let Some(value) = env(ENV_METRICS_INTERVAL)? {
         let seconds = parse(&value).map_err(|e| format!("{ENV_METRICS_INTERVAL}: {e}"))?;
         config.metrics_log_interval_seconds =
@@ -561,6 +589,17 @@ fn check_voice_distance(distance: u16) -> Result<u16, String> {
         ));
     }
     Ok(distance)
+}
+
+fn check_voice_occlusion_strength(strength: u8) -> Result<u8, String> {
+    if !VOICE_OCCLUSION_STRENGTH_RANGE.contains(&strength) {
+        return Err(format!(
+            "must be {}..{}, got {strength}",
+            VOICE_OCCLUSION_STRENGTH_RANGE.start(),
+            VOICE_OCCLUSION_STRENGTH_RANGE.end()
+        ));
+    }
+    Ok(strength)
 }
 
 fn check_port(port: u16) -> Result<u16, String> {
@@ -672,6 +711,23 @@ mod tests {
         assert!(from_file("[network]\ngame_port = 65535\n").is_ok());
         assert!(from_file("[voice]\ndistance = 4\n").is_err());
         assert!(from_file("[voice]\ndistance = 201\n").is_err());
+        assert_eq!(
+            from_file("[voice]\nocclusion = false\nocclusion_strength = 40\n")
+                .map(|c| (c.voice_occlusion, c.voice_occlusion_strength)),
+            Ok((false, 40))
+        );
+        assert_eq!(
+            with(
+                "",
+                &[(ENV_VOICE_OCCLUSION, "false"), (ENV_VOICE_OCCLUSION_STRENGTH, "100")],
+                Overrides::default()
+            )
+            .map(|c| (c.voice_occlusion, c.voice_occlusion_strength)),
+            Ok((false, 100))
+        );
+        assert!(from_file("[voice]\nocclusion_strength = 9\n").is_err());
+        assert!(from_file("[voice]\nocclusion_strength = 101\n").is_err());
+        assert!(from_file("[voice]\nocclusion_strength = 0.5\n").is_err());
         assert!(with("", &[(ENV_VOICE_ENABLED, "yes")], Overrides::default()).is_err());
     }
 
@@ -833,7 +889,7 @@ sslmode = \"x\"
     #[test]
     fn file_sets_every_key() {
         let config = from_file(
-            "name = \"Test\"\nmax_players = 32\n[network]\ngame_port = 7790\nclient_files_port = 7795\ncontrol_port = 7796\nmax_connections_per_ip = 12\nconnection_attempts_per_minute = 90\nlimit_local_connections = true\n[resources]\nstartup = [\"demo\"]\n[voice]\nenabled = true\ndistance = 25\n",
+            "name = \"Test\"\nmax_players = 32\n[network]\ngame_port = 7790\nclient_files_port = 7795\ncontrol_port = 7796\nmax_connections_per_ip = 12\nconnection_attempts_per_minute = 90\nlimit_local_connections = true\n[resources]\nstartup = [\"demo\"]\n[voice]\nenabled = true\ndistance = 25\nocclusion = false\nocclusion_strength = 55\n",
         )
         .expect("valid");
         assert_eq!(
@@ -855,6 +911,8 @@ sslmode = \"x\"
                 auth_providers: Vec::new(),
                 voice_enabled: true,
                 voice_distance: 25,
+                voice_occlusion: false,
+                voice_occlusion_strength: 55,
                 metrics_log_interval_seconds: 0,
                 metrics_slow_lua_call_ms: DEFAULT_SLOW_LUA_CALL_MS,
                 storage: StorageBackend::Sqlite,

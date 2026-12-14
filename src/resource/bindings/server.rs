@@ -1,6 +1,7 @@
-//! `dlmp` bindings: mode text, password, the world clock, the player list scope and bans.
+//! `dlmp` bindings: mode text, password, the world clock, the calendar, the player list scope and bans.
 
 use super::*;
+use crate::resource::calendar;
 
 pub(super) fn install(
     lua: &Lua,
@@ -122,6 +123,59 @@ pub(super) fn install(
         })?,
     )?;
 
+    // dlmp.unix_time() -> integer: the calendar of the current step in unix seconds (ADR 0046)
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "unix_time",
+        lua.create_function(move |_, ()| dispatch::read(&ctx, |api| api.unix_now()))?,
+    )?;
+
+    // dlmp.date(unix?, utc_offset_min?) -> { year, month, day, hour, minute, second, weekday, yearday } | nil, err;
+    // `unix` defaults to the step calendar.
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "date",
+        lua.create_function(move |lua, (unix, utc_offset_min): (Option<i64>, Option<i64>)| {
+            let unix = match unix {
+                Some(unix) => unix,
+                None => i64::try_from(dispatch::read(&ctx, |api| api.unix_now())?).unwrap_or(i64::MAX),
+            };
+            let date = match calendar::date(unix, utc_offset_min.unwrap_or(0)) {
+                Ok(date) => date,
+                Err(e) => return actions::fail(lua, &e),
+            };
+            let t = lua.create_table()?;
+            t.set("year", date.year)?;
+            t.set("month", date.month)?;
+            t.set("day", date.day)?;
+            t.set("hour", date.hour)?;
+            t.set("minute", date.minute)?;
+            t.set("second", date.second)?;
+            t.set("weekday", date.weekday)?;
+            t.set("yearday", date.yearday)?;
+            Ok((Value::Table(t), Value::Nil))
+        })?,
+    )?;
+
+    // dlmp.time(fields, utc_offset_min?) -> integer | nil, err
+    dlmp.set(
+        "time",
+        lua.create_function(move |lua, (fields, utc_offset_min): (Table, Option<i64>)| {
+            let unix = calendar_fields(&fields).and_then(|fields| calendar::time(&fields, utc_offset_min.unwrap_or(0)));
+            match unix {
+                Ok(unix) => Ok((Value::Integer(unix), Value::Nil)),
+                Err(e) => actions::fail(lua, &e),
+            }
+        })?,
+    )?;
+
+    // dlmp.uptime_ms() -> integer: the time of the current step in milliseconds since the server started (ADR 0046)
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "uptime_ms",
+        lua.create_function(move |_, ()| dispatch::read(&ctx, |api| api.uptime_ms()))?,
+    )?;
+
     // dlmp.set_player_list_scope("all" | "world" | "stream") -> true | nil, err / dlmp.player_list_scope() -> string
     // (server-wide, "all" by default)
     let ctx = dispatch.clone();
@@ -150,4 +204,27 @@ pub(super) fn install(
         })?,
     )?;
     Ok(())
+}
+
+// The fields of `dlmp.time`: `year`, `month` and `day` are required, the time of day defaults to 00:00:00, and other
+// keys (`weekday`, `yearday` of a `dlmp.date` table) are ignored.
+fn calendar_fields(t: &Table) -> Result<calendar::Fields, String> {
+    let field = |name: &str, required: bool| -> Result<i64, String> {
+        match t.raw_get::<Value>(name).map_err(|e| e.to_string())? {
+            Value::Integer(n) => Ok(n),
+            // The bounds are powers of two, exact as f64; i64::MAX itself is not.
+            Value::Number(n) if n.fract() == 0.0 && (-(2f64.powi(63))..2f64.powi(63)).contains(&n) => Ok(n as i64),
+            Value::Nil if !required => Ok(0),
+            Value::Nil => Err(format!("{name} is required")),
+            _ => Err(format!("{name} is an integer")),
+        }
+    };
+    Ok(calendar::Fields {
+        year: field("year", true)?,
+        month: field("month", true)?,
+        day: field("day", true)?,
+        hour: field("hour", false)?,
+        minute: field("minute", false)?,
+        second: field("second", false)?,
+    })
 }

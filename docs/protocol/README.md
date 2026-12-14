@@ -3,7 +3,7 @@
 DarqlineMP runs over an encrypted UDP connection on the game's UDP port ([Connection](connection.md#transport)): after
 its handshake, `ClientHello` and `ServerHello` travel in hello frames and every other packet is one datagram, except the
 frames the server relays, which share datagrams ([Packets](connection.md#session-datagrams)). Every multi-byte value is little-endian,
-and every packet starts with `packet_id: u8`. The current wire revision is **`PROTOCOL_VERSION = 240`** (`u16`). The
+and every packet starts with `packet_id: u8`. The current wire revision is **`PROTOCOL_VERSION = 250`** (`u16`). The
 server compares it only during the [handshake](connection.md#handshake), by strict equality: a `ClientHello` with any
 other revision gets no `ServerHello`. The revision is unrelated to the release versions of the client and the server;
 those are not sent on the wire and do not decide compatibility. The connection authenticates and encrypts every packet
@@ -243,6 +243,7 @@ examples.
 | 0xCC | [EffectValues](resources.md#effectvalues-0xcc) | Server → Client | [Resource files and views](resources.md) |
 | 0xCD | [EntityEffects](world.md#entityeffects-0xcd) | Server → Client | [World](world.md) |
 | 0xCE | [VehicleDirt](vehicles.md#vehicledirt-0xce) | Server → Client | [Vehicles](vehicles.md) |
+| 0xD1 | [ActorDamage](combat.md#actordamage-0xd1) | Client → Server | [Combat](combat.md) |
 | 0xFF | [Server query](connection.md#server-query) | Both directions | [Connection](connection.md) |
 
 `0xFF` is outside the revision: the server query keeps its own frozen format, so a launcher of any revision can read it.

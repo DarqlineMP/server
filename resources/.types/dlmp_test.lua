@@ -26,6 +26,12 @@ function TestWorld:try_join(name) end
 ---@param ms number
 function TestWorld:advance(ms) end
 
+---Makes the calendar that `dlmp.unix_time` reads show `unix` seconds now, as a change of the computer's clock would,
+---without running the timers in between; it runs on with `advance` from there. The calendar starts at the real date.
+---Raises unless `unix` is a whole number from 0 through 253402300799, the last second of the year 9999.
+---@param unix integer
+function TestWorld:set_unix_time(unix) end
+
 ---Calls the export `name` of the running resource `resource`, as `dlmp.import(resource).name(...)` would from another
 ---resource, and returns its results. Raises when the resource is not running or does not export `name`.
 ---@param resource string
@@ -77,6 +83,19 @@ function TestPlayer:die(killer) end
 ---Closes the connection, as a game that quits: `player_disconnect` fires with reason `quit`.
 function TestPlayer:leave() end
 
+---Sends an action of the open view, as its page would, at the revision of the latest snapshot the player got. The
+---server checks it against the view's declared actions like any other: an action outside its schema or at an old
+---revision does not reach `on_action`. Raises when no view is open or the action does not fit the wire, which a game
+---checks before it sends one: a name or field name that is not 1 to 31 characters of `a-z`, `0-9` and `_`, more than 16
+---fields, a string over 255 bytes or a number that is not finite.
+---@param name string
+---@param args? table<string, boolean|number|string>
+function TestPlayer:view_action(name, args) end
+
+---Answers the offer on the player's screen, which then leaves it. Raises when no offer is shown.
+---@param accept boolean
+function TestPlayer:answer_offer(accept) end
+
 ---@return string name The name the player joined with.
 function TestPlayer:name() end
 
@@ -98,6 +117,17 @@ function TestPlayer:messages() end
 ---The text of the last line the player was shown, or nil.
 ---@return string|nil
 function TestPlayer:last_message() end
+
+---The view open on the player's screen, or nil. A virtual player has no browser: the page counts as loaded as soon as
+---the view opens. `topics` holds the latest complete snapshot of each topic as Lua data; `revision` is the one its
+---actions carry.
+---@return { resource: string, entry: string, revision: integer, topics: table<string, any> }|nil
+function TestPlayer:view() end
+
+---The offer card on the player's screen, or nil. The card leaves when the player answers, when the resource hides it
+---and when its time is up.
+---@return { title: string, text: string, accept: string, decline: string }|nil
+function TestPlayer:offer() end
 
 ---The pickups shown to the player now.
 ---@return { id: integer, model: integer, x: number, y: number, z: number }[]

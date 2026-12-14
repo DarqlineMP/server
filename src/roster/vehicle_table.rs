@@ -101,6 +101,10 @@ impl VehicleTable {
         let was = std::mem::replace(slot, occupant);
         if was != occupant {
             v.seats_rev = v.seats_rev.wrapping_add(1);
+            // Held nitro burns by its driver's key: a new driver, or none, holds none yet.
+            if seat == 0 && v.tuning.nitro_mode == NitroMode::Hold {
+                v.nitro_level = 1.0;
+            }
         }
         if let Some(player) = was {
             set(&mut self.seats, player, None);

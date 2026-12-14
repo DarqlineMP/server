@@ -63,11 +63,30 @@ pub struct ViewAction {
     pub fields: Vec<ViewField>,
 }
 
-/// What a resource opens: page `entry` of its client files, the input it takes and its action allowlist.
+/// The page a view shows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ViewPage {
+    /// A page of the resource's client files, opened for the view.
+    Entry(String),
+    /// The resource's HUD page, which every player's client has loaded already, given the input (ADR 0123), drawn on
+    /// `HudLayer` while it has it.
+    Hud(HudLayer),
+}
+
+/// Where a HUD page with the input is drawn (ADR 0123).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudLayer {
+    /// In its place among the HUD pages, under the client's HUD widgets and chat.
+    Hud,
+    /// Where a view is drawn, over the client's HUD widgets and chat.
+    View,
+}
+
+/// What a resource opens: a page, the input it takes and its action allowlist.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewParams {
     pub resource: String,
-    pub entry: String,
+    pub page: ViewPage,
     pub input: ViewInput,
     pub actions: Vec<ViewAction>,
 }
@@ -75,8 +94,10 @@ pub struct ViewParams {
 impl ViewParams {
     /// Checks everything that does not depend on the server's state; `Err` names the first problem.
     pub fn check(&self) -> Result<(), String> {
-        if !client_path_str_ok(&self.entry) || !self.entry.ends_with(".html") {
-            return Err(format!("view entry '{}' must be an .html client file path", self.entry));
+        if let ViewPage::Entry(entry) = &self.page
+            && (!client_path_str_ok(entry) || !entry.ends_with(".html"))
+        {
+            return Err(format!("view entry '{entry}' must be an .html client file path"));
         }
         if self.actions.len() > MAX_VIEW_ACTIONS {
             return Err(format!("a view declares at most {MAX_VIEW_ACTIONS} actions"));

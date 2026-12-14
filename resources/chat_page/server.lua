@@ -1,0 +1,4 @@
+-- A chat drawn by a HUD page in place of the client's (`[client] chat = true`). The page needs nothing from the server:
+-- the client hands it every chat line and sends what the player types as the client's own chat input does, so
+-- `player_chat` and commands work as before. Run it next to a game mode; a game mode that wants its own look copies
+-- `ui/` and changes it.

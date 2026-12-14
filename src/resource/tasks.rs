@@ -1,7 +1,8 @@
 //! Tasks (`dlmp.async`, ADR 0068): coroutines the server owns. A task suspends on the ticket of the request it queued,
 //! and the server resumes it with the answer, as a callback of its own. The resource has no way to resume one itself.
 
-use mlua::{Function, Lua, MultiValue, Table, Thread, ThreadStatus, Value};
+use mlua::thread::ThreadStatus;
+use mlua::{Function, Lua, MultiValue, Table, Thread, Value};
 use tracing::warn;
 
 use super::actions::{self, fail, ok_true};
@@ -109,15 +110,20 @@ pub(crate) fn install(
                     Some((resource, pending)) if resource == owner.resource => Some(pending),
                     _ => None,
                 };
-                {
-                    // The code before the first wait is part of the caller's callback.
-                    let scope = owner.watchdog.arm_within();
-                    let mut call = MultiValue::from_vec(vec![Value::Function(f.clone())]);
-                    call.extend(args);
-                    run(lua, &owner, &scope, thread, f, call, pending);
+                // The hook stays on the thread across its waits, so a resume sets none: setting one allocates in the
+                // VM and could fail the answer near the memory limit. A task without the hook must not run.
+                match dispatch::hook_thread(&thread, &owner.watchdog) {
+                    Ok(()) => {
+                        // The code before the first wait is part of the caller's callback.
+                        let scope = owner.watchdog.arm_within();
+                        let mut call = MultiValue::from_vec(vec![Value::Function(f.clone())]);
+                        call.extend(args);
+                        run(&owner, &scope, thread, f, call, pending);
+                    }
+                    Err(e) => failed(&owner, pending, &e.to_string()),
                 }
-                // Moving the hook back restarts its instruction count, so a loop of short tasks would never reach a
-                // check in the caller.
+                // Each task counts its own instructions, so a loop of short tasks could run past the deadline between
+                // the caller's checks.
                 if owner.watchdog.expired() {
                     return Err(mlua::Error::RuntimeError(dispatch::TIME_LIMIT_ERROR.into()));
                 }
@@ -136,7 +142,27 @@ fn traceback(lua: &Lua, mut message: String) -> String {
 stack traceback:",
     );
     for level in 2.. {
-        let Some(frame) = lua.inspect_stack(level) else { break };
+        let Some(line) = lua.inspect_stack(level, |frame| {
+            let source = frame.source();
+            let short = source.short_src.as_deref().unwrap_or("?");
+            let place = if source.what == "C" {
+                "[C]".to_string()
+            } else {
+                format!("{short}:{}", frame.current_line().map_or(-1, |line| line as i64))
+            };
+            let what = match (frame.names().name, source.what) {
+                (Some(name), _) => format!("function '{name}'"),
+                (None, "main") => "main chunk".to_string(),
+                (None, "C") => "?".to_string(),
+                (None, _) => format!("function <{short}:{}>", source.line_defined.unwrap_or(0)),
+            };
+            format!(
+                "
+	{place}: in {what}"
+            )
+        }) else {
+            break;
+        };
         if level > MAX_TRACEBACK_FRAMES + 1 {
             message.push_str(
                 "
@@ -144,23 +170,7 @@ stack traceback:",
             );
             break;
         }
-        let source = frame.source();
-        let short = source.short_src.as_deref().unwrap_or("?");
-        let place = if source.what == "C" {
-            "[C]".to_string()
-        } else {
-            format!("{short}:{}", frame.curr_line())
-        };
-        let what = match (frame.names().name, source.what) {
-            (Some(name), _) => format!("function '{name}'"),
-            (None, "main") => "main chunk".to_string(),
-            (None, "C") => "?".to_string(),
-            (None, _) => format!("function <{short}:{}>", source.line_defined.unwrap_or(0)),
-        };
-        message.push_str(&format!(
-            "
-	{place}: in {what}"
-        ));
+        message.push_str(&line);
     }
     message
 }
@@ -169,7 +179,6 @@ stack traceback:",
 /// suspended task is kept with its ticket; one that failed or ran past the deadline is logged, and the connection it
 /// signs in is turned away.
 pub(crate) fn run(
-    lua: &Lua,
     owner: &Owner,
     scope: &WatchdogScope<'_>,
     thread: Thread,
@@ -177,7 +186,6 @@ pub(crate) fn run(
     args: MultiValue,
     pending: Option<PendingKey>,
 ) {
-    dispatch::hook_thread(&thread, &owner.watchdog);
     let binding = pending.map(|p| (owner.resource, p));
     let outer = std::mem::replace(&mut owner.registries.borrow_mut().task_binding, binding);
     let result = thread.resume::<MultiValue>(args);
@@ -192,7 +200,6 @@ pub(crate) fn run(
         signs_in
     };
     let pending = pending.filter(|_| signs_in);
-    dispatch::hook_running(lua, &owner.watchdog);
     let finished = thread.status() != ThreadStatus::Resumable;
     match result {
         Ok(values) if finished && matches!(values.front(), Some(Value::Boolean(false))) => {
@@ -235,11 +242,11 @@ pub(crate) fn may_resume(owner: &Owner, task: &TaskEntry) -> bool {
 }
 
 /// Resumes `task` with the answer to its `waited` request (`storage`, `HTTP`), on a time limit of its own.
-pub(crate) fn resume(lua: &Lua, owner: &Owner, task: TaskEntry, answer: mlua::Result<MultiValue>, waited: &str) {
+pub(crate) fn resume(owner: &Owner, task: TaskEntry, answer: mlua::Result<MultiValue>, waited: &str) {
     let func = task.func.clone();
     let scope = owner.watchdog.arm(Call::new(CallKind::Task, waited, &func));
     match answer {
-        Ok(args) => run(lua, owner, &scope, task.thread, task.func, args, task.pending),
+        Ok(args) => run(owner, &scope, task.thread, task.func, args, task.pending),
         Err(e) => failed(owner, task.pending, &e.to_string()),
     }
 }

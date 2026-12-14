@@ -1,0 +1,10 @@
+name = "chat_page"
+type = "library"
+
+[server]
+scripts = ["server.lua"]
+
+[client]
+files = ["ui/"]
+hud = "ui/chat.html"
+chat = true

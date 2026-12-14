@@ -17,7 +17,7 @@ use crate::sdk::{
     StatusLineParams,
 };
 
-use super::{icon_by_name, opt, opt_player};
+use super::{icon_by_name, opt, opt_player, str_value};
 
 fn hud_style_name(style: u8) -> &'static str {
     match style {
@@ -50,7 +50,7 @@ pub(crate) fn parse_ui_theme(t: &Table, mut theme: UiTheme) -> mlua::Result<UiTh
                 .ok_or_else(bad)
         };
         let label = || -> mlua::Result<[u8; UI_LABEL_LEN]> {
-            let text = value.as_str().ok_or_else(bad)?;
+            let text = str_value(&value).ok_or_else(bad)?;
             let mut field = [0; UI_LABEL_LEN];
             field
                 .get_mut(..text.len())
@@ -68,14 +68,14 @@ pub(crate) fn parse_ui_theme(t: &Table, mut theme: UiTheme) -> mlua::Result<UiTh
             };
             Ok(())
         };
-        let style = || match value.as_str().as_deref() {
+        let style = || match str_value(&value).as_deref() {
             Some("rail") => Ok(HUD_STYLE_RAIL),
             Some("chip") => Ok(HUD_STYLE_CHIP),
             Some("board") => Ok(HUD_STYLE_BOARD),
             _ => Err(bad()),
         };
         let named = |names: &[&str]| {
-            let found = names.iter().position(|&n| Some(n) == value.as_str().as_deref());
+            let found = names.iter().position(|&n| Some(n) == str_value(&value).as_deref());
             found.map(|at| at as u8).ok_or_else(bad)
         };
         match key.as_str() {
@@ -96,7 +96,7 @@ pub(crate) fn parse_ui_theme(t: &Table, mut theme: UiTheme) -> mlua::Result<UiTh
                     let (name, mode) = pair.map_err(|_| bad())?;
                     let bit = game_hud_component(&name)?;
                     // true shows the component as it was drawn last; a mode shows it that way.
-                    let (shown, core) = match (mode.as_boolean(), mode.as_str().as_deref()) {
+                    let (shown, core) = match (mode.as_boolean(), str_value(&mode).as_deref()) {
                         (Some(shown), _) => (shown, None),
                         (_, Some("game")) => (true, Some(false)),
                         (_, Some("core")) => (true, Some(true)),
@@ -133,7 +133,7 @@ pub(crate) fn parse_ui_theme(t: &Table, mut theme: UiTheme) -> mlua::Result<UiTh
                 }
             }
             "speed_unit" => {
-                theme.speed_unit = match value.as_str().as_deref() {
+                theme.speed_unit = match str_value(&value).as_deref() {
                     Some("kmh") => SPEED_UNIT_KMH,
                     Some("mph") => SPEED_UNIT_MPH,
                     _ => return Err(bad()),
@@ -147,7 +147,7 @@ pub(crate) fn parse_ui_theme(t: &Table, mut theme: UiTheme) -> mlua::Result<UiTh
             "style_countdown" => theme.style_countdown = style()?,
             "style_game_hud" => theme.style_game_hud = style()?,
             "voice_place" => {
-                theme.voice_place = match value.as_str().as_deref() {
+                theme.voice_place = match str_value(&value).as_deref() {
                     Some("bottom") => VOICE_PLACE_BOTTOM,
                     Some("top") => VOICE_PLACE_TOP,
                     Some("bottom_left") => VOICE_PLACE_BOTTOM_LEFT,
@@ -156,7 +156,7 @@ pub(crate) fn parse_ui_theme(t: &Table, mut theme: UiTheme) -> mlua::Result<UiTh
                 }
             }
             "font" => {
-                theme.font = match value.as_str().as_deref() {
+                theme.font = match str_value(&value).as_deref() {
                     Some("sans") => UI_FONT_SANS,
                     Some("mono") => UI_FONT_MONO,
                     _ => return Err(bad()),

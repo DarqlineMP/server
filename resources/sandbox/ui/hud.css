@@ -1,0 +1,13 @@
+body { margin: 0; background: transparent; font-family: sans-serif; color: #eee; overflow: hidden; }
+#hud { position: absolute; left: 2%; bottom: 32%; min-width: 160px; padding: 8px 12px;
+  background: rgba(16, 18, 24, 0.75); border-left: 4px solid #d23c3c; font-size: 15px; }
+#hud[hidden] { display: none; }
+#hud p { margin: 2px 0; }
+.label { color: #999; display: inline-block; width: 56px; }
+#menu { position: absolute; left: 50%; top: 40%; transform: translate(-50%, -50%); min-width: 240px; padding: 16px;
+  background: rgba(16, 18, 24, 0.9); border-top: 4px solid #d23c3c; text-align: center; }
+#menu[hidden] { display: none; }
+#menu h2 { margin: 0 0 12px; font-size: 18px; }
+#menu button { display: block; width: 100%; margin: 6px 0; padding: 8px; font-size: 15px; color: #eee;
+  background: #2a2e38; border: 0; cursor: pointer; }
+#menu button:hover { background: #3a404e; }

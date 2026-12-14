@@ -1,7 +1,9 @@
 -- Actors: /actor [model] | anim <lib> <name> [time_ms] [freeze 0/1] | stopanim | turn <degrees> |
 -- skin <model> [variant] | wear <item> | unwear <slot> | here | weapon <type> | aim [x y z | off] (no point: at you) |
 -- seat [vehicle id] [seat] |
--- unseat | giveseat (its seat to you) | takeseat (your seat to it) | crowd <count> [model] | clear. Each command but the first acts on the last actor made. What it made goes with the resource too.
+-- unseat | giveseat (its seat to you) | takeseat (your seat to it) | vulnerable [0/1] | fire [0/1] | health <value> |
+-- armor <value> | respawn | crowd <count> [model] | clear. Each command but the first acts on the last actor made. What it
+-- made goes with the resource too; its hits and deaths are announced in the chat.
 local own = require("own_vehicles")
 
 local made_actors = {}
@@ -98,7 +100,52 @@ local actions = {
         dlmp.remove_player_from_vehicle(player)
         reply(player, "seat taken", actor:put_in_vehicle(vehicle, seat))
     end,
+    vulnerable = function(player, actor, on)
+        reply(player, on == "0" and "invulnerable" or "vulnerable", actor:set_vulnerable(on ~= "0"))
+    end,
+    fire = function(player, actor, on)
+        reply(player, on == "0" and "holds fire" or "fires", actor:set_firing(on ~= "0"))
+    end,
+    health = function(player, actor, value)
+        reply(player, "health set", actor:set_health(tonumber(value) or 100))
+    end,
+    armor = function(player, actor, value)
+        reply(player, "armor set", actor:set_armor(tonumber(value) or 0))
+    end,
+    respawn = function(player, actor)
+        reply(player, "respawned", actor:respawn())
+    end,
 }
+
+local function announce(text)
+    for _, p in ipairs(dlmp.players()) do
+        p:send_message(text)
+    end
+end
+
+dlmp.add_event_handler("actor_damage", dlmp.resource_root, function(actor, attacker, weapon, body_part, amount)
+    announce(
+        string.format(
+            "actor %d hit by %s: weapon %d part %d -%.1f, health %.1f",
+            actor:id(),
+            attacker:name(),
+            weapon,
+            body_part,
+            amount,
+            actor:health() or 0
+        )
+    )
+end)
+
+dlmp.add_event_handler("actor_death", dlmp.resource_root, function(actor, killer, weapon)
+    announce(string.format("actor %d killed by %s with %d", actor:id(), killer and killer:name() or "nobody", weapon))
+end)
+
+dlmp.add_event_handler("player_damage", dlmp.root, function(victim, _, weapon, _, amount, actor)
+    if actor then
+        announce(string.format("actor %d shot %s: weapon %d -%.1f", actor:id(), victim:name(), weapon, amount))
+    end
+end)
 
 dlmp.add_command_handler("actor", function(player, what, ...)
     if what == "clear" then

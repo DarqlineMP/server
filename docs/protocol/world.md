@@ -846,7 +846,7 @@ Example: [`object_state.bin`](../fixtures/protocol/object_state.bin).
 ### ActorState (0xA8)
 
 Shows, changes and hides a static actor: a character that stands where the server places it, plays the animation the
-server sets and takes no damage. Server → Client, reliable event lane, per player, with the same `active` contract. An
+server sets, and takes damage, dies and fires only as the server says ([ADR 0124](../adr/0124-actor-health-and-attacker-reported-hits.md)). Server → Client, reliable event lane, per player, with the same `active` contract. An
 actor is shown while the player is spawned, in the actor's scope, within 150 units of the player's stream center, and
 among the 100 nearest. Shows leave 32 slots of the send queue free; the nearest go first, the rest in following passes.
 Hides do not wait for queue room, so an actor never stays behind in a world or interior the player has left; ahead of a
@@ -882,10 +882,11 @@ of the [ResourceRemove](resources.md#resourceremove-0x97) of the item's resource
 [u8  seat]             // 0 = driver; 0 when it stands
 [u8  on_ground]        // 1 = stands on the surface under x, y, z
 [u16 clothes[17]]      // the actor's outfit, as in PlayerClothes
+[u8  combat]           // bit 0 vulnerable, bit 1 dead, bit 2 firing
 ```
 
-Total: 179 bytes. With `active = 1` the decoder rejects `variant` 0, a position outside world bounds, a non-finite or
-out-of-range `heading`, a `lib` without a `name` or the reverse, a name that fills its field, an animation whose
+Total: 180 bytes. With `active = 1` the decoder rejects `variant` 0, a position outside world bounds, a non-finite or
+out-of-range `heading`, a `combat` with a bit above 2, a `lib` without a `name` or the reverse, a name that fills its field, an animation whose
 `delta` is not finite and positive, a `weapon` other than 0, 1..15 (melee) or 22..33 (hand guns up to the rifle), an
 `aim` above 2, an aim point outside world bounds, a `seat` without a vehicle, an `on_ground` above 1 and a `clothes`
 entry that [PlayerClothes](player.md#playerclothes-0xb7) rejects. The client checks `model` against its own skin table,
@@ -902,16 +903,26 @@ that is neither.
 - A timed animation that does not freeze ends by itself after `time`. The server then sends the actor again without
   it, with a new `anim_rev`, so a receiver that started it late, after a delayed show, stops it too. Unknown animation
   names are a silent no-op on the client.
-- The actor keeps its collision and does not move when pushed. A weapon hit, an explosion or a vehicle running into it
-  changes nothing, and [WeaponShot](combat.md) reports no target for it.
+- The actor keeps its collision and does not move when pushed. A vehicle running into it changes nothing, and
+  [WeaponShot](combat.md#weaponshot-0x09) reports no target for it.
+- Without `vulnerable` a weapon hit, a blow, an explosion or a fire changes nothing and plays no reaction. A
+  `vulnerable` actor plays the reaction on every copy, and the attacker reports its own hit
+  ([ActorDamage](combat.md#actordamage-0xd1)); health and armor stay with the server and are not sent.
+- With `dead` the actor plays the default death and lies where it fell, or slumps in its seat when it sits in a
+  vehicle; a receiver that is first shown it dead shows it lying at once. It takes no hit, does not aim and does not fire. A resend without `dead` stands it up where it is,
+  with its animation from the start.
 - `z` is the height of the character's center, and the actor stands there. With `on_ground` a standing actor is put
   on the surface found from 2 units above that point down to 3 units below its feet, so a height taken a little off
   the ground still stands it on the ground; with no surface in that range, or before the collision there is loaded,
   it stays at `z`.
-- The actor holds `weapon` and never fires it. With an aim it raises the weapon toward the target and turns to face
-  it; a player target is followed while that player, of the connection `aim_player_token` names, is shown to the
-  receiver, and the weapon is lowered while the player is not. A newcomer given the id of a player who left is never
-  the target. An actor in a vehicle does not aim.
+- The actor holds `weapon`. With an aim it raises the weapon toward the target and turns to face it; a player target
+  is followed while that player, of the connection `aim_player_token` names, is shown to the receiver, and the weapon
+  is lowered while the player is not. A newcomer given the id of a player who left is never the target. An actor in a
+  vehicle does not aim.
+- With `firing` an aiming actor that holds a hand gun (22..33) fires it at the weapon's own pace with unlimited rounds:
+  each receiver fires its own copy of each shot, a ray from the muzzle to the target with a spread of up to 5 % of the
+  distance, at the poor skill tier, and a player the ray hits reports the damage
+  ([DamageReport](combat.md#damagereport-0x0b) with an actor attacker).
 - With `vehicle_id` the actor sits in `seat` of that vehicle wherever the vehicle goes, and is shown by the vehicle's
   position and world instead of its own. The seat belongs to the actor: the server refuses it to players, including a
   jack (see [VehicleEnterRequest](vehicles.md)). Before the vehicle is shown to the receiver, and while its copy is

@@ -14,15 +14,18 @@ use crate::event::{
 use crate::ids::{PickupId, PlayerId, VehicleId};
 use crate::pickups::PickupBehavior;
 use crate::protocol::VEHICLE_MAX_MOVE_SPEED;
-use crate::protocol::{DEFAULT_DEATH_POSE, Frame, MAX_WEAPON_STATE, NO_AIM_TARGET, Outbound, is_death_pose};
+use crate::protocol::{
+    DEFAULT_DEATH_POSE, FRAME_KEYS, Frame, MAX_WEAPON_STATE, NO_AIM_TARGET, Outbound, REPLAYED_KEYS, is_death_pose,
+};
 use crate::roster::PICKUP_TOUCH_RADIUS;
 use crate::roster::{Flood, FrameSubject, TouchOutcome, frame_plausible};
 use crate::session::{Send, Session};
 use crate::vitals::RAISE_MARGIN;
 
-// The fields every receiver reads off a relayed frame, past what decode guarantees: a weapon state the game has, a unit
-// camera direction.
+// The fields every receiver reads off a relayed frame, past what decode guarantees: the keys with a meaning, a weapon
+// state the game has, a unit camera direction.
 fn sanitize_relayed_fields(frame: &mut Frame) {
+    frame.keys &= FRAME_KEYS;
     if frame.state > MAX_WEAPON_STATE {
         frame.state = 0;
     }
@@ -104,6 +107,7 @@ impl Session {
             client.player.anim_movement_cancel(frame.keys);
             let aim_claim = frame.aim_target;
             let mut relayed = frame;
+            relayed.keys &= REPLAYED_KEYS;
             relayed.aim_target = NO_AIM_TARGET;
             relayed.physics_rev = 0;
             relayed.vital_rev = 0;
@@ -218,8 +222,8 @@ impl Session {
         let edge = just_spawned
             || pause_changed.is_some()
             || weapon_switch.is_some()
-            || key_release.is_some()
-            || key_change.is_some()
+            || key_release.is_some_and(|previous| previous & REPLAYED_KEYS != 0)
+            || key_change.is_some_and(|(previous, current)| (previous ^ current) & REPLAYED_KEYS != 0)
             || reload.is_some();
         let others = self
             .roster

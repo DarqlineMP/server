@@ -12,4 +12,7 @@ pub use plane::{ChannelRoute, DistanceOwner, Output, Peer, Route, RouteChange, T
 #[derive(Default)]
 pub(crate) struct Voice {
     pub(crate) plane: plane::Plane,
+    /// How strongly the players' clients muffle a voice behind an obstacle, in percent; 0 is off. Every `VoicePolicy`
+    /// carries it.
+    pub(crate) occlusion: u8,
 }

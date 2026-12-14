@@ -1,7 +1,8 @@
 # Resources draw web pages and camera views on surfaces
 
 Status: Accepted (2026-12-06); extends [ADR 0049](0049-resource-client-files-and-views.md),
-[ADR 0082](0082-retexturing-game-models.md) and [ADR 0087](0087-entity-textures.md)
+[ADR 0082](0082-retexturing-game-models.md) and [ADR 0087](0087-entity-textures.md); revised 2026-12-12: a frame
+copies only what changed into the texture, off the game thread
 
 ## Context
 
@@ -12,8 +13,8 @@ drawing, a browser, or the picture of a second camera, and a shader that puts th
 
 DarqlineMP has no client scripts. A resource already ships web pages ([ADR 0049](0049-resource-client-files-and-views.md))
 that the client renders in its out-of-process browser and fills with snapshots from the server. The client can put
-pixels it gets at run time into a texture that a surface draws, every frame if it must: a 512 × 512 texture takes about
-0.1 ms of the game thread to rewrite. It can also render the scene from a second point of view into a texture. That
+pixels it gets at run time into a texture that a surface draws, every frame if it must, and copy only the part of a frame
+that changed: a ticker that changes a fifth of a 256 × 192 page costs about 0.01 ms of a frame. It can also render the scene from a second point of view into a texture. That
 second view renders the scene again: on a test machine at 1280 × 720 one such camera added about 3400 draw calls and
 1.5 ms to every frame, much the same at 512 and at 1024 pixels.
 

@@ -4,7 +4,8 @@
 use std::time::Duration;
 
 use super::*;
-use crate::protocol::VoiceChannel;
+use crate::protocol::{MAX_VOICE_OCCLUSION, VoiceChannel};
+use crate::sdk::ChannelSound;
 use crate::test_support::{TEST_BINDING, hello_of, join_on_foot};
 use crate::voice::{Route, RouteChange};
 
@@ -103,11 +104,15 @@ fn a_joined_player_learns_its_policy_and_channels_on_the_reliable_lane() {
     assert_eq!(routes(s.take_voice_routes()).get(&addr(1)), Some(&None));
 
     // A channel reaches its member as a list of the channels it is in.
-    let team = s.api().add_voice_channel("Team", false, false).expect("valid");
+    let team = s
+        .api()
+        .add_voice_channel("Team", false, false, ChannelSound::Radio)
+        .expect("valid");
     s.api().add_voice_channel_player(team, b.id).expect("room");
     let sends = s.voice_pass();
     let team_only = vec![VoiceChannel {
         id: team.0,
+        sound: ChannelSound::Radio,
         name: "Team".into(),
     }];
     assert!(matches!(
@@ -120,6 +125,35 @@ fn a_joined_player_learns_its_policy_and_channels_on_the_reliable_lane() {
         &voice_packets(&sends, addr(2))[..],
         [Outbound::VoiceChannels { channels, .. }] if channels.is_empty()
     ));
+}
+
+#[test]
+fn every_policy_carries_the_occlusion_of_the_config() {
+    let occlusion = |packets: &[Outbound]| {
+        packets.iter().find_map(|p| match p {
+            Outbound::VoicePolicy { occlusion, .. } => Some(*occlusion),
+            _ => None,
+        })
+    };
+    let mut s = voice_session();
+    s.set_voice_occlusion(80);
+    let a = join_on_foot(&mut s, addr(1));
+    assert_eq!(occlusion(&voice_packets(&s.voice_pass(), addr(1))), Some(80));
+    // A mute tells the policy again, with the same occlusion.
+    s.api().set_voice_muted(a.id, true).expect("connected");
+    assert_eq!(occlusion(&voice_packets(&s.voice_pass(), addr(1))), Some(80));
+    // Off is 0, and nothing above full strength reaches the wire.
+    let mut off = voice_session();
+    off.set_voice_occlusion(0);
+    join_on_foot(&mut off, addr(1));
+    assert_eq!(occlusion(&voice_packets(&off.voice_pass(), addr(1))), Some(0));
+    let mut over = voice_session();
+    over.set_voice_occlusion(200);
+    join_on_foot(&mut over, addr(1));
+    assert_eq!(
+        occlusion(&voice_packets(&over.voice_pass(), addr(1))),
+        Some(MAX_VOICE_OCCLUSION)
+    );
 }
 
 #[test]

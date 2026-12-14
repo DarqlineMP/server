@@ -77,6 +77,66 @@ fn a_response_reaches_the_callback_and_the_task_in_a_later_step() {
 }
 
 #[test]
+fn a_json_response_decodes_and_a_json_body_goes_out() {
+    let server = TestServer::start(|request| {
+        if request.ends_with("\r\n\r\n{\"ids\":[1,2],\"name\":\"x\"}") {
+            ok(r#"{"items": [{"id": 7, "tags": ["a", null, "c"]}], "next": null, "ratio": 0.5}"#)
+        } else {
+            ok("unexpected body")
+        }
+    });
+    let (mut h, mut answers) = with_http(&server);
+    let script = format!(
+        r#"
+        dlmp.async(function()
+            local response = dlmp.http.request_await({{ url = "{}", method = "POST",
+                body = dlmp.json.encode({{ name = "x", ids = {{ 1, 2 }} }}) }})
+            local data, err = dlmp.json.decode(response.body)
+            assert(data, err)
+            local item = data.items[1]
+            probe(item.id .. " " .. item.tags[1] .. " " .. tostring(item.tags[2]) .. " " .. item.tags[3] .. " "
+                .. tostring(data.next) .. " " .. data.ratio)
+        end)
+        "#,
+        server.url("/api")
+    );
+    let (_, log) = start_with_probe(&mut h, "web", &script);
+    settle(&mut h, &mut answers);
+    assert_eq!(*log.borrow(), ["7 a nil c nil 0.5"]);
+}
+
+#[test]
+fn an_encoded_query_and_basic_credentials_go_out_and_a_base64_body_decodes() {
+    let server = TestServer::start(|request| {
+        // Header names are case-insensitive; the Base64 credentials are not.
+        let basic = request.lines().any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("authorization") && value.trim() == "Basic dXNlcjpwYXNz"
+            })
+        });
+        if request.starts_with("GET /search?q=caf%C3%A9%20%26%20co%2F1 ") && basic {
+            ok("4pyTIGRvbmU=")
+        } else {
+            ok("unexpected request")
+        }
+    });
+    let (mut h, mut answers) = with_http(&server);
+    let script = format!(
+        r#"
+        dlmp.async(function()
+            local response = dlmp.http.request_await({{ url = "{}?q=" .. dlmp.url_encode("café & co/1"),
+                headers = {{ Authorization = "Basic " .. dlmp.base64_encode("user:pass") }} }})
+            probe(tostring(dlmp.base64_decode(response.body)))
+        end)
+        "#,
+        server.url("/search")
+    );
+    let (_, log) = start_with_probe(&mut h, "web", &script);
+    settle(&mut h, &mut answers);
+    assert_eq!(*log.borrow(), ["\u{2713} done"]);
+}
+
+#[test]
 fn a_failure_is_nil_and_the_reason() {
     let server = TestServer::start(|_| Reply::Hang);
     let (mut h, mut answers) = with_http(&server);

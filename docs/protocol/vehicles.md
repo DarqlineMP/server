@@ -407,9 +407,12 @@ vehicle that is not wrecked lights the nitro: a frame that turns to burning (`ni
 a full tank, which refills in 20 s at the fastest), a burning frame is not accepted, and the relay carries the previous
 level. A charge burns for at most 25 s (the game burns it for 20 s); after that the server counts it as burnt out. When
 the last charge burns out the server removes the nitro (`VehicleTuning` without it). Every spent charge and the removal
-go to everyone the vehicle is streamed to as `VehicleTuning`, the driver included. Only a live pilot of a vehicle that is
-not wrecked moves the hydraulics; a syncer's frame carries the server state with zero axes. The relay carries `nitro`
-clamped to ±1.
+go to everyone the vehicle is streamed to as `VehicleTuning`, the driver included. Held nitro (`VehicleTuning` bit1)
+spends no charge and has neither the refill wait nor the longest burn: the server takes the live pilot's level as it is,
+and relays a burning frame of anyone else as 1. It counts as burning only under a live pilot, and a new driver starts
+with the nitro out. After a switch back to charges, a frame that burns on lights a charge. Only a live pilot of a
+vehicle that is not wrecked moves the hydraulics; a syncer's frame carries the server state with zero axes. The relay
+carries `nitro` clamped to ±1.
 
 **Rate limits.** The server accepts from one connection, on average, at most 31 frames a second of a vehicle it drives
 (as driver or RC driver) and 10.5 a second of a vehicle it syncs, and at most 115 a second for all vehicles together (one
@@ -1033,15 +1036,17 @@ Example: [`vehicle_control.bin`](../fixtures/protocol/vehicle_control.bin).
 [u16 components[17]]    // the part of each kind (index = kind, 0..16), 0 = none; part id 1000..=1193
 [u8  paintjob]          // 0..=7, 0xFF = plain colors
 [u8  plate[8]]          // A-Z, 0-9, space; all 0 = the game's plate (random on each copy)
-[u8  flags]             // bit0 taxi light
+[u8  flags]             // bit0 taxi light, bit1 held nitro
 [u8  nitro]             // nitro charges left, 0..=100; 0 without nitro
 ```
 
 Total: 54 bytes. **Vehicle tuning; authority: the server.** The gamemode sets it (`dlmp.add_vehicle_component`,
 `remove_vehicle_component`, `set_vehicle_paintjob`, `set_vehicle_plate`, `set_vehicle_taxi_light`,
-`set_vehicle_nitro_charges`); the client only applies it. Nitro charges: a part is installed full (1008: 5, 1009: 2,
-1010: 10, and full again when installed again), a respawn refills them, removal zeroes them; the pilot's burning spends
-them ([`VehicleFrame`](#vehicleframe-0x3a)). The packet is the whole state; the server sends it, critical, to everyone
+`set_vehicle_nitro_charges`, `set_vehicle_nitro_mode`); the client only applies it. Nitro charges: a part is installed
+full (1008: 5, 1009: 2, 1010: 10, and full again when installed again), a respawn refills them, removal zeroes them; the
+pilot's burning spends them ([`VehicleFrame`](#vehicleframe-0x3a)). Held nitro (bit1) burns while the pilot holds the
+Nitro key, goes out on release and spends no charges; the bit is the vehicle's setting, sent with or without the part,
+and a respawn and a model change keep it. The packet is the whole state; the server sends it, critical, to everyone
 the vehicle is streamed to on a change, and after every `VehicleSync` show (including a respawn's) of a vehicle with
 non-empty tuning. A respawn keeps the tuning.
 
@@ -1061,8 +1066,11 @@ The recipient brings every copy of the vehicle to the packet, including one crea
 respawn), and a vehicle without tuning to the empty state: parts missing from the packet are removed (including the
 hydraulics the game gives lowriders on its own when it creates them). A part is loaded before it is installed; a part
 that does not fit the model by the client's data or sits in the wrong kind is skipped. The nitro charges are set right
-after the parts, once per packet: between packets the driver's copy spends them itself, as the game does. The paintjob,
-plate and taxi light are set after the parts; a removed plate becomes a new random one. A copy keeps its colors
+after the parts, once per packet: between packets the driver's copy spends them itself, as the game does. Held nitro
+never runs out on any copy; the local driver's copy lights it while the Nitro key is held, keeps it burning as long as
+the key stays down, and puts it out on release, so the next press lights it at once. A copy with no driver or with a
+paused one puts held nitro out, whatever part is still loading. The paintjob, plate and taxi light are set after the
+parts; a removed plate becomes a new random one. A copy keeps its colors
 under a paintjob and shows them again when the paintjob is removed. Hiding a vehicle forgets its tuning (the next show sends it again).
 
 Example: [`vehicle_tuning.bin`](../fixtures/protocol/vehicle_tuning.bin).

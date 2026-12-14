@@ -16,7 +16,7 @@ const SHOT_HIT_LAG: f32 = 0.5;
 // own reach past its center and the spread between its frames (the fastest body goes this long without one). The victim
 // replays the ray on its own copy of the world, and the frames of that copy are what the path is.
 const SHOT_VICTIM_REACH: f32 = 3.0;
-const SHOT_VICTIM_FRAME_AGE: f32 = 0.15;
+pub(super) const SHOT_VICTIM_FRAME_AGE: f32 = 0.15;
 // How far from the path of its target a shooter's claimed hit may end, over the time its view of the target was built.
 const SHOT_CLAIM_REACH: f32 = 4.0;
 const SHOT_CLAIM_VIEW_AGE: Duration = Duration::from_millis(500);
@@ -39,7 +39,7 @@ const SURE_VEHICLE_HIT_REACH: f32 = 1.5;
 // Vehicles the game itself keeps from bullet damage.
 const BULLETPROOF_VEHICLES: [u16; 1] = [432];
 // A seated victim's frame is its vehicle's, and the body sits anywhere in it.
-const SEATED_VICTIM_REACH: f32 = 5.0;
+pub(super) const SEATED_VICTIM_REACH: f32 = 5.0;
 // A stealth kill's victim dies ~2 s after the actuation, up to ~10 s while the knife's anim block streams in.
 const STEALTH_KILL_DEATH_DELAY: Duration = Duration::from_secs(10);
 // How far from the end of a ray the center of the vehicle it claims to have hit may be: half the longest vehicle.
@@ -53,7 +53,7 @@ const AIM_RAY_LENGTH: f32 = 1100.0;
 
 // The client sums fire and spray ticks into a report every 250 ms per attacker and weapon; a faster stream is spam,
 // except the lethal tick, which is sent at once.
-const TICK_REPORT_MIN_INTERVAL: Duration = Duration::from_millis(200);
+pub(super) const TICK_REPORT_MIN_INTERVAL: Duration = Duration::from_millis(200);
 
 // Vehicle damage (49 / 50): the attacker drives a vehicle whose last accepted position is this close to the victim's.
 // Covers a fast car's travel between frames on both ends and a rotor's reach from the helicopter's centre.
@@ -122,6 +122,8 @@ pub(crate) struct DamageClaim {
 #[derive(Clone, Copy)]
 pub(crate) struct LastDamage {
     pub(crate) attacker: Option<(u32, u32)>,
+    /// The static actor whose shot it was; `attacker` is then `None`.
+    pub(crate) actor: Option<u32>,
     pub(crate) weapon: u32,
     pub(crate) body_part: u32,
 }
@@ -132,6 +134,8 @@ pub(crate) struct LastDamage {
 #[derive(Clone, Copy)]
 pub(crate) struct DeathContext {
     pub(crate) killer: Option<u32>,
+    /// The static actor whose shot killed: `killer` is then `None`.
+    pub(crate) actor: Option<u32>,
     pub(crate) weapon: u32,
     pub(crate) body_part: u32,
 }
@@ -309,6 +313,7 @@ impl Roster {
             // Stamp the last damager for death attribution (only the winning, deduped report).
             c.player.record_damage(LastDamage {
                 attacker: Some((attacker_id, attacker_token)),
+                actor: None,
                 weapon,
                 body_part,
             });
@@ -340,6 +345,7 @@ impl Roster {
             if live && !self.teammate_of_victim(&victim, p.attacker_id, p.attacker_token) {
                 return DeathContext {
                     killer: Some(p.attacker_id),
+                    actor: None,
                     weapon: KNIFE_WEAPON,
                     body_part: STEALTH_KILL_BODY_PART,
                 };
@@ -352,6 +358,7 @@ impl Roster {
             let Some((attacker_id, attacker_token)) = d.attacker else {
                 return DeathContext {
                     killer: None,
+                    actor: d.actor,
                     weapon: d.weapon,
                     body_part: d.body_part,
                 };
@@ -364,6 +371,7 @@ impl Roster {
             if live && !self.teammate_of_victim(&victim, attacker_id, attacker_token) {
                 return DeathContext {
                     killer: Some(attacker_id),
+                    actor: None,
                     weapon: d.weapon,
                     body_part: d.body_part,
                 };
@@ -371,6 +379,7 @@ impl Roster {
         }
         DeathContext {
             killer: None,
+            actor: None,
             weapon: pose_weapon,
             body_part: 0,
         }
@@ -412,6 +421,7 @@ impl Roster {
         // Stamp the last damager for death attribution (only the winning, deduped report).
         vc.player.record_damage(LastDamage {
             attacker: Some((attacker_id, attacker_token)),
+            actor: None,
             weapon,
             body_part,
         });
@@ -466,6 +476,7 @@ impl Roster {
         }
         vc.player.record_damage(LastDamage {
             attacker: Some((attacker_id, attacker_token)),
+            actor: None,
             weapon,
             body_part,
         });
@@ -511,6 +522,7 @@ impl Roster {
         // victim with an author its client cannot name.
         player.last_damage = Some(LastDamage {
             attacker: None,
+            actor: None,
             weapon,
             body_part,
         });
@@ -592,6 +604,7 @@ impl Roster {
         };
         vc.player.record_damage(LastDamage {
             attacker: Some((attacker_id, attacker_token)),
+            actor: None,
             weapon: cause_weapon,
             body_part,
         });

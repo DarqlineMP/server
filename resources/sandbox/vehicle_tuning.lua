@@ -1,9 +1,10 @@
 -- Tuning. /mod <part> puts a part on the vehicle you sit in (in place of the part of its kind), /unmod <part>
 -- takes it off, /mods lists what it carries and what its model takes; /paintjob [n] paints it (none = plain colors),
 -- /plate [text] sets its number plate (none = a random one), /dirt [0..15] shows or sets its dirt, /nitro [n] shows
--- or sets its nitro charges, /handling [property value|reset] shows or sets its handling (/handling reset clears
--- everything set on it), /modelhandling [property value|reset] adds to the profile of its model or takes the profile
--- away.
+-- or sets its nitro charges and shows its mode and whether it burns, /holdnitro switches its nitro between burning while
+-- you hold the Nitro key, without end (fitting nitro if it has none), and burning charge by charge, /handling [property
+-- value|reset] shows or sets its handling (/handling reset clears everything set on it), /modelhandling [property
+-- value|reset] adds to the profile of its model or takes the profile away.
 
 local current_vehicle = require("own_vehicles").current_vehicle
 local report = require("util").report
@@ -145,7 +146,48 @@ dlmp.add_command_handler("nitro", function(player, n)
     if vehicle and charges then
         report(player, dlmp.set_vehicle_nitro_charges(vehicle, charges))
     elseif vehicle then
-        player:send_message("nitro charges: " .. vehicle:nitro_charges())
+        player:send_message(
+            "nitro charges: "
+                .. vehicle:nitro_charges()
+                .. ", mode "
+                .. vehicle:nitro_mode()
+                .. (vehicle:nitro_burning() and ", burning" or "")
+        )
+    end
+    return true
+end)
+
+local NITRO_PART = 1010
+
+local function has_nitro(vehicle)
+    local slot = dlmp.vehicle_component_slot(NITRO_PART)
+    for _, part in ipairs(vehicle:components() or {}) do
+        if dlmp.vehicle_component_slot(part) == slot then
+            return true
+        end
+    end
+    return false
+end
+
+-- Nitro that burns while the Nitro key is held, without end: the vehicle gets NITRO_PART if it has no nitro yet.
+dlmp.add_command_handler("holdnitro", function(player)
+    local vehicle = current_vehicle(player)
+    if not vehicle then
+        return true
+    end
+    local hold = vehicle:nitro_mode() ~= "hold"
+    -- The part goes first: a refused part leaves the mode as it was.
+    if hold and not has_nitro(vehicle) then
+        local fitted, err = dlmp.add_vehicle_component(vehicle, NITRO_PART)
+        if not fitted then
+            report(player, fitted, err)
+            return true
+        end
+    end
+    local ok, err = dlmp.set_vehicle_nitro_mode(vehicle, hold and "hold" or "charges")
+    report(player, ok, err)
+    if ok then
+        player:send_message(hold and "nitro burns while you hold the Nitro key" or "nitro burns charge by charge")
     end
     return true
 end)

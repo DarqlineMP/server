@@ -1,6 +1,7 @@
 # Frames carry fixed-point motion, and server-set traits ride an event
 
-Status: Accepted (2026-12-09).
+Status: Accepted (2026-12-09); revised 2026-12-14: the owner's frame carries every game control in `keys` (u32), the
+relay only the replayed ones (u16).
 
 ## Context
 
@@ -42,8 +43,9 @@ bytes changed rarely or carried nothing:
 
 ## Consequences
 
-- A pedestrian's relayed frame is 52 bytes instead of 137, a car's 59 instead of 179; from client to server 58 bytes
-  instead of 107 and 166.
+- A pedestrian's relayed frame is 52 bytes instead of 137, a car's 59 instead of 179; from client to server 60 bytes
+  instead of 107 and 166. The owner's `keys` is a u32 of every game control the server reads; the relay carries a u16
+  of the keys receivers replay, so controls only the server reads cost the viewers nothing.
 - A trait change reaches observers with the next streaming pass and the reliable lane's delivery, not with the
   subject's next frame. Per recipient and pass, at most one `PlayerTraits` goes per shown player, so a large team
   changing its friendly fire is bounded by the show cap, and a recipient whose queue is full gets it from a later pass.

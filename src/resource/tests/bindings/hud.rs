@@ -25,12 +25,21 @@ fn a_theme_names_the_place_of_the_voice_indicator() {
         h.run_in_dispatch(|h| h.vm_of(id).expect("vm").load(code).eval::<mlua::Value>().expect("eval"))
             .0
     };
-    assert_eq!(eval(&mut h, "return read_back()").as_str().as_deref(), Some("bottom"));
+    assert_eq!(
+        eval(&mut h, "return read_back()")
+            .as_string()
+            .and_then(|s| s.to_str().ok())
+            .as_deref(),
+        Some("bottom")
+    );
     assert_eq!(eval(&mut h, "return take()"), mlua::Value::Boolean(true));
     let theme = h.session.api().ui_theme();
     assert_eq!(theme.voice_place, VOICE_PLACE_BOTTOM_RIGHT);
     assert_eq!(
-        eval(&mut h, "return read_back()").as_str().as_deref(),
+        eval(&mut h, "return read_back()")
+            .as_string()
+            .and_then(|s| s.to_str().ok())
+            .as_deref(),
         Some("bottom_right")
     );
     assert_eq!(eval(&mut h, "return unknown_place()"), mlua::Value::Boolean(false));

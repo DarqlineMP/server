@@ -864,6 +864,15 @@ pub const ACTOR_AIM_POINT: u8 = 1;
 
 pub const ACTOR_AIM_PLAYER: u8 = 2;
 
+/// `ActorState.combat` bits: the actor takes damage, lies dead, fires its weapon at its aim target.
+pub const ACTOR_VULNERABLE: u8 = 1;
+
+pub const ACTOR_DEAD: u8 = 2;
+
+pub const ACTOR_FIRING: u8 = 4;
+
+const ACTOR_COMBAT_BITS: u8 = ACTOR_VULNERABLE | ACTOR_DEAD | ACTOR_FIRING;
+
 /// Weapons an actor holds: melee weapons and hand guns up to the rifle (no sniper rifle, heavy or thrown weapon, no
 /// tool), all held and aimed the same way on every copy.
 pub const fn is_actor_weapon(weapon: u8) -> bool {
@@ -1360,6 +1369,7 @@ impl Outbound {
                 seat,
                 on_ground,
                 clothes,
+                combat,
             } => {
                 let mut b = Writer::new(PKT_ACTOR_STATE);
                 b.put(event_id);
@@ -1392,6 +1402,7 @@ impl Outbound {
                 for item in clothes {
                     b.put(item);
                 }
+                b.u8(combat);
                 b.finish()
             }
             Outbound::EffectState {
@@ -1697,6 +1708,7 @@ impl Outbound {
                 for item in &mut clothes {
                     *item = r.u16()?;
                 }
+                let combat = r.u8()?;
                 let animated = lib[0] != 0;
                 if active
                     && (variant == 0
@@ -1708,7 +1720,8 @@ impl Outbound {
                         || aim > ACTOR_AIM_PLAYER
                         || aim_pos.iter().any(|v| !v.is_finite())
                         || (vehicle_id == 0 && seat != 0)
-                        || !outfit_ok(&clothes))
+                        || !outfit_ok(&clothes)
+                        || combat & !ACTOR_COMBAT_BITS != 0)
                 {
                     return None;
                 }
@@ -1737,6 +1750,7 @@ impl Outbound {
                     seat,
                     on_ground,
                     clothes,
+                    combat,
                 })
             }
             PKT_EFFECT_STATE => {

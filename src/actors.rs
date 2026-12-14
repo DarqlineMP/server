@@ -11,8 +11,8 @@ use crate::grid::Placed;
 use crate::id_hash::IdMap;
 use crate::objects::ParentPlace;
 use crate::protocol::{
-    ACTOR_AIM_NONE, ACTOR_AIM_PLAYER, ACTOR_AIM_POINT, ANIM_FLAG_FREEZE, ANIM_NAME_LEN, CLOTHING_SLOTS, NO_PLAYER,
-    Outbound, resource_item_number_ok,
+    ACTOR_AIM_NONE, ACTOR_AIM_PLAYER, ACTOR_AIM_POINT, ACTOR_DEAD, ACTOR_FIRING, ACTOR_VULNERABLE, ANIM_FLAG_FREEZE,
+    ANIM_NAME_LEN, CLOTHING_SLOTS, NO_PLAYER, Outbound, resource_item_number_ok,
 };
 use crate::reliable::ReliableEndpoint;
 use crate::roster::rotation_of_heading;
@@ -29,6 +29,10 @@ pub const ACTOR_STREAM_DISTANCE: f32 = 150.0;
 const ACTOR_QUEUE_RESERVE: usize = 32;
 // Cells of the grid actors are found by: no smaller than their stream distance.
 const ACTOR_CELL: f32 = 250.0;
+/// The health an actor is created and respawned with.
+pub const ACTOR_FULL_HEALTH: f32 = 100.0;
+// Live credits an actor holds for the per-shot, per-blow and per-tick limits of its hits; a hit past them is refused.
+const ACTOR_HIT_CREDITS: usize = 256;
 
 /// The copy of an actor a viewer holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +41,8 @@ pub(crate) struct HeldActor {
     anim_rev: u32,
     seat: Option<ActorSeat>,
     clothes: Outfit,
+    combat: u8,
+    shoots: bool,
 }
 
 /// What an actor aims its weapon at: a point, or player `id` of connection generation `token`.
@@ -84,6 +90,10 @@ pub(crate) struct ActorSpec {
     pub(crate) on_ground: bool,
     /// What it wears while its model is the player character's (ADR 0086).
     pub(crate) clothes: Outfit,
+    /// Takes damage: weapons, blows, explosions and fire of players lower its health (ADR 0124).
+    pub(crate) vulnerable: bool,
+    /// Fires its weapon at its aim target on every client.
+    pub(crate) firing: bool,
 }
 
 impl ActorSpec {
@@ -115,9 +125,70 @@ impl ActorAnim {
     }
 }
 
+/// Who dealt the last damage an actor took in its life: player `attacker` (id, connection generation) with `weapon`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActorLastDamage {
+    pub(crate) attacker: (u32, u32),
+    pub(crate) weapon: u32,
+    pub(crate) body_part: u32,
+}
+
+/// An actor's health and armor, kept by the server alone, and whether it lies dead.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ActorLife {
+    pub(crate) health: f32,
+    pub(crate) armor: f32,
+    pub(crate) dead: bool,
+    pub(crate) last_damage: Option<ActorLastDamage>,
+}
+
+impl Default for ActorLife {
+    fn default() -> Self {
+        Self {
+            health: ACTOR_FULL_HEALTH,
+            armor: 0.0,
+            dead: false,
+            last_damage: None,
+        }
+    }
+}
+
+/// What a credited hit did to an actor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ActorHitResult {
+    /// Health and armor it took, at most what the actor had.
+    pub(crate) loss: f32,
+    pub(crate) died: bool,
+}
+
+// A hit already credited to an actor: `key` names the attacker's shot or the cause of its ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HitCreditKey {
+    pub(crate) attacker: (u32, u32),
+    pub(crate) weapon: u32,
+    /// The shot order of a bullet; 0 for a tick of fire or spray.
+    pub(crate) order: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HitCredit {
+    key: HitCreditKey,
+    count: u32,
+    at: Instant,
+    window: Duration,
+}
+
+impl HitCredit {
+    fn live(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at) <= self.window
+    }
+}
+
 struct Actor {
     id: u32,
     spec: ActorSpec,
+    life: ActorLife,
+    credits: Vec<HitCredit>,
     anim: Option<ActorAnim>,
     // Told apart from `rev`: a client restarts the animation only when this one changes.
     anim_rev: u32,
@@ -145,6 +216,8 @@ impl Actors {
         self.items.push(Actor {
             id,
             spec,
+            life: ActorLife::default(),
+            credits: Vec::new(),
             anim: None,
             anim_rev: 0,
             rev: 1,
@@ -180,6 +253,121 @@ impl Actors {
 
     pub(crate) fn spec(&self, id: u32) -> Option<ActorSpec> {
         self.items.iter().find(|a| a.id == id).map(|a| a.spec)
+    }
+
+    /// Where actor `id` is: where `vehicle` places the vehicle it sits in, or at its own place.
+    pub(crate) fn place_with(
+        &self,
+        id: u32,
+        vehicle: impl Fn(u32) -> Option<([f32; 3], WorldScope)>,
+    ) -> Option<([f32; 3], WorldScope)> {
+        let spec = self.items.iter().find(|a| a.id == id)?.spec;
+        Some(
+            spec.seat
+                .and_then(|s| vehicle(s.vehicle))
+                .unwrap_or((spec.pos, spec.scope)),
+        )
+    }
+
+    pub(crate) fn life(&self, id: u32) -> Option<ActorLife> {
+        self.items.iter().find(|a| a.id == id).map(|a| a.life)
+    }
+
+    /// Sets the health and armor of a living actor; health 0 kills it, under a new revision. None for no such actor,
+    /// Some(None) for a dead one.
+    pub(crate) fn set_vitals(&mut self, id: u32, health: Option<f32>, armor: Option<f32>) -> Option<Option<bool>> {
+        let actor = self.items.iter_mut().find(|a| a.id == id)?;
+        if actor.life.dead {
+            return Some(None);
+        }
+        if let Some(armor) = armor {
+            actor.life.armor = armor;
+        }
+        if let Some(health) = health {
+            actor.life.health = health;
+        }
+        Some(Some(actor.die_if_spent()))
+    }
+
+    /// Takes `amount` off a living actor, armor first, and records `last` as the damage of its life; health 0 kills it,
+    /// under a new revision. None for no such actor or a dead one.
+    pub(crate) fn hurt(&mut self, id: u32, amount: f32, last: ActorLastDamage) -> Option<ActorHitResult> {
+        let actor = self.items.iter_mut().find(|a| a.id == id && !a.life.dead)?;
+        let life = &mut actor.life;
+        let from_armor = amount.min(life.armor);
+        let from_health = (amount - from_armor).min(life.health);
+        life.armor -= from_armor;
+        life.health -= from_health;
+        life.last_damage = Some(last);
+        Some(ActorHitResult {
+            loss: from_armor + from_health,
+            died: actor.die_if_spent(),
+        })
+    }
+
+    /// Gives the actor full health, no armor and no damage of a past life, standing again with its animation from the
+    /// start (`now`) if it lay dead; under a new revision only when it was dead. False for no such actor. Its hit
+    /// credits stay: a shot of the past life still in the correlation window hits the new one at most as often as it
+    /// was left to.
+    pub(crate) fn respawn(&mut self, id: u32, now: Instant) -> bool {
+        let Some(actor) = self.items.iter_mut().find(|a| a.id == id) else {
+            return false;
+        };
+        if actor.life.dead {
+            actor.rev = actor.rev.wrapping_add(1);
+            // A new animation revision: a viewer that gets the death and the respawn in one frame restarts it too.
+            if let Some(anim) = &mut actor.anim {
+                anim.started_at = now;
+                actor.anim_rev = actor.anim_rev.wrapping_add(1);
+            }
+        }
+        actor.life = ActorLife::default();
+        true
+    }
+
+    /// Credits one more hit of `key` to actor `id` when fewer than `limit` were credited within `window` of `now`. A tick
+    /// of fire or spray takes `limit` 1: one per window.
+    pub(crate) fn take_credit(
+        &mut self,
+        id: u32,
+        key: HitCreditKey,
+        limit: u32,
+        window: Duration,
+        now: Instant,
+    ) -> bool {
+        let Some(actor) = self.items.iter_mut().find(|a| a.id == id) else {
+            return false;
+        };
+        actor.credits.retain(|c| c.live(now));
+        let full = actor.credits.len() >= ACTOR_HIT_CREDITS;
+        match actor.credits.iter_mut().find(|c| c.key == key) {
+            Some(c) if c.count >= limit => false,
+            Some(c) => {
+                c.count += 1;
+                true
+            }
+            // A live credit is never dropped for a new one: dropped, its hit would credit again.
+            None if full => false,
+            None => {
+                actor.credits.push(HitCredit {
+                    key,
+                    count: 1,
+                    at: now,
+                    window,
+                });
+                true
+            }
+        }
+    }
+
+    /// How many hits of `key` the actors hold credited at `now`, on every actor together.
+    pub(crate) fn credited(&self, key: HitCreditKey, now: Instant) -> u32 {
+        self.items
+            .iter()
+            .flat_map(|a| &a.credits)
+            .filter(|c| c.key == key && c.live(now))
+            .map(|c| c.count)
+            .sum()
     }
 
     /// The animation still playing at `now`.
@@ -383,10 +571,15 @@ impl Actors {
                 continue;
             }
             // Critical as a hide is: the viewer's copy plays an animation that has ended or was cleared, holds a seat
-            // the server may already have given a player, whose seat change is critical too, or wears a resource
-            // clothing item whose number the item's resource is about to free. A show that has to wait for room is
-            // skipped, not the rest of the pass, so a farther stop still goes out.
+            // the server may already have given a player, whose seat change is critical too, wears a resource
+            // clothing item whose number the item's resource is about to free, or stands alive or fires while the
+            // server refuses the hits of its shots. A show that has to wait for room is skipped, not the rest of the
+            // pass, so a farther stop still goes out.
             let stops = held.is_some_and(|h| h.anim_rev != actor.anim_rev) && actor.playing(now).is_none();
+            let combat = actor.combat();
+            let ceases = held.is_some_and(|h| {
+                (h.combat & ACTOR_DEAD == 0 && combat & ACTOR_DEAD != 0) || (h.shoots && !actor.shoots())
+            });
             let reseats = held.is_some_and(|h| h.seat != actor.spec.seat);
             let undresses = held.is_some_and(|h| {
                 h.clothes
@@ -394,7 +587,7 @@ impl Actors {
                     .zip(actor.spec.clothes)
                     .any(|(&was, now)| was != now && resource_item_number_ok(was))
             });
-            let packet = if stops || reseats || undresses {
+            let packet = if stops || reseats || undresses || ceases {
                 reliable.enqueue_critical(now, |event_id| actor.show(event_id, now))
             } else if reliable.droppable_room() > ACTOR_QUEUE_RESERVE {
                 reliable.enqueue(now, |event_id| actor.show(event_id, now))
@@ -411,6 +604,8 @@ impl Actors {
                     anim_rev: actor.anim_rev,
                     seat: actor.spec.seat,
                     clothes: actor.spec.clothes,
+                    combat,
+                    shoots: actor.shoots(),
                 },
             );
             out.push(Send::one(addr, packet));
@@ -419,6 +614,36 @@ impl Actors {
 }
 
 impl Actor {
+    // Kills a living actor whose health ran out, under a new revision; whether it died now.
+    fn die_if_spent(&mut self) -> bool {
+        if self.life.dead || self.life.health > 0.0 {
+            return false;
+        }
+        self.life.health = 0.0;
+        self.life.dead = true;
+        self.rev = self.rev.wrapping_add(1);
+        true
+    }
+
+    // Fires on the viewers' copies: alive, firing, aiming and standing.
+    fn shoots(&self) -> bool {
+        self.spec.firing && !self.life.dead && self.spec.aim.is_some() && self.spec.seat.is_none()
+    }
+
+    fn combat(&self) -> u8 {
+        let mut bits = 0;
+        if self.spec.vulnerable {
+            bits |= ACTOR_VULNERABLE;
+        }
+        if self.life.dead {
+            bits |= ACTOR_DEAD;
+        }
+        if self.spec.firing {
+            bits |= ACTOR_FIRING;
+        }
+        bits
+    }
+
     fn set_anim(&mut self, anim: Option<ActorAnim>) {
         self.anim = anim;
         self.anim_rev = self.anim_rev.wrapping_add(1);
@@ -472,6 +697,7 @@ impl Actor {
             seat: self.spec.seat.map_or(0, |s| s.seat),
             on_ground: self.spec.on_ground,
             clothes: self.spec.clothes,
+            combat: self.combat(),
         }
     }
 }
@@ -502,6 +728,7 @@ fn actor_hide(event_id: u32, actor_id: u32) -> Outbound {
         seat: 0,
         on_ground: false,
         clothes: [0; CLOTHING_SLOTS],
+        combat: 0,
     }
 }
 
@@ -525,6 +752,8 @@ mod tests {
             seat: None,
             on_ground: false,
             clothes: crate::clothing::default_outfit(),
+            vulnerable: true,
+            firing: false,
         }
     }
 

@@ -6,7 +6,10 @@ use super::*;
 fn a_voice_channel_membership_ends_with_its_game_connection_on_a_server_without_voice() {
     let mut s = session();
     join(&mut s, addr(1)); // id 0
-    let channel = s.api().add_voice_channel("Team", false, false).expect("valid");
+    let channel = s
+        .api()
+        .add_voice_channel("Team", false, false, crate::sdk::ChannelSound::Normal)
+        .expect("valid");
     s.api().add_voice_channel_player(channel, PlayerId(0)).expect("room");
     s.closed(addr(1));
     join(&mut s, addr(2)); // id 0 reused
@@ -200,6 +203,7 @@ fn stale_combat_credit_is_rejected_after_id_reuse() {
                 hp_after: 90.0,
                 armor_after: 0.0,
                 vital_rev: 0,
+                attacker_kind: 0,
             }),
             addr(2),
         );

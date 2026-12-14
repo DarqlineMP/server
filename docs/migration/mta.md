@@ -30,8 +30,8 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `onResourcePreStart`, `onResourceLoadStateChange`, `onResourceStateChange`, `onPlayerResourceStart` | none |
 | `onPlayerConnect` | `player_connecting(name, ip)`. Return `false, reason` to reject the connection and show the reason to the player. |
 | `onPlayerJoin`, `onPlayerQuit` | `player_connect`, `player_disconnect` |
-| `onPlayerSpawn`, `onPlayerWasted`, `onPedWasted` | `player_spawn`, `player_death` |
-| `onPlayerDamage`, `onPedDamage` | `player_damage` |
+| `onPlayerSpawn`, `onPlayerWasted`, `onPedWasted` | `player_spawn`, `player_death`; for an actor, `actor_death` |
+| `onPlayerDamage`, `onPedDamage` | `player_damage`; for an actor, `actor_damage` |
 | `onPlayerChat`, `onChatMessage` | `player_chat`; return `false` to stop the broadcast |
 | `onPlayerPrivateMessage` | none: add a `/pm` command |
 | `onPlayerCommand` | handlers of [`dlmp.add_command_handler`](../../resources/.types/dlmp.lua#dlmp.add_command_handler) |
@@ -87,7 +87,7 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `setTimer(fn, ms, times, ...)` | [`dlmp.set_timer(ms, times, fn, ...)`](../../resources/.types/dlmp.lua#dlmp.set_timer): `times` 0 runs until cancelled |
 | `killTimer`, `isTimer`, `getTimerDetails` | `timer:cancel()`, `timer:is_active()`, `timer:remaining_ms()` |
 | `resetTimer`, `setTimerPaused`, `isTimerPaused`, `getTimers` | none: cancel and set a new timer |
-| `exports.name:fn(...)`, `call` | `dlmp.import("name").fn(...)`, with `name` in `[server] dependencies` |
+| `exports.name:fn(...)`, `call` | `dlmp.import("name").fn(...)`, with `name` in `[server] dependencies`, or `name` a running resource that depends on the caller |
 | `getThisResource`, `getResourceRootElement`, `getRootElement`, `getResourceDynamicElementRoot`, `getResourceMapRootElement` | `dlmp.resource_root`, `dlmp.root` |
 | `getResourceName`, `getResourceFromName`, `getResources`, `getResourceState`, `getResourceInfo`, `setResourceInfo`, `getResourceExportedFunctions`, `getResourceLastStartTime`, `getResourceLoadTime`, `getResourceLoadFailureReason`, `getResourceOrganizationalPath`, `getResourceACLRequests`, `isResourceArchived`, `isResourceProtected` | none: resources do not inspect each other |
 | `startResource`, `stopResource`, `restartResource`, `refreshResources` | the operator's `resource start`, `stop` and `reload` on the [console](../server/README.md#console) |
@@ -114,7 +114,7 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `getPlayerAccount`, `getAccount`, `getAccountByID`, `getAccountID`, `getAccountName`, `getAccounts`, `getAccountPlayer`, `getAccountIP`, `getAccountSerial`, `getAccountType`, `getAccountsByData`, `getAccountsByIP`, `getAccountsBySerial`, `isGuestAccount`, `addAccount`, `removeAccount`, `logIn`, `logOut`, `setAccountName`, `setAccountPassword`, `setAccountSerial` | the bundled `accounts` resource: one account per launcher installation, through its exports and `player_auth`; a password sign-in is the game mode's, with `dlmp.hash_password` and `dlmp.verify_password` |
 | `getAccountData`, `setAccountData`, `getAllAccountData`, `copyAccountData` | a table of the resource's database keyed by the account id |
 | `getPlayerSerial` | the account id of the `accounts` resource |
-| `getPlayerIP` | the `ip` of `player_connecting(name, ip)`, or `pending:ip()` in `player_auth`; keep it for the player that joins |
+| `getPlayerIP` | `player:ip()`; inside `player_disconnect` it returns `nil, err`, so read the address earlier if the disconnect handler logs it |
 | `kickPlayer`, `banPlayer` | `player:kick(reason)`, `player:ban(reason, seconds)` |
 | `addBan`, `removeBan`, `getBans`, `isBan`, `reloadBans` | `dlmp.ban_ip(ip, reason, seconds)`, `dlmp.ban_player(player, reason, seconds)`, `dlmp.unban_ip(ip)`, `dlmp.bans()` |
 | `getBanIP`, `getBanNick`, `getBanReason`, `getBanTime`, `getUnbanTime`, `getBanAdmin`, `getBanSerial`, `getBanUsername`, `setBanAdmin`, `setBanNick`, `setBanReason`, `setUnbanTime` | the entries of `dlmp.bans()` |
@@ -130,7 +130,7 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `getElementPosition`, `setElementPosition` | `player:position()` and `player:teleport({ x, y, z })`; `vehicle:position()` and `dlmp.set_vehicle_position`; `object:position()` and `object:set_position` |
 | `getElementRotation`, `setElementRotation`, `getElementMatrix`, `setElementMatrix` | `player:heading()`; `vehicle:rotation()` and `dlmp.set_vehicle_rotation`; `object:rotation()` and `object:set_rotation` |
 | `getElementVelocity`, `setElementVelocity`, `getElementAngularVelocity`, `setElementAngularVelocity` | `player:velocity()`, `player:set_velocity`; `vehicle:velocity()`, `dlmp.set_vehicle_velocity`, `vehicle:turn_velocity()`, `dlmp.set_vehicle_turn_velocity` |
-| `getElementHealth`, `setElementHealth` | `player:health()`, `player:set_health`; `vehicle:health()`, `dlmp.set_vehicle_health` |
+| `getElementHealth`, `setElementHealth` | `player:health()`, `player:set_health`; `vehicle:health()`, `dlmp.set_vehicle_health`; `actor:health()`, `actor:set_health` |
 | `getElementModel`, `setElementModel` | `player:skin()`, `player:set_skin`; `vehicle:model()`, `dlmp.set_vehicle_model`; `object:model()`, `object:set_model`; `actor:set_model`. The server decides what a vehicle keeps: occupants of seats the new model has stay seated, and parts, the paintjob and links the new model cannot take are removed |
 | `getElementInterior`, `setElementInterior`, `getElementDimension`, `setElementDimension` | `player:interior()`, `player:teleport({ ..., interior })`, `player:virtual_world()`, `player:set_virtual_world`; other elements take them when created |
 | `setElementFrozen`, `isElementFrozen` | `player:set_frozen`, `player:is_frozen()`; `dlmp.set_vehicle_frozen`, `vehicle:is_frozen()` |
@@ -157,7 +157,7 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `getPlayerCount`, `getAlivePlayers`, `getDeadPlayers`, `getRandomPlayer` | `dlmp.players()` and `player:is_alive()` |
 | `spawnPlayer` | `player:spawn(args)`; `player:set_respawn(args)` decides where a death respawns |
 | `killPed` | `player:set_health(0)` |
-| `isPedDead` | `not player:is_alive()` |
+| `isPedDead` | `not player:is_alive()`; `actor:is_dead()` |
 | `getPedArmor`, `setPedArmor` | `player:armor()`, `player:set_armor(value)` |
 | `givePlayerMoney`, `takePlayerMoney`, `setPlayerMoney`, `getPlayerMoney` | `player:give_money(delta)`, `player:set_money(amount)`, `player:money()` |
 | `setPlayerWantedLevel`, `getPlayerWantedLevel` | `player:set_wanted(level)`, `player:wanted()` |
@@ -173,7 +173,8 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `getPedRotation`, `setPedRotation` | `player:heading()`, `player:teleport({ ..., heading })` |
 | `isPedDucked`, `isPedOnGround`, `isPedOnFire`, `setPedOnFire` | `player:is_ducked()`, `player:is_on_ground()`, `player:is_on_fire()`, `player:set_on_fire` |
 | `isPedHeadless`, `setPedHeadless` | `player:is_headless()`, `player:set_headless` |
-| `isPedFrozen`, `setPedFrozen`, `toggleAllControls`, `toggleControl`, `isControlEnabled`, `setControlState`, `getControlState` | `player:set_frozen(frozen)`, `player:is_frozen()`; `player:keys()` reads the held keys |
+| `isPedFrozen`, `setPedFrozen`, `toggleAllControls`, `toggleControl`, `isControlEnabled`, `setControlState` | `player:set_frozen(frozen)`, `player:is_frozen()` |
+| `getControlState` | `player:keys()` lists the held controls and `player_key_change` reports each change; the names are MTA's with `forwards` → `forward`, `backwards` → `backward`, `aim_weapon` → `aim`, `vehicle_look_left` → `look_left`, `vehicle_look_right` → `look_right`, `vehicle_look_behind` → `look_behind`, and `sprint`, `jump`, `walk`, `crouch`, `fire`, `enter_exit`, `look_behind`, `handbrake`, `horn` and `vehicle_fire` as they are; nitro is its own control, `nitro`; other controls have no counterpart. A control is reported wherever the player is, as the player bound it |
 | `isPedWearingJetpack`, `setPedWearingJetpack` | `player:special_action()`, `player:set_special_action("jetpack")` |
 | `isPedChoking`, `setPedChoking` | none |
 | `isPedDoingGangDriveby`, `setPedDoingGangDriveby` | none: a passenger aims on its own; `dlmp.set_driveby_interval` tunes the fire rate |
@@ -182,7 +183,7 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `getPedTarget`, `getPedContactElement` | `player:target()`; none for the contact |
 | `addPedClothes`, `removePedClothes`, `getPedClothes`, `getClothesByTypeIndex`, `getClothesTypeName`, `getTypeIndexFromClothes`, `getBodyPartName` | `player:wear_clothes(item)` by the item's name (MTA's texture name), `player:remove_clothes(slot)`, `player:clothes()` by slot name, the same on actors; the slots and items are in the [clothing catalog](../catalog/clothing.md). Other skins have variants (`player:set_skin(model, variant)`) |
 | `getValidPedModels` | the [skin catalog](../catalog/skins.md) |
-| `createPed` | `dlmp.create_actor(spec)`: a character that stands, plays animations, aims, sits in a vehicle and takes no damage |
+| `createPed` | `dlmp.create_actor(spec)`: a character that stands, plays animations, aims and fires, sits in a vehicle, and takes damage and dies once `actor:set_vulnerable(true)`; `onPedDamage` and `onPedWasted` map to `actor_damage` and `actor_death` (observe-only) |
 | `bindKey`, `unbindKey`, `isKeyBound`, `getFunctionsBoundToKey`, `getKeyBoundToFunction` | [`dlmp.register_action`](../../resources/.types/dlmp.lua#dlmp.register_action) and `player_action`; the player can bind the action to another key |
 | `showCursor`, `isCursorShowing` | a dialog, a menu or a view takes the mouse on its own |
 | `forcePlayerMap`, `isPlayerMapForced`, `isPlayerScoreboardForced` | none |
@@ -195,7 +196,8 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `takePlayerScreenShot` | none |
 | `playSoundFrontEnd`, `playMissionAudio`, `preloadMissionAudio` | `player:play_sound(sound, x, y, z)`; only the ids of the [sound catalog](../catalog/sounds.md) |
 | `playSFX3D` attached to an element | `player:play_sound(sound, entity)`; only the world sounds of the [sound catalog](../catalog/sounds.md) |
-| `playSound3D`, `playSound` attached with `attachElements`, `setSoundMaxDistance`, `setSoundVolume`, `stopSound` | [`dlmp.create_sound`](../../resources/.types/dlmp.lua#dlmp.create_sound) with `attach_to`, `distance` and `volume`, `dlmp.destroy_sound`; created on the server for every player near it, the 4 nearest each; a change of distance or volume is a new sound |
+| `playSound3D`, `playSound` attached with `attachElements`, `setSoundMaxDistance`, `setSoundVolume`, `stopSound` | [`dlmp.create_sound`](../../resources/.types/dlmp.lua#dlmp.create_sound) with `url` or `file`, `attach_to`, `distance` and `volume`, `dlmp.destroy_sound`; created on the server for every player near it, the 4 nearest each; a change of distance or volume is a new sound |
+| `playSound` of a file of the resource (`playSound("music.mp3")`) | [`player:play_audio_stream("music.mp3")`](../../resources/.types/dlmp.lua#Player:play_audio_stream) from the server, with the file in `[client].files`; it plays without a question, under the player's stream settings. In a page (`<audio>` in a CEF browser) a sound does not play: the page sends an action, and the resource plays the file |
 | `detonateSatchels` | `dlmp.detonate_satchels(player)` |
 
 ## Camera
@@ -218,7 +220,7 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `reloadPedWeapon`, `isPedReloadingWeapon` | none; `player_weapon_reload` reports reloads |
 | `getSlotFromWeapon`, `getWeaponNameFromID`, `getWeaponIDFromName` | the [weapon catalog](../catalog/weapons.md) |
 | `setWeaponProperty`, `getWeaponProperty`, `getOriginalWeaponProperty` | `dlmp.set_weapon_property(weapon, skill, property, value)`, `dlmp.weapon_property` |
-| `createWeapon`, `fireWeapon`, `getWeaponAmmo`, `setWeaponClipAmmo`, `getWeaponClipAmmo`, `getWeaponFiringRate`, `setWeaponFiringRate`, `resetWeaponFiringRate`, `getWeaponFlags`, `setWeaponFlags`, `getWeaponOwner`, `setWeaponOwner`, `getWeaponState`, `setWeaponState`, `getWeaponTarget`, `setWeaponTarget` | none: there are no weapons without a holder; an actor holds and aims one |
+| `createWeapon`, `fireWeapon`, `getWeaponAmmo`, `setWeaponClipAmmo`, `getWeaponClipAmmo`, `getWeaponFiringRate`, `setWeaponFiringRate`, `resetWeaponFiringRate`, `getWeaponFlags`, `setWeaponFlags`, `getWeaponOwner`, `setWeaponOwner`, `getWeaponState`, `setWeaponState`, `getWeaponTarget`, `setWeaponTarget` | none: there are no weapons without a holder; an actor holds, aims and fires one (`actor:set_firing`) |
 | `createExplosion` | `dlmp.create_explosion(spec)` |
 
 ## Vehicles
@@ -247,7 +249,9 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `getVehicleSirensOn`, `setVehicleSirensOn`, `addVehicleSirens`, `removeVehicleSirens`, `getVehicleSirens`, `getVehicleSirenParams`, `setVehicleSirens` | `vehicle:siren()`, `dlmp.set_vehicle_siren`, `dlmp.set_vehicle_has_siren`, `vehicle:has_siren()`; custom siren lights have no counterpart |
 | `isVehicleTaxiLightOn`, `setVehicleTaxiLightOn` | `vehicle:taxi_light()`, `dlmp.set_vehicle_taxi_light` |
 | `setVehicleDirtLevel` | `dlmp.set_vehicle_dirt(vehicle, level)` |
-| `setVehicleNitroActivated` | `dlmp.set_vehicle_nitro_charges(vehicle, charges)` gives the charges; the driver fires them |
+| `setVehicleNitroActivated` | none: only the driver lights the nitro. Unlimited nitro that burns while the driver holds the Nitro key is `dlmp.set_vehicle_nitro_mode(vehicle, "hold")` |
+| `setVehicleNitroCount` | `dlmp.set_vehicle_nitro_charges(vehicle, charges)`, 0..100; for 101 (infinite), `dlmp.set_vehicle_nitro_mode(vehicle, "hold")` |
+| `isVehicleNitroActivated`, `getVehicleNitroCount` | `vehicle:nitro_burning()`, `vehicle:nitro_charges()`; `vehicle:nitro_mode()` |
 | `getVehicleHandling`, `setVehicleHandling`, `getOriginalHandling`, `getModelHandling`, `setModelHandling` | `vehicle:handling()`, `dlmp.set_vehicle_handling(vehicle, property, value)` or `dlmp.set_vehicle_handling(vehicle, profile)` per vehicle; `dlmp.model_handling(model)`, `dlmp.set_model_handling(model, profile)` and `dlmp.reset_model_handling(model)` per model, where a property set on a vehicle overrides its model's profile and `vehicle:handling()` of a vehicle with nothing set gives the model's; `getOriginalHandling` has no counterpart; `driveType`, `suspensionUpperLimit`, `suspensionLowerLimit`, `suspensionFrontRearBias` and `suspensionAntiDiveMultiplier` are `drive_type` (`"fwd"`, `"rwd"`, `"awd"`) and `suspension_*`; of the handling flags, `steer_rear_wheels` and `handbrake_rear_wheel_steer` |
 | `attachTrailerToVehicle`, `detachTrailerFromVehicle`, `getVehicleTowedByVehicle`, `getVehicleTowingVehicle` | `dlmp.attach_trailer`, `dlmp.detach_trailer`, `vehicle:trailer()`, `vehicle:tractor()` |
 | `getTrainSpeed`, `setTrainSpeed`, `getTrainDirection`, `setTrainDirection`, `isTrainDerailed`, `setTrainDerailed` | `vehicle:train_speed()`, `dlmp.set_train_speed`, `vehicle:train_clockwise()`, `dlmp.set_train_direction`, `vehicle:is_derailed()`, `dlmp.set_train_derailed` |
@@ -331,17 +335,20 @@ runs, the server also sets for every player, or for the players the script names
 
 | MTA | DarqlineMP |
 |---|---|
-| `getTickCount`, `getRealTime` | none: a resource has no clock; `dlmp.set_timer` for delays and `timer:remaining_ms()` for what is left |
+| `getTickCount` | `dlmp.uptime_ms()`: milliseconds since the server started, the same within one server step; `dlmp.set_timer` for delays |
+| `getRealTime` | [`dlmp.date`](../../resources/.types/dlmp.lua#dlmp.date)`(unix?, utc_offset_min?)`: the date and the time of day of `dlmp.unix_time()` or a given unix time, at a fixed UTC offset in minutes; `weekday` runs 1..7 from Monday, `month` 1..12 and `yearday` from 1, unlike the zero-based fields of `getRealTime`. [`dlmp.time`](../../resources/.types/dlmp.lua#dlmp.time) turns the fields back into unix seconds |
 | `getDistanceBetweenPoints2D`, `getDistanceBetweenPoints3D` | `math.sqrt` of the squared differences |
 | `interpolateBetween`, `getEasingValue` | plain Lua arithmetic |
-| `toJSON`, `fromJSON` | none: tables pass between resources through exports; a view takes Lua tables in `view:send` |
+| `toJSON`, `fromJSON` | [`dlmp.json.encode`](../../resources/.types/dlmp.lua#DlmpJson.encode) and [`dlmp.json.decode`](../../resources/.types/dlmp.lua#DlmpJson.decode), which return `nil, err` for a value that does not convert. Unlike `toJSON`, the text has no outer array, a table with number keys other than `1..n` fails instead of becoming an object, and element handles do not encode. Tables pass between resources through exports and to a view through `view:send` without JSON |
 | `split`, `gettok` | `string.gmatch` |
 | `pregFind`, `pregMatch`, `pregReplace` | Lua patterns: `string.find`, `string.match`, `string.gsub` |
-| `utfLen`, `utfSub`, `utfChar`, `utfCode`, `utfSeek` | none: the `utf8` library is not available; `string` works on bytes |
+| `utfLen`, `utfSub`, `utfChar`, `utfCode`, `utfSeek` | the `utf8` library: `utf8.len`, `utf8.char`, `utf8.codepoint`, `utf8.offset`; `string` works on bytes, so `utfSub(s, i, j)` is `s:sub(utf8.offset(s, i), utf8.offset(s, j + 1) - 1)` for `1 <= i <= j <= utf8.len(s)` (no negative positions) ([Libraries](../scripting/errors-and-sandbox.md#libraries)) |
 | `bitAnd`, `bitOr`, `bitXor`, `bitNot`, `bitLShift`, `bitRShift`, `bitArShift`, `bitLRotate`, `bitRRotate`, `bitExtract`, `bitReplace`, `bitTest` | the bitwise operators of Lua 5.4: `&`, `\|`, `~`, `<<`, `>>` |
 | `tocolor`, `getColorFromString` | a number `0xRRGGBB` |
 | `passwordHash`, `passwordVerify` | `dlmp.hash_password`, `dlmp.verify_password` |
-| `hash`, `md5`, `sha256`, `base64Encode`, `base64Decode`, `teaEncode`, `teaDecode`, `encodeString`, `decodeString`, `generateKeyPair` | `dlmp.seal` and `dlmp.unseal` for a token the server reads back, `dlmp.random_token` for a secret |
+| `base64Encode`, `base64Decode` | [`dlmp.base64_encode`](../../resources/.types/dlmp.lua#dlmp.base64_encode) and `dlmp.base64_decode`; pass `true` for the URL-safe alphabet without padding. Decoding is strict and returns `nil, err` for invalid input |
+| `hash`, `sha256` | [`dlmp.sha256`](../../resources/.types/dlmp.lua#dlmp.sha256) for `hash("sha256", data)` and `sha256(data)`, [`dlmp.hmac_sha256(key, data)`](../../resources/.types/dlmp.lua#dlmp.hmac_sha256) for `hash("hmac", data, { algorithm = "sha256", key = key })`. Both return lowercase hex, or the raw bytes; MTA's `sha256` returns uppercase hex, so call `:upper()` on the result to compare it with hashes stored from it. MD5, SHA-1, SHA-224, SHA-384 and SHA-512 are not available |
+| `md5`, `teaEncode`, `teaDecode`, `encodeString`, `decodeString`, `generateKeyPair` | none for MD5 (use `dlmp.sha256` for a checksum); `dlmp.seal` and `dlmp.unseal` for a token the server reads back, `dlmp.random_token` for a secret |
 | `fileOpen`, `fileCreate`, `fileClose`, `fileRead`, `fileWrite`, `fileFlush`, `fileExists`, `fileDelete`, `fileRename`, `fileCopy`, `fileGetContents`, `fileGetHash`, `fileGetPath`, `fileGetPos`, `fileSetPos`, `fileGetSize`, `fileIsEOF`, `pathIsDirectory`, `pathIsFile`, `pathListDir` | none: there is no file API; keep data in `dlmp.db` and maps with `dlmp.save_map` |
 | `xmlLoadFile`, `xmlLoadString`, `xmlCreateFile`, `xmlSaveFile`, `xmlUnloadFile`, `xmlCopyFile`, `xmlCreateChild`, `xmlDestroyNode`, `xmlFindChild`, `xmlNodeGetAttribute`, `xmlNodeGetAttributes`, `xmlNodeSetAttribute`, `xmlNodeGetChildren`, `xmlNodeGetName`, `xmlNodeSetName`, `xmlNodeGetParent`, `xmlNodeGetValue`, `xmlNodeSetValue` | none: there is no file API |
 | `print` | `print` |

@@ -103,8 +103,9 @@ dlmp.add_event_handler("voice_channel_leave", dlmp.root, function(channel, playe
     print(player:name() .. " left voice channel " .. channel:name())
 end)
 
-dlmp.add_command_handler("vchan", function(player, action, name, a, b)
-    local usage = "usage: /vchan create <name> [nearby] [anyone] | join|leave <name> [player id] | destroy <name>"
+dlmp.add_command_handler("vchan", function(player, action, name, a, b, c)
+    local usage =
+        "usage: /vchan create <name> [nearby] [anyone] [radio|phone] | join|leave <name> [player id] | destroy <name>"
     if not name then
         player:send_message(usage)
         return true
@@ -114,11 +115,12 @@ dlmp.add_command_handler("vchan", function(player, action, name, a, b)
             player:send_message("voice channel " .. name .. " exists")
             return true
         end
-        local flags = { [a or ""] = true, [b or ""] = true }
+        local flags = { [a or ""] = true, [b or ""] = true, [c or ""] = true }
         local channel, err = dlmp.create_voice_channel({
             name = name,
             nearby = flags.nearby == true,
             anyone_speaks = flags.anyone == true,
+            sound = flags.radio and "radio" or flags.phone and "phone" or nil,
         })
         if channel then
             channels[name] = channel

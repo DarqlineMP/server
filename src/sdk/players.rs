@@ -1,5 +1,6 @@
 //! Players: listing and lookup, spawn, vitals, money, position, skin, name tags, teams and chat.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use crate::event::SpectateTarget;
@@ -172,7 +173,7 @@ pub struct PlayerView {
     /// Last camera direction from `PlayerSync`, unit length (zero before the first).
     pub camera_front: [f32; 3],
     /// The keys it holds, bit `i` = `PLAYER_KEY_NAMES[i]`; what `player_key_change` last reported.
-    pub keys: u16,
+    pub keys: u32,
     /// Server-owned wanted level (`set_wanted`); kept across respawn, 0 for a fresh connection.
     pub wanted: u8,
     /// Current scope: `set_virtual_world` and the interior of the last teleport.
@@ -219,8 +220,25 @@ impl PlayerView {
 }
 
 /// The keys of `PlayerView::keys` in bit order. See docs/protocol/player.md §The keys bitmask.
-pub const PLAYER_KEY_NAMES: [&str; 9] = [
-    "forward", "backward", "left", "right", "sprint", "jump", "walk", "fire", "aim",
+pub const PLAYER_KEY_NAMES: [&str; 18] = [
+    "forward",
+    "backward",
+    "left",
+    "right",
+    "sprint",
+    "jump",
+    "walk",
+    "fire",
+    "aim",
+    "crouch",
+    "enter_exit",
+    "look_behind",
+    "look_left",
+    "look_right",
+    "handbrake",
+    "horn",
+    "vehicle_fire",
+    "nitro",
 ];
 
 /// Who gets a `ServerApi::send_chat` line.
@@ -385,6 +403,11 @@ impl ServerApi<'_> {
     /// None before the first sample. Its client can understate or overstate it: advisory.
     pub fn player_ping(&self, id: PlayerId) -> Option<u32> {
         self.roster.player_rtt(id.0).map(|rtt| rtt.as_millis() as u32)
+    }
+
+    /// The IP address of a player's connection, as `PendingPlayerView::ip` gives it; None if not connected.
+    pub fn player_ip(&self, id: PlayerId) -> Option<IpAddr> {
+        self.roster.addr_of(id.0).map(|a| a.ip())
     }
 
     /// The living player this player aims at and is shown to, per its latest frame.

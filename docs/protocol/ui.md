@@ -459,7 +459,7 @@ only [ActionInput](#actioninput-0x65).
 [u8;64  description]      // one line of UTF-8, zero-padded; empty = the name is shown
 ```
 
-Total: 107 bytes. Key codes are Windows virtual-key codes:
+Total: 107 bytes. Key codes are Windows virtual-key codes, mouse buttons included:
 
 | Keys | Codes |
 |---|---|
@@ -471,14 +471,21 @@ Total: 107 bytes. Key codes are Windows virtual-key codes:
 | Left, Up, Right, Down | 0x25, 0x26, 0x27, 0x28 |
 | Insert, Delete | 0x2D, 0x2E |
 | LeftShift, RightShift, LeftCtrl, RightCtrl, LeftAlt, RightAlt | 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5 |
+| `Numpad0`..`Numpad9` | 0x60..0x69 |
+| NumpadMultiply, NumpadAdd, NumpadSubtract, NumpadDecimal, NumpadDivide | 0x6A, 0x6B, 0x6D, 0x6E, 0x6F |
+| Semicolon, Equals, Comma, Minus, Period, Slash, Backquote | 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0 |
+| LeftBracket, Backslash, RightBracket, Apostrophe | 0xDB, 0xDC, 0xDD, 0xDE |
+| MouseLeft, MouseRight, MouseMiddle, MouseX1, MouseX2 | 0x01, 0x02, 0x04, 0x05, 0x06 |
+
+A punctuation key is named after its place on a US keyboard, whatever the player's layout prints on it.
 
 Esc cannot be bound. A server declares at most 64 actions.
 
 The client rejects a packet with a code not in the list, invalid `default_mods`, a name outside its alphabet or a
 control character in the description. The server refuses (`dlmp.register_action` returns `nil, err`) a name in use and,
-without modifiers, a core key (`T`, `Y`, `B`, `O`, CapsLock, Tab, F1, F5, F7, F8, F11, F12, Backspace), a stock key of the game's controls
+without modifiers, a core key (`T`, `Y`, `B`, `O`, CapsLock, Tab, F1, F2, F5, F7, F8, F11, F12, Backspace), a stock key of the game's controls
 (`Q`, `W`, `E`, `R`, `A`, `S`, `D`, `F`, `G`, `H`, `Z`, `X`, `C`, `V`, `N`, `M`, `1`, `2`, `3`, Enter, Space, LeftShift,
-LeftCtrl, LeftAlt, the arrow keys) or a platform action's stock or current key (`K`, `L`, `G` by default); it also
+LeftCtrl, LeftAlt, the arrow keys, MouseLeft, MouseRight, MouseMiddle) or a platform action's stock or current key (`K`, `L`, `G` by default); it also
 refuses the same key and modifiers as another action's default. The client does not assign a default key that is taken
 on that client (the player rebound a control to it): the action stays without a key until the player chooses one.
 
@@ -843,7 +850,8 @@ Example: [`menu_input.bin`](../fixtures/protocol/menu_input.bin).
 
 Server → Client, reliable event lane, to one player: a card to answer within a time — an invitation, a duel, a deal. It
 does not capture input: the player keeps moving and answers with the core keys (Y and N by default,
-[ADR 0037](../adr/0037-key-binding-layers.md)). A player has one card: while one is open, the next one is refused
+[ADR 0037](../adr/0037-key-binding-layers.md)), or clicks an answer while the cursor is on the screen, for example over a
+view with full input, which takes the keys. A player has one card: while one is open, the next one is refused
 (`nil, err`); there is no queue, the resource decides. Death does not remove it.
 
 ```

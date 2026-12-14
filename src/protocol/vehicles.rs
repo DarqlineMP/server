@@ -100,6 +100,8 @@ pub const MAX_VEHICLE_DIRT: u8 = 15;
 pub const MAX_VEHICLE_PAINTJOBS: u8 = 8;
 
 pub const VEHICLE_TUNING_TAXI_LIGHT: u8 = 0x01;
+/// The nitro burns while its pilot holds the Nitro key, without charges (otherwise it burns charge by charge).
+pub const VEHICLE_TUNING_NITRO_HOLD: u8 = 0x02;
 
 /// The most nitro charges a vehicle holds (the biggest part comes with 10).
 pub const MAX_VEHICLE_NITRO: u8 = 100;
@@ -1619,7 +1621,7 @@ impl Outbound {
                 let (flags, nitro) = (r.u8()?, r.u8()?);
                 if (paintjob != TUNING_UNSET && paintjob >= MAX_VEHICLE_PAINTJOBS)
                     || !plate_is_valid(&plate)
-                    || flags & !VEHICLE_TUNING_TAXI_LIGHT != 0
+                    || flags & !(VEHICLE_TUNING_TAXI_LIGHT | VEHICLE_TUNING_NITRO_HOLD) != 0
                     || nitro > MAX_VEHICLE_NITRO
                 {
                     return None;

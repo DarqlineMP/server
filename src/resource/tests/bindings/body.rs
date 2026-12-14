@@ -104,7 +104,12 @@ fn sounds_and_audio_streams_go_to_the_player_alone() {
                 attach_id,
                 ..
             } => Some(format!("sound {sound} {pos:?} {attach_kind}:{attach_id}")),
-            Outbound::AudioStreamPlay { volume, at, url, .. } => Some(format!(
+            Outbound::AudioStreamPlay {
+                volume,
+                at,
+                source: crate::protocol::AudioSource::Url(url),
+                ..
+            } => Some(format!(
                 "stream {} {volume} {at:?}",
                 crate::protocol::padded_text(&url[..]).expect("a url")
             )),
@@ -124,4 +129,89 @@ fn sounds_and_audio_streams_go_to_the_player_alone() {
             "stop",
         ]
     );
+}
+
+#[test]
+fn an_audio_file_of_the_calling_resource_plays_in_place_of_a_url() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let (id, _sends) = h.run_in_dispatch(|host| {
+        host.start_resource_with_files(
+            "menu",
+            vec![("server.lua".into(), String::new())],
+            vec![
+                ("index.html".into(), b"<html></html>".to_vec()),
+                ("music/theme.mp3".into(), vec![0xFF; 64]),
+            ],
+            |_| {},
+        )
+        .expect("a resource with an audio file starts")
+    });
+    let generation = h.host.client_store().read().unwrap()["menu"].generation;
+    let (result, sends) = h.run_in_dispatch(|host| {
+        host.vm_of(id)
+            .expect("vm")
+            .load(
+                r#"
+                local p = dlmp.get_player(0)
+                assert(p:play_audio_stream("music/theme.mp3", { volume = 0.5 }) == true)
+                local ok, err = p:play_audio_stream("music/none.mp3")
+                assert(ok == nil and err:find("file"), err)
+                local ok2, err2 = dlmp.play_audio_stream(p, "index.html")
+                assert(ok2 == nil and err2:find("file"), err2)
+                local s = assert(dlmp.create_sound({ file = "music/theme.mp3", attach_to = p }))
+                assert(s:file() == "music/theme.mp3" and s:url() == nil)
+                local u = assert(dlmp.create_sound({ url = "https://radio.example.com/a.mp3", x = 0, y = 0, z = 3 }))
+                assert(u:url() == "https://radio.example.com/a.mp3" and u:file() == nil)
+                local ok3, err3 = dlmp.create_sound({ file = "music/none.mp3", attach_to = p })
+                assert(ok3 == nil and err3:find("file"), err3)
+                assert(not pcall(dlmp.create_sound, { url = "https://radio.example.com/a.mp3",
+                    file = "music/theme.mp3", attach_to = p }), "one source")
+                assert(not pcall(dlmp.create_sound, { attach_to = p }), "a source")
+                return "done"
+                "#,
+            )
+            .eval::<String>()
+            .expect("eval")
+    });
+    assert_eq!(result, "done");
+    let plays: Vec<_> = sends
+        .iter()
+        .filter_map(|s| match &s.packet {
+            Outbound::AudioStreamPlay { source, volume, .. } => Some((source.clone(), *volume)),
+            _ => None,
+        })
+        .collect();
+    let theme = crate::protocol::AudioSource::file("menu", generation, "music/theme.mp3").unwrap();
+    assert_eq!(plays, [(theme, 0.5)]);
+}
+
+#[test]
+fn a_resource_plays_no_audio_file_of_another() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    h.run_in_dispatch(|host| {
+        host.start_resource_with_files(
+            "menu",
+            vec![("server.lua".into(), String::new())],
+            vec![("music/theme.mp3".into(), vec![0xFF; 64])],
+            |_| {},
+        )
+        .expect("starts")
+    });
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "other",
+        r#"
+            dlmp.set_timer(50, 1, function()
+                local ok, err = dlmp.get_player(0):play_audio_stream("music/theme.mp3")
+                probe(tostring(ok) .. " " .. tostring(err ~= nil))
+            end)
+        "#,
+    );
+    let base = h.session.now();
+    let _sends = h.tick_timers(base + Duration::from_millis(60));
+    assert_eq!(*log.borrow(), vec!["nil true"]);
 }

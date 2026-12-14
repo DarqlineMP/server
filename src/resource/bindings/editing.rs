@@ -47,7 +47,7 @@ fn toml_to_lua(lua: &Lua, value: &toml::Value) -> mlua::Result<Value> {
             if list.is_empty() {
                 let mark = lua.create_table()?;
                 mark.raw_set(EMPTY_ARRAY_MARK, true)?;
-                t.set_metatable(Some(mark));
+                t.set_metatable(Some(mark))?;
             }
             Value::Table(t)
         }

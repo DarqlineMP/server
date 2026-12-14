@@ -2,6 +2,9 @@
 //! console. See docs/adr/0048-game-event-stream.md.
 
 use super::*;
+use crate::event::{ActorDamage, ActorDeath, PlayerDamage, PlayerDeath};
+use crate::resource::handles::LuaActor;
+use crate::sdk::ActorId;
 
 /// What the core answers a `select_group` naming an entity of another resource with.
 const STUDIO_FOREIGN: &str = "only zones of this map";
@@ -138,6 +141,22 @@ impl ResourceHost {
     /// The resource that created the object, if one did.
     fn object_owner(&self, object: ObjectId) -> Option<ResourceId> {
         self.registries.borrow().owned.owner_of(object)
+    }
+
+    fn actor_owner(&self, actor: ActorId) -> Option<ResourceId> {
+        self.registries.borrow().owned.owner_of(actor)
+    }
+
+    fn actor_handle(&self, id: ActorId) -> LuaActor {
+        LuaActor {
+            id,
+            ctx: self.dispatch.clone(),
+        }
+    }
+
+    // The actor for resource `rid` when it owns it (`owner`), nil for any other resource.
+    fn owned_actor(&self, actor: Option<ActorId>, owner: Option<ResourceId>, rid: ResourceId) -> Option<LuaActor> {
+        actor.filter(|_| owner == Some(rid)).map(|a| self.actor_handle(a))
     }
 
     /// One vehicle as a fresh handle for the given dispatch.
@@ -378,37 +397,86 @@ impl ResourceHost {
 
     /// `player_death(victim, killer|nil, weapon, body_part)` (ADR 0029); appended args keep 1-arg handlers working.
     /// Observe-only.
-    pub fn dispatch_player_death(&self, id: PlayerId, killer: Option<PlayerId>, weapon: u32, body_part: u32) {
-        let _ = self.dispatch_event_with("player_death", ElementId::Player(id.0), false, |lua| {
-            (
-                self.player_handle(id),
-                killer.map(|k| self.player_handle(k)),
-                weapon,
-                body_part,
-            )
-                .into_lua_multi(lua)
-        });
+    pub fn dispatch_player_death(&self, death: &PlayerDeath) {
+        let owner = death.actor.and_then(|a| self.actor_owner(a));
+        let _ =
+            self.dispatch_event_per_resource("player_death", ElementId::Player(death.player.0), false, |rid, lua| {
+                (
+                    self.player_handle(death.player),
+                    death.killer.map(|k| self.player_handle(k)),
+                    death.weapon,
+                    death.body_part,
+                    self.owned_actor(death.actor, owner, rid),
+                )
+                    .into_lua_multi(lua)
+            });
     }
 
-    /// `player_damage(victim, attacker|nil, weapon, body_part, amount)`, source = the victim. Observe-only.
-    pub fn dispatch_player_damage(
-        &self,
-        victim: PlayerId,
-        attacker: Option<PlayerId>,
-        weapon: u32,
-        body_part: u32,
-        amount: f32,
-    ) {
-        let _ = self.dispatch_event_with("player_damage", ElementId::Player(victim.0), false, |lua| {
-            (
-                self.player_handle(victim),
-                attacker.map(|a| self.player_handle(a)),
-                weapon,
-                body_part,
-                amount,
-            )
-                .into_lua_multi(lua)
-        });
+    /// `player_damage(victim, attacker|nil, weapon, body_part, amount, actor|nil)`, source = the victim; the actor whose
+    /// shot it was goes only to the resource that owns it. Observe-only.
+    pub fn dispatch_player_damage(&self, damage: &PlayerDamage) {
+        let owner = damage.actor.and_then(|a| self.actor_owner(a));
+        let _ = self.dispatch_event_per_resource(
+            "player_damage",
+            ElementId::Player(damage.victim.0),
+            false,
+            |rid, lua| {
+                (
+                    self.player_handle(damage.victim),
+                    damage.attacker.map(|a| self.player_handle(a)),
+                    damage.weapon,
+                    damage.body_part,
+                    damage.amount,
+                    self.owned_actor(damage.actor, owner, rid),
+                )
+                    .into_lua_multi(lua)
+            },
+        );
+    }
+
+    /// `actor_damage(actor, attacker, weapon, body_part, amount)` and `actor_death(actor, killer|nil, weapon, body_part)`
+    /// go only to the resource that owns the actor, as its other events do. Observe-only.
+    pub fn dispatch_actor_damage(&self, damage: &ActorDamage) {
+        let Some(owner) = self.actor_owner(damage.actor) else {
+            return;
+        };
+        let _ = self.dispatch_event_in(
+            Some(owner),
+            "actor_damage",
+            ElementId::ResourceRoot(owner),
+            false,
+            |_, lua| {
+                (
+                    self.actor_handle(damage.actor),
+                    self.player_handle(damage.attacker),
+                    damage.weapon,
+                    damage.body_part,
+                    damage.amount,
+                )
+                    .into_lua_multi(lua)
+            },
+        );
+    }
+
+    pub fn dispatch_actor_death(&self, death: &ActorDeath) {
+        let Some(owner) = self.actor_owner(death.actor) else {
+            return;
+        };
+        let _ = self.dispatch_event_in(
+            Some(owner),
+            "actor_death",
+            ElementId::ResourceRoot(owner),
+            false,
+            |_, lua| {
+                (
+                    self.actor_handle(death.actor),
+                    death.killer.map(|k| self.player_handle(k)),
+                    death.weapon,
+                    death.body_part,
+                )
+                    .into_lua_multi(lua)
+            },
+        );
     }
 
     /// `player_weapon_fire(player, weapon, x, y, z, hit_player, hit_vehicle, hit_object)`: x, y, z = the end of the ray, at
@@ -455,7 +523,7 @@ impl ResourceHost {
     /// `player_key_change(player, key, pressed)` per key that went down or up, in `PLAYER_KEY_NAMES` order. Observe-only.
     pub fn dispatch_player_key_change(&self, change: &PlayerKeyChange) {
         for (bit, key) in PLAYER_KEY_NAMES.iter().enumerate() {
-            let mask = 1u16 << bit;
+            let mask = 1u32 << bit;
             if (change.previous ^ change.current) & mask == 0 {
                 continue;
             }

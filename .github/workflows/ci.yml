@@ -35,7 +35,7 @@ jobs:
       - uses: JohnnyMorganz/stylua-action@76fd70c03e6340ceaf673366712db9b20560b402 # v5
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          version: 2.5.2
+          version: 2.7.0
           args: --check resources
       - uses: biomejs/setup-biome@77af1e9ce0cc32955e83b0c3e30c28ae3b81cab7 # v2
         with:

@@ -282,6 +282,7 @@ fn accepted_damage_surfaces_a_player_damage_event() {
         PlayerDamage {
             victim: PlayerId(1),
             attacker: Some(PlayerId(0)),
+            actor: None,
             weapon: 24,
             body_part: 3,
             amount: 25.0,
@@ -334,6 +335,7 @@ fn damage_report_with_non_positive_loss_is_dropped() {
         hp_after: 100.0,
         armor_after: 0.0,
         vital_rev: 0,
+        attacker_kind: 0,
     });
     assert!(s.handle(zero_loss, addr(2)).is_empty());
     assert_eq!(s.last_damage_seq(&addr(2)), 0, "a no-loss report is not accepted");
@@ -369,6 +371,7 @@ fn death_is_attributed_to_the_last_damager() {
         vec![PlayerDeath {
             player: PlayerId(1),
             killer: Some(PlayerId(0)),
+            actor: None,
             weapon: 24,
             body_part: 3,
         }]
@@ -400,6 +403,7 @@ fn death_has_no_killer_when_attacker_departed() {
         vec![PlayerDeath {
             player: PlayerId(1),
             killer: None,
+            actor: None,
             weapon: 24, // pose fallback
             body_part: 0,
         }]
@@ -416,6 +420,7 @@ fn environmental_damage_surfaces_player_damage_without_attacker() {
         vec![PlayerDamage {
             victim: PlayerId(0),
             attacker: None,
+            actor: None,
             weapon: 54,
             body_part: 3,
             amount: 25.0,

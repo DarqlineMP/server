@@ -306,12 +306,10 @@ fn route(session: &mut Session, resources: &mut ResourceHost, event: GameEvent, 
         GameEvent::PickupTouch(touch) => {
             dispatch(session, resources, out, |host| host.dispatch_pickup_interact(&touch))
         }
-        GameEvent::Damage(d) => dispatch(session, resources, out, |host| {
-            host.dispatch_player_damage(d.victim, d.attacker, d.weapon, d.body_part, d.amount)
-        }),
-        GameEvent::Death(d) => dispatch(session, resources, out, |host| {
-            host.dispatch_player_death(d.player, d.killer, d.weapon, d.body_part)
-        }),
+        GameEvent::Damage(d) => dispatch(session, resources, out, |host| host.dispatch_player_damage(&d)),
+        GameEvent::Death(d) => dispatch(session, resources, out, |host| host.dispatch_player_death(&d)),
+        GameEvent::ActorDamage(d) => dispatch(session, resources, out, |host| host.dispatch_actor_damage(&d)),
+        GameEvent::ActorDeath(d) => dispatch(session, resources, out, |host| host.dispatch_actor_death(&d)),
         GameEvent::Spawn(id) => dispatch(session, resources, out, |host| host.dispatch_player_spawn(id)),
         GameEvent::Pause(p) => dispatch(session, resources, out, |host| {
             host.dispatch_player_pause(p.player, p.paused)
@@ -615,6 +613,50 @@ mod tests {
                 "connecting neo",
                 "disconnect 0 replaced",
                 "connect 0 neo"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_player_handle_reads_the_address_of_its_own_connection_until_it_leaves() {
+        let mut h = Harness::new();
+        h.session.set_identity(crate::identity::Identity::from_seed([0x42; 32]));
+        let log = start(
+            &mut h,
+            r#"
+            local held
+            local function ip_of(p)
+                local ip, err = p:ip()
+                return tostring(ip) .. ", " .. tostring(err)
+            end
+            dlmp.add_event_handler("player_connecting", dlmp.root, function(_, ip)
+                probe("connecting " .. ip)
+            end)
+            dlmp.add_event_handler("player_connect", dlmp.root, function(p)
+                probe("connect " .. ip_of(p) .. " held " .. ip_of(held or p))
+                held = held or p
+            end)
+            dlmp.add_event_handler("player_disconnect", dlmp.root, function(p, reason)
+                probe("disconnect " .. reason .. " " .. ip_of(p))
+            end)
+            "#,
+        );
+        let hello = hello_proving(&h.session, name_field("neo"), 0x33);
+        for from in ["127.0.0.2:5555", "127.0.0.3:5555"] {
+            let from: SocketAddr = from.parse().expect("addr");
+            let (_, admitted) = admit(&mut h.session, &mut h.host, &hello, from);
+            assert!(admitted);
+            h.session.client_hello(&hello, from);
+            after_packet(&mut h.session, &mut h.host);
+        }
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "connecting 127.0.0.2",
+                "connect 127.0.0.2, nil held 127.0.0.2, nil",
+                "connecting 127.0.0.3",
+                "disconnect replaced nil, player 0 not found",
+                "connect 127.0.0.3, nil held nil, player 0 not found",
             ]
         );
     }

@@ -439,9 +439,11 @@ victim's speed (its vehicle's, if seated; m/s, capped at 60) × 0.15, plus 5 mor
 [f32 hp_after]            // health after the hit
 [f32 armor_after]         // armor after the hit
 [u16 vital_rev]           // revision of the last health / armor command the client had taken when the damage came (as Frame.vital_rev)
+[u8  attacker_kind]       // 0: attacker_id is a player (or NO_PLAYER); 1: a static actor, with attacker_token and shot_order 0
 ```
 
-Total: 47 bytes. A report with `hp_after <= 0` is not sent in this packet but as
+Total: 48 bytes. An `attacker_kind` above 1, or 1 with `attacker_id = NO_PLAYER` or a non-zero `attacker_token` or
+`shot_order`, drops the packet at decode. A report with `hp_after <= 0` is not sent in this packet but as
 [`LethalDamageReport`](#lethaldamagereport-0x44). The server identifies the victim by its game connection, drops
 non-finite numbers (NaN / Inf) at decode, then branches by the class of `weapon`:
 
@@ -491,6 +493,18 @@ vehicle that dealt the damage; credited if it is of the same generation, alive, 
 unwrecked vehicle in the victim's scope, within 25 of the victim by the last accepted position. A passenger, or a vehicle
 without a driver, gives no attacker.
 
+**A static actor's shot, `attacker_kind = 1`.** The bullet of an actor that fires
+([`ActorState`](world.md#actorstate-0xa8) `firing`). Credited if the actor is shown to the victim and in its scope,
+alive, stands (sits in no vehicle), fires, aims at a point or at a player still connected, and holds the reported
+`weapon`, a hand gun; and if the victim's path in the last 500 ms passed the line from the actor toward its target,
+extended to the weapon's range limit at the poor tier, within 3 + the victim's speed (m/s, capped at 60) × 0.15 + 0.1 ×
+its distance from the actor. Reports of one actor at one victim within half the weapon's fire interval at the poor tier
+count as one shot, up to its pellets (15 for a shotgun, 1 otherwise). The floor is that of a bullet of the weapon at the
+poor tier. `player_damage` comes with `attacker = nil` and the actor as its last argument, and the last damage names
+the actor, so a death it caused has no killer and names the actor; like environmental damage, it does not clear the
+vehicle killer window ([`VehicleExplode`](vehicles.md#vehicleexplode-0x3d))
+([ADR 0124](../adr/0124-actor-health-and-attacker-reported-hits.md)).
+
 **Environmental damage, `attacker_id = NO_PLAYER`, `attacker_token = 0`, `shot_order = 0`.** Damage no player dealt:
 drowning (`53`) and falls (`54`) always, and fire (`37`), explosions (`51`), ramming (`49`) and running over (`50`) when
 their source is not a remote player (the world, the victim itself, a vehicle without a driver). The victim sums it per
@@ -503,13 +517,14 @@ and with the cause in `weapon` (the last blow decides). Environmental damage doe
 **On success** the server **deduplicates** (a real shot is credited to a victim once: the server remembers the
 `(attacker_id, attacker_token, shot_order)` credited to it within the correlation window, up to 64, and rejects a report
 beyond them; plus a monotonic `damage_seq`; the state advances only for an accepted report); otherwise it rejects the
-report. An accepted report also raises the gamemode event `player_damage(victim, attacker, weapon, body_part, amount)`
+report. An accepted report also raises the gamemode event `player_damage(victim, attacker, weapon, body_part, amount, actor)`
 and stamps the victim's last damage `{attacker_id, attacker_token, weapon, body_part}`, from which the server derives the
 killer and weapon of the death. The report lowers the ledger by the rules of
 [Health accounting and death](#health-accounting-and-death); a sum of fire or environmental damage uses the `vital_rev`
 of its last tick.
 
-Example: [`damage_report.bin`](../fixtures/protocol/damage_report.bin).
+Example: [`damage_report.bin`](../fixtures/protocol/damage_report.bin),
+[`damage_report_actor.bin`](../fixtures/protocol/damage_report_actor.bin).
 
 ### LethalDamageReport (0x44)
 
@@ -521,12 +536,56 @@ Client → Server, on the [reliable event lane](README.md#reliable-event-lane) (
 [...]                     // the DamageReport fields after packet_id, in the same order
 ```
 
-Total: 51 bytes. A report after which the victim has `hp_after <= 0`: the same `DamageReport`, but on the reliable lane
+Total: 52 bytes. A report after which the victim has `hp_after <= 0`: the same `DamageReport`, but on the reliable lane
 and queued before the `DeathReport` of this death, so the server credits it before committing the death and a lost
 datagram cannot give the death to a previous attacker or to nobody. The server acknowledges the stream (`ServerAck`),
 discards a report with `hp_after > 0` and otherwise handles it as a `DamageReport`.
 
 Example: [`lethal_damage_report.bin`](../fixtures/protocol/lethal_damage_report.bin).
+
+### ActorDamage (0xD1)
+
+Client → Server, unreliable. The attacker's own hit on a vulnerable static actor
+([`ActorState`](world.md#actorstate-0xa8)): no client owns an actor, so the player whose bullet, blow, explosion or fire
+hit it reports what its game computed, and the server keeps the actor's health
+([ADR 0124](../adr/0124-actor-health-and-attacker-reported-hits.md)). Other clients report nothing.
+
+```
+[u8  packet_id = 0xD1]
+[u32 actor_id]
+[u32 shot_order]   // >= 1: the order of the attacker's WeaponShot (a bullet); 0: a blow, a gun butt, an explosion, fire or spray
+[u8  weapon]       // weapon id / damage cause, as in DamageReport
+[u8  body_part]    // 0..=9
+[f32 amount]       // the loss the attacker's game computed, before armor
+```
+
+Total: 15 bytes. A non-finite `amount` drops the packet at decode. A connection sends at most 64 at once and 120 a
+second; the server drops the rest unread. The server identifies the attacker by its game connection and credits the
+hit only when the attacker is spawned and alive, the actor is shown to it
+([`ActorState`](world.md#actorstate-0xa8)), vulnerable, alive and in the attacker's scope, `body_part` is 0..=9,
+`amount > 0`, and the attacker's own accepted action explains it:
+
+- **Bullet** (a hitscan weapon, `shot_order >= 1`): a recent accepted shot of the attacker with that `order` and
+  `weapon`, in the actor's scope, within the correlation window (500 ms), whose ray extended by 10 m passed within 3 of
+  the actor (within 8 + its vehicle's speed × 0.15 of a seated actor). One shot hits actors once in all, a shotgun's
+  up to 15 times, whichever actors the hits name. The loss is capped at 0.33 × the weapon's `damage` from the
+  properties the shot was accepted with, at the shooter's tier (within 5 s of a skill change, the higher of the two).
+- **Blow** (melee, or a hitscan weapon with `shot_order = 0`): as for a player victim, the attacker holds the weapon, is
+  not frozen, is within 6 of the actor and not over the melee cadence; one blow of one weapon on one actor counts at
+  most once per 200 ms (the client sums a chainsaw's continuous damage over that time). The loss is capped at the
+  strongest move of the combos the blow can come from, × 2.0 (the strongest strength) × 0.33: fists, knuckles and gun
+  butts strike in the attacker's server-owned fighting style, other weapons in their own combo, every weapon also in
+  the standard combo; with the standard style a fist takes at most 16.5.
+- **Explosion, fire, spray** (51, 37, 41, 42, `shot_order = 0`): an accepted cause of the attacker near the actor, by the
+  table of [`DamageReport`](#damagereport-0x0b); fire and spray count at most once per 200 ms per attacker and weapon,
+  with the loss capped at 25 each, an explosion at `2 × 200`. The cause's weapon goes to the event.
+
+Any other cause is dropped. An accepted hit takes the loss (`min(amount, cap)`) off the actor's armor, then its health,
+raises `actor_damage(actor, attacker, weapon, body_part, amount)` for the resource that owns the actor and records the
+attacker as the actor's last damage. A hit that leaves no health kills the actor: `actor_death(actor, killer, weapon,
+body_part)` follows and every viewer is shown it dead.
+
+Example: [`actor_damage.bin`](../fixtures/protocol/actor_damage.bin).
 
 ### GiveWeapon (0x16)
 

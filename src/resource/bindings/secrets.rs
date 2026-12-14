@@ -51,7 +51,7 @@ fn submit(
     Ok(ok_true())
 }
 
-fn password_ok(password: &mlua::String) -> Option<String> {
+fn password_ok(password: &mlua::LuaString) -> Option<String> {
     let text = password.to_str().ok()?;
     (1..=MAX_PASSWORD_LEN).contains(&text.len()).then(|| text.to_string())
 }
@@ -70,7 +70,7 @@ pub(crate) fn install(
     let reg = registries.clone();
     dlmp.set(
         "hash_password",
-        lua.create_function(move |lua, (password, callback): (mlua::String, Function)| {
+        lua.create_function(move |lua, (password, callback): (mlua::LuaString, Function)| {
             let Some(password) = password_ok(&password) else {
                 return fail(lua, BAD_PASSWORD);
             };
@@ -83,7 +83,7 @@ pub(crate) fn install(
     dlmp.set(
         "verify_password",
         lua.create_function(
-            move |lua, (password, hash, callback): (mlua::String, String, Function)| {
+            move |lua, (password, hash, callback): (mlua::LuaString, String, Function)| {
                 let Some(password) = password_ok(&password) else {
                     return fail(lua, BAD_PASSWORD);
                 };
@@ -119,7 +119,7 @@ pub(crate) fn install(
     let scope = name.to_string();
     dlmp.set(
         "seal",
-        lua.create_function(move |lua, text: mlua::String| {
+        lua.create_function(move |lua, text: mlua::LuaString| {
             let Some(secrets) = reg.borrow().secrets.clone() else {
                 return fail(lua, UNAVAILABLE);
             };

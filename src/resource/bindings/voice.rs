@@ -1,5 +1,7 @@
 //! `dlmp` bindings: voice channels and hearing distance.
 
+use crate::sdk::ChannelSound;
+
 use super::*;
 
 pub(super) fn install(
@@ -9,7 +11,8 @@ pub(super) fn install(
     registries: &SharedRegistries,
     dispatch: &SharedDispatch,
 ) -> mlua::Result<()> {
-    // dlmp.create_voice_channel({ name, nearby?, anyone_speaks? }) -> channel | nil, err. Both flags off by default.
+    // dlmp.create_voice_channel({ name, nearby?, anyone_speaks?, sound? }) -> channel | nil, err. Both flags off and the
+    // sound normal by default.
     let ctx = dispatch.clone();
     let reg = registries.clone();
     dlmp.set(
@@ -18,8 +21,18 @@ pub(super) fn install(
             let name: String = t.get("name")?;
             let nearby: Option<bool> = t.get("nearby")?;
             let anyone_speaks: Option<bool> = t.get("anyone_speaks")?;
+            let sound = match t.get::<Option<String>>("sound")?.as_deref() {
+                None | Some("normal") => ChannelSound::Normal,
+                Some("radio") => ChannelSound::Radio,
+                Some("phone") => ChannelSound::Phone,
+                Some(other) => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "voice channel sound '{other}' is not one of normal, radio, phone"
+                    )));
+                }
+            };
             let result = dispatch::read(&ctx, |api| {
-                api.add_voice_channel(&name, nearby.unwrap_or(false), anyone_speaks.unwrap_or(false))
+                api.add_voice_channel(&name, nearby.unwrap_or(false), anyone_speaks.unwrap_or(false), sound)
                     .map_err(|e| e.to_string())
             })?;
             created(lua, &reg, id, result, |cid| LuaVoiceChannel {

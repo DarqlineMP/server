@@ -642,8 +642,8 @@ pub fn nametag_distance_ok(distance: f32) -> bool {
     distance > 0.0 && distance <= MAX_NAMETAG_DISTANCE
 }
 
-// Key codes of input actions: Windows virtual-key codes (§ActionDeclare). A code outside this list or Esc is never
-// bindable; modifiers go with a real key only.
+// Key codes of input actions: Windows virtual-key codes, mouse buttons included (§ActionDeclare). A code outside this list
+// or Esc is never bindable; modifiers go with a real key only.
 pub(crate) const KEY_BACKSPACE: u8 = 0x08;
 pub(crate) const KEY_TAB: u8 = 0x09;
 pub(crate) const KEY_ENTER: u8 = 0x0D;
@@ -652,6 +652,7 @@ pub(crate) const KEY_SPACE: u8 = 0x20;
 pub(crate) const KEY_LEFT: u8 = 0x25;
 pub(crate) const KEY_DOWN: u8 = 0x28;
 pub(crate) const KEY_F1: u8 = 0x70;
+pub(crate) const KEY_F2: u8 = 0x71;
 pub(crate) const KEY_F5: u8 = 0x74;
 pub(crate) const KEY_F7: u8 = 0x76;
 pub(crate) const KEY_F8: u8 = 0x77;
@@ -660,8 +661,11 @@ pub(crate) const KEY_F12: u8 = 0x7B;
 pub(crate) const KEY_LEFT_SHIFT: u8 = 0xA0;
 pub(crate) const KEY_LEFT_CTRL: u8 = 0xA2;
 pub(crate) const KEY_LEFT_ALT: u8 = 0xA4;
+pub(crate) const KEY_MOUSE_LEFT: u8 = 0x01;
+pub(crate) const KEY_MOUSE_RIGHT: u8 = 0x02;
+pub(crate) const KEY_MOUSE_MIDDLE: u8 = 0x04;
 
-pub(crate) const NAMED_KEYS: [(&str, u8); 21] = [
+pub(crate) const NAMED_KEYS: [(&str, u8); 52] = [
     ("Backspace", KEY_BACKSPACE),
     ("Tab", KEY_TAB),
     ("Enter", KEY_ENTER),
@@ -683,6 +687,38 @@ pub(crate) const NAMED_KEYS: [(&str, u8); 21] = [
     ("RightShift", 0xA1),
     ("RightCtrl", 0xA3),
     ("RightAlt", 0xA5),
+    ("Numpad0", 0x60),
+    ("Numpad1", 0x61),
+    ("Numpad2", 0x62),
+    ("Numpad3", 0x63),
+    ("Numpad4", 0x64),
+    ("Numpad5", 0x65),
+    ("Numpad6", 0x66),
+    ("Numpad7", 0x67),
+    ("Numpad8", 0x68),
+    ("Numpad9", 0x69),
+    ("NumpadMultiply", 0x6A),
+    ("NumpadAdd", 0x6B),
+    ("NumpadSubtract", 0x6D),
+    ("NumpadDecimal", 0x6E),
+    ("NumpadDivide", 0x6F),
+    // The punctuation keys by their place on a US keyboard, whatever a layout prints on them.
+    ("Semicolon", 0xBA),
+    ("Equals", 0xBB),
+    ("Comma", 0xBC),
+    ("Minus", 0xBD),
+    ("Period", 0xBE),
+    ("Slash", 0xBF),
+    ("Backquote", 0xC0),
+    ("LeftBracket", 0xDB),
+    ("Backslash", 0xDC),
+    ("RightBracket", 0xDD),
+    ("Apostrophe", 0xDE),
+    ("MouseLeft", KEY_MOUSE_LEFT),
+    ("MouseRight", KEY_MOUSE_RIGHT),
+    ("MouseMiddle", KEY_MOUSE_MIDDLE),
+    ("MouseX1", 0x05),
+    ("MouseX2", 0x06),
 ];
 
 /// A key code the wire may carry: the Windows virtual-key code of a bindable key. Esc is nobody's.

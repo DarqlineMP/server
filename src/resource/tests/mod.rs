@@ -904,7 +904,7 @@ fn sandbox_baseline_strips_dangerous_globals() {
         assert(pairs ~= nil)
         assert(type ~= nil)
         assert(pcall ~= nil)
-        assert(string ~= nil and math ~= nil and table ~= nil)
+        assert(string ~= nil and math ~= nil and table ~= nil and utf8 ~= nil)
         assert(print ~= nil)
         "#,
     );
@@ -1050,6 +1050,7 @@ mod textures_runtime;
 // Screens of resources (ADR 0108).
 /// Effects of resources (ADR 0107).
 mod effects_runtime;
+mod hud_runtime;
 mod screens_runtime;
 
 /// `dlmp.http`: HTTPS requests seen from Lua (ADR 0076).
@@ -1061,6 +1062,16 @@ mod tasks_runtime;
 
 /// The resources' Lua time in `perf` and the slow call warning.
 mod lua_time_runtime;
+
+/// `dlmp.json`: the type mapping, round trips, caps and malformed JSON.
+mod json_runtime;
+
+/// `dlmp.base64_*`, `dlmp.url_encode`, `dlmp.sha256` and `dlmp.hmac_sha256`: the standard vectors, malformed input and
+/// the input limit.
+mod encoding_runtime;
+
+/// `dlmp.date` and `dlmp.time`: the calendar arithmetic, the carry of fields and the range of years.
+mod calendar_runtime;
 
 /// The string and table functions the time limit stops, against Lua's own.
 mod stdlib_runtime;

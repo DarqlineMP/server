@@ -5,14 +5,19 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use mlua::{Lua, MultiValue, Table, UserData, UserDataMethods, UserDataRef};
+use mlua::{Lua, MultiValue, Table, UserData, UserDataMethods, UserDataRef, Value};
 
 use super::world::{SLICE, World};
+use crate::protocol::ViewFieldValue;
+use crate::resource::json;
 
 /// How fast a virtual player walks, in m/s: a run, under the server's limit for a body on foot.
 const RUN_SPEED: f32 = 7.0;
 /// The longest `advance` takes in one call: a day.
 const MAX_ADVANCE_MS: f64 = 86_400_000.0;
+/// The latest calendar `set_unix_time` takes: the last second of the year 9999. The bound keeps `dlmp.unix_time` a Lua
+/// integer as the calendar runs on, and every whole number up to it is exact in an `f64`.
+const MAX_UNIX: f64 = 253_402_300_799.0;
 
 /// The world handle a test function gets.
 pub(super) struct WorldRef(pub Rc<RefCell<World>>);
@@ -47,6 +52,13 @@ impl UserData for WorldRef {
                 .borrow_mut()
                 .advance(Duration::from_secs_f64(ms / 1000.0))
                 .map_err(mlua::Error::runtime)
+        });
+        methods.add_method("set_unix_time", |_, this, unix: f64| {
+            if unix.fract() != 0.0 || !(0.0..=MAX_UNIX).contains(&unix) {
+                return fail(format!("set_unix_time takes whole unix seconds from 0 to {MAX_UNIX}"));
+            }
+            this.0.borrow_mut().set_unix_time(unix as u64);
+            Ok(())
         });
         methods.add_method(
             "call",
@@ -126,6 +138,45 @@ impl PlayerRef {
         world.send(self.index, packet).map_err(mlua::Error::runtime)
     }
 
+    fn view_action(&self, name: &str, args: Option<Table>) -> mlua::Result<()> {
+        enum Field {
+            Boolean(bool),
+            Number(f64),
+            String(String),
+        }
+        let mut owned = Vec::new();
+        if let Some(args) = args {
+            for pair in args.pairs::<String, Value>() {
+                let (key, value) = pair?;
+                let field = match value {
+                    Value::Boolean(b) => Field::Boolean(b),
+                    Value::Integer(i) => Field::Number(i as f64),
+                    Value::Number(n) => Field::Number(n),
+                    Value::String(s) => Field::String(s.to_str()?.to_string()),
+                    other => {
+                        return fail(format!(
+                            "field '{key}' is a {}: fields are booleans, numbers or strings",
+                            other.type_name()
+                        ));
+                    }
+                };
+                owned.push((key, field));
+            }
+        }
+        let fields: Vec<(String, ViewFieldValue)> = owned
+            .iter()
+            .map(|(key, field)| {
+                let value = match field {
+                    Field::Boolean(b) => ViewFieldValue::Boolean(*b),
+                    Field::Number(n) => ViewFieldValue::Number(*n),
+                    Field::String(s) => ViewFieldValue::String(s),
+                };
+                (key.clone(), value)
+            })
+            .collect();
+        self.send(|client| client.view_action(name, &fields).map_err(mlua::Error::runtime))
+    }
+
     fn action(&self, name: &str, pressed: bool) -> mlua::Result<()> {
         self.send(|client| match client.actions.get(name) {
             Some(&id) => Ok(client.action(id, pressed)),
@@ -190,6 +241,17 @@ impl UserData for PlayerRef {
         methods.add_method("leave", |_, this, ()| {
             this.world.borrow_mut().leave(this.index).map_err(mlua::Error::runtime)
         });
+        methods.add_method("view_action", |_, this, (name, args): (String, Option<Table>)| {
+            this.view_action(&name, args)
+        });
+        methods.add_method("answer_offer", |_, this, accept: bool| {
+            let now = this.world.borrow().now();
+            this.send(|client| {
+                client
+                    .answer_offer(accept, now)
+                    .map_or_else(|| fail(format!("no offer is shown to {}", client.name)), Ok)
+            })
+        });
 
         // What the client was told.
         methods.add_method("name", |_, this, ()| {
@@ -225,6 +287,36 @@ impl UserData for PlayerRef {
                 .messages
                 .last()
                 .map(|m| m.text.clone()))
+        });
+        methods.add_method("view", |lua, this, ()| {
+            let world = this.world.borrow();
+            let Some(view) = &world.client(this.index).view else {
+                return Ok(None);
+            };
+            let topics = lua.create_table()?;
+            for (topic, json) in &view.topics {
+                let value = json::decode(lua, json.as_bytes(), usize::MAX)?
+                    .map_err(|e| mlua::Error::runtime(format!("snapshot {topic}: {e}")))?;
+                topics.set(topic.as_str(), value)?;
+            }
+            let row = lua.create_table()?;
+            row.set("resource", view.resource.as_str())?;
+            row.set("entry", view.entry.as_str())?;
+            row.set("revision", view.revision)?;
+            row.set("topics", topics)?;
+            Ok(Some(row))
+        });
+        methods.add_method("offer", |lua, this, ()| {
+            let world = this.world.borrow();
+            let Some(offer) = world.client(this.index).shown_offer(world.now()) else {
+                return Ok(None);
+            };
+            let row = lua.create_table()?;
+            row.set("title", offer.title.as_str())?;
+            row.set("text", offer.text.as_str())?;
+            row.set("accept", offer.accept.as_str())?;
+            row.set("decline", offer.decline.as_str())?;
+            Ok(Some(row))
         });
         methods.add_method("pickups", |lua, this, ()| {
             let world = this.world.borrow();
@@ -288,7 +380,7 @@ pub(super) fn install_helpers(lua: &Lua) -> mlua::Result<()> {
     let print = lua.create_function(move |_, args: MultiValue| {
         let mut parts = Vec::with_capacity(args.len());
         for value in args {
-            parts.push(tostring.call::<mlua::String>(value)?.to_string_lossy());
+            parts.push(tostring.call::<mlua::LuaString>(value)?.to_string_lossy());
         }
         tracing::info!(target: "test", "{}", parts.join("\t"));
         Ok(())

@@ -6,7 +6,7 @@ use crate::resource::actions;
 use crate::resource::args;
 use crate::resource::dispatch::{self, SharedDispatch};
 use crate::roster::EntityKey;
-use crate::sdk::{TrainView, VehicleId, VehicleView};
+use crate::sdk::{NitroMode, TrainView, VehicleId, VehicleView};
 
 use super::players::{LuaPlayer, player_arg};
 
@@ -226,6 +226,19 @@ impl UserData for LuaVehicle {
         methods.add_method("nitro_charges", |lua, this, ()| {
             actions::read_or_gone(lua, &this.ctx, ("vehicle", this.id.0), |api| {
                 api.vehicle(this.id).map(|v| v.nitro)
+            })
+        });
+        methods.add_method("nitro_mode", |lua, this, ()| {
+            actions::read_or_gone(lua, &this.ctx, ("vehicle", this.id.0), |api| {
+                api.vehicle(this.id).map(|v| match v.nitro_mode {
+                    NitroMode::Charges => "charges",
+                    NitroMode::Hold => "hold",
+                })
+            })
+        });
+        methods.add_method("nitro_burning", |lua, this, ()| {
+            actions::read_or_gone(lua, &this.ctx, ("vehicle", this.id.0), |api| {
+                api.vehicle(this.id).map(|v| v.nitro_burning)
             })
         });
         methods.add_method("handling", |lua, this, ()| {

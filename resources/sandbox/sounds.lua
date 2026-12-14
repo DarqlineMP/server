@@ -4,6 +4,8 @@ local report = require("util").report
 local own = require("own_vehicles")
 
 local DEFAULT_URL = "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3"
+-- An audio file of this resource's client files: it comes from the server, so the client plays it without asking.
+local THEME = "sounds/theme.mp3"
 
 -- /sound <id> [here|me|car]: a game sound; "here" plays a world sound from where the caller stands, "me" on the caller
 -- and "car" on its vehicle, moving with it.
@@ -28,11 +30,15 @@ dlmp.add_command_handler("sound", function(player, id, where)
     return true
 end)
 
--- /stream <url> [volume 0..1] [here [distance]]: an audio stream; "here" leaves it where the caller stands.
+-- /stream <url|file> [volume 0..1] [here [distance]]: an audio stream from a URL or from an audio file of this
+-- resource ("file" plays sounds/theme.mp3); "here" leaves it where the caller stands.
 dlmp.add_command_handler("stream", function(player, url, volume, where, distance)
     if not url then
-        player:send_message("usage: /stream <url> [volume 0..1] [here [distance]]")
+        player:send_message("usage: /stream <url|file> [volume 0..1] [here [distance]]")
         return true
+    end
+    if url == "file" then
+        url = THEME
     end
     local opts = { volume = tonumber(volume) }
     if where == "here" then
@@ -52,8 +58,13 @@ end)
 -- The sounds each player placed, by player id.
 local placed = {}
 
-local function place(player, spec)
-    spec.url = spec.url or DEFAULT_URL
+-- `source` is a URL, "file" for sounds/theme.mp3, or none for DEFAULT_URL.
+local function place(player, spec, source)
+    if source == "file" then
+        spec.file = THEME
+    else
+        spec.url = source or DEFAULT_URL
+    end
     local sound, err = dlmp.create_sound(spec)
     if not sound then
         report(player, nil, err)
@@ -65,33 +76,32 @@ local function place(player, spec)
     player:send_message(string.format("sound %d placed", sound:id()))
 end
 
--- /carradio [url] [distance]: a stream on the caller's vehicle that everyone near it hears.
+-- /carradio [url|file] [distance]: a stream on the caller's vehicle that everyone near it hears.
 dlmp.add_command_handler("carradio", function(player, url, distance)
     local vehicle = own.own_vehicle(player)
     if vehicle then
-        place(player, { url = url, attach_to = vehicle, z = 0.5, distance = tonumber(distance) })
+        place(player, { attach_to = vehicle, z = 0.5, distance = tonumber(distance) }, url)
     end
     return true
 end)
 
--- /boombox [url] [distance]: a stream on the caller.
+-- /boombox [url|file] [distance]: a stream on the caller.
 dlmp.add_command_handler("boombox", function(player, url, distance)
-    place(player, { url = url, attach_to = player, distance = tonumber(distance) })
+    place(player, { attach_to = player, distance = tonumber(distance) }, url)
     return true
 end)
 
--- /radiohere [url] [distance]: a stream left where the caller stands, in its world.
+-- /radiohere [url|file] [distance]: a stream left where the caller stands, in its world.
 dlmp.add_command_handler("radiohere", function(player, url, distance)
     local x, y, z = player:position()
     place(player, {
-        url = url,
         x = x,
         y = y,
         z = z,
         distance = tonumber(distance),
         virtual_world = player:virtual_world(),
         interior = player:interior(),
-    })
+    }, url)
     return true
 end)
 

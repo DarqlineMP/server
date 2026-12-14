@@ -15,7 +15,7 @@ use crate::protocol::{
     MAX_TIME_HOURS, MAX_TIME_MINUTES, MAX_WEATHER, ModelPhysics, ObjectMaterial, SurfaceProperties, actor_heading_ok,
     is_actor_weapon, model_draw_distance_ok, model_hours_ok, object_offset_ok, object_rotation_ok, object_scale_ok,
 };
-use crate::protocol::{pickup_pos_in_world, pos_in_world};
+use crate::protocol::{MAX_VITAL_SET, pickup_pos_in_world, pos_in_world};
 use crate::roster::{LookKey, ModelDrawDistance, TooManyModelHours, TooManyModelPhysics, TooManySurfaceProperties};
 use crate::send::Send;
 use crate::world_scope::WorldScope;
@@ -98,6 +98,14 @@ pub struct ActorParams {
     pub heading: f32,
     pub scope: WorldScope,
     pub on_ground: bool,
+}
+
+/// An actor's health and armor, which the server alone keeps, and whether it lies dead.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActorVitals {
+    pub health: f32,
+    pub armor: f32,
+    pub dead: bool,
 }
 
 /// What an actor aims its weapon at: a world point, or a player it follows on every copy.
@@ -340,6 +348,8 @@ impl ServerApi<'_> {
             seat: None,
             on_ground: params.on_ground,
             clothes: crate::clothing::default_outfit(),
+            vulnerable: false,
+            firing: false,
         };
         let (id, sends) = self.roster.add_actor(spec).ok_or(ApiError::TooManyActors)?;
         Ok((ActorId(id), sends))
@@ -472,6 +482,77 @@ impl ServerApi<'_> {
         self.roster
             .edit_actor(id.0, |spec| spec.aim = aim)
             .ok_or(ApiError::ActorNotFound(id))
+    }
+
+    /// The actor's health, armor and whether it lies dead. None for no such actor.
+    pub fn actor_vitals(&self, id: ActorId) -> Option<ActorVitals> {
+        self.roster.actor_life(id.0).map(|life| ActorVitals {
+            health: life.health,
+            armor: life.armor,
+            dead: life.dead,
+        })
+    }
+
+    /// Sets the health of a living actor, finite and within `0..=MAX_VITAL_SET`; 0 kills it, with the last damage of its
+    /// life as the killer.
+    pub fn set_actor_health(&mut self, id: ActorId, health: f32) -> Result<Vec<Send>, ApiError> {
+        self.set_actor_vitals(id, Some(health), None)
+    }
+
+    /// Sets the armor of a living actor, finite and within `0..=MAX_VITAL_SET`.
+    pub fn set_actor_armor(&mut self, id: ActorId, armor: f32) -> Result<Vec<Send>, ApiError> {
+        self.set_actor_vitals(id, None, Some(armor))
+    }
+
+    fn set_actor_vitals(
+        &mut self,
+        id: ActorId,
+        health: Option<f32>,
+        armor: Option<f32>,
+    ) -> Result<Vec<Send>, ApiError> {
+        for value in health.into_iter().chain(armor) {
+            if !value.is_finite() || !(0.0..=MAX_VITAL_SET).contains(&value) {
+                return Err(ApiError::InvalidVital(value));
+            }
+        }
+        match self.roster.set_actor_vitals(id.0, health, armor) {
+            None => Err(ApiError::ActorNotFound(id)),
+            Some(None) => Err(ApiError::ActorDead(id)),
+            Some(Some(sends)) => Ok(sends),
+        }
+    }
+
+    /// Stands the actor up with full health and no armor, alive where it is, its weapon, aim and animation kept; on a
+    /// living actor it only restores those.
+    pub fn respawn_actor(&mut self, id: ActorId) -> Result<Vec<Send>, ApiError> {
+        self.roster.respawn_actor(id.0).ok_or(ApiError::ActorNotFound(id))
+    }
+
+    /// Makes the actor take damage from players' weapons, blows, explosions and fire, or none.
+    pub fn set_actor_vulnerable(&mut self, id: ActorId, vulnerable: bool) -> Result<Vec<Send>, ApiError> {
+        self.edit_actor_spec(id, |spec| spec.vulnerable = vulnerable)
+    }
+
+    /// Makes the actor fire its weapon at its aim target on every client while it stands, aims, lives and holds a hand
+    /// gun, or stop.
+    pub fn set_actor_firing(&mut self, id: ActorId, firing: bool) -> Result<Vec<Send>, ApiError> {
+        self.edit_actor_spec(id, |spec| spec.firing = firing)
+    }
+
+    /// Whether the actor takes damage and whether it fires. None for no such actor.
+    pub fn actor_combat(&self, id: ActorId) -> Option<(bool, bool)> {
+        self.roster.actor_spec(id.0).map(|spec| (spec.vulnerable, spec.firing))
+    }
+
+    // Changes the actor under a new revision only when `change` changed it.
+    fn edit_actor_spec(&mut self, id: ActorId, change: impl Fn(&mut ActorSpec)) -> Result<Vec<Send>, ApiError> {
+        let mut spec = self.roster.actor_spec(id.0).ok_or(ApiError::ActorNotFound(id))?;
+        let before = spec;
+        change(&mut spec);
+        if spec == before {
+            return Ok(Vec::new());
+        }
+        self.roster.edit_actor(id.0, change).ok_or(ApiError::ActorNotFound(id))
     }
 
     /// What the actor aims at. The outer `None` is no such actor.

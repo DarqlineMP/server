@@ -1,6 +1,7 @@
 //! The shipped demo gamemode: the hub, spawn and respawn policy, loadout, pickups, score and chat, the garage, the
 //! routes, the intercept and the records.
 
+use crate::event::PlayerDeath;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -453,7 +454,15 @@ fn player_death_records_decision_and_replies() {
         host_addr(1),
     );
     // Unattributed death (killer None): the demo replies once to the victim (respawn message); the HUD gets the row.
-    let sends = run_event(&mut demo.h, |h| h.dispatch_player_death(PlayerId(0), None, 24, 0));
+    let sends = run_event(&mut demo.h, |h| {
+        h.dispatch_player_death(&PlayerDeath {
+            player: PlayerId(0),
+            killer: None,
+            actor: None,
+            weapon: 24,
+            body_part: 0,
+        })
+    });
     let replies = sends
         .iter()
         .filter(|s| matches!(s.packet, Outbound::ServerMessage { .. }));
@@ -479,7 +488,13 @@ fn player_death_scores_kill_and_sends_kill_feed() {
 
     // Victim (1) killed by (0) with weapon 24 -> kill-feed to both + the victim's respawn message.
     let sends = run_event(&mut demo.h, |h| {
-        h.dispatch_player_death(PlayerId(1), Some(PlayerId(0)), 24, 3)
+        h.dispatch_player_death(&PlayerDeath {
+            player: PlayerId(1),
+            killer: Some(PlayerId(0)),
+            actor: None,
+            weapon: 24,
+            body_part: 3,
+        })
     });
     let msgs: Vec<String> = sends
         .iter()
@@ -627,7 +642,15 @@ fn the_city_menu_moves_to_the_chosen_city_and_deaths_respawn_there() {
         },
         a,
     );
-    demo.event(|h| h.dispatch_player_death(PlayerId(0), None, 24, 0));
+    demo.event(|h| {
+        h.dispatch_player_death(&PlayerDeath {
+            player: PlayerId(0),
+            killer: None,
+            actor: None,
+            weapon: 24,
+            body_part: 0,
+        })
+    });
     demo.h.session.advance(Duration::from_secs(6));
     let respawn = demo
         .h
@@ -795,9 +818,13 @@ fn a_time_trial_runs_through_the_route_and_scores() {
         .api()
         .put_player_in_vehicle(PlayerId(0), vehicle, 0)
         .expect("seated");
+    // The lap is the step time from the start to the last checkpoint.
+    const LEG_MS: u64 = 7_525;
+    const LAP_MS: u64 = LEG_MS * ROUTE_STEPS as u64;
     let mut sends = Vec::new();
     for _ in 0..ROUTE_STEPS {
         assert_eq!(demo.blips(), 1, "the next checkpoint is on the radar");
+        demo.wait(Duration::from_millis(LEG_MS));
         sends = demo.enter_checkpoint(0);
     }
     assert_eq!(demo.blips(), 0);
@@ -810,9 +837,10 @@ fn a_time_trial_runs_through_the_route_and_scores() {
         }),
         "the finish is announced"
     );
+    let lap = format!("{}:{:02}.{:03}", LAP_MS / 60_000, LAP_MS / 1000 % 60, LAP_MS % 1000);
     let lines = messages(&sends);
     assert!(
-        lines.iter().any(|l| l.starts_with("Los Santos route: 0:0")),
+        lines.contains(&format!("Los Santos route: {lap}. /hub returns to the hub.")),
         "the time is reported: {lines:?}"
     );
     assert_eq!(demo.vehicles(), MAP_VEHICLES, "the run's vehicle is gone");
@@ -830,7 +858,7 @@ fn a_time_trial_runs_through_the_route_and_scores() {
         _ => None,
     });
     assert!(
-        rows.is_some_and(|r| r.contains("10") && r.contains("0:0")),
+        rows.is_some_and(|r| r.contains("10") && r.contains(&lap)),
         "the session's score"
     );
 }
@@ -848,7 +876,15 @@ fn a_route_ends_on_timeout_death_and_departure_without_leftovers() {
     assert!(clean(&mut demo), "after the timeout");
 
     demo.start_trial(0);
-    let sends = demo.event(|h| h.dispatch_player_death(PlayerId(0), None, 54, 0));
+    let sends = demo.event(|h| {
+        h.dispatch_player_death(&PlayerDeath {
+            player: PlayerId(0),
+            killer: None,
+            actor: None,
+            weapon: 54,
+            body_part: 0,
+        })
+    });
     assert!(messages(&sends).contains(&"The route is over: you died.".to_owned()));
     assert!(clean(&mut demo), "after the death");
 
@@ -953,7 +989,15 @@ fn the_intercept_van_changes_drivers_and_its_deliverer_wins() {
     demo.leave_wheel(0, van);
     assert!(demo.checkpoints(0).is_empty(), "nobody drives");
     // A death takes a participant out of the event: it is free for another activity at once.
-    demo.event(|h| h.dispatch_player_death(PlayerId(0), None, 54, 0));
+    demo.event(|h| {
+        h.dispatch_player_death(&PlayerDeath {
+            player: PlayerId(0),
+            killer: None,
+            actor: None,
+            weapon: 54,
+            body_part: 0,
+        })
+    });
     demo.start_trial(0);
     assert_eq!(demo.vehicles(), MAP_VEHICLES + 2, "the van and the trial's vehicle");
     demo.command(0, "city ls");

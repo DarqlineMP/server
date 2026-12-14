@@ -1,5 +1,5 @@
 //! What the gamemode passes for a vehicle: the spec it is created from, its variant, its switchable params and doors,
-//! its params for one player, and the winch kinds of a helicopter.
+//! its params for one player, the winch kinds of a helicopter and how its nitro burns.
 
 /// The caller-supplied description of a vehicle to create (the roster assigns the id and takes the scope).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,6 +43,17 @@ pub enum VehicleDoor {
     FrontRight,
     RearLeft,
     RearRight,
+}
+
+/// How the nitro of a vehicle burns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NitroMode {
+    /// Charge by charge, as the game burns it: a press lights a charge for 20 s, and the next one lights once the tank
+    /// has refilled.
+    #[default]
+    Charges,
+    /// While its pilot holds the Nitro key, going out on the release, with no charges spent.
+    Hold,
 }
 
 /// The gamemode's params of one vehicle for one player alone.

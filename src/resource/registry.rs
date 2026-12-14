@@ -288,6 +288,8 @@ pub(crate) struct Registries {
     /// Functions resources expose to each other, resolved from the
     /// manifest `exports` list right after a resource's scripts run.
     pub exports: Vec<ExportEntry>,
+    /// Each running resource's name and `[server] dependencies`: a resource it depends on may import it (ADR 0027).
+    pub dependencies: Vec<(ResourceId, String, Vec<String>)>,
     /// Storage requests waiting for their answer. A stop drops the ones with a callback, which never runs; a write
     /// nobody waits for stays, so its failure is still logged.
     pub storage_calls: Vec<StorageCall>,
@@ -322,6 +324,13 @@ impl Registries {
     pub(crate) fn next_seq(&mut self) -> u64 {
         self.seq += 1;
         self.seq
+    }
+
+    /// Whether `resource` runs and lists `dependency` in its `[server] dependencies`.
+    pub(crate) fn depends_on(&self, resource: &str, dependency: &str) -> bool {
+        self.dependencies
+            .iter()
+            .any(|(_, name, deps)| name == resource && deps.iter().any(|d| d == dependency))
     }
 
     /// Export lookup by (resource, function) name; lazy, so a handle heals after the target reloads.
@@ -468,6 +477,7 @@ impl Registries {
         // Dropping the export records releases this resource's `Lua`+`Function`
         // clones, breaking the refcount cycle that kept its VM alive.
         self.exports.retain(|e| e.resource != id);
+        self.dependencies.retain(|(r, _, _)| *r != id);
         self.storage_calls.retain(|c| c.resource != id || c.callback.is_none());
         self.web_auth.retain(|w| w.resource != id);
         self.secret_calls.retain(|c| c.resource != id);

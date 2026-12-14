@@ -261,3 +261,52 @@ timer = dlmp.set_timer(1000, 0, function()
     end
 end)
 ```
+
+### Elapsed time
+
+`dlmp.uptime_ms()` returns the time of the current server step in whole milliseconds since the server started. It never
+goes back, so the difference of two readings is how long something in the game took, such as a lap. Every call within
+one server step returns the same value. It starts again from zero after a restart: date what must outlive one on the
+calendar. Like every call that reads the game, it works in handlers and timers but not at the top level of a script.
+
+```lua
+-- `runs[id]` holds the player's own `start` and `finish` checkpoints, created when the player signs up.
+local runs = {}
+
+dlmp.add_event_handler("checkpoint_enter", dlmp.root, function(player, checkpoint)
+    local run = runs[player:id()]
+    if not run then
+        return
+    end
+    if checkpoint:id() == run.start:id() then
+        run.started_ms = dlmp.uptime_ms()
+    elseif checkpoint:id() == run.finish:id() and run.started_ms then
+        local lap_ms = dlmp.uptime_ms() - run.started_ms
+        run.started_ms = nil
+        -- ... report lap_ms
+    end
+end)
+```
+
+### The calendar
+
+`dlmp.unix_time()` returns the server's calendar in whole unix seconds (UTC). It dates what a timer cannot hold across a
+restart, such as the end of a season or a cooldown kept in storage. Every call within one server step returns the same
+value. The calendar follows the computer's clock, which may be set back, so measure delays with timers.
+
+[`dlmp.date`](../../resources/.types/dlmp.lua#dlmp.date) turns unix seconds into a date and a time of day at a fixed UTC
+offset in minutes, and [`dlmp.time`](../../resources/.types/dlmp.lua#dlmp.time) turns a date back into unix seconds. The
+offset does not follow daylight saving, and the sandbox has no `os.date` or `os.time`, which would read the computer's
+time zone. A field out of its range carries into the next one, so date arithmetic adds to a field:
+
+```lua
+-- Monday 00:00 at UTC+3 after `now`. Monday is weekday 1.
+local function next_monday(now)
+    local today = dlmp.date(now, 180)
+    return dlmp.time({ year = today.year, month = today.month, day = today.day + 8 - today.weekday }, 180)
+end
+
+local d = dlmp.date(dlmp.unix_time(), 180)
+local MONTHS = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
+print(string.format("%d %s %d, %02d:%02d", d.day, MONTHS[d.month], d.year, d.hour, d.minute))
+```

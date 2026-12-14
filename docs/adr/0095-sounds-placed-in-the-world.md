@@ -1,6 +1,7 @@
 # Sounds placed in the world are elements, and a game sound can follow an entity
 
-Status: Accepted (2026-12-04)
+Status: Accepted (2026-12-04); revised 2026-12-13: a sound plays a URL or an audio file of its resource, and a file
+needs no consent.
 
 ## Context
 
@@ -21,8 +22,10 @@ frame and stops it when the entity is deleted.
 ## Decision
 
 - **A sound is a new element family**, created with `dlmp.create_sound` and removed with `dlmp.destroy_sound`, by its
-  owner's stop, with the entity it is on, or with the only player who hears it. It plays an audio stream from a URL at a
-  volume and is heard up to a distance of at most 500 m. It stands at a point of a world scope or at an offset from a
+  owner's stop, with the entity it is on, or with the only player who hears it. It plays an audio stream at a volume
+  and is heard up to a distance of at most 500 m. The stream comes from a URL or from an audio file among the client
+  files of the resource that creates the sound ([ADR 0049](0049-resource-client-files-and-views.md)); a resource names
+  no file of another. The same two sources serve `player:play_audio_stream`. It stands at a point of a world scope or at an offset from a
   player, vehicle, object or actor, and then takes that entity's scope. A sound never changes; a resource destroys it
   and creates another.
 - **The server decides who hears a sound.** A player hears the 4 nearest sounds of its scope within their distance, and a
@@ -32,7 +35,9 @@ frame and stops it when the entity is deleted.
 - **The client places the sound** on its copy of the entity every frame and only plays it. The command stream of
   `player:play_audio_stream` keeps its own slot beside the 4.
 - **The player's consent covers placed sounds** the same way as the command stream: the client asks about each host
-  once a session, at most three hosts a session, and plays nothing from a host the player has not allowed.
+  of a URL once a session, at most three hosts a session, and plays nothing from a host the player has not allowed. A
+  file needs no consent: it comes from the server the player is connected to, which already knows the player's address,
+  and no third party learns of it. The setting that turns streams off silences files too.
 - **`player:play_sound` takes an entity in place of a point.** Only the world sounds of the catalog can follow an entity;
   the game carries such a sound with the entity, and the client plays nothing when the entity is not streamed to it.
   Interface sounds and music tracks are refused.
@@ -41,7 +46,9 @@ frame and stops it when the entity is deleted.
 
 - MTA scripts that attach `playSound3D` to an element map to `dlmp.create_sound` with `attach_to`
   ([From MTA](../migration/mta.md)). A sound that only some players hear needs one sound per player.
-- A created sound is not always heard: the player may have turned streams off or not allowed the host. The server is not
-  told.
+- A created sound is not always heard: the player may have turned streams off or not allowed the host, or the
+  resource's files may still be downloading. The server is not told.
+- A gamemode that ships its music as files plays it to every player at once, with no question first, but every player
+  downloads it on connect, within the limits of client files.
 - A sound on an entity that a client has not yet created is silent there until the entity appears.
 - Pause, seek and a change of volume have no counterpart yet.

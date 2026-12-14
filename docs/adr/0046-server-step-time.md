@@ -1,6 +1,6 @@
 # Domain code does not read the clock: every server step has one time
 
-Status: Accepted (2026-11-05)
+Status: Accepted (2026-11-05); revised 2026-12-13: resources read the step time (`dlmp.uptime_ms`) and calendar (`dlmp.unix_time`)
 
 ## Context
 
@@ -14,11 +14,13 @@ single-threaded per step, so nothing requires each decision to have its own time
 - **Step time:** one `Instant` per server step: receiving a packet, a timer tick, a lifecycle transition, a deadline, a
   console command. Only the server loop sets it, at the entry of the step (`Session::set_now`); it never goes back.
   `Session`, `Roster`, the server facade, `event_dispatch` and Lua timers read it; domain modules receive it as a
-  parameter.
+  parameter. A resource reads it with `dlmp.uptime_ms`, in whole milliseconds since the server started, and measures
+  how long something in the game took without the calendar, which may go back.
 - **It lives in one place,** the `Roster`. `Session` sets and reads it there; the facade sees it through the `Roster`.
 - **Calendar time follows the step too.** The loop anchors a wall-clock reading (unix seconds) at start and on every
   tick. Everything dated on the calendar (the expiry of a web sign-in token or a ban, the `saved_at` stamp of a saved map,
-  the realtime mode of the world clock) is the step time converted through that anchor.
+  the realtime mode of the world clock, the calendar a resource reads with `dlmp.unix_time`) is the step time converted
+  through that anchor. A headless test sets the anchor as a change of the computer's clock would.
 - **Only limits on real execution read the real clock:** the server loop (step time, timer schedule, uptime), the time
   limit of a Lua callback, the time limit of a storage statement, log throttling, and the rate and flood limits of the
   control connections and the voice relay, which run off the server loop and have no step. They bound how long code

@@ -503,6 +503,12 @@ impl UserData for LuaPlayer {
                 None => actions::fail(lua, &format!("player {} not found", this.id.0)),
             }
         });
+        methods.add_method("ip", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.player_ip(this.id()))? {
+                Some(ip) => Ok((ip.to_string().into_lua(lua)?, Value::Nil)),
+                None => actions::fail(lua, &format!("player {} not found", this.id.0)),
+            }
+        });
         // Nil without an err: no sample yet, or nobody aimed at.
         methods.add_method("ping", |lua, this, ()| {
             let found = dispatch::read(&this.ctx, |api| {
@@ -830,7 +836,8 @@ impl UserData for LuaPlayer {
         );
         methods.add_method(
             "play_audio_stream",
-            |lua, this, (url, opts): (String, Option<Table>)| {
+            |lua, this, (source, opts): (String, Option<Table>)| {
+                let source = args::parse_stream_source(lua, source)?;
                 let (volume, at) = match &opts {
                     Some(t) => {
                         let pos = args::parse_sound_pos(t.get("x")?, t.get("y")?, t.get("z")?)?;
@@ -845,7 +852,9 @@ impl UserData for LuaPlayer {
                     }
                     None => (1.0, None),
                 };
-                actions::act(lua, &this.ctx, |api| api.play_audio_stream(this.id(), &url, volume, at))
+                actions::act(lua, &this.ctx, |api| {
+                    api.play_audio_stream(this.id(), &source, volume, at)
+                })
             },
         );
         methods.add_method("stop_audio_stream", |lua, this, ()| {

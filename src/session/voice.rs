@@ -2,7 +2,7 @@
 //! the route changes for the relay.
 
 use crate::event::{GameEvent, PlayerVoice};
-use crate::protocol::{Outbound, VoiceChannel};
+use crate::protocol::{MAX_VOICE_OCCLUSION, Outbound};
 use crate::sdk::PlayerId;
 use crate::send::Send;
 use crate::voice::plane::Refresh;
@@ -20,6 +20,13 @@ impl Session {
     /// whether voice is on or not.
     pub fn set_voice_distance(&mut self, distance: f32) {
         self.voice.plane.set_default_distance(distance);
+    }
+
+    /// How strongly the players' clients muffle a voice behind an obstacle or in a closed car, in percent up to
+    /// `MAX_VOICE_OCCLUSION`; 0 turns it off: the config's `[voice] occlusion` and `occlusion_strength`. Set at startup:
+    /// a player learns it with its next `VoicePolicy`, which it gets on joining.
+    pub fn set_voice_occlusion(&mut self, occlusion: u8) {
+        self.voice.occlusion = occlusion.min(MAX_VOICE_OCCLUSION);
     }
 
     /// The game connections whose frames the relay took since the last call, at the step time.
@@ -64,21 +71,18 @@ impl Session {
             .plane
             .pass(roster.now(), refresh, |players| roster.voice_players(players));
         self.raise_voice_edges();
+        let occlusion = self.voice.occlusion;
         out.into_iter()
             .filter_map(|output| match output {
-                Output::Policy { key, may_transmit } => self
-                    .roster
-                    .send_voice(key, |event_id| Outbound::VoicePolicy { event_id, may_transmit }),
-                Output::Channels { key, channels } => {
-                    let channels: Vec<VoiceChannel> = channels
-                        .into_iter()
-                        .map(|(id, name)| VoiceChannel { id, name })
-                        .collect();
-                    self.roster.send_voice(key, |event_id| Outbound::VoiceChannels {
-                        event_id,
-                        channels: channels.clone(),
-                    })
-                }
+                Output::Policy { key, may_transmit } => self.roster.send_voice(key, |event_id| Outbound::VoicePolicy {
+                    event_id,
+                    may_transmit,
+                    occlusion,
+                }),
+                Output::Channels { key, channels } => self.roster.send_voice(key, |event_id| Outbound::VoiceChannels {
+                    event_id,
+                    channels: channels.clone(),
+                }),
             })
             .collect()
     }

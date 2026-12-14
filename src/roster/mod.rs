@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use tracing::warn;
 
-use crate::actors::{ActorAnim, ActorSeat, ActorSeatError, ActorSpec, Actors, HeldActor, VehiclePlaces};
+use crate::actors::{ActorAnim, ActorLife, ActorSeat, ActorSeatError, ActorSpec, Actors, HeldActor, VehiclePlaces};
 use crate::anticheat::{
     HitLedger, MoveCheck, MoveLimits, PathSpeed, Pose, PoseHistory, PositionHistory, SUSPICION_INTERVAL,
     SuspicionClass, Unfelt, dist2_segments,
@@ -27,8 +27,8 @@ use crate::dialogs::{
 };
 use crate::effects::{EffectLimit, EffectOwner, EffectSpec, Effects};
 use crate::event::{
-    CheckpointEvent, ColshapeEntity, ColshapeEvent, DisconnectReason, OfferEvent, PlayerActionInput, PlayerDeath,
-    PlayerStreamChange, PlayerSuspicion, PlayerWaypoint, ServerEvent, SpectateLoss, SpectateTarget,
+    ActorDeath, CheckpointEvent, ColshapeEntity, ColshapeEvent, DisconnectReason, OfferEvent, PlayerActionInput,
+    PlayerDeath, PlayerStreamChange, PlayerSuspicion, PlayerWaypoint, ServerEvent, SpectateLoss, SpectateTarget,
     VehicleSyncerChange, WorldMarkerEvent,
 };
 use crate::event::{EventStream, GameEvent};
@@ -36,7 +36,7 @@ use crate::event::{EventStream, GameEvent};
 use crate::handshake::random_nonzero;
 use crate::hud::{HudOwner, HudPacket, HudState, HudTarget};
 use crate::id_hash::{IdMap, IdSet};
-use crate::ids::{CheckpointId, ColshapeId, ObjectId, OfferId, PlayerId, VehicleId, WorldMarkerId};
+use crate::ids::{ActorId, CheckpointId, ColshapeId, ObjectId, OfferId, PlayerId, VehicleId, WorldMarkerId};
 use crate::input_actions::DEFAULT_PLATFORM_KEYS;
 use crate::objects::{LANDING_OBJECTS_REQUIRED, ObjectPass, ParentPlace, ShotMark, ShownObject};
 use crate::objects::{ObjectEditError, ObjectParent, ObjectParents, ObjectSpec, ObjectViewer, Objects};
@@ -49,7 +49,7 @@ use crate::protocol::{
     ANIM_NAME_LEN, CAMERA_FIXED, CAMERA_FREE, CAMERA_OWN, CAMERA_SPECTATE, CAMERA_SPECTATE_VEHICLE,
     CHAT_BUBBLE_TEXT_LEN, CHAT_LEN, CHAT_SEGMENTS, ChatSegment, DEFAULT_DEATH_POSE, DEFAULT_FIGHTING_STYLE,
     DIALOG_BODY_LEN, DIALOG_BUTTON_LEN, DIALOG_FORM, DIALOG_TABLE, DIALOG_TITLE_LEN, DRIVEBY_ON_FOOT,
-    DRIVEBY_WEAPON_COUNT, Frame, GARAGE_COUNT, HANDLING_PROPERTIES, HANDLING_SUSPENSION_LOWER,
+    DRIVEBY_WEAPON_COUNT, FRAME_KEYS, Frame, GARAGE_COUNT, HANDLING_PROPERTIES, HANDLING_SUSPENSION_LOWER,
     HANDLING_SUSPENSION_UPPER, JET_ANGLE_MAX, JET_STRAFE_MAX, KEEPALIVE_NO_RTT, KEY_FIRE, MAX_MONEY,
     MAX_PARACHUTE_STAGE, MAX_SPECIAL_ACTION, MAX_VEHICLE_DIRT, MAX_WEAPON_AMMO, MIN_MONEY, NAME_LEN,
     NAMETAG_DEFAULT_DISTANCE, NAMETAG_TEXT_LEN, NO_AIM_TARGET, NO_PLAYER, OCCUPANCY_DENY, OCCUPANCY_ENTER,
@@ -61,9 +61,9 @@ use crate::protocol::{
     VEHICLE_PARAM_HAS_SIREN, VEHICLE_PARAM_LIGHTS, VEHICLE_PARAM_LOCKED, VEHICLE_PARAM_MAGNET, VEHICLE_PARAM_OBJECTIVE,
     VEHICLE_PARAM_SIREN, VEHICLE_PARAM_SMALL_MAGNET, VEHICLE_PLATE_LEN, VEHICLE_TRANSFORM_FROZEN,
     VEHICLE_TRANSFORM_MOVE, VEHICLE_TRANSFORM_POS, VEHICLE_TRANSFORM_ROT, VEHICLE_TRANSFORM_TURN,
-    VEHICLE_TUNING_TAXI_LIGHT, VehicleDamageStatus, VehicleState, WEAPON_EXPLOSION, WEAPON_EXTINGUISHER,
-    WEAPON_FLAMETHROWER, WEAPON_PROPERTIES, WEAPON_PROPERTY_DAMAGE, WEAPON_ROCKET_HS, WEAPON_SKILL_COUNT,
-    WEAPON_SKILL_STD, WEAPON_SPRAYCAN, is_area_damage_weapon, is_continuous_damage_weapon,
+    VEHICLE_TUNING_NITRO_HOLD, VEHICLE_TUNING_TAXI_LIGHT, VehicleDamageStatus, VehicleState, WEAPON_EXPLOSION,
+    WEAPON_EXTINGUISHER, WEAPON_FLAMETHROWER, WEAPON_PROPERTIES, WEAPON_PROPERTY_DAMAGE, WEAPON_ROCKET_HS,
+    WEAPON_SKILL_COUNT, WEAPON_SKILL_STD, WEAPON_SPRAYCAN, is_area_damage_weapon, is_continuous_damage_weapon,
     is_environment_damage_weapon, is_hitscan_weapon, is_melee_weapon, is_vehicle_damage_weapon, is_vehicle_ordnance,
 };
 use crate::protocol::{DEFAULT_GRAVITY, MAX_PLAYER_STAT, ObjectMaterial, PlayerTraits};
@@ -86,7 +86,7 @@ use crate::spawn::SpawnPoint;
 use crate::vehicle_handling;
 use crate::vehicle_models;
 use crate::vehicle_tuning;
-use crate::vehicles::{PlayerVehicleParams, VehicleParam, VehicleSpec, VehicleVariant, Winch};
+use crate::vehicles::{NitroMode, PlayerVehicleParams, VehicleParam, VehicleSpec, VehicleVariant, Winch};
 use crate::views::OpenView;
 use crate::vitals::{ReportVitals, Vital, VitalLedger};
 use crate::water;
@@ -101,6 +101,7 @@ use crate::world_elements::{
 };
 use crate::world_scope::WorldScope;
 
+mod actor_combat;
 mod auth;
 mod camera;
 mod clients;
@@ -112,6 +113,7 @@ pub(crate) use deadlines::DeathWatch;
 use deadlines::PlayerDeadlines;
 mod draw_distances;
 mod entity_textures;
+mod hud_pages;
 pub(crate) use entity_textures::{EntityKey, EntitySurface, SurfaceLayer, TextureTarget};
 mod animations;
 pub(crate) use animations::AnimationReplacement;
@@ -148,6 +150,7 @@ mod views;
 mod waypoint;
 mod weapon_rules;
 
+pub(crate) use actor_combat::*;
 pub(crate) use auth::*;
 pub(crate) use camera::*;
 pub(crate) use clients::*;
@@ -156,6 +159,7 @@ pub(crate) use damage::*;
 pub(crate) use draw_distances::*;
 pub(crate) use edit::*;
 pub(crate) use entities::*;
+pub(crate) use hud_pages::HudError;
 pub(crate) use input::*;
 pub(crate) use model_handling::*;
 pub(crate) use model_hours::TooManyModelHours;
@@ -179,6 +183,8 @@ pub(crate) use weapon_rules::WEAPON_PROPERTY_REV_GRACE;
 pub(crate) struct Roster {
     // The step time (ADR 0046): set by `Session` at the start of each server step, read instead of the clock.
     now: Instant,
+    // The step time of the server's start: `uptime_ms` counts from it.
+    started: Instant,
     // While the server loop is behind, each viewer gets one in this many of a subject's frames; 1 is all of them.
     frame_share: u32,
     // The wall clock, unix seconds at an instant, anchored by the server loop: what the step time is in unix seconds.
@@ -315,6 +321,11 @@ pub(crate) struct Roster {
     screen_data: HashMap<u16, BTreeMap<String, screens::ScreenSnapshot>>,
     screen_cameras: HashMap<u16, screens::PlacedCamera>,
     screen_rev: u32,
+    // The latest snapshot of each topic of each HUD page for all players, by resource name (ADR 0123); the revision the
+    // last snapshot for anyone took, and the one the last snapshot for all players took.
+    hud_data: HashMap<String, BTreeMap<String, screens::ScreenSnapshot>>,
+    hud_rev: u32,
+    hud_global_rev: u32,
     // The animation blocks of the running resources and their numbers, and the next number to try (ADR 0088).
     resource_anim_blocks: Vec<animations::ResourceAnimationBlock>,
     next_anim_block: u16,
@@ -378,6 +389,7 @@ impl Roster {
         let mut sends = self.stream_changes(part);
         let now = self.now;
         self.reconcile_screens(now, &mut sends);
+        self.reconcile_huds(now, &mut sends);
         self.reconcile_effect_values(now, &mut sends);
         sends.extend(self.release_spawn_grants());
         self.clear_static_latches();
@@ -396,6 +408,7 @@ impl Roster {
     pub(crate) fn new(now: Instant) -> Self {
         Self {
             now,
+            started: now,
             frame_share: 1,
             wall: (now, 0),
             last_clock_resync: now,
@@ -476,6 +489,9 @@ impl Roster {
             screen_data: HashMap::new(),
             screen_cameras: HashMap::new(),
             screen_rev: 0,
+            hud_data: HashMap::new(),
+            hud_rev: 0,
+            hud_global_rev: 0,
             resource_anim_blocks: Vec::new(),
             next_anim_block: 1,
             anim_replacements: HashMap::new(),
@@ -501,6 +517,11 @@ impl Roster {
     /// Ends every connection's open reliable bundle: what was enqueued so far leaves for the wire.
     pub(crate) fn seal_reliable(&mut self) {
         self.lanes.seal_all();
+    }
+
+    /// The step time in whole milliseconds since the server started: monotonic, unlike the calendar.
+    pub(crate) fn uptime_ms(&self) -> u64 {
+        u64::try_from(self.now.duration_since(self.started).as_millis()).unwrap_or(u64::MAX)
     }
 
     /// The wall clock read `unix` seconds at `at`.
@@ -914,6 +935,10 @@ impl Roster {
             sent_screen_data: HashMap::new(),
             sent_screen_cameras: HashMap::new(),
             screens_seen: None,
+            hud_own: HashMap::new(),
+            sent_hud: HashMap::new(),
+            huds_seen: None,
+            hud_dirty: false,
             sent_replacements: HashMap::new(),
             look_choices: HashMap::new(),
             sent_looks: HashMap::new(),
@@ -1014,6 +1039,7 @@ impl Roster {
                 GameEvent::Death(PlayerDeath {
                     player: PlayerId(id),
                     killer: ctx.killer.map(PlayerId),
+                    actor: ctx.actor.map(ActorId),
                     weapon: ctx.weapon,
                     body_part: ctx.body_part,
                 }),
@@ -1362,7 +1388,7 @@ impl Roster {
         self.clients.by_id(driver)?.player.world_bounds
     }
 
-    fn driver_inactive(&self, vehicle_id: u32) -> bool {
+    pub(crate) fn driver_inactive(&self, vehicle_id: u32) -> bool {
         self.vehicles
             .get(vehicle_id)
             .and_then(|v| v.occupants[0])

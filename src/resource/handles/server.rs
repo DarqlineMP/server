@@ -103,7 +103,15 @@ impl UserData for LuaPending {
                 id: this.resource,
                 name: &this.resource_name,
             };
-            crate::resource::bindings::open_view(lua, &owner, this.id, &t, callbacks, &this.ctx, &this.registries)
+            crate::resource::bindings::open_view(
+                lua,
+                &owner,
+                this.id,
+                (&t, false),
+                callbacks,
+                &this.ctx,
+                &this.registries,
+            )
         });
         // `{ticket, origin}`: a one-time ticket for the auth site `provider` and where that site is; the assertion that
         // spends the ticket calls `on_identity(provider, subject)` or `on_identity(nil, reason)`. A new ticket replaces

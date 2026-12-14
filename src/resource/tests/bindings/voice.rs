@@ -21,12 +21,20 @@ fn a_voice_channel_belongs_to_its_resource_and_reports_who_joins_and_leaves() {
                         probe("leave " .. channel:name() .. " " .. player:id())
                     end)
                     function make()
-                        radio = assert(dlmp.create_voice_channel({ name = "Radio", nearby = true, anyone_speaks = true }))
+                        radio = assert(dlmp.create_voice_channel({
+                            name = "Radio", nearby = true, anyone_speaks = true, sound = "radio",
+                        }))
                         team = assert(dlmp.create_voice_channel({ name = "Team" }))
-                        return radio:nearby() and radio:anyone_speaks() and not team:nearby()
+                        local phone = assert(dlmp.create_voice_channel({ name = "Phone", sound = "phone" }))
+                        local sounds = radio:sound() == "radio" and team:sound() == "normal" and phone:sound() == "phone"
+                        assert(dlmp.destroy_voice_channel(phone))
+                        return sounds and radio:nearby() and radio:anyone_speaks() and not team:nearby()
                             and not team:anyone_speaks() and team:name() == "Team" and tostring(team) ~= tostring(radio)
                     end
                     function bad_spec() return (pcall(dlmp.create_voice_channel, {})) end
+                    function bad_sound()
+                        return (pcall(dlmp.create_voice_channel, { name = "Echo", sound = "echo" }))
+                    end
                     function bad_name()
                         local long, err = dlmp.create_voice_channel({ name = string.rep("r", 33) })
                         local empty, err2 = dlmp.create_voice_channel({ name = "" })
@@ -78,6 +86,7 @@ fn a_voice_channel_belongs_to_its_resource_and_reports_who_joins_and_leaves() {
 
     assert!(call(&mut h, "make"));
     assert!(!call(&mut h, "bad_spec"), "no name is a Lua error");
+    assert!(!call(&mut h, "bad_sound"), "an unknown sound is a Lua error");
     assert!(call(&mut h, "bad_name"), "a bad name is nil, err");
     assert!(!call(&mut h, "bad_handle"), "another family's handle is a Lua error");
     assert!(call(&mut h, "join"));

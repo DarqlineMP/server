@@ -6,13 +6,15 @@
 mod actions;
 mod args;
 mod bindings;
+mod calendar;
 mod dispatch;
 mod elements;
+mod encoding;
 mod events;
 pub(crate) mod files;
 mod handles;
 mod host;
-mod json;
+pub(crate) mod json;
 mod lua_time;
 mod manifest;
 mod marshal;
@@ -253,16 +255,16 @@ impl Default for ResourceHost {
 /// the globals or a metamethod: both are the resource's to change, and code they would run here has no time limit.
 struct ContextValues {
     dlmp: Table,
-    event_name: mlua::String,
-    source: mlua::String,
-    this_resource: mlua::String,
+    event_name: mlua::LuaString,
+    source: mlua::LuaString,
+    this_resource: mlua::LuaString,
     resource: Value,
     resource_name: String,
-    events: RefCell<HashMap<String, mlua::String>>,
+    events: RefCell<HashMap<String, mlua::LuaString>>,
 }
 
 impl ContextValues {
-    fn event(&self, lua: &Lua, event: &str) -> mlua::Result<mlua::String> {
+    fn event(&self, lua: &Lua, event: &str) -> mlua::Result<mlua::LuaString> {
         if let Some(name) = self.events.borrow().get(event) {
             return Ok(name.clone());
         }

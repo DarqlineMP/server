@@ -25,13 +25,13 @@ local BLIP_COLOR, BLIP_SIZE, FINISH_ICON = 0xFFC850, 1.25, 53
 
 -- city id -> the ids of its checkpoint templates, in order.
 local routes = {}
--- player id -> its run: { city, step, vehicle, checkpoint, blip, timer, clock, race }. `clock.started_ms` is the start
--- time.
+-- player id -> its run: { city, step, vehicle, checkpoint, blip, timer, started_ms, race }. `started_ms` is the
+-- `dlmp.uptime_ms` of the start.
 local runs = {}
 -- The lobby of the next race: { city, members = { Player, ... }, timer }. It stays until its timer, also when everyone
 -- leaves, so joining and leaving cannot announce a new lobby to everybody again and again.
 local lobby
--- The race under way: { city, running, finished, started_ms }.
+-- The race under way: { city, running, finished }.
 local race
 
 local function status(player, text)
@@ -96,13 +96,13 @@ local function give(player, run)
 end
 
 -- Seats the player in a frozen vehicle at the point and starts the countdown to the start.
-local function begin(player, city, point, model, clock)
+local function begin(player, city, point, model)
     local vehicle, err = garage.drive(player, model, point)
     if not vehicle then
         return nil, err
     end
     dlmp.set_vehicle_frozen(vehicle, true)
-    local run = { city = city, step = 0, vehicle = vehicle, clock = clock }
+    local run = { city = city, step = 0, vehicle = vehicle }
     runs[player:id()] = run
     status(player, "get ready")
     dlmp.show_countdown(player, { duration_ms = READY_MS, label = "Get ready" })
@@ -112,6 +112,7 @@ end
 local function go(player, run)
     dlmp.set_vehicle_frozen(run.vehicle, false)
     run.step = 1
+    run.started_ms = dlmp.uptime_ms()
     give(player, run)
     dlmp.show_countdown(player, { duration_ms = TIME_LIMIT_MS, label = run.city.name .. " route" })
     run.timer = dlmp.set_timer(TIME_LIMIT_MS, 1, function()
@@ -119,16 +120,10 @@ local function go(player, run)
     end)
 end
 
-local function stamp(clock)
-    store.now(function(ms)
-        clock.started_ms = ms
-    end)
-end
-
 local PLACES = { "1st", "2nd", "3rd" }
 
 local function finish(player, run)
-    local city, clock = run.city, run.clock
+    local city, elapsed = run.city, dlmp.uptime_ms() - run.started_ms
     local place
     if run.race then
         run.race.finished = run.race.finished + 1
@@ -136,39 +131,27 @@ local function finish(player, run)
     end
     release(player, run)
     activity.clear(player)
-    local same, identity = store.same(player), store.identity(player)
-    store.now(function(ms)
-        local who = same()
-        local elapsed = ms and clock.started_ms and ms - clock.started_ms
-        if elapsed and elapsed <= 0 then
-            elapsed = nil -- the storage's clock was set back during the run
-        end
-        local improved = store.finish(identity, city.id, elapsed, who)
+    local identity = store.identity(player)
+    local improved = store.finish(identity, city.id, elapsed, player)
+    if place == 1 then
+        store.win(identity)
+    end
+    score.add_points(player, place and RACE_POINTS[math.min(place, #RACE_POINTS)] or TRIAL_POINTS)
+    score.add_time(player, elapsed)
+    local result = score.format_time(elapsed)
+    if improved then
+        result = result .. ", your new best"
+    end
+    local title = "Finished"
+    if place then
+        title = (PLACES[place] or (place .. "th")) .. " place"
         if place == 1 then
-            store.win(identity)
+            local text = string.format("%s won the %s race", player:name(), city.name)
+            dlmp.add_notification(dlmp.root, { text = text })
         end
-        if not who then
-            return
-        end
-        local result = elapsed and score.format_time(elapsed) or "no time"
-        score.add_points(who, place and RACE_POINTS[math.min(place, #RACE_POINTS)] or TRIAL_POINTS)
-        if elapsed then
-            score.add_time(who, elapsed)
-        end
-        if improved then
-            result = result .. ", your new best"
-        end
-        local title = "Finished"
-        if place then
-            title = (PLACES[place] or (place .. "th")) .. " place"
-            if place == 1 then
-                local text = string.format("%s won the %s race", who:name(), city.name)
-                dlmp.add_notification(dlmp.root, { text = text })
-            end
-        end
-        dlmp.show_announcement(who, { title = title, subtitle = result, duration_ms = 5000 })
-        who:send_message(string.format("%s route: %s. /hub returns to the hub.", city.name, result))
-    end)
+    end
+    dlmp.show_announcement(player, { title = title, subtitle = result, duration_ms = 5000 })
+    player:send_message(string.format("%s route: %s. /hub returns to the hub.", city.name, result))
 end
 
 dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
@@ -229,15 +212,13 @@ function M.trial(player)
     if not ok then
         return nil, err
     end
-    local clock = {}
     local run
-    run, err = begin(player, city, spawn.grid(city)[1], garage.model_of(player), clock)
+    run, err = begin(player, city, spawn.grid(city)[1], garage.model_of(player))
     if not run then
         activity.clear(player)
         return nil, err
     end
     run.timer = dlmp.set_timer(READY_MS, 1, function()
-        stamp(clock)
         go(player, run)
     end)
     return true
@@ -269,7 +250,7 @@ local function start_race()
     for index, player in ipairs(members) do
         local run, err
         if activity.join(player, RACE, leave) then
-            run, err = begin(player, city, spawn.grid(city)[index], RACE_MODEL, started)
+            run, err = begin(player, city, spawn.grid(city)[index], RACE_MODEL)
         end
         if run then
             run.race = started
@@ -287,9 +268,6 @@ local function start_race()
         return
     end
     race = started
-    dlmp.set_timer(READY_MS, 1, function()
-        stamp(started)
-    end)
 end
 
 --- The lobby as `{ city, count }`, or nil; and whether a race is under way.

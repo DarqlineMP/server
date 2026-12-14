@@ -9,7 +9,7 @@ use tracing::{debug, warn};
 
 use super::{Send, Session};
 use crate::protocol::Inbound;
-use crate::roster::StudioActionIn;
+use crate::roster::{ActorDamageClaim, StudioActionIn};
 
 // An admission function takes its packet's fields as arguments, however many the packet has.
 #[allow(clippy::too_many_arguments)]
@@ -244,6 +244,25 @@ impl Session {
                 ("LethalDamageReport", self.lethal_damage_report(from, event_id, report))
             }
             Inbound::DamageReport(body) => ("DamageReport", self.damage_report(from, body)),
+            Inbound::ActorDamage {
+                actor_id,
+                shot_order,
+                weapon,
+                body_part,
+                amount,
+            } => (
+                "ActorDamage",
+                self.actor_damage(
+                    from,
+                    ActorDamageClaim {
+                        actor: actor_id,
+                        shot_order,
+                        weapon: u32::from(weapon),
+                        body_part: u32::from(body_part),
+                        amount,
+                    },
+                ),
+            ),
             Inbound::RespawnRequest => ("RespawnRequest", self.respawn_request(from)),
             Inbound::RequestSpawn => ("RequestSpawn", self.request_spawn(from)),
             Inbound::VehicleEnter {

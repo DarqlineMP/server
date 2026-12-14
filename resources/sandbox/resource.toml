@@ -15,4 +15,9 @@ files = [
     "ui/secure-login.js",
     "ui/secure-totp.html",
     "ui/secure-totp.js",
+    "ui/hud.html",
+    "ui/hud.js",
+    "ui/hud.css",
+    "sounds/theme.mp3",
 ]
+hud = "ui/hud.html"

@@ -91,6 +91,8 @@ pub(super) struct ShotRecord {
     pub(super) scope: WorldScope, // where it was fired: a report is credited only in that scope
     // The least a hit of it takes off a player (`weapons::bullet_damage_floor`), by the properties it was fired with.
     pub(super) floor: f32,
+    // The most a hit of it takes off an actor (`weapons::bullet_loss_cap`), at the stronger tier it may have fired at.
+    pub(super) cap: f32,
 }
 
 pub(super) struct AreaCause {
@@ -216,7 +218,7 @@ impl CombatState {
         min_interval: Duration,
         pace: Option<Duration>,
         view_age: Duration,
-        floor: f32,
+        (floor, cap): (f32, f32),
         now: Instant,
     ) -> bool {
         if self.last_shot_order.is_some_and(|o| order <= o)
@@ -244,6 +246,7 @@ impl CombatState {
             view_age,
             scope,
             floor,
+            cap,
         });
         true
     }
@@ -323,6 +326,7 @@ impl CombatState {
                     view_age: Duration::ZERO,
                     scope,
                     floor,
+                    cap: floor + 2.0 * weapons::FLOOR_MARGIN,
                 });
             }
         }

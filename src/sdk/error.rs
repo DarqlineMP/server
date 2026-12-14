@@ -57,6 +57,8 @@ pub enum ApiError {
     TooManyVehicles,
     TooManyPickups,
     ActorNotFound(ActorId),
+    /// A health or armor command on an actor that lies dead: `respawn_actor` stands it up.
+    ActorDead(ActorId),
     TooManyActors,
     InvalidActorHeading(f32),
     EffectNotFound(EffectId),
@@ -127,6 +129,8 @@ pub enum ApiError {
     UnknownEntityImage,
     /// A snapshot for a screen of the calling resource was refused (ADR 0108).
     Screen(crate::roster::screens::ScreenError),
+    /// A snapshot for the HUD page of the calling resource was refused (ADR 0123).
+    Hud(crate::roster::HudError),
     InvalidTextureName,
     /// The resource model has no material of that name.
     UnknownModelMaterial(u32),
@@ -386,6 +390,7 @@ impl fmt::Display for ApiError {
             ApiError::TooManyVehicles => write!(f, "too many vehicles (the server holds {MAX_ELEMENTS})"),
             ApiError::TooManyPickups => write!(f, "too many pickups (the server holds {MAX_ELEMENTS})"),
             ApiError::ActorNotFound(id) => write!(f, "no such actor id {}", id.0),
+            ApiError::ActorDead(id) => write!(f, "actor id {} is dead", id.0),
             ApiError::TooManyActors => write!(f, "too many actors (the server holds {MAX_ACTORS})"),
             ApiError::InvalidActorHeading(h) => write!(
                 f,
@@ -680,6 +685,7 @@ impl fmt::Display for ApiError {
                 "no image or screen of that name: one of [images] or [screens] of this resource, or <resource>.<name> of                  a running resource"
             ),
             ApiError::Screen(e) => write!(f, "{e}"),
+            ApiError::Hud(e) => write!(f, "{e}"),
             ApiError::InvalidTextureName => write!(
                 f,
                 "no texture name: the game's texture name of [a-z0-9_-], or a pattern of one with * and ?, 1..63 bytes, \

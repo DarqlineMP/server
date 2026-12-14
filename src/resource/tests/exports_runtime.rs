@@ -120,11 +120,127 @@ fn import_is_gated_on_declared_dependencies() {
         super::eval_bool(&host, undeclared, "return dlmp.exports == nil"),
         "the raw exports table is not a public surface"
     );
+}
 
-    // With dependency gating plus an acyclic start graph, unbounded export
-    // recursion is structurally impossible (a resource cannot import itself,
-    // and a -> b -> a would be a start cycle), so the internal depth guard is
-    // now a pure defensive backstop rather than a reachable path.
+// A coordinator that modes plug into: it imports a mode when the mode registers.
+const HUB: &str = "\
+        local modes = {}\n\
+        function register(name) modes[name] = dlmp.import(name) return modes[name].greet('hub') end\n\
+        function ask(name) return modes[name].greet('again') end\n\
+        function pong() return modes.mode.ping() end\n";
+const MODE: &str = "\
+        local hub = dlmp.import('hub')\n\
+        function greet(who) return 'hello ' .. who end\n\
+        function start() return hub.register('mode') end\n\
+        function ping() return hub.pong() end\n";
+
+#[test]
+fn a_resource_imports_a_running_resource_that_depends_on_it() {
+    let mut host = ResourceHost::new();
+    let hub = start_spec(&mut host, "hub", HUB, &[], &["register", "ask", "pong"]).expect("hub");
+    let mode = start_spec(&mut host, "mode", MODE, &["hub"], &["greet", "start", "ping"]).expect("mode");
+    start_spec(&mut host, "other", "function greet() return 'no' end", &[], &["greet"]).expect("other");
+
+    assert!(
+        super::eval_bool(&host, mode, "return start() == 'hello hub'"),
+        "the mode calls the hub, which calls the mode back within the same call"
+    );
+    assert!(
+        super::eval_bool(&host, hub, "return ask('mode') == 'hello again'"),
+        "the hub keeps calling the mode through its proxy"
+    );
+    assert!(
+        !call_ok(&host, hub, "return dlmp.import('other')"),
+        "a resource that does not depend on the hub is not importable"
+    );
+}
+
+#[test]
+fn a_dependent_is_importable_from_its_resource_start_on() {
+    let mut host = ResourceHost::new();
+    let hub = start_spec(&mut host, "hub", HUB, &[], &["register", "ask", "pong"]).expect("hub");
+
+    let at_load = "\
+        local hub = dlmp.import('hub')\n\
+        function greet(who) return 'hello ' .. who end\n\
+        local ok, err = pcall(hub.register, 'early')\n\
+        refused = not ok and tostring(err):find('nor a running resource', 1, true) ~= nil\n";
+    let early = start_spec(&mut host, "early", at_load, &["hub"], &["greet"]).expect("early");
+    assert!(
+        super::eval_bool(&host, early, "return refused"),
+        "a dependent whose scripts still load cannot be imported"
+    );
+
+    let on_start = "\
+        local hub = dlmp.import('hub')\n\
+        function greet(who) return 'hello ' .. who end\n\
+        dlmp.add_event_handler('resource_start', dlmp.resource_root, function() answer = hub.register('late') end)\n";
+    let late = start_spec(&mut host, "late", on_start, &["hub"], &["greet"]).expect("late");
+    assert!(
+        super::eval_bool(&host, late, "return answer == 'hello hub'"),
+        "a dependent announcing itself from resource_start is called back at once"
+    );
+
+    let failing = "\
+        local hub = dlmp.import('hub')\n\
+        function greet(who) return 'hello ' .. who end\n\
+        dlmp.add_event_handler('resource_start', dlmp.resource_root, function() hub.register('broken') error('no') end)\n";
+    assert!(start_spec(&mut host, "broken", failing, &["hub"], &["greet"]).is_err());
+    assert!(
+        !call_ok(&host, hub, "return ask('broken')"),
+        "a dependent whose start failed is not callable"
+    );
+}
+
+#[test]
+fn a_dependents_proxy_follows_its_runs_and_its_manifest() {
+    let mut host = ResourceHost::new();
+    let hub = start_spec(&mut host, "hub", HUB, &[], &["register", "ask", "pong"]).expect("hub");
+    let mode = start_spec(&mut host, "mode", MODE, &["hub"], &["greet", "start", "ping"]).expect("mode");
+    assert!(super::eval_bool(&host, mode, "return start() == 'hello hub'"));
+
+    host.stop_resource(mode).expect("stop mode");
+    assert!(
+        !call_ok(&host, hub, "return ask('mode')"),
+        "a call into a stopped dependent fails"
+    );
+    assert!(
+        !call_ok(&host, hub, "return dlmp.import('mode')"),
+        "a stopped dependent is not importable"
+    );
+
+    let mode = start_spec(&mut host, "mode", MODE, &["hub"], &["greet", "start", "ping"]).expect("mode again");
+    assert!(
+        super::eval_bool(&host, hub, "return ask('mode') == 'hello again'"),
+        "the same proxy works again once the dependent runs with the dependency"
+    );
+
+    host.stop_resource(mode).expect("stop mode");
+    start_spec(&mut host, "mode", "function greet() return 'hi' end", &[], &["greet"]).expect("mode without the hub");
+    assert!(
+        super::eval_bool(
+            &host,
+            hub,
+            "local ok, err = pcall(ask, 'mode') return not ok and tostring(err):find('no longer depends', 1, true) ~= nil"
+        ),
+        "a dependent that dropped the dependency is no longer callable"
+    );
+}
+
+#[test]
+fn calls_back_and_forth_stop_at_the_nesting_cap() {
+    let mut host = ResourceHost::new();
+    start_spec(&mut host, "hub", HUB, &[], &["register", "ask", "pong"]).expect("hub");
+    let mode = start_spec(&mut host, "mode", MODE, &["hub"], &["greet", "start", "ping"]).expect("mode");
+    assert!(super::eval_bool(&host, mode, "return start() == 'hello hub'"));
+    assert!(
+        super::eval_bool(
+            &host,
+            mode,
+            "local ok, err = pcall(ping) return not ok and tostring(err):find('nesting exceeded', 1, true) ~= nil"
+        ),
+        "endless mutual calls raise the nesting error instead of exhausting the stack"
+    );
 }
 
 #[test]
@@ -217,8 +333,10 @@ fn every_shipped_resource_plans_on_its_own() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
     let host = ResourceHost::new();
     for entry in std::fs::read_dir(&root).expect("resources dir") {
-        let dir = entry.expect("entry").path();
-        if !dir.join("resource.toml").is_file() {
+        let entry = entry.expect("entry");
+        let dir = entry.path();
+        // A link is a resource of another tree that a developer mounted here, not one the server ships.
+        if entry.file_type().expect("file type").is_symlink() || !dir.join("resource.toml").is_file() {
             continue;
         }
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();

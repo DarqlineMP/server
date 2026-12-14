@@ -131,6 +131,13 @@ pub(crate) struct Client {
     pub(super) sent_screen_data: HashMap<u16, HashMap<String, u32>>,
     pub(super) sent_screen_cameras: HashMap<u16, u32>,
     pub(super) screens_seen: Option<(u32, crate::world_scope::WorldScope)>,
+    // Its own snapshots of each topic of each HUD page, by resource name (ADR 0123); the revision it was last sent of each
+    // topic of each HUD page announced to it; the revision of the last snapshot for all players at its last whole pass;
+    // and whether it has a change of its own not sent yet.
+    pub(super) hud_own: HashMap<String, BTreeMap<String, super::screens::ScreenSnapshot>>,
+    pub(super) sent_hud: HashMap<String, HashMap<String, u32>>,
+    pub(super) huds_seen: Option<u32>,
+    pub(super) hud_dirty: bool,
     // The revision and the player generation (0 for an actor) of the animation replacements it was last sent of each
     // player and actor, while that set is not empty (ADR 0088).
     pub(super) sent_replacements: HashMap<super::entity_textures::EntityKey, (u32, u32)>,
@@ -165,6 +172,7 @@ impl Client {
             Flood::Auth => flood.auth.allow(now),
             Flood::PlayerFrame => flood.player_frames.allow(now),
             Flood::GrantResend => flood.grant_resend.allow(now),
+            Flood::ActorHit => flood.actor_hit.allow(now),
         }
     }
 
@@ -253,7 +261,13 @@ pub(crate) enum Flood {
     PlayerFrame,
     /// Repeats of a spawn or respawn request while its grant is in flight, each of which sends the grant again.
     GrantResend,
+    /// A player's hits on actors (`ActorDamage`), valid or not.
+    ActorHit,
 }
+
+// `ActorDamage`s a connection sends at once and a second.
+const ACTOR_HITS_BURST: f32 = 64.0;
+const ACTOR_HITS: f32 = 120.0;
 
 // `PlayerSync`s a client sends a second at most: one per pass of its 16 ms send loop, so half a second holds 32.
 const PLAYER_FRAMES: f32 = 64.0;
@@ -304,6 +318,7 @@ pub(super) struct FloodGuard {
     pub(super) siren: RateLimit,
     pub(super) player_frames: RateLimit,
     pub(super) grant_resend: RateLimit,
+    pub(super) actor_hit: RateLimit,
 }
 
 impl FloodGuard {
@@ -348,6 +363,9 @@ impl FloodGuard {
             siren: RateLimit::new(SIREN_SWITCH_BURST, SIREN_SWITCHES, now),
             player_frames: RateLimit::jittered(PLAYER_FRAMES, now),
             grant_resend: RateLimit::new(GRANT_RESEND_BURST, GRANT_RESENDS, now),
+            // A shotgun's pellets on a crowd at once, a minigun's bullets and a fire's sums: far above a game, far below a
+            // flood that scans every actor.
+            actor_hit: RateLimit::new(ACTOR_HITS_BURST, ACTOR_HITS, now),
         }
     }
 }

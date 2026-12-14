@@ -2160,6 +2160,7 @@ fn vitals_report(seq: u32, atk: Option<u64>, cause: u32, before: (f32, f32), aft
         hp_after: after.0,
         armor_after: after.1,
         vital_rev: rev,
+        attacker_kind: 0,
     })
 }
 
@@ -2467,6 +2468,7 @@ fn of_two_counted_deaths_the_earlier_stands() {
             hp_after: 0.0,
             armor_after: 0.0,
             vital_rev: 0,
+            attacker_kind: 0,
         }),
         addr(2),
     );
@@ -3147,6 +3149,7 @@ fn weapon_report(atk: u64, seq: u32, order: u32, weapon: u32, before: f32, after
         hp_after: after,
         armor_after: 0.0,
         vital_rev: 0,
+        attacker_kind: 0,
     })
 }
 

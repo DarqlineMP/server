@@ -136,6 +136,16 @@ enabled = true
 # Env: DARQLINEMP_VOICE_DISTANCE
 distance = 40
 
+# Players hear a voice nearby muffled while a wall or another obstacle stands between them and the speaker, or while
+# the speaker sits in a closed car. Each player's client judges this from what it shows; the server still sends the
+# voice to everyone in range. `false` plays every voice nearby unmuffled.
+# Env: DARQLINEMP_VOICE_OCCLUSION
+occlusion = true
+
+# How strongly such a voice is muffled, in percent: 10..100.
+# Env: DARQLINEMP_VOICE_OCCLUSION_STRENGTH
+occlusion_strength = 80
+
 [metrics]
 # Seconds between performance report lines in the log (`perf ...`: step times, reliable delivery, traffic, live
 # connections and entities), each covering the time since the previous report: 0..3600; 0 writes none. The console

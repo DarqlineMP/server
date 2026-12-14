@@ -15,7 +15,7 @@ fn vm() -> Lua {
 /// Runs `corpus` in a VM with Lua's own functions and in one with the replacements, and returns both outputs.
 fn both(corpus: &str) -> (Vec<String>, Vec<String>) {
     let run = |lua: &Lua| -> Vec<String> {
-        let out: mlua::String = lua
+        let out: mlua::LuaString = lua
             .load(format!("{SERIALIZE}\n{corpus}"))
             .set_name("=corpus")
             .eval()
@@ -388,7 +388,7 @@ fn the_time_limit_stops_calls_that_ran_in_c() {
         let lua = vm();
         let watchdog = Watchdog::new();
         stdlib::install(&lua, &watchdog).expect("install");
-        dispatch::hook_running(&lua, &watchdog);
+        dispatch::hook_running(&lua, &watchdog).expect("hook");
         let _armed = watchdog.arm_within();
         let started = Instant::now();
         let result = lua.load(case).exec();
@@ -411,4 +411,75 @@ fn an_empty_repetition_returns_at_once() {
         .eval()
         .expect("returns");
     assert_eq!((a.as_str(), b.as_str()), ("", ""));
+}
+
+/// `utf8` counts and walks the characters of Cyrillic text; malformed text gives `nil` and the byte where it breaks from
+/// `len` and an error from the rest, never a panic.
+#[test]
+fn utf8_walks_cyrillic_and_reports_malformed_text() {
+    let lua = Lua::new_with(
+        StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH,
+        LuaOptions::default(),
+    )
+    .expect("vm");
+    stdlib::install(&lua, &Watchdog::new()).expect("install");
+    lua.load(
+        r#"
+        local function eq(got, want, what)
+            assert(got == want, what .. ": got " .. tostring(got) .. ", want " .. tostring(want))
+        end
+        local function fails(what, want, f, ...)
+            local ok, err = pcall(f, ...)
+            assert(not ok, what .. " raised no error")
+            assert(string.find(err, want, 1, true), what .. ": " .. err)
+        end
+
+        local s = "Привет, мир"
+        eq(#s, 20, "bytes")
+        eq(utf8.len(s), 11, "len")
+        eq(utf8.len(s, 13), 5, "len from a byte")
+        eq(utf8.offset(s, 3), 5, "offset of the third character")
+        eq(utf8.offset(s, -1), 19, "offset of the last character")
+        eq(utf8.offset(s, 12), 21, "offset past the end")
+        eq(utf8.offset(s, 13), nil, "offset beyond the end")
+        eq(utf8.offset(s, 0, 8), 7, "start of the character holding a byte")
+        eq(s:sub(1, utf8.offset(s, 0, 8) - 1), "При", "cut under a byte limit")
+        eq(utf8.codepoint(s), 0x41F, "codepoint")
+        eq(utf8.char(0x41F, 0x440, 0x438), "При", "char")
+        eq(utf8.char(72), "H", "char of one")
+
+        local walked = {}
+        for at, code in utf8.codes("Мир") do
+            walked[#walked + 1] = at .. ":" .. code
+        end
+        eq(table.concat(walked, " "), "1:1052 3:1080 5:1088", "codes")
+        local n = 0
+        for _ in string.gmatch(s, utf8.charpattern) do
+            n = n + 1
+        end
+        eq(n, 11, "charpattern")
+
+        local function len(text, lax)
+            local count, at = utf8.len(text, 1, -1, lax)
+            return tostring(count) .. "@" .. tostring(at)
+        end
+        eq(len("Пр\255и"), "nil@5", "len of a stray byte")
+        eq(len("При\208"), "nil@7", "len of a cut character")
+        eq(len("\192\128"), "nil@1", "len of an overlong form")
+        eq(len("\255" .. string.rep("\128", 7)), "nil@1", "len of a lead byte with seven continuations")
+        eq(len("\237\160\128"), "nil@1", "len of a surrogate")
+        eq(len("\237\160\128", true), "1@nil", "lax len of a surrogate")
+        fails("offset from a continuation byte", "continuation byte", utf8.offset, s, 1, 2)
+        fails("codes of a stray byte", "invalid UTF-8 code", function()
+            for _ in utf8.codes("Пр\255и") do
+            end
+        end)
+        fails("codes from a continuation byte", "invalid UTF-8 code", utf8.codes, "\176")
+        fails("codepoint of a stray byte", "invalid UTF-8 code", utf8.codepoint, "Пр\255и", 1, -1)
+        fails("char out of range", "value out of range", utf8.char, 0x80000000)
+        "#,
+    )
+    .set_name("=utf8")
+    .exec()
+    .expect("utf8 corpus");
 }

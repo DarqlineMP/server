@@ -6,7 +6,9 @@ use crate::resource::actions;
 use crate::resource::args;
 use crate::resource::dispatch::{self, SharedDispatch};
 use crate::roster::EntityKey;
-use crate::sdk::{ActorAimTarget, ActorId, EffectId, ObjectId, ObjectParentId, PickupId, SoundEntity, SoundId};
+use crate::sdk::{
+    ActorAimTarget, ActorId, EffectId, ObjectId, ObjectParentId, PickupId, SoundEntity, SoundId, StreamSource,
+};
 
 use super::players::{LuaPlayer, player_arg};
 use super::vehicles::{LuaVehicle, vehicle_arg};
@@ -302,6 +304,51 @@ impl UserData for LuaActor {
         methods.add_method("clear_animations", |lua, this, ()| {
             actions::act(lua, &this.ctx, |api| api.clear_actor_animations(this.id))
         });
+        methods.add_method("health", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.actor_vitals(this.id))? {
+                Some(v) => v.health.into_lua_multi(lua),
+                None => (Value::Nil, format!("actor {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("armor", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.actor_vitals(this.id))? {
+                Some(v) => v.armor.into_lua_multi(lua),
+                None => (Value::Nil, format!("actor {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("is_dead", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.actor_vitals(this.id))? {
+                Some(v) => v.dead.into_lua_multi(lua),
+                None => (Value::Nil, format!("actor {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("set_health", |lua, this, health: f32| {
+            actions::act(lua, &this.ctx, |api| api.set_actor_health(this.id, health))
+        });
+        methods.add_method("set_armor", |lua, this, armor: f32| {
+            actions::act(lua, &this.ctx, |api| api.set_actor_armor(this.id, armor))
+        });
+        methods.add_method("respawn", |lua, this, ()| {
+            actions::act(lua, &this.ctx, |api| api.respawn_actor(this.id))
+        });
+        methods.add_method("is_vulnerable", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.actor_combat(this.id))? {
+                Some((vulnerable, _)) => vulnerable.into_lua_multi(lua),
+                None => (Value::Nil, format!("actor {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("set_vulnerable", |lua, this, vulnerable: bool| {
+            actions::act(lua, &this.ctx, |api| api.set_actor_vulnerable(this.id, vulnerable))
+        });
+        methods.add_method("is_firing", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.actor_combat(this.id))? {
+                Some((_, firing)) => firing.into_lua_multi(lua),
+                None => (Value::Nil, format!("actor {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("set_firing", |lua, this, firing: bool| {
+            actions::act(lua, &this.ctx, |api| api.set_actor_firing(this.id, firing))
+        });
         methods.add_method("weapon", |lua, this, ()| {
             match dispatch::read(&this.ctx, |api| api.actor_weapon(this.id))? {
                 Some(weapon) => weapon.into_lua_multi(lua),
@@ -464,7 +511,7 @@ impl UserData for LuaEffect {
     }
 }
 
-/// `sound:id()`, `sound:url()`, `sound:volume()`, `sound:distance()`, `sound:position()` (the offset when attached),
+/// `sound:id()`, `sound:url()` / `sound:file()` (nil for the other source), `sound:volume()`, `sound:distance()`, `sound:position()` (the offset when attached),
 /// `sound:attached_to()` (nil for a sound at a point); reads are `nil, err` once it is gone, also with its entity.
 pub(crate) struct LuaSound {
     pub id: SoundId,
@@ -491,7 +538,18 @@ impl UserData for LuaSound {
         });
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(format!("sound:{}", this.id.0)));
         methods.add_method("id", |_, this, ()| Ok(this.id.0));
-        methods.add_method("url", |lua, this, ()| this.read(lua, |s| s.url));
+        methods.add_method("url", |lua, this, ()| {
+            this.read(lua, |s| match s.source {
+                StreamSource::Url(url) => Some(url),
+                StreamSource::File { .. } => None,
+            })
+        });
+        methods.add_method("file", |lua, this, ()| {
+            this.read(lua, |s| match s.source {
+                StreamSource::File { path, .. } => Some(path),
+                StreamSource::Url(_) => None,
+            })
+        });
         methods.add_method("volume", |lua, this, ()| this.read(lua, |s| s.volume));
         methods.add_method("distance", |lua, this, ()| this.read(lua, |s| s.distance));
         methods.add_method("position", |lua, this, ()| {

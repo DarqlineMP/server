@@ -40,6 +40,8 @@ const PKT_REMOTE_STEALTH_KILL: u8 = 0x35;
 
 const PKT_LETHAL_DAMAGE_REPORT: u8 = 0x44;
 
+const PKT_ACTOR_DAMAGE: u8 = 0xD1;
+
 const PKT_DRIVEBY_INTERVALS: u8 = 0x46;
 
 const PKT_DAMAGE_MULTIPLIERS: u8 = 0xA0;
@@ -280,7 +282,7 @@ pub const fn is_melee_weapon(weapon: u32) -> bool {
 }
 
 /// `Frame.keys` bit 7: Fire held.
-pub const KEY_FIRE: u16 = 0x0080;
+pub const KEY_FIRE: u32 = 0x0080;
 
 /// Damage class of fire (a burning ped, molotov or flamethrower flames) - also the flamethrower's own id.
 pub const WEAPON_FLAMETHROWER: u32 = 37;
@@ -388,6 +390,11 @@ pub const fn is_death_pose(weapon: u8, anim_group: u16, anim: u16) -> bool {
         }
 }
 
+/// `DamageReport.attacker_kind`: `attacker_id` names a player (or nobody, `NO_PLAYER`), or a static actor.
+pub const DAMAGE_ATTACKER_PLAYER: u8 = 0;
+
+pub const DAMAGE_ATTACKER_ACTOR: u8 = 1;
+
 /// A victim's damage report (`DamageReport`, `LethalDamageReport`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DamageReportBody {
@@ -404,6 +411,8 @@ pub struct DamageReportBody {
     pub armor_after: f32,
     // The client's last health / armor command revision when it took the hit (`Frame::vital_rev`).
     pub vital_rev: u16,
+    // `DAMAGE_ATTACKER_ACTOR`: `attacker_id` is an actor id, `attacker_token` and `shot_order` are 0.
+    pub attacker_kind: u8,
 }
 
 impl DamageReportBody {
@@ -422,7 +431,16 @@ impl DamageReportBody {
             hp_after: r.f32()?,
             armor_after: r.f32()?,
             vital_rev: r.u16()?,
+            attacker_kind: r.u8()?,
         };
+        let attacker_ok = match body.attacker_kind {
+            DAMAGE_ATTACKER_PLAYER => true,
+            DAMAGE_ATTACKER_ACTOR => body.attacker_id != NO_PLAYER && body.attacker_token == 0 && body.shot_order == 0,
+            _ => false,
+        };
+        if !attacker_ok {
+            return None;
+        }
         [
             body.requested_damage,
             body.applied_hp_delta,
@@ -456,6 +474,7 @@ impl DamageReportBody {
             b.put(v);
         }
         b.put(self.vital_rev);
+        b.u8(self.attacker_kind);
     }
 }
 
@@ -493,6 +512,24 @@ impl Inbound {
                 let event_id = r.u32()?;
                 let report = DamageReportBody::read(&mut r)?;
                 r.finish(Inbound::LethalDamageReport { event_id, report })
+            }
+            PKT_ACTOR_DAMAGE => {
+                let mut r = Reader::new(payload);
+                let actor_id = r.u32()?;
+                let shot_order = r.u32()?;
+                let weapon = r.u8()?;
+                let body_part = r.u8()?;
+                let amount = r.f32()?;
+                if !amount.is_finite() {
+                    return None;
+                }
+                r.finish(Inbound::ActorDamage {
+                    actor_id,
+                    shot_order,
+                    weapon,
+                    body_part,
+                    amount,
+                })
             }
             PKT_PROJECTILE_CREATE => {
                 let mut r = Reader::new(payload);
@@ -567,6 +604,21 @@ impl Inbound {
                 let mut b = Writer::new(PKT_LETHAL_DAMAGE_REPORT);
                 b.put(event_id);
                 report.encode(&mut b);
+                b.finish()
+            }
+            Inbound::ActorDamage {
+                actor_id,
+                shot_order,
+                weapon,
+                body_part,
+                amount,
+            } => {
+                let mut b = Writer::new(PKT_ACTOR_DAMAGE);
+                b.put(actor_id);
+                b.put(shot_order);
+                b.u8(weapon);
+                b.u8(body_part);
+                b.put(amount);
                 b.finish()
             }
             Inbound::ProjectileCreate {

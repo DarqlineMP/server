@@ -10,17 +10,17 @@ use crate::client_files::{ClientResource, game_models_named};
 use crate::event::{GameEvent, ViewActionEvent, ViewClosed, ViewReady};
 use crate::ids::{PlayerId, ViewId};
 use crate::protocol::{
-    CLIENT_PATH_LEN, MAX_PED_BASE, MAX_RUNNING_CLIENT_FILES, MAX_RUNNING_CLIENT_RESOURCES, MAX_RUNNING_CLIENT_SIZE,
-    MAX_RUNNING_RESOURCE_TEXTURES, MAX_VIEW_DATA_PARTS, Outbound, RESOURCE_MODEL_NUMBERS, RESOURCE_MODELS_BODY_LEN,
-    RESOURCE_MODELS_PER_PACKET, RESOURCE_NAME_LEN, RESOURCE_TEXTURES_BODY_LEN, VIEW_DATA_LEN, VIEW_NAME_LEN,
-    VIEW_ORIGINS_LEN, VIEW_STATUS_DOWNLOAD, VIEW_STATUS_INTEGRITY, VIEW_STATUS_PAGE, VIEW_STATUS_READY,
-    VIEW_STATUS_UNAVAILABLE, padded_text, put_resource_model_entry, put_resource_texture_entry,
-    resource_texture_entry_len, view_name_str_ok,
+    CLIENT_PATH_LEN, MAX_HUD_PAGES, MAX_PED_BASE, MAX_RUNNING_CLIENT_FILES, MAX_RUNNING_CLIENT_RESOURCES,
+    MAX_RUNNING_CLIENT_SIZE, MAX_RUNNING_RESOURCE_TEXTURES, MAX_VIEW_DATA_PARTS, Outbound, RESOURCE_MODEL_NUMBERS,
+    RESOURCE_MODELS_BODY_LEN, RESOURCE_MODELS_PER_PACKET, RESOURCE_NAME_LEN, RESOURCE_TEXTURES_BODY_LEN, VIEW_DATA_LEN,
+    VIEW_FLAG_HUD, VIEW_FLAG_VIEW_LAYER, VIEW_NAME_LEN, VIEW_ORIGINS_LEN, VIEW_STATUS_DOWNLOAD, VIEW_STATUS_INTEGRITY,
+    VIEW_STATUS_PAGE, VIEW_STATUS_READY, VIEW_STATUS_UNAVAILABLE, padded_text, put_resource_model_entry,
+    put_resource_texture_entry, resource_texture_entry_len, view_name_str_ok,
 };
 use crate::send::Send;
 use crate::vehicle_models::{self, is_vehicle_model};
 use crate::vehicle_tuning::ModelTuning;
-use crate::views::{OpenView, ViewCloseReason, ViewFieldsError, ViewParams, read_fields};
+use crate::views::{HudLayer, OpenView, ViewCloseReason, ViewFieldsError, ViewPage, ViewParams, read_fields};
 
 /// A player or an actor by id, with the base of the resource ped model it wears.
 pub(crate) type Wearer = (u32, u16);
@@ -34,6 +34,8 @@ pub(crate) enum ViewError {
     NoClientFiles,
     /// The entry is not one of its client files.
     NoEntry,
+    /// The resource declares no HUD page, or the connection waits in PreAuth and has none.
+    NoHudPage,
     NotOpen,
     /// A revision below the view's current one.
     StaleRevision(u32),
@@ -459,6 +461,12 @@ impl Roster {
             return Err("the running resources would pass the animation block or clip limit of the server");
         }
         let others = || self.client_resources.iter().filter(|r| r.name != res.name);
+        if res.hud.is_some() && others().filter(|r| r.hud.is_some()).count() >= MAX_HUD_PAGES {
+            return Err("the server runs as many resources with a HUD page as it allows");
+        }
+        if res.hud.as_ref().is_some_and(|h| h.chat) && others().any(|r| r.hud.as_ref().is_some_and(|h| h.chat)) {
+            return Err("a running resource draws the chat in its HUD page already");
+        }
         if others().count() + 1 > MAX_RUNNING_CLIENT_RESOURCES {
             return Err("the server runs as many resources with client files as a client holds");
         }
@@ -472,6 +480,12 @@ impl Roster {
             return Err("the running resources would pass the texture limit of the server");
         }
         Ok(())
+    }
+
+    /// The generation of the running start of `resource` when its client files hold `path`.
+    pub(crate) fn client_file_generation(&self, resource: &str, path: &str) -> Option<u32> {
+        let res = self.client_resources.iter().find(|r| r.name == resource)?;
+        res.file(path).map(|_| res.generation)
     }
 
     /// Announces a run's client files to every connection, then its models with the numbers they take; a newcomer gets
@@ -518,6 +532,7 @@ impl Roster {
         let mut out = Vec::new();
         for (&addr, c) in self.clients.iter_mut() {
             Self::enqueue_manifest(c, addr, &res, now, &mut out);
+            Self::enqueue_hud(c, addr, &res, now, &mut out);
             Self::enqueue_screens(c, addr, &res, &screens, now, &mut out);
             Self::enqueue_models(c, addr, &res, &models, now, &mut out);
             enqueue_textures(c, addr, &res, now, &mut out);
@@ -601,6 +616,7 @@ impl Roster {
         // next streaming pass and draw the model's look for a number they no longer know until then.
         self.remove_textures_of_resource(name);
         self.release_screen_data(&res);
+        self.release_hud(name);
         self.forget_looks(&res);
         self.release_resource_models(name);
         self.release_resource_items(name);
@@ -647,6 +663,7 @@ impl Roster {
             .zip(&effects)
         {
             Self::enqueue_manifest(c, addr, res, now, &mut out);
+            Self::enqueue_hud(c, addr, res, now, &mut out);
             Self::enqueue_screens(c, addr, res, screens, now, &mut out);
             Self::enqueue_models(c, addr, res, models, now, &mut out);
             enqueue_textures(c, addr, res, now, &mut out);
@@ -660,13 +677,14 @@ impl Roster {
         // The cameras of its scope and the screens' latest snapshots, after their screens; the effects' latest values
         // after their effects.
         self.reconcile_screens(now, &mut out);
+        self.reconcile_huds(now, &mut out);
         self.reconcile_effect_values(now, &mut out);
         out
     }
 
     /// Opens `params` on the client of the player or of the connection in PreAuth `id`, replacing the open view (whose
     /// resource hears `replaced`). Critical, as a dialog is. A connection in PreAuth gets the resource's manifest first, as
-    /// no other is announced to it, and the auth sites the view may `fetch` (ADR 0055).
+    /// no other is announced to it, and the auth sites the view may `fetch` (ADR 0055); it has no HUD page to focus.
     pub(crate) fn open_view(&mut self, id: u32, params: &ViewParams) -> Result<(u32, Vec<Send>), ViewError> {
         let res = self
             .client_resources
@@ -674,12 +692,23 @@ impl Roster {
             .find(|r| r.name == params.resource)
             .ok_or(ViewError::NoClientFiles)?
             .clone();
-        if res.file(&params.entry).is_none() {
-            return Err(ViewError::NoEntry);
-        }
+        let pending = self.clients.by_id(id).is_none();
+        let (entry_path, flags) = match &params.page {
+            ViewPage::Entry(entry) if res.file(entry).is_some() => (entry.as_str(), 0),
+            ViewPage::Entry(_) => return Err(ViewError::NoEntry),
+            ViewPage::Hud(layer) => match &res.hud {
+                Some(hud) if !pending => (
+                    hud.page.as_str(),
+                    match layer {
+                        HudLayer::Hud => VIEW_FLAG_HUD,
+                        HudLayer::View => VIEW_FLAG_HUD | VIEW_FLAG_VIEW_LAYER,
+                    },
+                ),
+                _ => return Err(ViewError::NoHudPage),
+            },
+        };
         let view_id = self.next_view_id;
         let now = self.now;
-        let pending = self.clients.by_id(id).is_none();
         let mut origins = [0u8; VIEW_ORIGINS_LEN];
         if pending {
             let list: Vec<&str> = self.auth_providers.iter().map(|p| p.origin.as_str()).collect();
@@ -692,7 +721,7 @@ impl Roster {
             Self::enqueue_manifest(c, addr, &res, now, &mut out);
         }
         let mut entry = [0u8; CLIENT_PATH_LEN];
-        entry[..params.entry.len()].copy_from_slice(params.entry.as_bytes());
+        entry[..entry_path.len()].copy_from_slice(entry_path.as_bytes());
         let pkt = c
             .reliable
             .enqueue_critical(now, |event_id| Outbound::ViewOpen {
@@ -702,6 +731,7 @@ impl Roster {
                 generation: res.generation,
                 entry,
                 input: params.input.wire(),
+                flags,
                 origins: Box::new(origins),
             })
             .ok_or(ViewError::QueueFull)?;

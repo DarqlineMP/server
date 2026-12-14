@@ -726,6 +726,7 @@ fn fire_reports_from_one_attacker_are_rate_limited() {
             hp_after: 0.0,
             armor_after: 0.0,
             vital_rev: 0,
+            attacker_kind: 0,
         }),
         addr(2),
     );
@@ -748,6 +749,7 @@ fn fire_reports_from_one_attacker_are_rate_limited() {
             hp_after: 0.0,
             armor_after: 0.0,
             vital_rev: 0,
+            attacker_kind: 0,
         }),
         addr(2),
     );
@@ -774,6 +776,7 @@ fn a_lethal_report_on_the_reliable_lane_names_the_killer() {
             hp_after,
             armor_after: 0.0,
             vital_rev: 0,
+            attacker_kind: 0,
         },
     };
     let alive = s.handle(lethal(1, 1, 10.0), addr(2));
@@ -828,7 +831,7 @@ fn a_new_life_starts_without_the_fire_report_interval() {
 fn spray_is_credited_to_a_spraying_attacker_in_range() {
     let mut s = session();
     let (atk, _) = area_pair(&mut s, 41, 500);
-    let spray_at = |s: &mut Session, seq: u32, keys: u16, pos: [f32; 3]| {
+    let spray_at = |s: &mut Session, seq: u32, keys: u32, pos: [f32; 3]| {
         let mut f = test_frame();
         f.pos = pos;
         f.weapon = 41;

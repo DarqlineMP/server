@@ -224,14 +224,14 @@ fn the_password_proof_binds_the_key_server_and_connection() {
 // The motion and the owner's echoes of a frame.
 fn frame_bytes(f: &Frame) -> Vec<u8> {
     let mut w = Writer::default();
-    f.encode_motion(&mut w);
+    f.encode_motion(&mut w, FrameKeys::Owner);
     f.encode_echo(&mut w);
     w.finish()
 }
 
 fn frame_decoded(b: &[u8]) -> Option<Frame> {
     let mut r = Reader::new(b);
-    let f = Frame::read_motion(&mut r)?.read_echo(&mut r)?;
+    let f = Frame::read_motion(&mut r, FrameKeys::Owner)?.read_echo(&mut r)?;
     r.finish(f)
 }
 
@@ -262,7 +262,7 @@ fn a_frame_without_jetpack_controls_carries_no_jetpack_block() {
 #[test]
 fn a_frame_flags_bit_outside_the_defined_ones_drops_it() {
     let b = frame_bytes(&frame());
-    let flags_at = 9 + 2 + 2;
+    let flags_at = 9 + 2 + 4;
     for bit in [0x40, 0x80] {
         let mut bad = b.clone();
         bad[flags_at] |= bit;
@@ -723,6 +723,7 @@ fn inbound_roundtrips() {
             hp_after: 76.9,
             armor_after: 50.0,
             vital_rev: 0,
+            attacker_kind: 0,
         }),
         Inbound::RespawnRequest,
         Inbound::RequestSpawn,
@@ -788,6 +789,7 @@ fn outbound_roundtrips() {
         Outbound::VoicePolicy {
             event_id: 3,
             may_transmit: false,
+            occlusion: 0,
         },
         Outbound::VoiceChannels {
             event_id: 4,
@@ -944,7 +946,7 @@ fn outbound_roundtrips() {
             components: tuned_components(),
             paintjob: 2,
             plate: *b"DLMP 133",
-            flags: VEHICLE_TUNING_TAXI_LIGHT,
+            flags: VEHICLE_TUNING_TAXI_LIGHT | VEHICLE_TUNING_NITRO_HOLD,
             nitro: 9,
         },
         Outbound::VehicleTuning {
@@ -1111,10 +1113,15 @@ fn remote_sync_layout() {
     assert_eq!(u32::from_le_bytes(bytes[1..5].try_into().unwrap()), 2); // id
     assert_eq!(u32::from_le_bytes(bytes[5..9].try_into().unwrap()), 0x77); // player_token
     assert_eq!(u32::from_le_bytes(bytes[9..13].try_into().unwrap()), 8); // seq
-    assert_eq!(bytes.len(), 13 + Frame::MOTION_SIZE, "no echoes, no jetpack block");
+    assert_eq!(
+        bytes.len(),
+        13 + Frame::RELAY_MOTION_SIZE,
+        "no echoes, no jetpack block"
+    );
     assert_eq!(bytes.len(), 52);
     let decoded = Outbound::decode(&bytes);
     let relayed = Frame {
+        keys: f.keys & REPLAYED_KEYS,
         weapon_rev: 0,
         special_rev: 0,
         aim_target: NO_AIM_TARGET,
@@ -1234,7 +1241,8 @@ fn vehicle_tuning_decodes_strictly() {
     );
     assert_eq!(broken(plate, b'a'), None, "a lowercase plate character");
     assert_eq!(broken(plate, 0), None, "a plate half unset");
-    assert_eq!(broken(flags, 0x02), None, "an unknown flag");
+    assert_eq!(broken(flags, 0x04), None, "an unknown flag");
+    assert!(broken(flags, VEHICLE_TUNING_TAXI_LIGHT | VEHICLE_TUNING_NITRO_HOLD).is_some());
     assert_eq!(
         broken(nitro, MAX_VEHICLE_NITRO + 1),
         None,
@@ -2067,8 +2075,7 @@ fn only_a_world_sound_follows_an_entity_of_a_known_kind() {
 
 #[test]
 fn a_placed_sound_decodes_only_within_its_limits() {
-    let mut url = Box::new([0u8; AUDIO_STREAM_URL_LEN]);
-    url[..24].copy_from_slice(b"http://example.com/a.mp3");
+    let url = AudioSource::url("http://example.com/a.mp3").unwrap();
     let shown = |pos: [f32; 3], attach_kind: u8| {
         Outbound::SoundState {
             event_id: 1,
@@ -2079,7 +2086,7 @@ fn a_placed_sound_decodes_only_within_its_limits() {
             distance: 50.0,
             attach_kind,
             attach_id: if attach_kind == ATTACH_NONE { 0 } else { 7 },
-            url: url.clone(),
+            source: url.clone(),
         }
         .encode()
     };
@@ -2096,7 +2103,7 @@ fn a_placed_sound_decodes_only_within_its_limits() {
         "an offset too far"
     );
     assert_eq!(Outbound::decode(&shown([0.0; 3], 5)), None, "an unknown kind");
-    // volume at 10, distance at 26, url at 35.
+    // volume at 10, distance at 26, source at 35, its location at 72.
     let packet = shown([10.0, 20.0, 30.0], ATTACH_NONE);
     for volume in [-0.1f32, 1.1, f32::NAN] {
         let mut p = packet.clone();
@@ -2108,9 +2115,12 @@ fn a_placed_sound_decodes_only_within_its_limits() {
         p[26..30].copy_from_slice(&distance.to_le_bytes());
         assert_eq!(Outbound::decode(&p), None, "distance {distance}");
     }
+    let mut bad_url = packet.clone();
+    bad_url[72..76].copy_from_slice(b"file");
+    assert_eq!(Outbound::decode(&bad_url), None);
     let mut file = packet.clone();
-    file[35..39].copy_from_slice(b"file");
-    assert_eq!(Outbound::decode(&file), None);
+    file[35] = AUDIO_SOURCE_FILE;
+    assert_eq!(Outbound::decode(&file), None, "a URL is no file path");
     let hidden = Outbound::SoundState {
         event_id: 1,
         sound_id: 3,
@@ -2120,7 +2130,7 @@ fn a_placed_sound_decodes_only_within_its_limits() {
         distance: 0.0,
         attach_kind: ATTACH_NONE,
         attach_id: 0,
-        url: Box::new([0; AUDIO_STREAM_URL_LEN]),
+        source: AudioSource::none(),
     };
     assert_eq!(Outbound::decode(&hidden.encode()), Some(hidden));
 }
@@ -2186,25 +2196,25 @@ fn an_audio_stream_address_names_a_public_host_over_http() {
 
 #[test]
 fn an_audio_stream_decodes_only_within_its_limits() {
-    let mut url = Box::new([0u8; AUDIO_STREAM_URL_LEN]);
-    url[..24].copy_from_slice(b"http://example.com/a.mp3");
+    let url = AudioSource::url("http://example.com/a.mp3").unwrap();
     let at_a_point = Outbound::AudioStreamPlay {
         event_id: 1,
         volume: 0.5,
         at: Some(([10.0, 20.0, 30.0], 50.0)),
-        url: url.clone(),
+        source: url.clone(),
     }
     .encode();
     let everywhere = Outbound::AudioStreamPlay {
         event_id: 1,
         volume: 1.0,
         at: None,
-        url,
+        source: url,
     }
     .encode();
     assert!(Outbound::decode(&at_a_point).is_some());
     assert!(Outbound::decode(&everywhere).is_some());
-    // volume at 5, positional at 9, pos at 10, distance at 22, url at 26.
+    // volume at 5, positional at 9, pos at 10, distance at 22, source at 26, name at 27, generation at 59, location at
+    // 63.
     for volume in [-0.1f32, 1.1, f32::NAN] {
         let mut p = at_a_point.clone();
         p[5..9].copy_from_slice(&volume.to_le_bytes());
@@ -2218,12 +2228,46 @@ fn an_audio_stream_decodes_only_within_its_limits() {
     let mut stray = everywhere.clone();
     stray[22..26].copy_from_slice(&50.0f32.to_le_bytes());
     assert_eq!(Outbound::decode(&stray), None, "a distance without a point");
-    let mut file = everywhere.clone();
-    file[26..30].copy_from_slice(b"file");
-    assert_eq!(Outbound::decode(&file), None);
+    let mut bad_url = everywhere.clone();
+    bad_url[63..67].copy_from_slice(b"file");
+    assert_eq!(Outbound::decode(&bad_url), None);
     let mut unterminated = everywhere.clone();
-    unterminated[26..].fill(b'a');
+    unterminated[63..].fill(b'a');
     assert_eq!(Outbound::decode(&unterminated), None);
+    let mut unknown = everywhere.clone();
+    unknown[26] = 2;
+    assert_eq!(Outbound::decode(&unknown), None, "an unknown source");
+    let mut named_url = everywhere.clone();
+    named_url[27] = b'a';
+    assert_eq!(Outbound::decode(&named_url), None, "a URL with a resource");
+
+    let file = |path: &str| {
+        let mut name = [0u8; RESOURCE_NAME_LEN];
+        name[..4].copy_from_slice(b"menu");
+        let mut field = [0u8; CLIENT_PATH_LEN];
+        field[..path.len()].copy_from_slice(path.as_bytes());
+        Outbound::AudioStreamPlay {
+            event_id: 1,
+            volume: 1.0,
+            at: None,
+            source: AudioSource::File {
+                name,
+                generation: 7,
+                path: field,
+            },
+        }
+    };
+    let ok = file("music/theme.mp3");
+    assert_eq!(Outbound::decode(&ok.encode()), Some(ok));
+    for path in ["ui/index.html", "theme.ogg", "../theme.mp3", "Theme.mp3"] {
+        assert_eq!(Outbound::decode(&file(path).encode()), None, "{path}");
+    }
+    let mut no_name = file("theme.mp3").encode();
+    no_name[27..59].fill(0);
+    assert_eq!(Outbound::decode(&no_name), None, "a file of no resource");
+    let mut past_the_path = file("theme.mp3").encode();
+    past_the_path[63 + CLIENT_PATH_LEN] = b'a';
+    assert_eq!(Outbound::decode(&past_the_path), None, "a path past its 96 bytes");
 }
 
 #[test]
@@ -2872,4 +2916,20 @@ fn a_dirt_level_past_the_dirtiest_drops_the_packet() {
         assert_eq!(Outbound::decode(&bytes), None, "{name}");
         assert_eq!(Outbound::decode(&bytes[..last]), None, "{name} short");
     }
+}
+
+#[test]
+fn voice_policy_occlusion_past_full_strength_is_malformed() {
+    let policy = |occlusion| {
+        Outbound::VoicePolicy {
+            event_id: 9,
+            may_transmit: true,
+            occlusion,
+        }
+        .encode()
+    };
+    assert!(Outbound::decode(&policy(MAX_VOICE_OCCLUSION)).is_some());
+    let mut past = policy(MAX_VOICE_OCCLUSION);
+    past[6] = MAX_VOICE_OCCLUSION + 1; // id + event_id + may_transmit, then the occlusion
+    assert_eq!(Outbound::decode(&past), None);
 }

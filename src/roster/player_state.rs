@@ -27,8 +27,6 @@ const BLOW_SPEED_PER_LOSS: f32 = 3.0;
 // Move speed is per 1/50 s step.
 pub(crate) const STEPS_PER_SECOND: f32 = 50.0;
 
-// `Frame::keys` bits with a meaning (forward .. aim); the rest are noise from a hostile client.
-const PLAYER_KEYS_MASK: u16 = 0x01FF;
 // Each key in a change takes this long before the next change counts: frames are not rate-limited, and each key is a Lua
 // dispatch. A change inside it stays owed until a frame past it (a heartbeat comes within 100 ms), so nothing stays stuck.
 const KEY_EDGE_INTERVAL: Duration = Duration::from_millis(50);
@@ -190,7 +188,7 @@ pub(crate) struct PlayerSummary {
     pub ducked: bool,                               // last PlayerSync pose
     pub on_ground: bool,                            // last PlayerSync bIsStanding
     pub camera_front: [f32; 3],                     // last PlayerSync camera front, unit length
-    pub keys: u16,                                  // held keys (`PLAYER_KEYS_MASK`), as `player_key_change` last said
+    pub keys: u32,                                  // held keys (`FRAME_KEYS`), as `player_key_change` last said
     pub wanted: u8,                                 // server-set wanted level
     pub scope: WorldScope,                          // virtual world and interior
     pub anim: Option<AnimState>,                    // server-held current animation (None = nothing playing)
@@ -238,8 +236,8 @@ pub(crate) struct SyncOutcome {
     pub just_spawned: bool,
     pub pause_changed: Option<bool>,
     pub weapon_switch: Option<(u32, u32)>,
-    pub key_release: Option<u16>, // keys a freeze or death let go, ahead of `key_change`
-    pub key_change: Option<(u16, u16)>, // (previous, current)
+    pub key_release: Option<u32>, // keys a freeze or death let go, ahead of `key_change`
+    pub key_change: Option<(u32, u32)>, // (previous, current)
     pub reload: Option<u32>,      // the weapon whose reload just started
 }
 
@@ -249,7 +247,7 @@ pub(crate) struct SyncOutcome {
 pub(crate) struct PlayerChanges {
     pub states: Vec<(u32, PlayerLifeState, PlayerLifeState)>,
     pub interiors: Vec<(u32, i32, i32)>,
-    pub key_releases: Vec<(u32, u16)>,
+    pub key_releases: Vec<(u32, u32)>,
 }
 
 // How long a shot is also checked at the tier its shooter had before a skill change: the new snapshot reaches and
@@ -311,10 +309,10 @@ pub(crate) struct PlayerState {
     pub(super) last_vel: [f32; 3], // units per step, at most VEHICLE_MAX_MOVE_SPEED long
     pub(super) last_cam: [f32; 3], // camera front, unit length; zero until a frame had a usable one
     pub(super) last_on_ground: bool,
-    pub(super) keys: u16, // held keys as the gamemode sees them; a change waits for `key_free_at`
+    pub(super) keys: u32, // held keys as the gamemode sees them; a change waits for `key_free_at`
     pub(super) key_free_at: Option<Instant>, // when the next key change counts
-    pub(super) key_taps: u16, // presses seen before `key_free_at`, their `player_key_change` still owed
-    pub(super) released_keys: u16, // keys a freeze or death let go, their `player_key_change` still owed
+    pub(super) key_taps: u32, // presses seen before `key_free_at`, their `player_key_change` still owed
+    pub(super) released_keys: u32, // keys a freeze or death let go, their `player_key_change` still owed
     pub(super) reloading: bool, // the held weapon reloads, per the frames of this life
     pub(super) reload_edge_at: Option<Instant>, // the last reload start taken
     pub(super) aim_target: Option<(u32, u32)>, // the checked aim target of its latest frame: id and connection token
@@ -1260,7 +1258,7 @@ impl PlayerState {
         // A dead body holds nothing down, whatever its frames say. A taken pause lets go at once: its edge has its own limit.
         let key_release = (self.released_keys != 0).then_some(std::mem::take(&mut self.released_keys));
         let keys = if self.alive && client_alive {
-            frame.keys & PLAYER_KEYS_MASK
+            frame.keys & FRAME_KEYS
         } else {
             0
         };
@@ -1779,10 +1777,10 @@ impl PlayerState {
 
     /// Mirrors the client movement cancel onto the stored animation: every client clears an interruptable non-freeze anim
     /// when the subject holds a movement key, and the server sees the same keys in each frame, so stored state converges.
-    pub(crate) fn anim_movement_cancel(&mut self, keys: u16) {
+    pub(crate) fn anim_movement_cancel(&mut self, keys: u32) {
         // The four direction-level bits of `Frame.keys` (forward/backward/left/right) — the same mask the
         // client policy cancels on.
-        const MOVE_KEYS_MASK: u16 = 0x000F;
+        const MOVE_KEYS_MASK: u32 = 0x000F;
         if let Some(a) = &self.anim
             && a.flags & (ANIM_FLAG_FREEZE | ANIM_FLAG_DONT_INTERRUPT) == 0
             && keys & MOVE_KEYS_MASK != 0
@@ -2001,7 +1999,7 @@ impl PlayerState {
         min_interval: Duration,
         pace: Option<Duration>,
         view_age: Duration,
-        floor: f32,
+        damage: (f32, f32),
         now: Instant,
     ) -> bool {
         self.combat.accept_shot(
@@ -2013,7 +2011,7 @@ impl PlayerState {
             min_interval,
             pace,
             view_age,
-            floor,
+            damage,
             now,
         )
     }

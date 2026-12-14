@@ -1480,7 +1480,7 @@ fn a_viewer_far_from_a_subject_gets_its_frames_five_times_a_second_and_every_edg
     settle(&mut s, 3);
     assert!(shows(&mut s, 2, 0));
 
-    let frame = |keys: u16| Frame {
+    let frame = |keys: u32| Frame {
         pos: spawn,
         keys,
         ..test_frame()

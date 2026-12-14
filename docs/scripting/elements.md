@@ -26,7 +26,7 @@ root                                 dlmp.root
 - An element a resource created hangs under that resource's `dlmp.resource_root`, so a handler attached there hears the
   events of the resource's own elements and nothing else.
 - Players belong to no resource and hang directly under the root.
-- Only the elements in the tree raise events. Labels, blips, objective markers, actors, effects, sounds and teams have handles but raise none.
+- Only the elements in the tree raise events. Labels, blips, objective markers, effects, sounds and teams have handles but raise none. An actor is not in the tree: its `actor_damage` and `actor_death` reach its owner's `resource_root`.
 
 These tree nodes reach Lua as `Element` handles: `dlmp.root`, `dlmp.resource`, `dlmp.resource_root`, and `dlmp.source`
 while an event is being dispatched. An `Element` only addresses events; reading and acting go through the family

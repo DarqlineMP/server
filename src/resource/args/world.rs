@@ -10,7 +10,7 @@ use crate::sdk::{
     ObjectParentId, PedBone, PickupBehavior, PickupSpec, WorldScope,
 };
 
-use super::{opt, opt_player, parse_scope, req};
+use super::{opt, opt_player, parse_scope, req, str_value};
 
 /// A body bone by its resource name. An unknown one is a refusal (`nil, err`), not a Lua error.
 pub(crate) fn bone_by_name(name: &str) -> Result<PedBone, String> {
@@ -81,12 +81,12 @@ pub(crate) fn parse_effect_patch(t: &Table) -> mlua::Result<crate::sdk::EffectPa
     }
     for pair in t.pairs::<mlua::Value, mlua::Value>() {
         let (key, _) = pair?;
-        if key.as_str().is_some_and(|k| *k == *"overlay") {
+        if str_value(&key).is_some_and(|k| *k == *"overlay") {
             return Err(mlua::Error::RuntimeError(
                 "an effect's overlay is fixed by its declaration: set_effect does not change it".into(),
             ));
         }
-        let known = key.as_str().is_some_and(|k| {
+        let known = str_value(&key).is_some_and(|k| {
             crate::protocol::EFFECT_PROPERTY_NAMES
                 .iter()
                 .any(|&(_, name)| *k == *name)
@@ -108,7 +108,7 @@ pub(crate) fn parse_effect_patch(t: &Table) -> mlua::Result<crate::sdk::EffectPa
     if let Some(glow) = t.get::<Option<Table>>("glow")? {
         for pair in glow.pairs::<mlua::Value, mlua::Value>() {
             let (key, _) = pair?;
-            if !key.as_str().is_some_and(|k| *k == *"color" || *k == *"strength") {
+            if !str_value(&key).is_some_and(|k| *k == *"color" || *k == *"strength") {
                 return Err(mlua::Error::RuntimeError(format!(
                     "unknown glow field {key:?}: color or strength"
                 )));

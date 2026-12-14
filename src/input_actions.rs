@@ -3,9 +3,10 @@
 //! §ActionDeclare.
 
 use crate::protocol::{
-    ACTION_DESCRIPTION_LEN, ACTION_NAME_LEN, KEY_BACKSPACE, KEY_CAPSLOCK, KEY_DOWN, KEY_ENTER, KEY_F1, KEY_F5, KEY_F7,
-    KEY_F8, KEY_F11, KEY_F12, KEY_LEFT, KEY_LEFT_ALT, KEY_LEFT_CTRL, KEY_LEFT_SHIFT, KEY_SPACE, KEY_TAB, MOD_ALT,
-    MOD_CTRL, MOD_SHIFT, NAMED_KEYS, PLATFORM_ACTIONS, key_is_bindable, mods_fit_key,
+    ACTION_DESCRIPTION_LEN, ACTION_NAME_LEN, KEY_BACKSPACE, KEY_CAPSLOCK, KEY_DOWN, KEY_ENTER, KEY_F1, KEY_F2, KEY_F5,
+    KEY_F7, KEY_F8, KEY_F11, KEY_F12, KEY_LEFT, KEY_LEFT_ALT, KEY_LEFT_CTRL, KEY_LEFT_SHIFT, KEY_MOUSE_LEFT,
+    KEY_MOUSE_MIDDLE, KEY_MOUSE_RIGHT, KEY_SPACE, KEY_TAB, MOD_ALT, MOD_CTRL, MOD_SHIFT, NAMED_KEYS, PLATFORM_ACTIONS,
+    key_is_bindable, mods_fit_key,
 };
 
 /// An action of the platform layer: the client owns it, the server moves its default key or turns it off.
@@ -58,7 +59,7 @@ pub(crate) fn chord_by_name(name: &str) -> Option<Chord> {
     mods_fit_key(key, mods).then_some(Chord { key, mods })
 }
 
-/// A key by its Lua name: `"A"`..`"Z"`, `"0"`..`"9"`, `"F1"`..`"F12"` or one of the named keys.
+/// A key by its Lua name: `"A"`..`"Z"`, `"0"`..`"9"`, `"F1"`..`"F12"` or one of the named keys and mouse buttons.
 pub(crate) fn key_by_name(name: &str) -> Option<u8> {
     if let [c] = name.as_bytes()
         && (c.is_ascii_uppercase() || c.is_ascii_digit())
@@ -73,8 +74,9 @@ pub(crate) fn key_by_name(name: &str) -> Option<u8> {
     NAMED_KEYS.iter().find(|(n, _)| *n == name).map(|&(_, k)| k)
 }
 
-// The default keys of the core layer (open chat, player list, help, diagnostics, hide the interface, screenshot, back in
-// a menu, accept an offer, voice chat, voice into a channel, next voice channel) and the keys taken outside the bindings
+// The default keys of the core layer (open chat, player list, the editor's key guide and its Studio, diagnostics, hide
+// the interface, screenshot, back in a menu, accept an offer, voice chat, voice into a channel, next voice channel) and
+// the keys taken outside the bindings
 // (F11 switches the window, F12 is the Steam overlay's screenshot): the server cannot take them. The other keys of the
 // core layer are game keys.
 fn is_core_key(key: u8) -> bool {
@@ -86,6 +88,7 @@ fn is_core_key(key: u8) -> bool {
             | KEY_CAPSLOCK
             | KEY_TAB
             | KEY_F1
+            | KEY_F2
             | KEY_F5
             | KEY_F7
             | KEY_F8
@@ -95,7 +98,8 @@ fn is_core_key(key: u8) -> bool {
     )
 }
 
-// The default keys of the game's own controls on a QWERTY layout. A player's rebinding of them is the client's to see.
+// The default keys of the game's own controls on a QWERTY layout, the mouse buttons it fires, aims and looks back with
+// among them. A player's rebinding of them is the client's to see.
 fn is_game_key(key: u8) -> bool {
     matches!(
         key,
@@ -122,6 +126,9 @@ fn is_game_key(key: u8) -> bool {
             | KEY_LEFT_SHIFT
             | KEY_LEFT_CTRL
             | KEY_LEFT_ALT
+            | KEY_MOUSE_LEFT
+            | KEY_MOUSE_RIGHT
+            | KEY_MOUSE_MIDDLE
     ) || (KEY_LEFT..=KEY_DOWN).contains(&key)
 }
 
@@ -155,6 +162,18 @@ mod tests {
         assert_eq!(key_by_name("7"), Some(b'7'));
         assert_eq!(key_by_name("F5"), Some(0x74));
         assert_eq!(key_by_name("RightAlt"), Some(0xA5));
+        assert_eq!(key_by_name("Numpad7"), Some(0x67));
+        assert_eq!(key_by_name("NumpadDivide"), Some(0x6F));
+        assert_eq!(key_by_name("Semicolon"), Some(0xBA));
+        assert_eq!(key_by_name("Backquote"), Some(0xC0));
+        assert_eq!(key_by_name("MouseX2"), Some(0x06));
+        assert_eq!(
+            chord_by_name("Ctrl+MouseX1"),
+            Some(Chord {
+                key: 0x05,
+                mods: MOD_CTRL
+            })
+        );
         assert_eq!(chord_by_name("Z"), Some(Chord { key: b'Z', mods: 0 }));
         assert_eq!(
             chord_by_name("Ctrl+Z"),
@@ -177,11 +196,24 @@ mod tests {
         for bad in ["Ctrl+", "Ctrl+Ctrl+Z", "Ctrl+LeftAlt", "ctrl+Z", "Win+Z"] {
             assert_eq!(chord_by_name(bad), None, "{bad}");
         }
-        for bad in ["", "u", "F0", "F13", "Esc", "UU"] {
+        for bad in [
+            "",
+            "u",
+            "F0",
+            "F13",
+            "Esc",
+            "UU",
+            "Numpad10",
+            "NumpadSeparator",
+            "MouseWheelUp",
+        ] {
             assert_eq!(key_by_name(bad), None, "{bad}");
         }
         assert!(!key_is_bindable(0x1B), "Esc");
         assert!(!key_is_bindable(0));
+        assert!(!key_is_bindable(0x03), "VK_CANCEL is no mouse button");
+        assert!(!key_is_bindable(0x6C), "VK_SEPARATOR");
+        assert!(!key_is_bindable(0xDF), "VK_OEM_8");
     }
 
     #[test]
@@ -194,6 +226,7 @@ mod tests {
             KEY_CAPSLOCK,
             KEY_TAB,
             KEY_F1,
+            KEY_F2,
             KEY_F5,
             KEY_F7,
             KEY_F8,
@@ -208,10 +241,13 @@ mod tests {
             b'K',
             b'L',
             b'G',
+            KEY_MOUSE_LEFT,
+            KEY_MOUSE_RIGHT,
+            KEY_MOUSE_MIDDLE,
         ] {
             assert!(!key_is_free_for_server(key), "{key:#x}");
         }
-        for key in [b'U', b'J', b'9', 0x75] {
+        for key in [b'U', b'J', b'9', 0x75, 0x67, 0xBA, 0x05, 0x06] {
             assert!(key_is_free_for_server(key), "{key:#x}");
         }
         assert!(!key_is_free_for_server(0x1B));

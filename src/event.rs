@@ -8,8 +8,8 @@ use crate::anticheat::SuspicionClass;
 use crate::colshapes::ColshapeForm;
 use crate::dialogs::{FormAnswer, OfferAnswer};
 use crate::ids::{
-    CheckpointId, ColshapeId, DialogId, GangZoneId, MenuId, ObjectId, OfferId, PickupId, PlayerId, VehicleId, ViewId,
-    VoiceChannelId, WorldMarkerId,
+    ActorId, CheckpointId, ColshapeId, DialogId, GangZoneId, MenuId, ObjectId, OfferId, PickupId, PlayerId, VehicleId,
+    ViewId, VoiceChannelId, WorldMarkerId,
 };
 use crate::pickups::PickupBehavior;
 use crate::players::PlayerLifeState;
@@ -45,6 +45,8 @@ pub enum GameEvent {
     PickupTouch(PickupInteracted),
     Damage(PlayerDamage),
     Death(PlayerDeath),
+    ActorDamage(ActorDamage),
+    ActorDeath(ActorDeath),
     Spawn(PlayerId),
     Pause(PlayerPause),
     Voice(PlayerVoice),
@@ -440,8 +442,8 @@ pub enum ServerEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlayerKeyChange {
     pub player: PlayerId,
-    pub previous: u16,
-    pub current: u16,
+    pub previous: u32,
+    pub current: u32,
 }
 
 /// A player's claims stopped adding up: `value` against `limit`, in the class's own unit. Raised once per class within
@@ -527,6 +529,28 @@ pub struct PickupInteracted {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlayerDeath {
     pub player: PlayerId,
+    pub killer: Option<PlayerId>,
+    /// The static actor whose shot killed; `killer` is then `None`.
+    pub actor: Option<ActorId>,
+    pub weapon: u32,
+    pub body_part: u32,
+}
+
+/// A player's accepted hit on a vulnerable static actor (ADR 0124): `amount` is the health and armor it took.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActorDamage {
+    pub actor: ActorId,
+    pub attacker: PlayerId,
+    pub weapon: u32,
+    pub body_part: u32,
+    pub amount: f32,
+}
+
+/// A static actor's health ran out: by a player's hit (`killer`, its last damage) or the gamemode's health command (the
+/// last damage of its life, if any).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActorDeath {
+    pub actor: ActorId,
     pub killer: Option<PlayerId>,
     pub weapon: u32,
     pub body_part: u32,
@@ -763,6 +787,8 @@ pub struct VehicleDamageChange {
 pub struct PlayerDamage {
     pub victim: PlayerId,
     pub attacker: Option<PlayerId>,
+    /// The static actor whose shot it was; `attacker` is then `None`.
+    pub actor: Option<ActorId>,
     pub weapon: u32,
     pub body_part: u32,
     pub amount: f32,

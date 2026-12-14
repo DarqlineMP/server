@@ -88,3 +88,5 @@ decisions about parts of DarqlineMP that are not in this repository, and removed
 | [0112](0112-overload-sheds-frames-not-players.md) | The server packs frames, seals off its loop and, under overload, sheds frames rather than players |
 | [0117](0117-lean-frames.md) | Frames carry fixed-point motion, and server-set traits ride an event |
 | [0122](0122-resource-vms-collect-garbage-at-a-pause-of-150.md) | Resource VMs collect garbage at a pause of 150 |
+| [0123](0123-resource-hud-pages.md) | Resources keep a HUD page on every player's screen |
+| [0124](0124-actor-health-and-attacker-reported-hits.md) | Actor health is the server's; the attacker reports a hit on an actor |

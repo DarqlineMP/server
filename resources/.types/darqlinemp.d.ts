@@ -9,6 +9,11 @@
  * `dlmp.send_screen` through `on`, with revision 0, and the theme through `onTheme`. It gets no input, HUD or voice
  * state; its `action` and `setInputRegions` go nowhere, and `secure` is rejected with `forbidden`.
  *
+ * A resource's HUD page (`[client].hud` in `resource.toml`) stays over the game on every player's screen while the
+ * resource runs. It gets the snapshots of `dlmp.send_hud` through `on`, with revision 0, the theme, the voice state and
+ * the HUD readout. It takes no input: its `action` and `setInputRegions` go nowhere, and `secure` is rejected with
+ * `forbidden`.
+ *
  * Reference this file from a `tsconfig.json` (`"include": ["src", "../.types/darqlinemp.d.ts"]`) or from a plain
  * script with `/// <reference path="../.types/darqlinemp.d.ts" />` and `// @ts-check`.
  */
@@ -48,6 +53,20 @@ declare namespace Darqlinemp {
 
   /** Whether the local player's microphone is being sent. */
   type Voice = "idle" | "transmitting" | "muted";
+
+  /** A colored run of a chat line; `color` is `null` for the theme's text color. */
+  interface ChatRun {
+    text: string;
+    color: number | null;
+  }
+
+  /**
+   * A line of the chat, for a HUD page that draws the chat: a player's message with the author's id, name and color
+   * (`null` for the theme's `color_name`), or a line of the server or of the client itself in colored runs.
+   */
+  type ChatLine =
+    | { player: number; name: string; color: number | null; text: string }
+    | { player: null; text: string; runs: ChatRun[] };
 
   /**
    * What the local player's HUD shows. The values come from the client's own game state and are for display only: the
@@ -108,8 +127,18 @@ declare namespace Darqlinemp {
      */
     setInputRegions(rects: readonly Rect[]): void;
 
-    /** The revision of the last snapshot the page received; 0 before the first one. */
+    /**
+     * The revision of the last snapshot the page received; 0 before the first one. On a HUD page, only the snapshots of
+     * its focus move it, and each focus starts it at 0.
+     */
     readonly revision: number;
+
+    /**
+     * For a HUD page: calls `handler` with `true` when the resource gives the page the player's input
+     * (`dlmp.focus_hud`), and `false` when the focus ends, at once if the page has it now. Only while it has the focus
+     * do the page's actions and input regions reach the resource.
+     */
+    onFocus(handler: (focused: boolean) => void): void;
 
     /** Calls `handler` with the client's interface theme: at once if the page has it, and on every change. */
     onTheme(handler: (theme: Theme) => void): void;
@@ -128,6 +157,28 @@ declare namespace Darqlinemp {
      * the server's auth resource is answered.
      */
     submitAuth(jwt: string): void;
+
+    /**
+     * For a HUD page that draws the chat (`[client] chat = true`): calls `handler` with every chat line as the client's
+     * chat would show it, the last 200 at once when it is added late. After a load the page gets the lines the client
+     * keeps.
+     */
+    onChat(handler: (line: ChatLine) => void): void;
+
+    /**
+     * For a HUD page that draws the chat: calls `handler` with `true` when the player opens the chat input with the chat
+     * key, and `false` when it closes. While it is open the page has the keyboard: focus its input field then.
+     */
+    onChatInput(handler: (open: boolean) => void): void;
+
+    /**
+     * Sends `text` as the player while the chat input is open: a command when it starts with `/`, else a chat message,
+     * cut to 256 characters. Outside the input it goes nowhere. Up to 5 lines at once and 2 per second after that.
+     */
+    chat(text: string): void;
+
+    /** Closes the chat input; Esc closes it as well. */
+    closeChat(): void;
 
     /**
      * Sends a request over the server's secure control channel: an action name (`[a-z0-9_]`, 1 to 32 bytes) and up to

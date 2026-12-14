@@ -32,3 +32,10 @@ end)
 dlmp.add_event_handler("player_stealth_kill", dlmp.root, function(player, victim)
     print(string.format("[sandbox] %s stealth-kills %s", player:name(), victim:name()))
 end)
+
+local MOVEMENT_KEYS = { forward = true, backward = true, left = true, right = true }
+dlmp.add_event_handler("player_key_change", dlmp.root, function(player, key, pressed)
+    if not MOVEMENT_KEYS[key] then
+        print(string.format("[sandbox] %s: key %s %s", player:name(), key, pressed and "down" or "up"))
+    end
+end)

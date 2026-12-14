@@ -12,7 +12,7 @@ use crate::id_hash::IdSet;
 use crate::objects::{ParentPlace, ShownObject, rotate};
 use crate::player_set::PlayerSet;
 use crate::protocol::Outbound;
-use crate::protocol::{ATTACH_ACTOR, ATTACH_NONE, ATTACH_OBJECT, ATTACH_PLAYER, ATTACH_VEHICLE, AUDIO_STREAM_URL_LEN};
+use crate::protocol::{ATTACH_ACTOR, ATTACH_NONE, ATTACH_OBJECT, ATTACH_PLAYER, ATTACH_VEHICLE, AudioSource};
 use crate::reliable::ReliableEndpoint;
 use crate::send::Send;
 use crate::world_scope::WorldScope;
@@ -52,7 +52,7 @@ impl SoundEntity {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SoundSpec {
-    pub(crate) url: Box<[u8; AUDIO_STREAM_URL_LEN]>,
+    pub(crate) source: AudioSource,
     pub(crate) volume: f32,
     /// Heard up to this far, meters.
     pub(crate) distance: f32,
@@ -112,7 +112,7 @@ impl Sound {
             distance: self.spec.distance,
             attach_kind,
             attach_id,
-            url: self.spec.url.clone(),
+            source: self.spec.source.clone(),
         }
     }
 }
@@ -272,7 +272,7 @@ fn sound_hide(event_id: u32, sound_id: u32) -> Outbound {
         distance: 0.0,
         attach_kind: ATTACH_NONE,
         attach_id: 0,
-        url: Box::new([0; AUDIO_STREAM_URL_LEN]),
+        source: AudioSource::none(),
     }
 }
 

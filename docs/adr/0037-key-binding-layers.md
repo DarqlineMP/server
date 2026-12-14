@@ -1,6 +1,7 @@
 # Players own every key; servers declare actions, not keys
 
-Status: Accepted (2026-10-26)
+Status: Accepted (2026-10-26); revised 2026-12-14: the player binds each game control to up to two keys or mouse buttons
+on the Key bindings tab, which also offers the SA Classic layout
 
 ## Context
 
@@ -16,10 +17,10 @@ Keys are split into four layers. In every layer the player has the final say ove
 
 | Layer | Who sets the default key | What the server can do | What the player can do | Members |
 |---|---|---|---|---|
-| Core | the client | nothing: it cannot move, disable or listen to these keys | rebind | open chat (`T`), player list (Tab), help (F1, reserved), diagnostics (F5), hide the interface (F7), show the HUD stats (Left Alt), zoom the radar out (`Z`), screenshot (F8), disconnect (no default key), server menu (Up, Down, Enter, Backspace), answer an offer (`Y`, `N`), push-to-talk for voice chat (`B`), talk into a voice channel (CapsLock), next voice channel (`O`); the pause menu stays on Esc |
+| Core | the client | nothing: it cannot move, disable or listen to these keys | rebind | open chat (`T`), player list (Tab), the map editor's key guide (F1, held) and Studio (F2), diagnostics (F5), hide the interface (F7), show the HUD stats (Left Alt), zoom the radar out (`Z`), screenshot (F8), disconnect (no default key), server menu (Up, Down, Enter, Backspace), answer an offer (`Y`, `N`), push-to-talk for voice chat (`B`), talk into a voice channel (CapsLock), next voice channel (`O`); the pause menu stays on Esc |
 | Platform | the client | move the default key or turn the action off, server-wide | rebind | engine (`K`), lights (`L`), enter as a passenger (`G`) |
 | Script | the resource that declares the action | declare and withdraw actions, each with an optional default key | rebind; the choice is stored per server | the game mode's own actions |
-| Game | the game's own controls | only read them in player sync ([the keys bitmask](../protocol/player.md#the-keys-bitmask)) | rebind in the game's own settings screen | walking, firing, aiming, entering a vehicle (`F`) and the rest of the controls |
+| Game | the game's own controls | only read them in player sync ([the keys bitmask](../protocol/player.md#the-keys-bitmask)) | bind up to two keys or mouse buttons, or none | walking, firing, aiming, entering a vehicle (`F`) and the rest of the controls |
 
 - **The server hears actions, never keys.** A resource declares a named action
   (`dlmp.register_action`, [ActionDeclare](../protocol/ui.md#actiondeclare-0x63)); the client binds it to a key and
@@ -49,7 +50,14 @@ Keys are split into four layers. In every layer the player has the final say ove
 - **Game settings are kept apart.** The client keeps the game's settings, including its controls, in a profile of its
   own: on first launch it copies the player's single-player settings once, and from then on multiplayer changes never
   touch the single-player profile.
-- **Rebinding happens in the client's pause menu** (the Key bindings tab), reached with Esc.
+- **Rebinding happens in the client's pause menu** (the Key bindings tab), reached with Esc. Any layer takes keyboard
+  keys, the numeric keypad and mouse buttons. A game control takes up to two of them; the game's own settings file
+  keeps the first, and the client keeps the second. A game control never takes a key that a client, platform or
+  server binding holds.
+- **The Classic layout** is one button on the same tab. It resets the game controls to their defaults and then gives
+  each control that has a counterpart in the classic PC release (SA Classic) that release's keys, such as fire and
+  nitro on the left mouse button. Keys held by bindings of the upper layers are skipped, with one exception: Left Alt
+  goes to walking, as players of SA Classic expect, and the binding that held it on this server loses it.
 
 ## Consequences
 

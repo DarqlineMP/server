@@ -13,7 +13,7 @@ mod vehicles;
 mod weapons;
 mod world;
 
-use mlua::{AnyUserData, Table};
+use mlua::{AnyUserData, BorrowedStr, Table, Value};
 
 use crate::protocol::UI_ICONS;
 use crate::resource::handles::player_arg;
@@ -22,7 +22,7 @@ use crate::spawn::SpawnPoint;
 
 pub(crate) use body::{
     parse_animation, parse_player_stat, parse_sound, parse_sound_place, parse_sound_pos, parse_special_action,
-    player_stat, special_action_name, world_bounds,
+    parse_stream_source, player_stat, special_action_name, world_bounds,
 };
 pub(crate) use camera::{parse_screen_camera, spectate_actions};
 pub(crate) use dialogs::{DialogSpec, form_values_table, parse_dialog_spec, parse_menu, parse_offer, parse_table};
@@ -51,6 +51,11 @@ pub(crate) use world::{
 pub(crate) fn str_field(f: &[u8]) -> String {
     let end = f.iter().position(|&b| b == 0).unwrap_or(f.len());
     String::from_utf8_lossy(&f[..end]).into_owned()
+}
+
+/// The text of a Lua string value; `None` for any other value and for a string that is not UTF-8.
+pub(crate) fn str_value(value: &Value) -> Option<BorrowedStr> {
+    value.as_string().and_then(|s| s.to_str().ok())
 }
 
 // --- table-argument parsers (missing required fields raise Lua errors) ---

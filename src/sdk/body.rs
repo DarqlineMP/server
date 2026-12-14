@@ -5,11 +5,11 @@ use crate::protocol::ATTACH_NONE;
 use crate::protocol::pos_in_world;
 use crate::protocol::{
     ANIM_FLAG_DONT_INTERRUPT, ANIM_FLAG_FREEZE, ANIM_FLAG_LOCK_X, ANIM_FLAG_LOCK_Y, ANIM_FLAG_LOOP,
-    ANIM_FLAG_RETAIN_STATE, ANIM_NAME_LEN, AUDIO_STREAM_URL_LEN, MAX_ANIM_SPEED, MAX_PLAYER_STAT, Outbound,
-    SPECIAL_ACTION_CARRY, SPECIAL_ACTION_DANCE1, SPECIAL_ACTION_DANCE2, SPECIAL_ACTION_DANCE3, SPECIAL_ACTION_DANCE4,
+    ANIM_FLAG_RETAIN_STATE, ANIM_NAME_LEN, MAX_ANIM_SPEED, MAX_PLAYER_STAT, Outbound, SPECIAL_ACTION_CARRY,
+    SPECIAL_ACTION_DANCE1, SPECIAL_ACTION_DANCE2, SPECIAL_ACTION_DANCE3, SPECIAL_ACTION_DANCE4,
     SPECIAL_ACTION_HANDS_UP, SPECIAL_ACTION_JETPACK, SPECIAL_ACTION_NONE, SPECIAL_ACTION_PHONE,
-    audio_stream_distance_ok, audio_stream_url_str_ok, audio_stream_volume_ok, gravity_ok, is_fighting_style,
-    set_velocity_ok, sound_ok, world_bounds_ok, world_sound_ok,
+    audio_stream_distance_ok, audio_stream_volume_ok, gravity_ok, is_fighting_style, set_velocity_ok, sound_ok,
+    world_bounds_ok, world_sound_ok,
 };
 use crate::roster::{AnimState, STEPS_PER_SECOND, VisibilityError};
 use crate::send::Send;
@@ -17,6 +17,7 @@ use crate::sounds::SoundPlace;
 
 use super::ServerApi;
 use super::error::ApiError;
+use super::sounds::StreamSource;
 
 // Walking styles: 0 default, 54..=70 the player/weapon-pose gaits, 118..=138 the ped walk styles (127 = blindman). Ids
 // in between are non-gait anim groups and are rejected.
@@ -429,21 +430,17 @@ impl ServerApi<'_> {
             .map_err(ApiError::reliable(id))
     }
 
-    /// Plays the audio stream at `url` (`protocol::audio_stream_url_str_ok`) on the player's client at `volume`,
-    /// 0..=1, in place of the stream it had: everywhere, or at `at`, a point and the distance in meters it is heard
-    /// from. The client plays it only once its player has allowed the stream's host, and reports nothing back.
+    /// Plays the audio stream from `source` on the player's client at `volume`, 0..=1, in place of the stream it had:
+    /// everywhere, or at `at`, a point and the distance in meters it is heard from. The client plays a URL only once
+    /// its player has allowed the stream's host, and reports nothing back.
     pub fn play_audio_stream(
         &mut self,
         id: PlayerId,
-        url: &str,
+        source: &StreamSource,
         volume: f32,
         at: Option<([f32; 3], f32)>,
     ) -> Result<Send, ApiError> {
-        if !audio_stream_url_str_ok(url) {
-            return Err(ApiError::InvalidAudioStream(
-                "url (http:// or https://, a DNS name or a public IPv4 address, up to 255 bytes of visible ASCII)",
-            ));
-        }
+        let source = self.audio_source(source)?;
         if !audio_stream_volume_ok(volume) {
             return Err(ApiError::InvalidAudioStream("volume (0..=1)"));
         }
@@ -455,14 +452,12 @@ impl ServerApi<'_> {
                 return Err(ApiError::InvalidAudioStream("distance (above 0, up to 500 m)"));
             }
         }
-        let mut field = Box::new([0u8; AUDIO_STREAM_URL_LEN]);
-        field[..url.len()].copy_from_slice(url.as_bytes());
         self.roster
             .audio_command(id.0, |event_id| Outbound::AudioStreamPlay {
                 event_id,
                 volume,
                 at,
-                url: field.clone(),
+                source: source.clone(),
             })
             .map_err(ApiError::reliable(id))
     }

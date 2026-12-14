@@ -15,7 +15,7 @@ audio. The reasons for its shape are in [ADR 0051](../adr/0051-server-relayed-vo
   is in voice: a connection in PreAuth sends and receives no voice frames. A server without voice chat sends `voice`
   0, ignores voice frames and sends none.
 - **What a player is told.** A connection that joins voice gets its [`VoicePolicy`](#voicepolicy-0xa9) within a
-  tenth of a second, and a new one on every change. Its channels come in [`VoiceChannels`](#voicechannels-0xaa) the
+  tenth of a second, and a new one on every change of `may_transmit`. Its channels come in [`VoiceChannels`](#voicechannels-0xaa) the
   same way: once it is in a channel, and on every change. A connection knows no channel until it is told one; a new
   connection learns its channels anew.
 
@@ -27,11 +27,17 @@ Server → Client, on the reliable event lane.
 [u8  packet_id = 0xA9]
 [u32 event_id]
 [u8  may_transmit]    // 1: the server takes this player's voice frames; 0: the game mode muted the player
+[u8  occlusion]       // 0: off; 1..100: how strongly a voice behind an obstacle is muffled, in percent
 ```
 
 `may_transmit` is the game mode's decision for this player and changes rarely; it does not follow the player's death
 and respawn (see [Who may speak and who hears](#who-may-speak-and-who-hears)). Any other value than 0 or 1 makes the
-packet malformed. Example: [`voice_policy.bin`](../fixtures/protocol/voice_policy.bin).
+packet malformed.
+
+`occlusion` is the server's `[voice] occlusion_strength`, or 0 when `[voice] occlusion` is off; it is the same for
+every player. It tells the client how to play voices nearby and changes nothing on the server: frames still reach every
+player in range (see [Occlusion](#occlusion)). A value above 100 makes the packet malformed. Example:
+[`voice_policy.bin`](../fixtures/protocol/voice_policy.bin).
 
 ### VoiceChannels (0xAA)
 
@@ -43,6 +49,7 @@ Server → Client, on the reliable event lane.
 [u8  count]                 // 0..8
 count × {
   [u32 id]                  // the channel, never 0
+  [u8  sound]               // 0 normal, 1 radio, 2 phone
   [u8  name_len]            // 1..32
   [u8  name[name_len]]      // UTF-8 without control characters
 }
@@ -50,7 +57,18 @@ count × {
 
 The channels the player is a member of now, in id order; an empty list: none. Each list replaces the one before. A
 client shows the names when the player chooses the channel to talk into. A list with more than 8 channels, a repeated
-id or an invalid name makes the packet malformed. Example: [`voice_channels.bin`](../fixtures/protocol/voice_channels.bin).
+id or an invalid name makes the packet malformed.
+
+`sound` is how the client plays the frames it receives with this channel's id, chosen by the resource when it created
+the channel. The client processes the decoded audio; the frames are the same for every sound.
+
+- `0` normal: the voice as it was captured.
+- `1` radio: a narrow band with light distortion and hiss, and a click when the speaker's transmission starts and when
+  it ends. A frame lost within a transmission adds no click.
+- `2` phone: a narrow band without noise or clicks.
+
+A client plays a value it does not know as `0`. The player may turn the effects off; frames heard nearby (`channel` 0)
+never get one, even from a member of a channel created with `nearby`. Example: [`voice_channels.bin`](../fixtures/protocol/voice_channels.bin).
 
 ## Voice frames
 
@@ -172,6 +190,24 @@ speaking)` event. Frames the server drops, such as those of a muted or dead play
 Positions are the ones the server already holds from the game protocol. Voice carries no position; a client places a
 voice at the position it shows the speaker at.
 
+## Occlusion
+
+A client muffles a voice nearby while the speaker is hidden from the listener, at the strength `VoicePolicy` gives:
+the voice loses its high frequencies and some of its level. Hearing is still the server's decision alone; occlusion
+is how a client plays what it receives, so a client that ignores it hears every voice in range unmuffled.
+
+- A speaker is hidden while a building or an object stands between the listener's camera and the speaker's head. A
+  client looks again about ten times a second while the speaker's frames arrive, and changes its verdict only when two
+  looks in a row agree, so a speaker on the edge of a corner does not flicker between the two.
+- A speaker who sits in a closed car is muffled for anyone outside that car: a car or monster truck with doors and a
+  roof. Bikes, quad bikes, boats, aircraft, cars without doors and convertibles shown without a roof leave a voice open.
+- A voice glides between open and muffled over a fifth of a second, without a click. A voice that starts behind a wall
+  starts muffled: a client looks as soon as a speaker's first frames arrive, also after a pause in them, and when they
+  would start to play before it has looked, such as a burst after a network stall or a transmission of a single frame,
+  it holds the first frame back until it has. The wait delays only the start of a transmission, by 80 ms at most; a
+  client that stalls longer starts the voice open, and the voice then glides.
+- Frames of a channel are never muffled.
+
 ## Player settings in the DarqlineMP client
 
 None of these reach the server or a resource:
@@ -196,9 +232,12 @@ None of these reach the server or a resource:
 - **A speaker mark** stands on the nametag of a player whose voice is being played. It follows the audio, not the
   network: a player the listener muted, a player the game mode muted and a player out of hearing have no mark.
 - The Audio tab of the pause menu has a switch for voice chat, the volume of other players' voices nearby, the volume
-  of channels, the channel to talk into, the device voices play on and the microphone to use (the system's defaults
-  unless chosen; an absent device is replaced by the default until it returns), noise suppression, the microphone's
-  volume, and a volume for each player shown nearby and each player heard in a channel during the connection.
+  of channels, the channel effects, the channel to talk into, the device voices play on and the microphone to use (the
+  system's defaults unless chosen; an absent device is replaced by the default until it returns), noise suppression,
+  the microphone's volume, and a volume for each player shown nearby and each player heard in a channel during the
+  connection.
+  - The channel effects, on by default, play each channel with its [`sound`](#voicechannels-0xaa). Turned off, every
+    channel plays as `normal` from the next voice frame on.
   - Noise suppression, on by default, removes steady background sound such as a fan or keystrokes from the
     microphone and brings speech to an even loudness, so quiet and loud microphones sound alike. It runs on the
     speaker's client before the codec and adds 20 ms to the voice's delay; listeners and the server receive only the
@@ -212,8 +251,9 @@ None of these reach the server or a resource:
     and in channels. A player with a volume set keeps its row until that player leaves the server.
 - Turning voice chat off keeps the frames coming; the client then neither captures nor plays.
 - A voice nearby fades linearly with the distance between the two players' bodies, as the server measures it, to
-  silence at the frame's `distance`, and is panned by where the speaker stands relative to the camera; a channel plays
-  at the channel volume in both ears. The player's volume for the speaker applies to both. Voices are silent while the
+  silence at the frame's `distance`, is panned by where the speaker stands relative to the camera and is muffled
+  behind an obstacle or in a closed car while the server has [occlusion](#occlusion) on; a channel plays at the channel
+  volume in both ears. The player's volume for the speaker applies to both. Voices are silent while the
   game window is in the background.
 
 ## Limits
@@ -229,6 +269,7 @@ None of these reach the server or a resource:
 | Channels of one player | 8 |
 | Channel name | 1..32 bytes |
 | A speaker's distance | 1..300 world units |
+| Occlusion strength | 0 (off), 1..100 percent |
 
 The server logs and reports only counts: frames, bytes and dropped frames
 ([performance report](../server/README.md#performance-report)). It never logs a frame's payload.

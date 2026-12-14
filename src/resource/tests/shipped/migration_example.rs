@@ -1,6 +1,7 @@
 //! The port of the migration guide's Pawn deathmatch, `examples/migration-deathmatch/deathmatch`.
 
 use super::{DEMO_SPAWN, host_addr, reply_text, run_command, run_event};
+use crate::event::PlayerDeath;
 use crate::protocol::{Inbound, Outbound};
 use crate::sdk::PlayerId;
 use crate::test_support::{Harness, connect};
@@ -42,7 +43,13 @@ fn a_joining_player_is_announced() {
 fn a_kill_counts_for_the_killer_and_the_tenth_resets_the_round() {
     let mut h = deathmatch();
     let sends = run_event(&mut h, |h| {
-        h.dispatch_player_death(PlayerId(1), Some(PlayerId(0)), 24, 3)
+        h.dispatch_player_death(&PlayerDeath {
+            player: PlayerId(1),
+            killer: Some(PlayerId(0)),
+            actor: None,
+            weapon: 24,
+            body_part: 3,
+        })
     });
     assert!(
         sends
@@ -58,7 +65,13 @@ fn a_kill_counts_for_the_killer_and_the_tenth_resets_the_round() {
     assert_eq!(stats(&mut h, 1), "Kills: 0, deaths: 1");
     for _ in 1..10 {
         run_event(&mut h, |h| {
-            h.dispatch_player_death(PlayerId(1), Some(PlayerId(0)), 24, 3)
+            h.dispatch_player_death(&PlayerDeath {
+                player: PlayerId(1),
+                killer: Some(PlayerId(0)),
+                actor: None,
+                weapon: 24,
+                body_part: 3,
+            })
         });
     }
     assert_eq!(

@@ -4,7 +4,7 @@ use mlua::{AnyUserData, MetaMethod, UserData, UserDataMethods, Value};
 
 use crate::resource::actions;
 use crate::resource::dispatch::{self, SharedDispatch};
-use crate::sdk::VoiceChannelId;
+use crate::sdk::{ChannelSound, VoiceChannelId};
 
 use super::players::{LuaPlayer, player_arg};
 
@@ -43,6 +43,13 @@ impl UserData for LuaVoiceChannel {
         methods.add_method("name", |lua, this, ()| this.read(lua, |c| c.name));
         methods.add_method("nearby", |lua, this, ()| this.read(lua, |c| c.nearby));
         methods.add_method("anyone_speaks", |lua, this, ()| this.read(lua, |c| c.anyone_speaks));
+        methods.add_method("sound", |lua, this, ()| {
+            this.read(lua, |c| match c.sound {
+                ChannelSound::Normal => "normal",
+                ChannelSound::Radio => "radio",
+                ChannelSound::Phone => "phone",
+            })
+        });
         methods.add_method("add_player", |lua, this, player: AnyUserData| {
             let player = player_arg(&player)?;
             actions::act(lua, &this.ctx, |api| api.add_voice_channel_player(this.id, player))

@@ -256,6 +256,24 @@ impl Roster {
         weapons::bullet_damage_floor(damage)
     }
 
+    /// The most a bullet of `weapon` the player at `addr` fired at weapon properties revision `rev` takes off an actor: one
+    /// bullet of the weapon's damage at the stronger of the tiers it may have fired at; 0 for a revision not in force.
+    pub(crate) fn shot_loss_cap(&self, addr: SocketAddr, weapon: u32, rev: u16, now: Instant) -> f32 {
+        let Some(table) = self.weapon_properties_at(rev, now) else {
+            return 0.0;
+        };
+        let (tier, previous) = self
+            .clients
+            .get(&addr)
+            .map_or((WEAPON_SKILL_STD, None), |c| c.player.weapon_tiers(weapon, now));
+        let damage = |tier| {
+            table
+                .get(weapon, tier)
+                .map_or(0.0, |values| values[WEAPON_PROPERTY_DAMAGE])
+        };
+        weapons::bullet_loss_cap(previous.map_or(damage(tier), |p| damage(tier).max(damage(p))))
+    }
+
     /// The least loss a bullet of vehicle gun `weapon` fired at weapon properties revision `rev` takes off a player; 0 for a
     /// revision not in force (`now`).
     pub(crate) fn vehicle_gun_damage_floor(&self, weapon: u32, rev: u16, now: Instant) -> f32 {

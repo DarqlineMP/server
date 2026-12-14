@@ -6,10 +6,8 @@ use super::*;
 
 const FIX_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/fixtures/protocol");
 
-fn audio_url(url: &str) -> Box<[u8; AUDIO_STREAM_URL_LEN]> {
-    let mut field = Box::new([0u8; AUDIO_STREAM_URL_LEN]);
-    field[..url.len()].copy_from_slice(url.as_bytes());
-    field
+fn audio_url(url: &str) -> AudioSource {
+    AudioSource::url(url).unwrap()
 }
 
 // The single canonical frame baked into the sync fixtures (other codecs' tests build the same value). Every value sits on
@@ -18,7 +16,7 @@ fn canon_frame() -> Frame {
     Frame {
         pos: [1.5, -2.5, 3.5],
         yaw: 90.0,
-        keys: 0x0155,
+        keys: 0x0002_0155,
         ducked: true,
         cam: [0.5, -0.25, 0.75],
         vel: [1.0, 2.0, 2.0],
@@ -49,9 +47,11 @@ fn canon_frame() -> Frame {
     }
 }
 
-// The canonical frame as a relay carries it: the owner's echoes are not on the wire.
+// The canonical frame as a relay carries it: the owner's echoes are not on the wire, and of the keys only the replayed
+// ones.
 fn canon_relayed_frame() -> Frame {
     Frame {
+        keys: canon_frame().keys & REPLAYED_KEYS,
         weapon_rev: 0,
         special_rev: 0,
         aim_target: NO_AIM_TARGET,
@@ -276,6 +276,7 @@ fn inbound_fixtures() -> Vec<(&'static str, Inbound)> {
                 hp_after: 76.9,
                 armor_after: 40.0,
                 vital_rev: 0x0102,
+                attacker_kind: 0,
             }),
         ),
         (
@@ -295,7 +296,36 @@ fn inbound_fixtures() -> Vec<(&'static str, Inbound)> {
                     hp_after: 0.0,
                     armor_after: 0.0,
                     vital_rev: 0x0304,
+                    attacker_kind: 0,
                 },
+            },
+        ),
+        (
+            "damage_report_actor",
+            Inbound::DamageReport(DamageReportBody {
+                damage_seq: 11,
+                attacker_id: 9,
+                attacker_token: 0,
+                shot_order: 0,
+                weapon: 24,
+                body_part: 3,
+                requested_damage: 140.0,
+                applied_hp_delta: -46.2,
+                applied_armor_delta: 0.0,
+                hp_after: 53.8,
+                armor_after: 0.0,
+                vital_rev: 0x0102,
+                attacker_kind: DAMAGE_ATTACKER_ACTOR,
+            }),
+        ),
+        (
+            "actor_damage",
+            Inbound::ActorDamage {
+                actor_id: 9,
+                shot_order: 42,
+                weapon: 24,
+                body_part: 3,
+                amount: 46.2,
             },
         ),
         ("respawn_request", Inbound::RespawnRequest),
@@ -817,6 +847,40 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
             },
         ),
         (
+            "resource_hud",
+            Outbound::ResourceHud {
+                event_id: 11,
+                name: view_resource_name(),
+                generation: 3,
+                page: {
+                    let mut p = [0u8; CLIENT_PATH_LEN];
+                    p[..11].copy_from_slice(b"ui/hud.html");
+                    p
+                },
+                flags: HUD_FLAG_CHAT,
+            },
+        ),
+        (
+            "hud_data",
+            Outbound::HudData {
+                event_id: 12,
+                name: view_resource_name(),
+                topic: {
+                    let mut t = [0u8; VIEW_NAME_LEN];
+                    t[..5].copy_from_slice(b"money");
+                    t
+                },
+                part: 0,
+                parts: 1,
+                len: 15,
+                data: {
+                    let mut d = [0u8; VIEW_DATA_LEN];
+                    d[..15].copy_from_slice(br#"{"money":12500}"#);
+                    Box::new(d)
+                },
+            },
+        ),
+        (
             "entity_textures",
             Outbound::EntityTextures {
                 event_id: 6,
@@ -1010,6 +1074,7 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                     f
                 },
                 input: VIEW_INPUT_REGIONS,
+                flags: 0,
                 origins: {
                     let mut f = [0u8; VIEW_ORIGINS_LEN];
                     let text = b"https://auth.example.com\nhttp://127.0.0.1:8080";
@@ -1844,7 +1909,16 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 event_id: 42,
                 volume: 0.5,
                 at: Some(([1.5, -2.25, 3.0], 40.0)),
-                url: audio_url("https://radio.example.com:8443/live.mp3?bitrate=128"),
+                source: audio_url("https://radio.example.com:8443/live.mp3?bitrate=128"),
+            },
+        ),
+        (
+            "audio_stream_play_file",
+            Outbound::AudioStreamPlay {
+                event_id: 42,
+                volume: 0.75,
+                at: None,
+                source: AudioSource::file("menu", 3, "music/theme.mp3").unwrap(),
             },
         ),
         (
@@ -1853,7 +1927,7 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 event_id: 42,
                 volume: 1.0,
                 at: None,
-                url: audio_url("http://93.184.216.34/stream"),
+                source: audio_url("http://93.184.216.34/stream"),
             },
         ),
         ("audio_stream_stop", Outbound::AudioStreamStop { event_id: 42 }),
@@ -1868,7 +1942,7 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 distance: 40.0,
                 attach_kind: 2,
                 attach_id: 7,
-                url: audio_url("https://radio.example.com/live.mp3"),
+                source: audio_url("https://radio.example.com/live.mp3"),
             },
         ),
         (
@@ -1882,7 +1956,7 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 distance: 0.0,
                 attach_kind: 0,
                 attach_id: 0,
-                url: Box::new([0; AUDIO_STREAM_URL_LEN]),
+                source: AudioSource::none(),
             },
         ),
         (
@@ -1957,6 +2031,7 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
             Outbound::VoicePolicy {
                 event_id: 5,
                 may_transmit: true,
+                occlusion: 80,
             },
         ),
         (
@@ -1966,10 +2041,12 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 channels: vec![
                     crate::protocol::VoiceChannel {
                         id: 1,
+                        sound: dlmp_voice::wire::ChannelSound::Normal,
                         name: "Team".into(),
                     },
                     crate::protocol::VoiceChannel {
                         id: 4,
+                        sound: dlmp_voice::wire::ChannelSound::Radio,
                         name: "Radio".into(),
                     },
                 ],
@@ -2135,6 +2212,7 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                     items[16] = 281; // cowboy
                     items
                 },
+                combat: ACTOR_VULNERABLE | ACTOR_FIRING,
             },
         ),
         (
@@ -3550,9 +3628,10 @@ fn a_bundled_packet_off_the_bundles_position_is_left_out() {
 fn a_boolean_byte_other_than_0_or_1_drops_the_packet() {
     // The jetpack block's `jet_stop`, past the frame's motion at offset 13 in `remote_player_sync` and 5 in `player_sync`.
     let jet_stop = 1 + Frame::MOTION_SIZE as isize;
+    let relayed_jet_stop = 1 + Frame::RELAY_MOTION_SIZE as isize;
     let cases = [
         ("player_sync", 5 + jet_stop),
-        ("remote_player_sync", 13 + jet_stop),
+        ("remote_player_sync", 13 + relayed_jet_stop),
         ("vehicle_control", 10),
         ("player_traits", -14), // headless
         ("player_traits", -1),  // the relation's teammate
@@ -3628,6 +3707,7 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             VehicleShot,
             DamageReport,
             LethalDamageReport,
+            ActorDamage,
             ProjectileCreate,
             SatchelDetonate,
             StealthKillRequest,
@@ -3741,6 +3821,8 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             ResourceScreens,
             ScreenData,
             ScreenCamera,
+            ResourceHud,
+            HudData,
             EntityTextures,
             ResourceAnimations,
             AnimationReplacements,
@@ -3840,4 +3922,35 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
         outbound_fixtures().iter().map(|(_, p)| (name(p), p.encode()[0])),
         &all,
     );
+}
+
+#[test]
+fn a_view_open_with_an_unknown_flag_a_layer_without_a_hud_page_or_a_hud_page_with_auth_sites_is_rejected() {
+    let open = outbound_fixtures()
+        .into_iter()
+        .find(|(n, _)| *n == "view_open")
+        .map(|(_, p)| p)
+        .expect("the fixture");
+    let Outbound::ViewOpen { origins, .. } = &open else {
+        unreachable!()
+    };
+    assert!(origins.iter().any(|&b| b != 0), "the fixture has auth sites");
+    let with = |flags: u8, origins: Option<[u8; VIEW_ORIGINS_LEN]>| {
+        let mut p = open.clone();
+        if let Outbound::ViewOpen {
+            flags: f, origins: o, ..
+        } = &mut p
+        {
+            *f = flags;
+            if let Some(origins) = origins {
+                **o = origins;
+            }
+        }
+        Outbound::decode(&p.encode()).is_some()
+    };
+    assert!(with(VIEW_FLAG_HUD, Some([0; VIEW_ORIGINS_LEN])));
+    assert!(!with(VIEW_FLAG_HUD, None));
+    assert!(with(VIEW_FLAG_HUD | VIEW_FLAG_VIEW_LAYER, Some([0; VIEW_ORIGINS_LEN])));
+    assert!(!with(VIEW_FLAG_VIEW_LAYER, Some([0; VIEW_ORIGINS_LEN])));
+    assert!(!with(0x04, Some([0; VIEW_ORIGINS_LEN])));
 }

@@ -614,6 +614,12 @@ async fn run_server(mode: Mode, ports: &[String]) {
     );
     if cfg.voice_enabled {
         info!("voice chat on the game port, heard within {} m", cfg.voice_distance);
+        if cfg.voice_occlusion {
+            info!(
+                "voices behind obstacles are muffled at {} % strength",
+                cfg.voice_occlusion_strength
+            );
+        }
     } else {
         info!("voice chat is off");
     }
@@ -626,6 +632,11 @@ async fn run_server(mode: Mode, ports: &[String]) {
     session.set_operators(cfg.operators.clone());
     session.set_voice(cfg.voice_enabled);
     session.set_voice_distance(f32::from(cfg.voice_distance));
+    session.set_voice_occlusion(if cfg.voice_occlusion {
+        cfg.voice_occlusion_strength
+    } else {
+        0
+    });
     for operator in &cfg.operators {
         info!("operator '{}' may run: {}", operator.name, operator.allow.join(", "));
     }

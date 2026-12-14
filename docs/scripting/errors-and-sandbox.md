@@ -29,12 +29,15 @@ A programming mistake raises a Lua error inside the running callback:
 
 - an argument of the wrong type, a missing required field, or a handle of the wrong family
   (`dlmp.destroy_vehicle(pickup)`);
+- a number with a fractional part where the reference types the parameter as `integer`: `2.0` passes, `2.5` raises,
+  as Lua's own `string.rep("x", 2.5)` does;
 - a string outside a fixed set where the API names one (an unknown `priority`, an unknown option field where the
   reference says so);
 - a call that reads or changes the game at load time, at the top level of a script or module: the server is reachable
   only from callbacks, while registration (`dlmp.add_event_handler`, `dlmp.add_command_handler`,
   `dlmp.add_console_command`, `dlmp.set_timer`, `require`, `dlmp.import`) works at load time;
-- `dlmp.import` of a resource that is not a declared dependency, and a call through an import that cannot be made
+- `dlmp.import` of a resource that is neither a declared dependency nor a running resource that depends on the caller,
+  and a call through an import that cannot be made
   ([Calling other resources](resources.md#calling-other-resources));
 - a `require` that cannot load its module;
 - the [time limit](#time-limit).
@@ -88,8 +91,16 @@ the server's internals, the network or the wire protocol: they act only through 
 |---|---|
 | the base library without `load`, `loadfile` and `dofile`; `print` writes to the server log, tagged `[lua:<resource>]` | `os`, `io`, `debug`, `package` |
 | `setmetatable` with any metatable but one with a `__gc` field, which raises an error | finalizers (`__gc`): Lua runs them where the time limit cannot stop them |
-| `string`, `table`, `math` | `coroutine` (tasks are [`dlmp.async`](../../resources/.types/dlmp.lua#dlmp.async)), `utf8` |
+| `string`, `utf8`, `table`, `math` | `coroutine` (tasks are [`dlmp.async`](../../resources/.types/dlmp.lua#dlmp.async)) |
 | `require` for the resource's own modules ([Modules](resources.md#modules-require)) | native modules |
+
+`string` works on bytes: `#s` and `string.sub` count bytes, and a cut at a byte limit can split a character of
+Cyrillic or any other text outside ASCII. `utf8` works on characters: `utf8.len(s)` counts them,
+`utf8.offset(s, n)` gives the byte where the `n`-th one starts, and for `#s > limit`,
+`s:sub(1, utf8.offset(s, 0, limit + 1) - 1)` keeps at most `limit` bytes without splitting one: with `n = 0`,
+`utf8.offset` moves back from byte `limit + 1` to the start of its character. Text from players can be malformed:
+`utf8.len` returns `nil` and the byte position of the first bad sequence, `utf8.codes` and `utf8.codepoint` raise an
+error at a bad sequence, and `utf8.offset` with any `n` but `0` raises an error when it starts at a continuation byte.
 
 ### Files and network
 
@@ -127,7 +138,10 @@ loads share one second. A task runs on the budget of the code that starts it unt
   `table.insert`, `table.remove` and `table.move` with a length or a range far past the table's contents. To search
   for a text a player typed, pass `plain` (`string.find(s, text, 1, true)`): as a pattern, it can raise an error or
   spend the whole budget. Other library calls run to their end, which their arguments bound: sorting a huge table is
-  noticed only after it returns.
+  noticed only after it returns. Each `utf8` function reads its string at most once, and `utf8.char` writes one
+  character per argument. `dlmp.json.encode` and `dlmp.json.decode` stop at 4 MiB of JSON. `dlmp.base64_encode`,
+  `dlmp.base64_decode`, `dlmp.url_encode`, `dlmp.sha256` and `dlmp.hmac_sha256` read each argument once and take at
+  most 4 MiB.
 - The error is handled like any other error of that callback ([Errors in callbacks](#errors-in-callbacks)); the VM
   goes on running.
 - A resource that has slow work to do splits it over timers; storage and HTTP requests run off the main loop by

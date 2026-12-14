@@ -49,6 +49,7 @@ scripts = ["server.lua"]
 | `[server] exports` | array of strings | no | Names of global functions other resources may call (see [Calling other resources](#calling-other-resources)). Not empty, no duplicates. Each must name a function once the scripts have run, or the start fails. |
 | `[server] dependencies` | array of strings | no | Resources that must be running before this one starts. Not empty, no duplicates, not the resource itself. |
 | `[client] files` | array of strings | no | Files the resource's views load on clients, and folders (`"ui/"`) of such files; see [Client files and views](#client-files-and-views). |
+| `[client] hud`, `chat` | string, boolean | no | The resource's HUD page, an `.html` file of `[client] files`, and whether it draws the chat in place of the client's; see [HUD pages](#hud-pages). `chat` needs `hud`. Up to 4 running resources have a HUD page, and one of them draws the chat. |
 | `[models.<name>]` `mesh`, `collision`, `base`, `paintjobs`, `replaces`, `players`, `hours`, `surfaces` | string, string, integer, array of strings, integer, string, array of two integers, table of strings | no; `mesh` and `base` in each model | Object, vehicle and ped models the resource ships; see [Models](#models), [Vehicle models](#vehicle-models) and [Ped models](#ped-models). Up to 1024 models, each named `[a-z0-9_-]`, 1..31 bytes, with the resource's name and the model's together up to 57 bytes; paths as for scripts. `paintjobs` only for a vehicle model. `replaces` names a game model the model replaces; see [Replacing the game's models](#replacing-the-games-models). `players`, `"all"` (the default) or `"chosen"`, only with `replaces`; see [Looks for some players](#looks-for-some-players). `hours` only for an object model; see [Broken looks, hours and moving parts](#broken-looks-hours-and-moving-parts). `surfaces` only for an object model without `collision`; see [Models](#models). |
 | `[textures.<name>]` `model`, `texture`, `image`, `screen`, `players` | integer, string, string, string, string | no; `model`, `texture` and either `image` or `screen` in each texture | Textures of the game's models the resource retextures; see [Retexturing the game's models](#retexturing-the-games-models). Up to 1024 textures, and 2048 among the running resources, each named `[a-z0-9_-]`, 1..31 bytes; `image` a path as for scripts, `screen` one of the resource's `[screens]`; `players` as for a model. |
 | `[images.<name>]` `file` | string | no; `file` in each image | Images scripts give vehicles, players, actors and objects as their textures; see [Textures of one entity](#textures-of-one-entity). Up to 1024 images, and 4096 images and screens among the running resources, each named `[a-z0-9_-]`, 1..31 bytes; `file` a path as for scripts. |
@@ -66,7 +67,8 @@ A dependency is a start-order contract, not a runtime lock:
   the list. A dependency that is not itself in the startup list, or a cycle, stops the server before anything starts.
 - A dependency may be stopped or reloaded while its dependents run; the server logs a warning. Calls into it raise an
   error until it runs again.
-- `dlmp.import` works only for declared dependencies, so the manifest names every resource a resource calls.
+- `dlmp.import` works only along a declared dependency, in either direction: a resource calls the resources it depends
+  on and the running resources that depend on it, so a manifest names every pair of resources that call each other.
 
 ## Modules: `require`
 
@@ -114,15 +116,22 @@ and the caller imports with `dlmp.import` ([ADR 0025](../adr/0025-resource-expor
 
 - An export is a global function of the callee, looked up by name after its scripts ran. A function defined in a module
   becomes an export only when the main script makes it a global of that name.
-- `dlmp.import(name)` raises an error unless `name` is in the caller's `[server] dependencies`. It returns a proxy whose
-  functions are looked up by name on each call, so the proxy keeps working across a reload of the callee.
+- `dlmp.import(name)` raises an error unless `name` is in the caller's `[server] dependencies`, or is a running resource
+  that lists the caller in its own `[server] dependencies`. It returns a proxy whose functions are looked up by name on
+  each call, so the proxy keeps working across a reload of the callee.
+- The second form lets a resource take plug-ins without listing them: a plug-in declares the dependency and calls in
+  from its `resource_start` handler to announce itself, and the resource imports it by name at that point. While the
+  plug-in's scripts load, it cannot be imported yet. Each call through such a proxy checks again that the plug-in runs
+  and still declares the dependency.
+- A call may come back: a plug-in calls the resource, which calls the plug-in within the same call. While its own call
+  is still running, the callee can be entered again, so update state before calling out.
 - A call into a resource that is not running, a name it does not export, or an error inside the callee raises an error
   at the call site; catch it with `pcall` where the caller can go on without the answer.
 - Arguments and results are copied between the VMs. Only plain data crosses: `nil`, booleans, numbers, strings and
   tables of these, nested at most 16 levels deep. Functions, handles and cyclic tables raise an error, so pass a
   player's `id()`, not the player.
 - The callee runs with its own time limit, and `dlmp.this_resource` names the callee while it runs. Calls nested more
-  than 16 deep raise an error.
+  than 16 deep raise an error, which also ends two resources calling each other without end.
 
 ```toml
 [server]
@@ -144,8 +153,10 @@ end)
 A resource can show web pages on players' screens as views. The server keeps all authority: a page shows what the
 resource sends and proposes the actions the resource declared ([ADR 0049](../adr/0049-resource-client-files-and-views.md)).
 
-- `[client] files` lists every file a page may load; a client downloads exactly these. Paths, extensions and size
-  limits are in [Resource client files](../protocol/resources.md#resource-client-files). A path or limit violation,
+- `[client] files` lists every file a client downloads: the files a page may load and the audio files the resource
+  plays. A page cannot load an audio file; the resource plays it with `player:play_audio_stream` or `dlmp.create_sound`
+  ([ADR 0095](../adr/0095-sounds-placed-in-the-world.md)). Paths, extensions and size limits are in
+  [Resource client files](../protocol/resources.md#resource-client-files). A path or limit violation,
   or a file behind a link out of the resource folder ([Files and network](errors-and-sandbox.md#files-and-network)),
   refuses the start.
 - An entry that ends in `/`, such as `"ui/"`, is a folder: every file under it is a client file. The same rules apply
@@ -158,6 +169,52 @@ resource sends and proposes the actions the resource declared ([ADR 0049](../adr
 
 [Building views](../guides/views.md) covers the page's side: its API, TypeScript and frameworks, and how to develop a
 page in a browser.
+
+### HUD pages
+
+A resource can keep one page on every player's screen while it runs: a logo, counters above the radar, a scoreboard
+strip ([ADR 0123](../adr/0123-resource-hud-pages.md)). Unlike a view, a HUD page takes no input until the resource
+gives it the focus, so the player keeps full control of the game, and it is not opened per player: every client loads
+it once the resource's files arrive.
+
+```toml
+[client]
+files = ["ui/"]
+hud = "ui/hud.html"
+```
+
+- The page covers the screen with a transparent background and is drawn over the game, under the client's own HUD
+  widgets and chat, views, dialogs and menus. The pages of several resources stack in the order the resources started.
+  The client hides them under the pause menu, while the player hides the interface (F7) and while its HUD widgets are
+  off. A page with `chat = true` stays visible while its chat input is open, except under the pause menu.
+- `dlmp.send_hud(topic, data)` sends a snapshot to every player, `dlmp.send_hud(player, topic, data)` to one. The page
+  gets each topic's latest snapshot through `darqlinemp.on`, as a view does, after every load as well. Later players
+  get the latest snapshots for all players; a player's own snapshots last until the player leaves, and the newer of the
+  two of one topic wins. Up to 8 topics for all players and 8 of each player's own.
+- The page also gets the theme, the voice state and the HUD readout, as a view does. Without the focus its `action`
+  and `setInputRegions` go nowhere, and the resource does not learn whether the page loaded; `secure` never goes
+  anywhere.
+- `dlmp.focus_hud(player, {input?, actions?, layer?}, callbacks?)` gives the page the player's input for a menu or
+  an inventory: the page on the screen becomes the player's view, with no page load, and the call returns its view
+  handle. Input modes, declared actions, revisions, `view:send`, the callbacks and the way out with Esc are those of
+  `dlmp.open_view`. The page learns of the focus through `darqlinemp.onFocus`; each focus starts at revision 0, and
+  `dlmp.send_hud` snapshots do not move it, so keep them on other topics. With `layer = "view"` the page is drawn
+  where a view is while it has the input, over the client's HUD widgets, notifications and chat, so the radar and chat
+  lines do not cover a menu; the default `layer = "hud"` keeps it in its place. A view opened later replaces the
+  focus, and closing the view leaves the page without input in its place. While the page has the input it stays
+  visible on a clean screen (F7). `/hudmenu` in the `sandbox` resource is a working example of both layers.
+- A HUD page that replaces a built-in widget hides it with the theme (`dlmp.set_ui_theme`).
+- `chat = true` makes the HUD page the chat: the client stops drawing its own, hands the page every chat line
+  (`darqlinemp.onChat`) and opens the page's input with the chat key (`darqlinemp.onChatInput`); the page sends what
+  the player types with `darqlinemp.chat` and closes the input with `darqlinemp.closeChat`. Lines go to the server as
+  the client's own input sends them, so `player_chat` and commands do not change. Only one running resource may draw
+  the chat. The [`chat_page`](../../resources/chat_page/) resource is a complete example.
+
+```lua
+dlmp.add_event_handler("player_connect", dlmp.root, function()
+    dlmp.send_hud("online", { count = #dlmp.players() })
+end)
+```
 
 ## Models
 

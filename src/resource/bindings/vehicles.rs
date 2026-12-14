@@ -350,6 +350,21 @@ pub(super) fn install(
         })?,
     )?;
 
+    // dlmp.set_vehicle_nitro_mode(vehicle, "charges" | "hold") -> true | nil, err
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "set_vehicle_nitro_mode",
+        lua.create_function(move |lua, (v, mode): (AnyUserData, Value)| {
+            let vid = handles::vehicle_arg(&v)?;
+            let mode = match args::str_value(&mode).as_deref() {
+                Some("charges") => crate::sdk::NitroMode::Charges,
+                Some("hold") => crate::sdk::NitroMode::Hold,
+                _ => return actions::fail(lua, "nitro mode takes \"charges\" or \"hold\""),
+            };
+            actions::act(lua, &ctx, |api| api.set_vehicle_nitro_mode(vid, mode))
+        })?,
+    )?;
+
     // dlmp.set_vehicle_handling(vehicle, property, value) -> true | nil, err  (value nil = the model's; abs and the
     // steering flags take a boolean, drive_type "fwd" / "rwd" / "awd", every other property a number);
     // dlmp.set_vehicle_handling(vehicle, profile) -> true | nil, err  (every property at once, the ones not in the table
@@ -590,9 +605,8 @@ fn handling_value(index: usize, value: Value) -> Result<Option<f32>, String> {
             _ => return Err(format!("{name} takes a boolean or nil")),
         },
         crate::sdk::HandlingKind::DriveType => {
-            let drive = value
-                .as_str()
-                .and_then(|s| crate::sdk::VEHICLE_DRIVE_TYPES.iter().position(|&d| d == &*s));
+            let drive =
+                args::str_value(&value).and_then(|s| crate::sdk::VEHICLE_DRIVE_TYPES.iter().position(|&d| d == &*s));
             match drive {
                 Some(drive) => Some(drive as f32),
                 None => return Err("drive_type takes \"fwd\", \"rwd\", \"awd\" or nil".into()),
@@ -622,7 +636,7 @@ fn handling_profile(t: &Table) -> Result<crate::sdk::HandlingProfile, String> {
     let mut profile = crate::sdk::HandlingProfile::default();
     for pair in t.pairs::<Value, Value>() {
         let (key, value) = pair.map_err(|e| e.to_string())?;
-        let Some(name) = key.as_str() else {
+        let Some(name) = args::str_value(&key) else {
             return Err("a handling profile is keyed by property names".into());
         };
         let Some(index) = crate::sdk::vehicle_handling_property(&name) else {

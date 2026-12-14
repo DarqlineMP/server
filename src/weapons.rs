@@ -383,7 +383,7 @@ fn merged(mut game: [f32; WEAPON_PROPERTIES], mask: u16, set: &[f32; WEAPON_PROP
 // What a hit on a player keeps of its damage in the game's response to it.
 const PLAYER_DAMAGE_SHARE: f32 = 0.33;
 // Taken off every floor: the loss the client works out from its own floats may come a hair under the game's.
-const FLOOR_MARGIN: f32 = 0.01;
+pub(crate) const FLOOR_MARGIN: f32 = 0.01;
 // The weakest blow: the weakest move of the standard combo, which every melee weapon, fist and gun-butt falls back to
 // while its own animations stream, at the weakest strength the game scales a blow by (no fat, no muscle); the game
 // truncates the blow to a whole number.
@@ -399,6 +399,41 @@ const PREDATOR_GUN_DAMAGE: f32 = 15.0;
 /// The least a credited bullet of `damage` takes off a player: one bullet, or one pellet of a shotgun.
 pub(crate) fn bullet_damage_floor(damage: f32) -> f32 {
     (damage * PLAYER_DAMAGE_SHARE - FLOOR_MARGIN).max(0.0)
+}
+
+/// The most a bullet of `damage` takes off a player-ped such as an actor: one bullet, or one pellet of a shotgun.
+pub(crate) fn bullet_loss_cap(damage: f32) -> f32 {
+    damage * PLAYER_DAMAGE_SHARE + FLOOR_MARGIN
+}
+
+/// The most one blow of `weapon` takes off a player-ped such as an actor, from an attacker of fighting style `style`:
+/// the strongest move of the combos the blow can come from, at the strongest strength the game scales a blow by. Fists,
+/// knuckles and gun butts strike in the attacker's style; every weapon falls back to the standard combo while its own
+/// animations stream.
+pub(crate) fn blow_loss_cap(weapon: u32, style: u8) -> f32 {
+    // The strongest move of each combo of `melee.dat`, from the standard combo 4 on.
+    const COMBO_MAX_MOVE: [f32; 13] = [
+        25.0, 25.0, 25.0, 200.0, 25.0, 25.0, 25.0, 25.0, 100.0, 25.0, 25.0, 20.0, 10.0,
+    ];
+    const STANDARD_COMBO: usize = 4;
+    const STRONGEST_BLOW: f32 = 2.0;
+    let combo = match weapon {
+        2 | 3 | 5..=7 => 8,
+        4 | 11 | 13 => 9,
+        8 | 15 => 11,
+        9 => 12,
+        10 | 12 => 13,
+        14 => 14,
+        _ => usize::from(style),
+    };
+    let strongest = |combo: usize| {
+        combo
+            .checked_sub(STANDARD_COMBO)
+            .and_then(|i| COMBO_MAX_MOVE.get(i))
+            .copied()
+            .unwrap_or(0.0)
+    };
+    strongest(combo).max(strongest(STANDARD_COMBO)) * STRONGEST_BLOW * PLAYER_DAMAGE_SHARE + FLOOR_MARGIN
 }
 
 /// The damage of a bullet a vehicle's gun `weapon` fires with the properties `table`: a vehicle fires at the standard

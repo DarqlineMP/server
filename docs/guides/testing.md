@@ -35,7 +35,10 @@ end)
   which returns `nil, reason`.
 - `p:walk_to(x, y, z)` runs there at 7 m/s. Time passes during the walk, and the server checks the player's position on
   the way, so `colshape_enter` fires when the player reaches the zone.
-- `w:advance(ms)` moves the clock forward, and timers fire on schedule. Nothing waits in real time.
+- `w:advance(ms)` moves the clock forward, and timers fire on schedule; `dlmp.uptime_ms` moves with it in whole
+  milliseconds. Nothing waits in real time.
+- `w:set_unix_time(unix)` sets the calendar that `dlmp.unix_time` reads, without running the timers in between, so a
+  test can reach a date a week away. The calendar starts at the real date.
 - `w:call(resource, name, ...)` calls one of the resource's exports. Use this to read state the game does not show.
 - `assert_eq(actual, expected, message)` and `assert_near(actual, expected, tolerance, message)` raise errors at the
   test's line; `tolerance` defaults to 0.01, and `message` is optional. Plain `assert` and `error` work too, and `print`
@@ -57,6 +60,8 @@ files. The most common calls are below.
 | `p:die(killer)` | Reports the player's death; `killer` gets the credit when standing within reach. |
 | `p:leave()` | Quits the game; `player_disconnect` fires with `quit`. |
 | `p:messages()`, `p:last_message()` | What the player was told, oldest first. |
+| `p:view()`, `p:view_action(name, args)` | Reads the open view's latest snapshots and sends one of its actions, as its page would. |
+| `p:offer()`, `p:answer_offer(accept)` | Reads the offer card on the screen and answers it. |
 | `p:health()`, `p:money()`, `p:position()`, `p:is_alive()` | The server's view of the player, as the resource sees it. |
 
 A test of a death and a respawn:
@@ -123,5 +128,7 @@ more than 60 seconds fails with a time limit error.
   storage. Tests do not see each other's state.
 - **Storage works.** `dlmp.db` and password hashing run as they do on a server, and each step waits for their answers.
   Outbound HTTPS is not available: `dlmp.http` answers `nil, err`.
-- **A virtual player is a simple game.** It joins as a guest, walks in straight lines and fights with its fists. It does
-  not drive, shoot, open views or answer dialogs. Check what needs the game's physics or interface in the game.
+- **A virtual player is a simple game.** It joins as a guest, walks in straight lines and fights with its fists. Its
+  views have no browser: a page counts as loaded as soon as it opens, and the test reads its snapshots and sends its
+  actions. It does not drive, shoot or answer dialogs. Check what needs the game's physics or the look of a page in the
+  game.

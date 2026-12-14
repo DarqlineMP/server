@@ -36,7 +36,7 @@ fn player_readers_read_the_frame_from_lua() {
                 cam: [0.0, 1.0, 0.0],
                 ducked: true,
                 on_ground: false,
-                keys: 0x0081,
+                keys: 0x0081 | 1 << 14,
                 ..Default::default()
             },
         },
@@ -48,8 +48,9 @@ fn player_readers_read_the_frame_from_lua() {
         vec![
             "key 0 forward true",
             "key 0 fire true",
-            "state on_foot<-pre_spawn vx=50 cy=1.0 ducked=true ground=false keys=forward,fire ping=nil target=nil \
-                 now=on_foot",
+            "key 0 handbrake true",
+            "state on_foot<-pre_spawn vx=50 cy=1.0 ducked=true ground=false keys=forward,fire,handbrake ping=nil \
+                 target=nil now=on_foot",
         ]
     );
     log.borrow_mut().clear();
@@ -65,13 +66,13 @@ fn player_readers_read_the_frame_from_lua() {
     h.session.advance(Duration::from_millis(60));
     crate::event_dispatch::lifecycle(&mut h.session, &mut h.host);
     let log = log.borrow();
-    assert_eq!(log.len(), 3, "{log:?}");
+    assert_eq!(log.len(), 4, "{log:?}");
     assert_eq!(
-        log[..2],
-        ["key 0 forward false", "key 0 fire false"],
+        log[..3],
+        ["key 0 forward false", "key 0 fire false", "key 0 handbrake false"],
         "the death lets the keys go"
     );
-    assert!(log[2].starts_with("state dead<-on_foot"), "{log:?}");
+    assert!(log[3].starts_with("state dead<-on_foot"), "{log:?}");
 }
 
 #[test]

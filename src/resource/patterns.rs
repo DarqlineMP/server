@@ -1,4 +1,4 @@
-//! Lua 5.4 pattern matching (`lstrlib.c` of Lua 5.4.7) that checks the resource time limit while it works. Lua's own
+//! Lua 5.4 pattern matching (`lstrlib.c` of Lua 5.4.9) that checks the resource time limit while it works. Lua's own
 //! matcher runs in C, where the VM's instruction hook never fires, so one backtracking pattern could hold the server for
 //! hours. The matcher and the plain search follow Lua's code step by step, so results and pattern errors are the same.
 

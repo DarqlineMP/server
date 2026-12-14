@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>HUD page demo</title>
+<link rel="stylesheet" href="hud.css">
+<script src="hud.js" defer></script>
+</head>
+<body>
+<section id="hud" hidden>
+  <p><span class="label">online</span> <span id="online">-</span></p>
+  <p><span class="label">yours</span> <span id="mine">0</span></p>
+  <p><span class="label">money</span> <span id="money">-</span></p>
+  <p><span class="label">page</span> <span id="ticks">0</span> s</p>
+</section>
+<section id="menu" hidden>
+  <h2>Counter <span id="menu-count">0</span></h2>
+  <button type="button" data-action="add">Add one</button>
+  <button type="button" data-action="reset">Reset</button>
+  <button type="button" data-action="close">Close</button>
+</section>
+</body>
+</html>

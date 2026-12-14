@@ -9,16 +9,19 @@ use tracing::{debug, info, warn};
 use super::{Dropped, Handled};
 use crate::event::GameEvent;
 use crate::event::{
-    PlayerDamage, PlayerProjectileCreate, PlayerRemoteExit, PlayerWeaponFire, RemoteExitReason, SatchelDetonateRequest,
-    ShotTarget, StealthKillRequest,
+    ActorDamage, ActorDeath, PlayerDamage, PlayerProjectileCreate, PlayerRemoteExit, PlayerWeaponFire,
+    RemoteExitReason, SatchelDetonateRequest, ShotTarget, StealthKillRequest,
 };
-use crate::ids::{ObjectId, PlayerId, VehicleId};
+use crate::ids::{ActorId, ObjectId, PlayerId, VehicleId};
 use crate::protocol::{
-    DamageReportBody, Inbound, MAX_VEHICLE_SHOT_RAYS, MAX_VITAL_SET, NO_PLAYER, Outbound, Ray, Relation, ShotHit,
-    ShotRewind, WEAPON_EXPLOSION, WEAPON_ROCKET, WEAPON_ROCKET_HS, is_area_damage_weapon, is_continuous_damage_weapon,
-    is_hitscan_weapon, is_melee_weapon, is_projectile_weapon, is_vehicle_damage_weapon,
+    DAMAGE_ATTACKER_ACTOR, DamageReportBody, Inbound, MAX_VEHICLE_SHOT_RAYS, MAX_VITAL_SET, NO_PLAYER, Outbound, Ray,
+    Relation, ShotHit, ShotRewind, WEAPON_EXPLOSION, WEAPON_ROCKET, WEAPON_ROCKET_HS, is_area_damage_weapon,
+    is_continuous_damage_weapon, is_hitscan_weapon, is_melee_weapon, is_projectile_weapon, is_vehicle_damage_weapon,
 };
-use crate::roster::{DamageClaim, DamageOutcome, ProjectileRelay, STEPS_PER_SECOND, ShotInventoryGate};
+use crate::roster::{
+    ActorDamageClaim, ActorDamageOutcome, DamageClaim, DamageOutcome, Flood, ProjectileRelay, STEPS_PER_SECOND,
+    ShotInventoryGate,
+};
 use crate::session::{Send, Session};
 use crate::vehicle_models::VehicleWeapon;
 use crate::vitals::ReportVitals;
@@ -117,6 +120,7 @@ impl Session {
         let fired = now;
         let scales = self.roster.shot_scales(from, weapon, props_rev, fired);
         let floor = self.roster.shot_damage_floor(from, weapon, props_rev, fired);
+        let cap = self.roster.shot_loss_cap(from, weapon, props_rev, fired);
         let (sender_id, player_token) = {
             let Some(client) = self.roster.validate(from) else {
                 return Err(Dropped::NoSession);
@@ -200,10 +204,16 @@ impl Session {
                 None => weapons::game_fire_interval(weapon, tier).map(|i| i.mul_f32(interval_scale)),
             };
             let view_age = crate::roster::shot_view_age(client);
-            if !client
-                .player
-                .accept_shot(order, weapon, (start, end), min_interval, pace, view_age, floor, now)
-            {
+            if !client.player.accept_shot(
+                order,
+                weapon,
+                (start, end),
+                min_interval,
+                pace,
+                view_age,
+                (floor, cap),
+                now,
+            ) {
                 return Err(Dropped::rejected(format!(
                     "order {order} is stale, a duplicate or over the fire rate"
                 )));
@@ -727,7 +737,9 @@ impl Session {
             hp_after,
             armor_after,
             vital_rev,
+            attacker_kind,
         } = body;
+        let by_actor = attacker_kind == DAMAGE_ATTACKER_ACTOR;
         // Victim-confirmed damage. Only the damaged player may report its OWN damage, so the
         // reporter `from` must be a known, token-valid client; that is the victim.
         let victim_id = {
@@ -744,7 +756,7 @@ impl Session {
         let prev_hp = hp_after - applied_hp_delta;
         let prev_armor = armor_after - applied_armor_delta;
         let loss = -(applied_hp_delta + applied_armor_delta);
-        let environment = attacker_id == NO_PLAYER;
+        let environment = !by_actor && attacker_id == NO_PLAYER;
         let report = ReportVitals {
             seq: damage_seq,
             before: (prev_hp, prev_armor),
@@ -753,7 +765,8 @@ impl Session {
             // The client sums fire, spray and environmental ticks; everything else it sends with the hit.
             at_once: !environment && !is_continuous_damage_weapon(weapon),
         };
-        let melee = !environment && (is_melee_weapon(weapon) || (is_hitscan_weapon(weapon) && shot_order == 0));
+        let melee =
+            !by_actor && !environment && (is_melee_weapon(weapon) || (is_hitscan_weapon(weapon) && shot_order == 0));
         let area = is_area_damage_weapon(weapon);
         let vehicle = is_vehicle_damage_weapon(weapon);
         let credited = 'credit: {
@@ -777,20 +790,25 @@ impl Session {
             // including gun-butt bashes) by proximity/inventory/cadence, explosion / fire by the attacker's accepted
             // cause; no attacker (`NO_PLAYER`) is environmental damage of a known cause. Rejects are logged loudly
             // with class-aware reasons (false rejects feel like bad hit registration).
-            match self.roster.report_damage(
-                from,
-                DamageClaim {
-                    seq: damage_seq,
-                    attacker_id,
-                    attacker_token,
-                    weapon,
-                    shot_order,
-                    body_part,
-                    lethal: hp_after <= 0.0,
-                },
-            ) {
+            let claim = DamageClaim {
+                seq: damage_seq,
+                attacker_id,
+                attacker_token,
+                weapon,
+                shot_order,
+                body_part,
+                lethal: hp_after <= 0.0,
+            };
+            let outcome = if by_actor {
+                self.roster.report_damage_by_actor(from, claim)
+            } else {
+                self.roster.report_damage(from, claim)
+            };
+            match outcome {
                 DamageOutcome::NoMatchingShot => {
-                    let reason = if environment {
+                    let reason = if by_actor {
+                        "the actor does not fire this weapon toward the victim, or is not shown to it"
+                    } else if environment {
                         "not an environmental cause (or a nonzero attacker token / shot order) or the victim is not alive"
                     } else if melee {
                         "melee cause invalid (out of reach / weapon not held / cadence / lifecycle)"
@@ -829,7 +847,9 @@ impl Session {
         if area || vehicle || weapon == WEAPON_EXPLOSION {
             self.roster.note_blow(from, now);
         }
-        let kind = if environment {
+        let kind = if by_actor {
+            "actor"
+        } else if environment {
             "environment"
         } else if melee {
             "melee"
@@ -850,11 +870,54 @@ impl Session {
         // gated above).
         self.roster.push_event(GameEvent::Damage(PlayerDamage {
             victim: PlayerId(victim_id),
-            attacker: (!environment).then_some(PlayerId(attacker_id)),
+            attacker: (!environment && !by_actor).then_some(PlayerId(attacker_id)),
+            actor: by_actor.then_some(ActorId(attacker_id)),
             weapon: credited,
             body_part,
             amount: loss,
         }));
         Ok(vec![])
+    }
+
+    /// A player's own hit on a vulnerable static actor: the roster checks it and takes the loss off the actor's health
+    /// (ADR 0124); a hit that empties it kills the actor for everyone it is shown to.
+    pub(super) fn actor_damage(&mut self, from: SocketAddr, claim: ActorDamageClaim) -> Handled {
+        if !self.roster.allow(from, Flood::ActorHit) {
+            return Err(Dropped::ignored("over the rate of actor hits"));
+        }
+        match self.roster.report_actor_damage(from, claim) {
+            ActorDamageOutcome::Rejected(reason) => Err(Dropped::rejected(format!(
+                "hit on actor {} (weapon {}, order {}): {reason}",
+                claim.actor, claim.weapon, claim.shot_order
+            ))),
+            ActorDamageOutcome::Accepted {
+                attacker,
+                weapon,
+                result,
+            } => {
+                debug!(
+                    "[HITREG] actor {} hit by {attacker} w={weapon} loss={:.1} died={}",
+                    claim.actor, result.loss, result.died
+                );
+                let actor = ActorId(claim.actor);
+                self.roster.push_event(GameEvent::ActorDamage(ActorDamage {
+                    actor,
+                    attacker: PlayerId(attacker),
+                    weapon,
+                    body_part: claim.body_part,
+                    amount: result.loss,
+                }));
+                if !result.died {
+                    return Ok(vec![]);
+                }
+                self.roster.push_event(GameEvent::ActorDeath(ActorDeath {
+                    actor,
+                    killer: Some(PlayerId(attacker)),
+                    weapon,
+                    body_part: claim.body_part,
+                }));
+                Ok(self.roster.reconcile_streaming())
+            }
+        }
     }
 }

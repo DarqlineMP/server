@@ -2,7 +2,7 @@ use super::*;
 use crate::protocol::{ATTACH_ACTOR, ATTACH_NONE, ATTACH_OBJECT, ATTACH_PLAYER, ATTACH_VEHICLE, MAX_SOUND_OFFSET};
 use crate::sdk::{
     ActorParams, MAX_SHOWN_SOUNDS, MAX_SOUNDS_PER_ENTITY, ObjectParams, SoundEntity, SoundLimit, SoundParams,
-    SoundPlace, VehicleSpec,
+    SoundPlace, StreamSource, VehicleSpec,
 };
 use crate::test_support::join_on_foot;
 
@@ -10,7 +10,7 @@ const URL: &str = "https://radio.example.com/live.mp3";
 
 fn sound(pos: [f32; 3]) -> SoundParams {
     SoundParams {
-        url: URL.into(),
+        source: StreamSource::Url(URL.into()),
         volume: 0.5,
         distance: 50.0,
         pos,
@@ -253,7 +253,7 @@ fn a_sound_is_refused_out_of_range_on_a_missing_entity_and_past_the_entity_limit
     let at = spawn_pos(&mut s);
     let api_err = |s: &mut Session, p: SoundParams| s.api().add_sound(p).err();
     let bad_url = SoundParams {
-        url: "http://192.168.1.1/a.mp3".into(),
+        source: StreamSource::Url("http://192.168.1.1/a.mp3".into()),
         ..sound(at)
     };
     assert!(matches!(

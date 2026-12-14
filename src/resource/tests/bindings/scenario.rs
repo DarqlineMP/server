@@ -389,6 +389,7 @@ fn every_trigger_condition_and_action_runs_through_the_public_api() {
     run.raise(GameEvent::Death(PlayerDeath {
         player,
         killer: None,
+        actor: None,
         weapon: 0,
         body_part: 0,
     }));

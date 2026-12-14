@@ -23,7 +23,9 @@ variable.
 - `[network] control_port` moves the [secure control channel](../protocol/control-channel.md) to a TCP port of its
   own. By default it shares the game port's number with the client files.
 - `[voice]` controls [voice chat](../protocol/voice.md), which travels on the game port: `enabled` turns it on or
-  off and `distance` is how far a voice carries by default, in meters (5..200). A
+  off and `distance` is how far a voice carries by default, in meters (5..200). `occlusion` (on by default) makes
+  players hear a voice muffled behind a wall or from a closed car, and `occlusion_strength` (10..100 percent, 80 by
+  default) sets how strongly; see [Occlusion](../protocol/voice.md#occlusion). A
   game mode can mute single players with `player:set_voice_muted`, give a player's voice its own distance with
   `dlmp.set_voice_distance` and put players into team or radio channels with `dlmp.create_voice_channel`.
 - `[[operators]]` lists who may use the [remote console](remote-console.md) and which commands each may run. Without

@@ -441,3 +441,67 @@ fn handles_every_callback_leaves_behind_keep_the_vm_heap_bounded() {
     let held = h.host.vm_of(id).expect("vm").used_memory();
     assert!(held < 4 * live, "{held} bytes held, {live} live");
 }
+
+#[test]
+fn actor_events_and_an_actors_shot_reach_only_the_resource_that_owns_the_actor() {
+    use crate::event::{ActorDamage, ActorDeath, PlayerDamage};
+    let mut h = Harness::new();
+    let script = r#"
+            dlmp.add_event_handler("actor_damage", dlmp.resource_root, function(actor, attacker, weapon, part, amount)
+                probe("damage " .. tostring(actor) .. " " .. attacker:id() .. " " .. weapon .. " " .. amount)
+            end)
+            dlmp.add_event_handler("actor_death", dlmp.resource_root, function(actor, killer, weapon)
+                probe("death " .. tostring(actor) .. " " .. tostring(killer) .. " " .. weapon)
+            end)
+            dlmp.add_event_handler("player_damage", dlmp.root, function(victim, attacker, weapon, part, amount, actor)
+                probe("shot " .. tostring(attacker) .. " " .. tostring(actor))
+            end)
+        "#;
+    let (owner, owner_log) = start_with_probe(&mut h, "owner", script);
+    let (_other, other_log) = start_with_probe(&mut h, "other", script);
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let params = crate::sdk::ActorParams {
+        model: 28,
+        variant: 1,
+        pos: [5.0, 6.0, 7.0],
+        heading: 0.0,
+        scope: crate::sdk::WorldScope::default(),
+        on_ground: false,
+    };
+    let actor = h.session.api().add_actor(params).expect("valid").0;
+    h.host.registries.borrow_mut().owned.own(owner, actor);
+    h.run_in_dispatch(|h| {
+        h.dispatch_actor_damage(&ActorDamage {
+            actor,
+            attacker: PlayerId(0),
+            weapon: 24,
+            body_part: 3,
+            amount: 23.5,
+        });
+        h.dispatch_actor_death(&ActorDeath {
+            actor,
+            killer: None,
+            weapon: 24,
+            body_part: 3,
+        });
+        h.dispatch_player_damage(&PlayerDamage {
+            victim: PlayerId(0),
+            attacker: None,
+            actor: Some(actor),
+            weapon: 24,
+            body_part: 3,
+            amount: 10.0,
+        });
+    });
+    let a = format!("actor:{}", actor.0);
+    assert_eq!(
+        *owner_log.borrow(),
+        vec![
+            format!("damage {a} 0 24 23.5"),
+            format!("death {a} nil 24"),
+            format!("shot nil {a}"),
+        ]
+    );
+    assert_eq!(*other_log.borrow(), vec!["shot nil nil"]);
+}

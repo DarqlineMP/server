@@ -147,6 +147,20 @@ impl ServerApi<'_> {
             .map_err(ApiError::Screen)
     }
 
+    /// Keeps `json` as the latest snapshot of `topic` for the HUD page of resource `resource` (ADR 0123), for every
+    /// player or for `player` alone, and sends it, now or once each lane has room.
+    pub(crate) fn send_hud(
+        &mut self,
+        resource: &str,
+        player: Option<PlayerId>,
+        topic: &str,
+        json: &str,
+    ) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .send_hud_data(resource, player.map(|p| p.0), topic, json)
+            .map_err(ApiError::Hud)
+    }
+
     /// Places the camera of camera screen `screen` of resource `resource` (ADR 0108) and sends it to every client in
     /// `camera.scope`; the clients of the scope it stood in before lose it. `fov` is in degrees,
     /// `MIN_SCREEN_CAMERA_FOV..=MAX_SCREEN_CAMERA_FOV`.

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use dlmp_voice::wire::{NEARBY, channel_name_ok};
+use dlmp_voice::wire::{ChannelSound, NEARBY, channel_name_ok};
 
 use crate::id_hash::IdMap;
 use crate::world_elements::MAX_ELEMENTS;
@@ -23,6 +23,8 @@ pub(crate) struct Channel {
     pub(crate) nearby: bool,
     /// Dead, not yet spawned and spectating members may speak in the channel, not only living ones.
     pub(crate) anyone_speaks: bool,
+    /// How members play its voices.
+    pub(crate) sound: ChannelSound,
     /// In the order they joined.
     pub(crate) members: Vec<Key>,
 }
@@ -55,7 +57,7 @@ impl Default for Channels {
 
 impl Channels {
     /// A new channel without members; None when the name is not valid or there are too many channels.
-    pub(crate) fn create(&mut self, name: &str, nearby: bool, anyone_speaks: bool) -> Option<u32> {
+    pub(crate) fn create(&mut self, name: &str, nearby: bool, anyone_speaks: bool, sound: ChannelSound) -> Option<u32> {
         if !channel_name_ok(name) || self.channels.len() >= MAX_ELEMENTS {
             return None;
         }
@@ -72,6 +74,7 @@ impl Channels {
                 name: name.to_owned(),
                 nearby,
                 anyone_speaks,
+                sound,
                 members: Vec::new(),
             },
         );
@@ -156,9 +159,11 @@ mod tests {
     #[test]
     fn a_channel_takes_members_up_to_its_limits() {
         let mut channels = Channels::default();
-        assert_eq!(channels.create("", false, false), None);
-        assert_eq!(channels.create("a\tb", false, false), None);
-        let team = channels.create("Team", false, false).expect("valid");
+        assert_eq!(channels.create("", false, false, ChannelSound::Normal), None);
+        assert_eq!(channels.create("a\tb", false, false, ChannelSound::Normal), None);
+        let team = channels
+            .create("Team", false, false, ChannelSound::Normal)
+            .expect("valid");
         assert_ne!(team, NEARBY);
 
         assert_eq!(channels.join(team, (1, 10)), Ok(true));
@@ -170,7 +175,11 @@ mod tests {
         assert_eq!(channels.join(team, (2, 20)), Err(JoinError::ChannelFull));
 
         let more: Vec<u32> = (0..MAX_PLAYER_CHANNELS)
-            .map(|_| channels.create("Radio", true, true).expect("valid"))
+            .map(|_| {
+                channels
+                    .create("Radio", true, true, ChannelSound::Radio)
+                    .expect("valid")
+            })
             .collect();
         for &id in &more[..MAX_PLAYER_CHANNELS - 1] {
             assert_eq!(channels.join(id, (1, 10)), Ok(true));
@@ -203,6 +212,11 @@ mod tests {
         assert_eq!(channels.leave(team, (2, 20)), None);
         assert!(channels.get(team).is_none());
         // A new channel does not take the id of a removed one.
-        assert!(channels.create("Team", false, false).expect("valid") > team);
+        assert!(
+            channels
+                .create("Team", false, false, ChannelSound::Normal)
+                .expect("valid")
+                > team
+        );
     }
 }

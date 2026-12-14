@@ -9,7 +9,8 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use mlua::{Debug, HookTriggers, Lua, Thread, VmState};
+use mlua::debug::Debug;
+use mlua::{HookTriggers, Lua, Thread, VmState};
 
 use super::lua_time::{Call, Meter};
 use crate::sdk::ServerApi;
@@ -326,21 +327,22 @@ impl Watchdog {
 }
 
 /// Enforces `watchdog` on the thread running now: the main thread outside Lua, the calling thread inside a binding.
-pub(crate) fn hook_running(lua: &Lua, watchdog: &Watchdog) {
-    lua.set_hook(watchdog_triggers(), watchdog_hook(watchdog.clone()));
+/// Fails only when the VM is out of memory.
+pub(crate) fn hook_running(lua: &Lua, watchdog: &Watchdog) -> mlua::Result<()> {
+    lua.set_hook(watchdog_triggers(), watchdog_hook(watchdog.clone()))
 }
 
-/// Enforces `watchdog` on a task's thread. mlua runs its hook on one thread at a time and removes it from any other
-/// thread that reaches it, so a resume moves the hook here and `hook_running` moves it back after.
-pub(crate) fn hook_thread(thread: &Thread, watchdog: &Watchdog) {
-    thread.set_hook(watchdog_triggers(), watchdog_hook(watchdog.clone()));
+/// Enforces `watchdog` on a task's thread. A hook belongs to one thread: a new thread inherits Lua's hook but not
+/// mlua's callback, so mlua clears it at its first check, and each task thread needs its own.
+pub(crate) fn hook_thread(thread: &Thread, watchdog: &Watchdog) -> mlua::Result<()> {
+    thread.set_hook(watchdog_triggers(), watchdog_hook(watchdog.clone()))
 }
 
 fn watchdog_triggers() -> HookTriggers {
     HookTriggers::new().every_nth_instruction(WATCHDOG_STRIDE)
 }
 
-fn watchdog_hook(watchdog: Watchdog) -> impl Fn(&Lua, Debug) -> mlua::Result<VmState> {
+fn watchdog_hook(watchdog: Watchdog) -> impl Fn(&Lua, &Debug) -> mlua::Result<VmState> {
     move |_, _| {
         if watchdog.expired() {
             Err(mlua::Error::RuntimeError(TIME_LIMIT_ERROR.into()))

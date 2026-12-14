@@ -1,10 +1,13 @@
 //! Arguments of the body: animations, special actions, stats, world bounds and sounds.
 
-use mlua::{AnyUserData, Table, Value};
+use mlua::{AnyUserData, Lua, Table, Value};
 
 use crate::protocol::DEFAULT_AUDIO_STREAM_DISTANCE;
 use crate::resource::handles::sound_entity_arg;
-use crate::sdk::{AnimationParams, PlayerStat, PlayerView, SoundParams, SoundPlace, SpecialAction, WorldBounds};
+use crate::resource::this_resource_name;
+use crate::sdk::{
+    AnimationParams, PlayerStat, PlayerView, SoundParams, SoundPlace, SpecialAction, StreamSource, WorldBounds,
+};
 
 use super::{opt, opt_player, parse_scope, req};
 
@@ -25,9 +28,34 @@ pub(crate) fn parse_sound_place(at: Value, y: Option<f32>, z: Option<f32>) -> ml
     }
 }
 
-/// `{url, volume = 1, distance = 50, x, y, z, attach_to?, player?, virtual_world?, interior?}`; `x, y, z` is the
-/// offset (default 0) from `attach_to`, a player, vehicle, object or actor; `player` is the only one who hears it.
-pub(crate) fn parse_sound(t: &Table) -> mlua::Result<SoundParams> {
+/// `play_audio_stream(source)`: a URL, which has a scheme, or the path of an audio file among the calling resource's
+/// client files, which never has one.
+pub(crate) fn parse_stream_source(lua: &Lua, source: String) -> mlua::Result<StreamSource> {
+    if source.contains("://") {
+        return Ok(StreamSource::Url(source));
+    }
+    Ok(StreamSource::File {
+        resource: this_resource_name(lua)?,
+        path: source,
+    })
+}
+
+/// `{url | file, volume = 1, distance = 50, x, y, z, attach_to?, player?, virtual_world?, interior?}`; `file` is the
+/// path of an audio file among the calling resource's client files; `x, y, z` is the offset (default 0) from
+/// `attach_to`, a player, vehicle, object or actor; `player` is the only one who hears it.
+pub(crate) fn parse_sound(lua: &Lua, t: &Table) -> mlua::Result<SoundParams> {
+    let source = match (t.get::<Option<String>>("url")?, t.get::<Option<String>>("file")?) {
+        (Some(url), None) => StreamSource::Url(url),
+        (None, Some(path)) => StreamSource::File {
+            resource: this_resource_name(lua)?,
+            path,
+        },
+        _ => {
+            return Err(mlua::Error::RuntimeError(
+                "a sound takes one of 'url' and 'file'".into(),
+            ));
+        }
+    };
     let attach = t
         .get::<Option<AnyUserData>>("attach_to")?
         .map(|ud| sound_entity_arg(&ud))
@@ -42,7 +70,7 @@ pub(crate) fn parse_sound(t: &Table) -> mlua::Result<SoundParams> {
         [req::<f32>(t, "x")?, req::<f32>(t, "y")?, req::<f32>(t, "z")?]
     };
     Ok(SoundParams {
-        url: req::<String>(t, "url")?,
+        source,
         volume: opt::<f32>(t, "volume", 1.0)?,
         distance: opt::<f32>(t, "distance", DEFAULT_AUDIO_STREAM_DISTANCE)?,
         pos,

@@ -71,7 +71,7 @@ pub(crate) const REFUSABLE_EVENTS: [&str; 10] = [
 ];
 
 /// Accepted built-in event names. Custom resource events are a separate feature.
-pub(crate) const BUILTIN_EVENTS: [&str; 58] = [
+pub(crate) const BUILTIN_EVENTS: [&str; 60] = [
     "resource_start",
     "resource_stop",
     "player_auth",
@@ -110,6 +110,8 @@ pub(crate) const BUILTIN_EVENTS: [&str; 58] = [
     "player_chat",
     "player_action",
     "player_damage",
+    "actor_damage",
+    "actor_death",
     "player_enter_vehicle",
     "player_exit_vehicle",
     "player_connecting",
@@ -292,7 +294,7 @@ pub(crate) fn install(lua: &Lua, ctx: InstallCtx<'_>) -> mlua::Result<()> {
     .set_name("=sandbox")
     .call::<()>((expired, dispatch::TIME_LIMIT_ERROR))?;
     super::stdlib::install(lua, &watchdog)?;
-    dispatch::hook_running(lua, &watchdog);
+    dispatch::hook_running(lua, &watchdog)?;
 
     // Loaded only for the server's tasks (ADR 0068): a resource cannot suspend or resume a coroutine itself.
     let coroutine: Table = globals.get("coroutine")?;
@@ -341,6 +343,8 @@ pub(crate) fn install(lua: &Lua, ctx: InstallCtx<'_>) -> mlua::Result<()> {
         storage::install(lua, &dlmp, namespace, &task_owner, &awaiting)?;
     }
     http::install(lua, &dlmp, &task_owner, &awaiting)?;
+    super::json::install(lua, &dlmp)?;
+    super::encoding::install(lua, &dlmp)?;
     secrets::install(lua, &dlmp, id, name, &registries, &dispatch)?;
 
     super::install_context(lua, id, name, &dlmp)?;
@@ -703,7 +707,7 @@ fn surface_properties(t: &Table) -> Result<crate::sdk::SurfaceProperties, String
     let mut properties = crate::sdk::SurfaceProperties::default();
     for pair in t.pairs::<Value, Value>() {
         let (key, value) = pair.map_err(|e| e.to_string())?;
-        let Some(name) = key.as_str() else {
+        let Some(name) = args::str_value(&key) else {
             return Err("surface properties are keyed by property names".into());
         };
         let name = &*name;
@@ -713,8 +717,7 @@ fn surface_properties(t: &Table) -> Result<crate::sdk::SurfaceProperties, String
             _ => Err(format!("{name} is a number")),
         };
         let kind = |kinds: &[&str]| {
-            value
-                .as_str()
+            args::str_value(&value)
                 .and_then(|v| kinds.iter().position(|k| *k == &*v))
                 .map(|i| i as u8)
                 .ok_or_else(|| format!("{name} is one of {}", kinds.join(", ")))
@@ -751,7 +754,7 @@ fn model_physics(t: &Table) -> Result<crate::sdk::ModelPhysics, String> {
     let mut physics = crate::sdk::ModelPhysics::default();
     for pair in t.pairs::<Value, Value>() {
         let (key, value) = pair.map_err(|e| e.to_string())?;
-        let Some(name) = key.as_str() else {
+        let Some(name) = args::str_value(&key) else {
             return Err("physical properties are keyed by property names".into());
         };
         if &*name == "fixed" {
@@ -783,8 +786,8 @@ fn whole(n: f64) -> Option<u32> {
 }
 
 /// `dlmp.import("<resource>")`, the only public entry to another resource's exports (ADR 0027), gated on a declared
-/// dependency so the contract has teeth. Returns a proxy resolving functions lazily by name at call time, which keeps it
-/// reload-safe.
+/// dependency so the contract has teeth: the caller's own, or a running target's that names the caller. Returns a proxy
+/// resolving functions lazily by name at call time, which keeps it reload-safe.
 fn install_import(
     lua: &Lua,
     dlmp: &Table,
@@ -801,27 +804,33 @@ fn install_import(
     dlmp.set(
         "import",
         lua.create_function(move |lua, target: String| {
-            // Only the static manifest contract is checked here; whether the
-            // target is running is resolved lazily per call (reload-safe).
-            if !dependencies.contains(&target) {
+            // A dependency is checked against the caller's manifest only; whether it runs is resolved per call. A
+            // dependent's manifest can change on its reload, so its proxy checks the edge again on every call.
+            let dependent_of = if dependencies.contains(&target) {
+                None
+            } else if reg.borrow().depends_on(&target, &this) {
+                Some(this.clone())
+            } else {
                 return Err(mlua::Error::RuntimeError(format!(
-                    "'{target}' is not a declared dependency of '{this}' (add it to [server] dependencies)"
+                    "'{target}' is not a declared dependency of '{this}' (add it to [server] dependencies), \
+                     nor a running resource that depends on it"
                 )));
-            }
-            build_export_proxy(lua, reg.clone(), disp.clone(), wd.clone(), target)
+            };
+            build_export_proxy(lua, reg.clone(), disp.clone(), wd.clone(), target, dependent_of)
         })?,
     )?;
     Ok(())
 }
 
 /// Export proxy: `proxy.<fn>` resolves lazily in `call_export`. An unknown/stopped target or a callee error is a Lua
-/// error (catchable with `pcall`).
+/// error (catchable with `pcall`). `dependent_of` names the caller when the target is a resource that depends on it.
 fn build_export_proxy(
     lua: &Lua,
     registries: SharedRegistries,
     dispatch: SharedDispatch,
     caller_watchdog: Watchdog,
     resource: String,
+    dependent_of: Option<String>,
 ) -> mlua::Result<Table> {
     let proxy = lua.create_table()?;
     let meta = lua.create_table()?;
@@ -831,13 +840,21 @@ fn build_export_proxy(
             let reg = registries.clone();
             let disp = dispatch.clone();
             let resource = resource.clone();
+            let dependent_of = dependent_of.clone();
             let caller_wd = caller_watchdog.clone();
             lua.create_function(move |lua, args: MultiValue| {
+                if let Some(caller) = &dependent_of
+                    && !reg.borrow().depends_on(&resource, caller)
+                {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "'{resource}' is not running, or no longer depends on '{caller}'"
+                    )));
+                }
                 call_export(lua, &reg, &disp, &caller_wd, &resource, &fn_name, args)
             })
         })?,
     )?;
-    proxy.set_metatable(Some(meta));
+    proxy.set_metatable(Some(meta))?;
     Ok(proxy)
 }
 

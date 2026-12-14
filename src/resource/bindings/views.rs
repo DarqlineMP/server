@@ -6,7 +6,7 @@ use mlua::{MetaMethod, UserData, UserDataMethods};
 use super::*;
 use crate::resource::json;
 use crate::resource::registry::ViewEntry;
-use crate::sdk::{ViewAction, ViewField, ViewFieldKind, ViewId, ViewInput, ViewParams};
+use crate::sdk::{HudLayer, ViewAction, ViewField, ViewFieldKind, ViewId, ViewInput, ViewPage, ViewParams};
 use crate::views::{MAX_VIEW_NUMBER, MAX_VIEW_SNAPSHOT_LEN};
 
 /// `view:id()`, `view:player()`, `view:is_open()`, `view:send(topic, data, revision?)`, `view:close()`. The calls of a
@@ -36,7 +36,7 @@ impl UserData for LuaView {
         methods.add_method(
             "send",
             |lua, this, (topic, data, revision): (String, Value, Option<u32>)| {
-                let encoded = json::encode(&data, MAX_VIEW_SNAPSHOT_LEN)?;
+                let encoded = json::snapshot(&data, MAX_VIEW_SNAPSHOT_LEN)?;
                 actions::act(lua, &this.ctx, |api| {
                     api.send_view(this.player, this.view, &topic, &encoded, revision)
                 })
@@ -108,8 +108,8 @@ fn parse_field(name: String, rule: Value) -> mlua::Result<ViewField> {
     Ok(ViewField { name, kind, optional })
 }
 
-// `{entry, input?, actions?}`; the resource is the caller.
-fn parse_view(resource: &str, t: &Table) -> mlua::Result<ViewParams> {
+// `{entry, input?, actions?}`, or `{input?, actions?, layer?}` for the HUD page; the resource is the caller.
+fn parse_view(resource: &str, t: &Table, hud: bool) -> mlua::Result<ViewParams> {
     let input = match t.get::<Option<String>>("input")?.as_deref() {
         None | Some("full") => ViewInput::Full,
         Some("regions") => ViewInput::Regions,
@@ -136,9 +136,32 @@ fn parse_view(resource: &str, t: &Table) -> mlua::Result<ViewParams> {
         }
     }
     actions.sort_by(|a, b| a.name.cmp(&b.name));
+    let page = if hud {
+        if t.contains_key("entry")? {
+            return Err(mlua::Error::RuntimeError(
+                "focus_hud gives the input to the resource's HUD page and takes no entry".into(),
+            ));
+        }
+        ViewPage::Hud(match t.get::<Option<String>>("layer")?.as_deref() {
+            None | Some("hud") => HudLayer::Hud,
+            Some("view") => HudLayer::View,
+            Some(other) => {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "HUD page layer '{other}' is not one of hud, view"
+                )));
+            }
+        })
+    } else {
+        if t.contains_key("layer")? {
+            return Err(mlua::Error::RuntimeError(
+                "open_view takes no layer: only focus_hud chooses where its page is drawn".into(),
+            ));
+        }
+        ViewPage::Entry(t.get::<String>("entry")?)
+    };
     let params = ViewParams {
         resource: resource.to_string(),
-        entry: t.get::<String>("entry")?,
+        page,
         input,
         actions,
     };
@@ -161,8 +184,25 @@ pub(super) fn install(
     dlmp.set(
         "send_screen",
         lua.create_function(move |lua, (screen, topic, data): (String, String, Value)| {
-            let encoded = json::encode(&data, MAX_VIEW_SNAPSHOT_LEN)?;
+            let encoded = json::snapshot(&data, MAX_VIEW_SNAPSHOT_LEN)?;
             actions::act(lua, &ctx, |api| api.send_screen(&resource, &screen, &topic, &encoded))
+        })?,
+    )?;
+
+    // dlmp.send_hud([player,] topic, data) -> true | nil, err (ADR 0123): the latest snapshot of `topic` for this
+    // resource's HUD page, which every player's page gets, or only `player`'s.
+    let ctx = dispatch.clone();
+    let resource = name.to_string();
+    dlmp.set(
+        "send_hud",
+        lua.create_function(move |lua, (first, second, third): (Value, Value, Value)| {
+            let (player, topic, data) = match first {
+                Value::UserData(p) => (Some(handles::player_arg(&p)?), second, third),
+                topic => (None, topic, second),
+            };
+            let topic: String = lua.unpack(topic)?;
+            let encoded = json::snapshot(&data, MAX_VIEW_SNAPSHOT_LEN)?;
+            actions::act(lua, &ctx, |api| api.send_hud(&resource, player, &topic, &encoded))
         })?,
     )?;
 
@@ -207,12 +247,40 @@ pub(super) fn install(
                 lua,
                 &ViewOwner { id, name: &resource },
                 player,
-                &t,
+                (&t, false),
                 callbacks,
                 &ctx,
                 &reg,
             )
         })?,
+    )?;
+
+    // dlmp.focus_hud(player, {input?, actions?, layer?}, {on_ready?, on_action?, on_close?}) -> view | nil, err (ADR
+    // 0123): the player's view becomes this resource's HUD page, which takes the input as a view does, in its place or
+    // where a view is drawn; closing the view leaves the page without input in its place.
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    let resource = name.to_string();
+    dlmp.set(
+        "focus_hud",
+        lua.create_function(
+            move |lua, (p, t, callbacks): (AnyUserData, Option<Table>, Option<Table>)| {
+                let player = handles::player_arg(&p)?;
+                let t = match t {
+                    Some(t) => t,
+                    None => lua.create_table()?,
+                };
+                open_view(
+                    lua,
+                    &ViewOwner { id, name: &resource },
+                    player,
+                    (&t, true),
+                    callbacks,
+                    &ctx,
+                    &reg,
+                )
+            },
+        )?,
     )?;
     Ok(())
 }
@@ -223,17 +291,18 @@ pub(crate) struct ViewOwner<'a> {
     pub name: &'a str,
 }
 
-/// Opens a view of `owner` on the client of `player`, a player or a connection in PreAuth (`pending:open_view`).
+/// Opens a view of `owner` on the client of `player`, a player or a connection in PreAuth (`pending:open_view`), by
+/// the table `t`; on the owner's HUD page when `hud` is set.
 pub(crate) fn open_view(
     lua: &Lua,
     owner: &ViewOwner<'_>,
     player: PlayerId,
-    t: &Table,
+    (t, hud): (&Table, bool),
     callbacks: Option<Table>,
     ctx: &SharedDispatch,
     reg: &SharedRegistries,
 ) -> mlua::Result<actions::LuaPair> {
-    let params = parse_view(owner.name, t)?;
+    let params = parse_view(owner.name, t, hud)?;
     let callback =
         |name: &str| -> mlua::Result<Option<Function>> { callbacks.as_ref().map_or(Ok(None), |c| c.get(name)) };
     let (on_ready, on_action, on_close) = (callback("on_ready")?, callback("on_action")?, callback("on_close")?);

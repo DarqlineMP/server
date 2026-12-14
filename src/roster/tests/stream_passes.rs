@@ -6,7 +6,7 @@ use crate::actors::{ActorSeat, ActorSpec};
 use crate::effects::{EffectKind, EffectOwner, EffectSpec};
 use crate::grid::walk_all;
 use crate::objects::{ObjectParent, ObjectSpec};
-use crate::protocol::{AUDIO_STREAM_URL_LEN, LABEL_TEXT_LEN, MARKER_TEXT_LEN};
+use crate::protocol::{AudioSource, LABEL_TEXT_LEN, MARKER_TEXT_LEN};
 use crate::sounds::{SoundEntity, SoundSpec};
 use crate::test_support::{TEST_BINDING, addr, nm_at};
 use crate::world_elements::{Attach, BlipSpec, LabelSpec, MarkerSpec};
@@ -219,6 +219,8 @@ fn world(rng: &mut Rng) -> (Roster, Vec<u32>) {
             seat,
             on_ground: false,
             clothes: crate::clothing::default_outfit(),
+            vulnerable: false,
+            firing: false,
         };
         r.add_actor(spec).expect("an actor");
     }
@@ -245,7 +247,7 @@ fn world(rng: &mut Rng) -> (Roster, Vec<u32>) {
             _ => None,
         };
         let spec = SoundSpec {
-            url: Box::new([b'u'; AUDIO_STREAM_URL_LEN]),
+            source: AudioSource::none(),
             volume: 1.0,
             distance: 20.0 + rng.unit() * 300.0,
             pos: if attach.is_none() { rng.pos() } else { [0.0; 3] },

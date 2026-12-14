@@ -1,7 +1,10 @@
 # Resources ship web pages as views; the server keeps all authority
 
 Status: Accepted (2026-11-06); revised 2026-12-05: the cache is kept per server, `[client].files` takes folders, the
-manifest travels over HTTP with its hash in the session, and a reload of models announces a new manifest.
+manifest travels over HTTP with its hash in the session, and a reload of models announces a new manifest; revised
+2026-12-12: no plaque over a page that has the keyboard, and resources keep HUD pages besides views, which a view may
+give the input ([ADR 0123](0123-resource-hud-pages.md)); revised 2026-12-13: client files include audio files, which
+play as audio streams and never in a page, and pages play no sound.
 
 ## Context
 
@@ -19,9 +22,13 @@ download over it would hold up chat messages and deaths until it finishes.
 ### Files
 
 - A resource lists its client files explicitly in `resource.toml` as `[client].files`. Paths, allowed extensions with
-  their fixed MIME types and the limits (2048 files, 4 MiB per file, 256 MiB per resource) are in
+  their fixed MIME types and the limits (4096 files, 4 MiB per file, 256 MiB per resource) are in
   [Resource client files](../protocol/resources.md#resource-client-files). A violation refuses the resource's start
   (fail-closed).
+- **Audio files** (`mp3`, `aac`, `m4a`, `wav`, `flac`, `wma`, up to 16 MiB each, a whole music track) are client files
+  like the rest and download with them when the player connects. The resource plays them as audio streams
+  ([ADR 0095](0095-sounds-placed-in-the-world.md)); the client plays one once every file of the start has arrived, so
+  the first sound waits for the start, as its views do, rather than adding a second way to download.
 - An entry that ends in `/` is a folder and stands for every file under it, so that the output of a build tool does not
   have to be listed by hand. The server resolves folders when the resource starts, into the same explicit list under
   the same rules: a file in the folder that breaks them refuses the start by name instead of being left out, so the
@@ -57,17 +64,23 @@ download over it would hold up chat messages and deaths until it finishes.
 
 - **One view per player**, like the dialog: a new view replaces the open one. A view is a page from the resource's
   client files; the resource chooses the entry page and the input mode (`dlmp.open_view`,
-  [ViewOpen](../protocol/resources.md#viewopen-0x98)).
+  [ViewOpen](../protocol/resources.md#viewopen-0x98)). A view may also be the resource's HUD page, which the client has
+  loaded already and which takes the input for as long as the view is open (`dlmp.focus_hud`,
+  [ADR 0123](0123-resource-hud-pages.md)).
 - **Isolation.** A page runs on its resource's own origin, `https://<resource>.dlmp.invalid/`, served only from verified
   cached files of the current generation. Every request outside that origin is canceled; popups, downloads, device
   permissions (camera, microphone and so on), JavaScript dialogs, printing, writes to the clipboard and client
   certificates are refused, and the page has no WebRTC. Every response carries a Content Security Policy of the page's
-  own origin without inline scripts. The browser has no route to the network either, so a connection that no request
+  own origin without inline scripts and without media. The browser has no route to the network either, so a connection that no request
   passes through (a DNS prefetch, a preconnect, the browser's own background requests) reaches nothing. The page cannot
   open a file dialog or change its origin. Web storage lives only as long as the view and never reaches a resource of
   the same name on another server or in another session. The page has no access to the game, the network transport or
   the client's storage; its only channel is the `darqlinemp` bridge object below, whose calls are limited in size and
-  rate. [ADR 0055](0055-web-auth-assertion.md) adds the one exception: a sign-in view may talk to the server's
+  rate.
+- **A page plays no sound.** It gets no audio file, and the browser's audio output is muted, so a sound the page
+  makes itself is silent too. Sound in a browser would bypass the player's audio stream settings, which turn streams
+  off and set their volume; a resource plays its audio files as audio streams instead, from the server, under those
+  settings. [ADR 0055](0055-web-auth-assertion.md) adds the one exception: a sign-in view may talk to the server's
   configured auth sites. The bridge's `secure` call sends requests over the secure control channel; only the auth
   resource's own view is answered ([ADR 0062](0062-secure-control-channel.md)).
 - **Server to page: JSON snapshots by topic.** The resource sends a Lua table under a topic name (`view:send`); the
@@ -112,9 +125,10 @@ download over it would hold up chat messages and deaths until it finishes.
   While a core widget such as a dialog or the chat input is open above the view, the page receives no input. The
   game's pause menu hides the view and releases input without closing it. Esc never reaches a page that has all of the
   input: it opens the pause menu, so the player can always leave the page and the server. Alt+F4 always reaches the
-  game. While a page has the keyboard, the client shows a plaque above it, which the page cannot cover, naming the
-  resource, the server and the way out, so that a page cannot pass for the client's own screens. When the session
-  ends, the page closes at once.
+  game. The client draws no mark of its own over a page: what keeps the player in control is the way out, which no page
+  can take, not a label a player learns to ignore. The client never asks for a password or anything else secret in a
+  screen of its own, so a page that looks like one has nothing to collect. When the session ends, the page closes at
+  once.
 - **Cursor.** The client draws one cursor for its own interface and for views, in the accent color of the server's
   theme and at the size the player chose. Over a page it takes the shape the page's CSS `cursor` asks for:
   `default`, `pointer`, `text`, `move` (also `grab` and `grabbing`), the `*-resize` family, `wait` (also `progress`)
@@ -132,8 +146,8 @@ download over it would hold up chat messages and deaths until it finishes.
 ## Consequences
 
 - New packets on the reliable lane and a public Lua API: `dlmp.open_view` and the view handle.
-- A client built without the browser still accepts manifests but downloads nothing and answers every view with "no
-  browser in this client build".
+- A client built without the browser still downloads client files, which its models and audio streams use, and
+  answers every view with "no browser in this client build".
 - No gameplay logic runs on the client: the page is presentation only, and every decision stays with the resource on
   the server.
 
@@ -147,5 +161,8 @@ download over it would hold up chat messages and deaths until it finishes.
 - **A custom binary tree format both ways, or JSON both ways.** Either more codec code, or a JSON parser with an
   indirect schema on the server. Rejected in favor of JSON down and typed flat fields up.
 - **A cache keyed by resource path.** Changing one file would download everything again. Rejected.
+- **A page that plays its resource's audio files.** It would be the simplest way to put music behind a sign-in
+  screen, but the sound would bypass the player's stream settings and exist only in builds with the browser. Rejected
+  in favor of audio streams from the resource's files.
 - **One cache shared by all servers.** It saves downloading a file another server already sent, but it lets servers
   track a player across servers and identities, as described above. Rejected.

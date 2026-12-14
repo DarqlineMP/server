@@ -46,7 +46,7 @@ adapt the part of your game mode that uses that function or event.
 | `OnPlayerRequestClass`, `OnPlayerRequestSpawn` | none: choose the skin and the place yourself, for example in a dialog, then `player:spawn(args)` |
 | `OnPlayerSpawn`, `OnPlayerDeath` | `player_spawn`, `player_death(player, killer, weapon, body_part)` |
 | `OnPlayerTakeDamage`, `OnPlayerGiveDamage` | `player_damage`, raised once for the victim with the attacker |
-| `OnPlayerGiveDamageActor` | none: actors take no damage |
+| `OnPlayerGiveDamageActor` | `actor_damage(actor, attacker, weapon, body_part, amount)` for the resource that created the actor; `actor_death` when it dies |
 | `OnPlayerText` | `player_chat`; return `false` to stop the broadcast |
 | `OnPlayerCommandText` | [`dlmp.add_command_handler`](../../resources/.types/dlmp.lua#dlmp.add_command_handler), one handler per command, with the arguments split |
 | `OnRconCommand` | [`dlmp.add_console_command`](../../resources/.types/dlmp.lua#dlmp.add_console_command) |
@@ -89,7 +89,8 @@ adapt the part of your game mode that uses that function or event.
 | `GetConsoleVarAsBool`, `GetConsoleVarAsInt`, `GetConsoleVarAsFloat`, `GetConsoleVarAsString`, `GetServerVarAsBool`, `GetServerVarAsInt`, `GetServerVarAsFloat`, `GetServerVarAsString` | none: settings are the operator's; pass what a resource needs through its own configuration |
 | `AddServerRule`, `SetServerRule`, `RemoveServerRule`, `IsValidServerRule` | none: the server list shows the name, the mode text and the players |
 | `GetMaxPlayers` | none: `server.toml` sets the limit |
-| `GetTickCount` | none: a resource has no clock; `dlmp.set_timer` for delays and `timer:remaining_ms()` for what is left |
+| `GetTickCount` | `dlmp.uptime_ms()`: milliseconds since the server started, the same within one server step; `dlmp.set_timer` for delays |
+| `gettime`, `getdate` | [`dlmp.date`](../../resources/.types/dlmp.lua#dlmp.date): the date and the time of day of `dlmp.unix_time()` at a fixed UTC offset in minutes, with the weekday and the day of the year; [`dlmp.time`](../../resources/.types/dlmp.lua#dlmp.time) turns a date back into unix seconds |
 | `GetServerTickRate`, `GetNetworkStats`, `GetPlayerNetworkStats`, `NetStats_BytesReceived`, `NetStats_BytesSent`, `NetStats_ConnectionStatus`, `NetStats_GetConnectedTime`, `NetStats_GetIpPort`, `NetStats_MessagesReceived`, `NetStats_MessagesRecvPerSecond`, `NetStats_MessagesSent`, `NetStats_PacketLossPercent` | `player:ping()`; the console's `perf` command reports the server's load |
 | `BlockIpAddress`, `UnBlockIpAddress`, `IsBanned`, `ClearBanList` | `dlmp.ban_ip(ip, reason, seconds)`, `dlmp.unban_ip(ip)`, `dlmp.bans()` |
 | `SetTimer`, `SetTimerEx` | [`dlmp.set_timer(ms, repeats, fn, ...)`](../../resources/.types/dlmp.lua#dlmp.set_timer): `repeats` 0 runs until cancelled |
@@ -136,7 +137,7 @@ adapt the part of your game mode that uses that function or event.
 | `SendClientMessageToAll`, `SendClientMessageToAllf` | `player:send_message` for each of `dlmp.players()` |
 | `SendPlayerMessageToPlayer`, `SendPlayerMessageToPlayerf`, `SendPlayerMessageToAll`, `SendPlayerMessageToAllf` | `player:send_chat(recipients, text)` |
 | `GetPlayerName`, `SetPlayerName` | `player:name()`, `player:set_name(name)` |
-| `GetPlayerIp`, `GetPlayerRawIp` | the `ip` of `player_connecting(name, ip)`, or `pending:ip()` in `player_auth`; keep it for the player that joins |
+| `GetPlayerIp`, `GetPlayerRawIp` | `player:ip()`, which returns the address as text, such as `"127.0.0.1"`; there is no integer form; inside `player_disconnect` it returns `nil, err`, so read the address earlier if the disconnect handler logs it |
 | `gpci`, `GetPlayerVersion`, `IsPlayerUsingOfficialClient`, `IsPlayerUsingOmp`, `SendClientCheck` | none: every player runs the DarqlineMP client that the launcher keeps up to date; an account is the stable id of an installation (`accounts` resource) |
 | `IsPlayerNPC` | none: every player is a person |
 | `IsPlayerAdmin`, `SetPlayerAdmin` | none: keep rights in the game mode, for example by account id in its database |
@@ -165,7 +166,7 @@ adapt the part of your game mode that uses that function or event.
 | `TogglePlayerWidescreen`, `IsPlayerWidescreenToggled` | none |
 | `SetPlayerShopName` | none: shops are closed; build a shop with a menu |
 | `GetPlayerState` | `player:state()`: `"on_foot"`, `"driver"`, `"passenger"`, `"dead"`, `"spectating"` |
-| `GetPlayerKeys` | `player:keys()`: the names of the held keys |
+| `GetPlayerKeys` | `player:keys()`: the names of the held keys (see [Keys](#keys)) |
 | `GetPlayerPing` | `player:ping()` |
 | `IsPlayerConnected` | the handle: `player:name()` returns `nil, err` once the player has left |
 | `IsPlayerStreamedIn` | `player_stream_in`, `player_stream_out` |
@@ -180,13 +181,37 @@ adapt the part of your game mode that uses that function or event.
 | `ShowPlayerNameTagForPlayer(viewer, target, show)` | `target:set_nametag_visible_for(viewer, show)`: the method belongs to the player whose nametag it is |
 | `SetPlayerMapIcon`, `RemovePlayerMapIcon` | `dlmp.create_blip({ x, y, z, icon, player = viewer })`, `dlmp.destroy_blip(blip)` |
 | `PlayerPlaySound` | `player:play_sound(sound, x, y, z)`; only the ids of the [sound catalog](../catalog/sounds.md) |
-| `PlayAudioStreamForPlayer`, `StopAudioStreamForPlayer` | `player:play_audio_stream(url, opts)`, `player:stop_audio_stream()`; the player allows each host first |
+| `PlayAudioStreamForPlayer`, `StopAudioStreamForPlayer` | `player:play_audio_stream(url, opts)`, `player:stop_audio_stream()`; the player allows each host first. An audio file the resource ships plays without that question: `player:play_audio_stream("music/theme.mp3")` |
 | `Kick`, `Ban`, `BanEx` | `player:kick(reason)`, `player:ban(reason, seconds)` |
 | `SendDeathMessage`, `SendDeathMessageToPlayer` | [`dlmp.add_kill_feed(target, { killer, victim, cause })`](../../resources/.types/dlmp.lua#dlmp.add_kill_feed) |
 | `GameTextForPlayer`, `GameTextForPlayerf`, `GameTextForAll`, `GameTextForAllf`, `HideGameTextForPlayer`, `HideGameTextForAll`, `HasGameText`, `GetGameText` | `dlmp.show_announcement(target, spec)`, `dlmp.hide_announcement(target)`; `dlmp.root` as the target reaches everyone |
 | `IsPlayerInDriveByMode` | `player:state()` is `"passenger"` and `player:armed()` holds a weapon |
 | `GetPlayerLastShotVectors` | `player_weapon_fire` gives the shot |
 | `StartRecordingPlayerData`, `StopRecordingPlayerData` | none |
+
+### Keys
+
+A `KEY_*` bit is a pad button whose meaning depends on where the player is. DarqlineMP names the game control instead,
+as the player bound it, and reports it wherever the player is: a key bound to two controls (Space to jump and to the
+handbrake by default) reports both names, so check `player:vehicle()` when the place matters.
+
+| SA:MP key | On foot | In a vehicle |
+|-----------|---------|--------------|
+| `KEY_UP`, `KEY_DOWN`, `KEY_LEFT`, `KEY_RIGHT` | `"forward"`, `"backward"`, `"left"`, `"right"` | the same names: the on-foot movement keys, which drive with the default keys |
+| `KEY_SPRINT` | `"sprint"` | accelerating: none; `"forward"` with the default keys |
+| `KEY_JUMP` | `"jump"` | braking: none; `"backward"` with the default keys |
+| `KEY_WALK` | `"walk"` | none |
+| `KEY_FIRE` | `"fire"` | `"vehicle_fire"`; nitro is its own control, `"nitro"` |
+| `KEY_HANDBRAKE` | `"aim"` | `"handbrake"` |
+| `KEY_CROUCH` | `"crouch"` | `"horn"` |
+| `KEY_SECONDARY_ATTACK` | `"enter_exit"` | `"enter_exit"` |
+| `KEY_LOOK_BEHIND` | `"look_behind"` | `"look_behind"` |
+| `KEY_LOOK_LEFT`, `KEY_LOOK_RIGHT` | none | `"look_left"`, `"look_right"` |
+| `KEY_ACTION`, `KEY_SUBMISSION`, `KEY_YES`, `KEY_NO`, `KEY_CTRL_BACK`, `KEY_ANALOG_*` | a key of your own: [`dlmp.register_action`](../../resources/.types/dlmp.lua#dlmp.register_action) | the same |
+
+A freeroam "nitro while the key is held" needs no key handler: `dlmp.set_vehicle_nitro_mode(vehicle, "hold")` makes a
+vehicle's nitro burn while its driver holds the Nitro key, without running out, and the vehicle needs a nitro component
+(1008, 1009 or 1010) as usual. `vehicle:nitro_burning()` tells whether the nitro burns.
 
 ## Camera and spectating
 
@@ -306,11 +331,11 @@ is shown to that player alone.
 | `SetActorSkin`, `GetActorSkin` | `actor:set_model(model, variant)`, `actor:model()` |
 | `ApplyActorAnimation`, `ClearActorAnimations`, `GetActorAnimation` | `actor:apply_animation(args)`, `actor:clear_animations()`, `actor:animation()` |
 | `SetActorVirtualWorld`, `GetActorVirtualWorld`, `GetActorSpawnInfo` | the `virtual_world` of the spec |
-| `SetActorHealth`, `GetActorHealth`, `SetActorInvulnerable`, `IsActorInvulnerable` | none: an actor takes no damage |
+| `SetActorHealth`, `GetActorHealth`, `SetActorInvulnerable`, `IsActorInvulnerable` | `actor:set_health(value)`, `actor:health()`, `actor:set_vulnerable(not invulnerable)`, `not actor:is_vulnerable()`; a dead actor lies until `actor:respawn()` |
 | `IsActorStreamedIn` | none: the server streams actors |
 
-Beyond SA:MP, an actor holds a weapon (`actor:set_weapon`), aims it (`actor:aim_at`) and sits in a vehicle
-(`actor:put_in_vehicle`).
+Beyond SA:MP, an actor holds a weapon (`actor:set_weapon`), aims it (`actor:aim_at`), fires it at its target
+(`actor:set_firing`), has armor (`actor:set_armor`) and sits in a vehicle (`actor:put_in_vehicle`).
 
 ## Dialogs, menus and classes
 

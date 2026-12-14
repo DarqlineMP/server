@@ -276,8 +276,9 @@ pub(crate) struct Vehicle {
     pub(super) light_until: Option<Instant>,
 }
 
-/// A vehicle's server-owned tuning: its part of each kind (index = kind, 0 = none), paintjob, number plate, taxi light
-/// and nitro charges left (0 without nitro). `None` leaves the game's own on every copy (no paintjob, a random plate).
+/// A vehicle's server-owned tuning: its part of each kind (index = kind, 0 = none), paintjob, number plate, taxi light,
+/// nitro charges left (0 without nitro) and how its nitro burns (kept without the part, for a part fitted later). `None`
+/// leaves the game's own on every copy (no paintjob, a random plate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct VehicleTuning {
     pub components: [u16; VEHICLE_COMPONENT_SLOTS],
@@ -285,6 +286,7 @@ pub(crate) struct VehicleTuning {
     pub plate: Option<[u8; VEHICLE_PLATE_LEN]>,
     pub taxi_light: bool,
     pub nitro: u8,
+    pub nitro_mode: NitroMode,
 }
 
 impl VehicleTuning {
@@ -296,7 +298,12 @@ impl VehicleTuning {
             components: self.components,
             paintjob: self.paintjob.unwrap_or(TUNING_UNSET),
             plate: self.plate.unwrap_or_default(),
-            flags: if self.taxi_light { VEHICLE_TUNING_TAXI_LIGHT } else { 0 },
+            flags: if self.taxi_light { VEHICLE_TUNING_TAXI_LIGHT } else { 0 }
+                | if self.nitro_mode == NitroMode::Hold {
+                    VEHICLE_TUNING_NITRO_HOLD
+                } else {
+                    0
+                },
             nitro: self.nitro,
         }
     }
@@ -687,6 +694,8 @@ pub(crate) enum TuningEdit {
     Plate(Option<[u8; VEHICLE_PLATE_LEN]>),
     /// The charges left; the vehicle must carry nitro.
     NitroCharges(u8),
+    /// With or without the part.
+    NitroMode(NitroMode),
     /// Only on a taxi.
     TaxiLight(bool),
 }
@@ -936,6 +945,7 @@ impl Vehicle {
                 }
                 t.nitro = charges;
             }
+            TuningEdit::NitroMode(mode) => t.nitro_mode = mode,
             TuningEdit::TaxiLight(on) => {
                 if !vehicle_tuning::is_taxi(self.model) {
                     return Err(VehicleEditError::NotTaxi);
@@ -945,6 +955,19 @@ impl Vehicle {
         }
         if t == self.tuning {
             return Ok(None);
+        }
+        // The game puts out a burning charge and fills the tank when the part goes, so a part fitted again starts full.
+        if self.tuning.components[vehicle_tuning::NITRO_KIND] != 0 && t.components[vehicle_tuning::NITRO_KIND] == 0 {
+            self.nitro_level = 1.0;
+            self.nitro_lit = None;
+            self.nitro_refilled = None;
+        }
+        // A new mode starts from a ready tank: charge by charge after held nitro, burning on lights a charge, and a
+        // burning frame that lights none relays no burning.
+        if self.tuning.nitro_mode != t.nitro_mode {
+            self.nitro_level = 1.0;
+            self.nitro_lit = None;
+            self.nitro_refilled = None;
         }
         self.tuning = t;
         Ok(Some(EditShown::Tuning))
@@ -1079,10 +1102,23 @@ pub(crate) fn frame_plausible(f: &Frame) -> bool {
         && (-1..=1).contains(&f.jet_thrust)
 }
 
+/// Whether the nitro of `v` burns, by the level of its last accepted frame: a lit charge counts as burnt out after the
+/// longest a charge burns even without frames (a pilot gone mid-burn); held nitro burns only under an active driver
+/// (`driver_inactive` false), whose frames hold its key.
+pub(crate) fn nitro_burning(v: &Vehicle, driver_inactive: bool, now: Instant) -> bool {
+    v.tuning.components[vehicle_tuning::NITRO_KIND] != 0
+        && v.nitro_level < 0.0
+        && match v.tuning.nitro_mode {
+            NitroMode::Charges => v.nitro_lit.is_some_and(|lit| now.duration_since(lit) <= NITRO_BURN_MAX),
+            NitroMode::Hold => v.occupants[0].is_some() && !driver_inactive,
+        }
+}
+
 /// Takes the nitro level of an accepted frame into `v` and puts the relayed one in `state`: nitro burns only on a
-/// vehicle with the part, lit by its pilot (`pilot` false on a wreck) while a charge is left (the charge goes then) and
-/// the tank has had time to refill, and no longer than a charge lasts; the part goes with the last charge burnt out.
-/// True when the tuning changed (a charge went, or the part).
+/// vehicle with the part, lit by its pilot (`pilot` false on a wreck). Charge by charge, it lights while a charge is
+/// left (the charge goes then) and the tank has had time to refill, and burns no longer than a charge lasts; the part
+/// goes with the last charge burnt out. Held, it burns whenever its pilot's frames say so. True when the tuning changed
+/// (a charge went, or the part).
 pub(super) fn accept_nitro(v: &mut Vehicle, state: &mut VehicleState, pilot: bool, now: Instant) -> bool {
     let mut changed = false;
     state.nitro = state.nitro.clamp(-1.0, 1.0);
@@ -1090,6 +1126,11 @@ pub(super) fn accept_nitro(v: &mut Vehicle, state: &mut VehicleState, pilot: boo
         v.nitro_level = 1.0;
         v.nitro_lit = None;
         v.nitro_refilled = None;
+    } else if v.tuning.nitro_mode == NitroMode::Hold {
+        v.nitro_lit = None;
+        v.nitro_refilled = None;
+        // A syncer's copy lights none: it goes out for the others too.
+        v.nitro_level = if state.nitro < 0.0 && !pilot { 1.0 } else { state.nitro };
     } else {
         let burning = state.nitro < 0.0;
         let burnt_out = match v.nitro_lit {
@@ -1956,6 +1997,7 @@ impl Roster {
             {
                 let damage = LastDamage {
                     attacker: Some(killer),
+                    actor: None,
                     weapon: WEAPON_EXPLOSION,
                     body_part: 0,
                 };

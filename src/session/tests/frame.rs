@@ -73,21 +73,27 @@ fn readers_bound_what_a_hostile_frame_claims() {
         Frame {
             vel: [1e6, 0.0, 0.0],
             cam: [0.0, 3.0, 4.0],
-            keys: 0xFE01,
+            keys: 0xFFFC_0001,
             ..test_frame()
         },
     );
-    sync(
-        &mut s,
+    let sends = s.handle(
+        Inbound::PlayerSync {
+            seq: 3,
+            frame: Frame {
+                vel: [1e6, 0.0, 0.0],
+                cam: [0.0; 3],
+                keys: 0xFFFC_0001,
+                ..test_frame()
+            },
+        },
         addr(1),
-        3,
-        Frame {
-            vel: [1e6, 0.0, 0.0],
-            cam: [0.0; 3],
-            keys: 0xFE01,
-            ..test_frame()
-        },
     );
+    let relayed = sends.iter().find_map(|sd| match &sd.packet {
+        Outbound::RemotePlayerSync { frame, .. } => Some(frame.keys),
+        _ => None,
+    });
+    assert_eq!(relayed, Some(0x0001), "the relay carries only the bits with a meaning");
     let v = s.api().player(PlayerId(0)).expect("connected");
     assert_eq!(
         v.velocity,
@@ -96,6 +102,49 @@ fn readers_bound_what_a_hostile_frame_claims() {
     );
     assert_eq!(v.camera_front, [0.0, 0.6, 0.8], "a zero camera keeps the last one");
     assert_eq!(v.keys, 0x0001, "only the bits with a meaning");
+}
+
+#[test]
+fn vehicle_keys_reach_the_key_change_in_its_limits() {
+    // enter_exit, handbrake, horn and nitro
+    const KEYS: u32 = 1 << 10 | 1 << 14 | 1 << 15 | 1 << 17;
+    let mut s = session();
+    let (_, _) = combat_pair(&mut s);
+    let held = test_frame().keys;
+    drain!(s, KeyChange);
+    s.advance(KEY_GAP);
+    sync(
+        &mut s,
+        addr(1),
+        2,
+        Frame {
+            keys: held | KEYS,
+            ..test_frame()
+        },
+    );
+    assert_eq!(
+        drain!(s, KeyChange),
+        vec![PlayerKeyChange {
+            player: PlayerId(0),
+            previous: held,
+            current: held | KEYS,
+        }]
+    );
+    assert_eq!(s.api().player(PlayerId(0)).expect("connected").keys, held | KEYS);
+    // Four keys took 200 ms: a release inside it waits for a frame past it.
+    s.advance(Duration::from_millis(150));
+    sync(&mut s, addr(1), 3, test_frame());
+    assert!(drain!(s, KeyChange).is_empty(), "inside the interval of the change");
+    s.advance(Duration::from_millis(60));
+    sync(&mut s, addr(1), 4, test_frame());
+    assert_eq!(
+        drain!(s, KeyChange),
+        vec![PlayerKeyChange {
+            player: PlayerId(0),
+            previous: held | KEYS,
+            current: held,
+        }]
+    );
 }
 
 #[test]
@@ -1107,10 +1156,10 @@ fn a_chord_flood_is_bounded_per_key() {
     s.advance(KEY_GAP);
     let start = s.now();
     for seq in 2..202u32 {
-        let keys = if seq % 2 == 0 { 0x01FF } else { 0 };
+        let keys = if seq % 2 == 0 { FRAME_KEYS } else { 0 };
         sync(&mut s, addr(1), seq, Frame { keys, ..test_frame() });
     }
-    let budget = s.now().duration_since(start).as_millis() as u32 / 50 + 9;
+    let budget = s.now().duration_since(start).as_millis() as u32 / 50 + FRAME_KEYS.count_ones();
     let dispatches: u32 = drain!(s, KeyChange)
         .iter()
         .map(|c| (c.previous ^ c.current).count_ones())
@@ -1268,7 +1317,7 @@ fn a_death_lets_the_keys_go_and_the_release_precedes_a_fresh_press() {
             ..test_frame()
         },
     );
-    let changes: Vec<(u16, u16)> = drain!(s, KeyChange).iter().map(|c| (c.previous, c.current)).collect();
+    let changes: Vec<(u32, u32)> = drain!(s, KeyChange).iter().map(|c| (c.previous, c.current)).collect();
     assert_eq!(changes, vec![(0x0080, 0), (0, 0x0080)]);
     s.handle(
         Inbound::DeathReport {
@@ -1669,16 +1718,31 @@ fn a_loop_behind_relays_each_viewer_one_in_its_share_of_the_frames_and_every_edg
         got.values().all(|&n| n == 5),
         "half of the frames for each viewer: {got:?}"
     );
+    // A change of a key only the server reads stays in the share, and the relay leaves that key out.
+    let horn = Frame {
+        keys: frame_at(at).keys | 1 << 15,
+        ..frame_at(at)
+    };
+    let mut relays = Vec::new();
+    for (seq, frame) in [(12, horn), (13, frame_at(at))] {
+        s.advance(Duration::from_millis(100));
+        relays.extend(send_frame(&mut s, addr(1), seq, frame));
+    }
+    assert_eq!(frame_relays(&relays), 4, "one of the two frames for each viewer");
+    assert!(relays.iter().all(|send| match send.packet {
+        Outbound::RemotePlayerSync { frame, .. } => frame.keys == frame_at(at).keys,
+        _ => true,
+    }));
     // A frame that changes what a viewer replays as an edge reaches every viewer.
     s.advance(Duration::from_millis(100));
     let pressed = Frame {
         keys: 1,
         ..frame_at(at)
     };
-    assert_eq!(frame_relays(&send_frame(&mut s, addr(1), 12, pressed)), 4);
+    assert_eq!(frame_relays(&send_frame(&mut s, addr(1), 14, pressed)), 4);
     s.set_frame_share(1);
     s.advance(Duration::from_millis(100));
-    assert_eq!(frame_relays(&send_frame(&mut s, addr(1), 13, pressed)), 4);
+    assert_eq!(frame_relays(&send_frame(&mut s, addr(1), 15, pressed)), 4);
 }
 
 #[test]

@@ -387,6 +387,7 @@ fn view_error(e: ViewError, id: PlayerId) -> ApiError {
         ViewError::TooLarge => ApiError::ViewSnapshotTooLarge,
         ViewError::NoClientFiles => ApiError::NoClientFiles,
         ViewError::NoEntry => ApiError::NoClientFile,
+        ViewError::NoHudPage => ApiError::Hud(crate::roster::HudError::NoHudPage),
         ViewError::BadTopic => ApiError::InvalidView("a topic is [a-z0-9_], 1..31 bytes"),
     }
 }

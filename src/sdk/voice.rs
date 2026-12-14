@@ -1,5 +1,7 @@
 //! Voice chat: mute, hearing distance and voice channels (ADR 0051).
 
+use dlmp_voice::wire::ChannelSound;
+
 use crate::event::VoiceChannelChange;
 use crate::ids::{PlayerId, VoiceChannelId};
 
@@ -14,6 +16,8 @@ pub struct VoiceChannelView {
     pub nearby: bool,
     /// Dead, not yet spawned and spectating members may speak in it, not only living ones.
     pub anyone_speaks: bool,
+    /// How members play its voices.
+    pub sound: ChannelSound,
 }
 
 impl ServerApi<'_> {
@@ -69,12 +73,14 @@ impl ServerApi<'_> {
         Some(self.voice.plane.speaking((id.0, token)))
     }
 
-    /// Creates a voice channel with no members. Its members hear each other at any distance, in any world and interior.
+    /// Creates a voice channel with no members. Its members hear each other at any distance, in any world and interior,
+    /// and play its voices with `sound`.
     pub fn add_voice_channel(
         &mut self,
         name: &str,
         nearby: bool,
         anyone_speaks: bool,
+        sound: ChannelSound,
     ) -> Result<VoiceChannelId, ApiError> {
         if !dlmp_voice::wire::channel_name_ok(name) {
             return Err(ApiError::InvalidVoiceChannel(
@@ -83,7 +89,7 @@ impl ServerApi<'_> {
         }
         self.voice
             .plane
-            .create_channel(name, nearby, anyone_speaks)
+            .create_channel(name, nearby, anyone_speaks, sound)
             .map(VoiceChannelId)
             .ok_or(ApiError::TooManyPrimitives)
     }
@@ -102,6 +108,7 @@ impl ServerApi<'_> {
             name: c.name.clone(),
             nearby: c.nearby,
             anyone_speaks: c.anyone_speaks,
+            sound: c.sound,
         })
     }
 

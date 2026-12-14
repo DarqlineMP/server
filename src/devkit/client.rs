@@ -1,12 +1,15 @@
 //! A virtual game client: the packets a player's game sends, and what it keeps of the server's packets to send them
-//! right (its spawn, position and vitals, the actions and pickups it was shown) and to report what it was told.
+//! right (its spawn, position and vitals, the actions, pickups, view and offer it was shown) and to report what it was
+//! told.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 
 use crate::protocol::{
-    CHAT_LEN, DEFAULT_DEATH_POSE, DamageReportBody, Frame, HelloCredential, Inbound, NAME_LEN, Outbound,
-    PROTOCOL_VERSION,
+    CHAT_LEN, DAMAGE_ATTACKER_PLAYER, DEFAULT_DEATH_POSE, DamageReportBody, Frame, HelloCredential, Inbound,
+    MAX_VIEW_FIELDS, MAX_VIEW_TEXT_LEN, NAME_LEN, Outbound, PROTOCOL_VERSION, VIEW_DATA_LEN, VIEW_FIELDS_LEN,
+    VIEW_NAME_LEN, VIEW_STATUS_READY, ViewFieldValue, put_view_field, view_name_str_ok,
 };
 use crate::sdk::PlayerId;
 
@@ -31,6 +34,41 @@ pub(super) struct ShownPickup {
     pub pos: [f32; 3],
 }
 
+/// The view the player has open. Its page loads at once: there is no browser, so the client reports it ready as soon as
+/// it opens and keeps the latest complete snapshot of each topic, as a page would get them.
+pub(super) struct OpenView {
+    pub id: u32,
+    pub resource: String,
+    pub entry: String,
+    /// The JSON of the latest complete snapshot of each topic.
+    pub topics: BTreeMap<String, String>,
+    /// The revision of the latest complete snapshot of any topic: the one the page's actions carry.
+    pub revision: u32,
+    // The client has reported the page loaded.
+    reported: bool,
+    // A snapshot still arriving in parts, by topic.
+    partial: BTreeMap<String, Assembly>,
+}
+
+// The parts of one topic's snapshot so far.
+struct Assembly {
+    revision: u32,
+    parts: u8,
+    next: u8,
+    json: Vec<u8>,
+}
+
+/// The offer card on the player's screen.
+pub(super) struct ShownOffer {
+    pub id: u32,
+    pub title: String,
+    pub text: String,
+    pub accept: String,
+    pub decline: String,
+    // The card's own end, by the time it arrived: the game stops drawing it and takes no answer from then on.
+    until: Instant,
+}
+
 pub(super) struct Client {
     pub addr: SocketAddr,
     pub name: String,
@@ -48,6 +86,8 @@ pub(super) struct Client {
     pub pickups: BTreeMap<u32, ShownPickup>,
     /// The generation token of each other player shown to this one, by id.
     pub tokens: BTreeMap<u32, u32>,
+    pub view: Option<OpenView>,
+    offer: Option<ShownOffer>,
     // The client's reliable C->S lane: the next event id.
     next_event: u32,
     // The server's reliable S->C lane: the last event taken in order, the last one acked, and the event whose bundle the
@@ -88,6 +128,8 @@ impl Client {
             actions: BTreeMap::new(),
             pickups: BTreeMap::new(),
             tokens: BTreeMap::new(),
+            view: None,
+            offer: None,
             next_event: 1,
             taken: 0,
             acked: 0,
@@ -143,6 +185,68 @@ impl Client {
         }
     }
 
+    /// An action of the open view at the revision of its latest snapshot, with `fields` as (name, value). Fails with the
+    /// reason when no view is open or the action does not fit the wire, which the game checks before it sends one.
+    pub(super) fn view_action(&mut self, name: &str, fields: &[(String, ViewFieldValue)]) -> Result<Inbound, String> {
+        let view = self.view.as_ref().ok_or("no view is open")?;
+        let (view_id, revision) = (view.id, view.revision);
+        if !view_name_str_ok(name) {
+            return Err(format!(
+                "the action name '{name}' is not 1 to 31 bytes of a-z, 0-9 and _"
+            ));
+        }
+        let action = field::<VIEW_NAME_LEN>(name).ok_or("the action name is too long")?;
+        if fields.len() > MAX_VIEW_FIELDS {
+            return Err(format!("an action takes at most {MAX_VIEW_FIELDS} fields"));
+        }
+        let mut bytes = Vec::new();
+        for (field_name, value) in fields {
+            if !view_name_str_ok(field_name) {
+                return Err(format!(
+                    "the field name '{field_name}' is not 1 to 31 bytes of a-z, 0-9 and _"
+                ));
+            }
+            match value {
+                ViewFieldValue::Number(n) if !n.is_finite() => {
+                    return Err(format!("field '{field_name}' is not a finite number"));
+                }
+                ViewFieldValue::String(s) if s.len() > MAX_VIEW_TEXT_LEN => {
+                    return Err(format!("field '{field_name}' is over {MAX_VIEW_TEXT_LEN} bytes"));
+                }
+                _ => {}
+            }
+            put_view_field(&mut bytes, field_name, *value);
+        }
+        let mut buffer = [0u8; VIEW_FIELDS_LEN];
+        buffer
+            .get_mut(..bytes.len())
+            .ok_or("the action's fields are too long")?
+            .copy_from_slice(&bytes);
+        Ok(Inbound::ViewAction {
+            event_id: self.event(),
+            view_id,
+            revision,
+            action,
+            count: fields.len() as u8,
+            fields: buffer,
+        })
+    }
+
+    /// The offer card on the screen at `now`.
+    pub(super) fn shown_offer(&self, now: Instant) -> Option<&ShownOffer> {
+        self.offer.as_ref().filter(|offer| now < offer.until)
+    }
+
+    /// The answer at `now` to the offer on the screen, which the card then leaves; None when no offer is shown.
+    pub(super) fn answer_offer(&mut self, accept: bool, now: Instant) -> Option<Inbound> {
+        let offer = self.offer.take_if(|offer| now < offer.until)?;
+        Some(Inbound::OfferResponse {
+            event_id: self.event(),
+            offer_id: offer.id,
+            accept: u8::from(accept),
+        })
+    }
+
     pub(super) fn pickup_touch(&mut self, pickup_id: u32) -> Inbound {
         Inbound::PickupTouch {
             event_id: self.event(),
@@ -170,6 +274,7 @@ impl Client {
                 hp_after: 0.0,
                 armor_after: 0.0,
                 vital_rev: self.frame.vital_rev,
+                attacker_kind: DAMAGE_ATTACKER_PLAYER,
             },
         }
     }
@@ -208,6 +313,19 @@ impl Client {
             self.acked = self.taken;
             out.push(Inbound::ClientAck { ack: self.taken });
         }
+        // Only the open view's page loads: a view replaced or closed before it gets no report.
+        let loaded = self.view.as_mut().filter(|v| !v.reported).map(|v| {
+            v.reported = true;
+            v.id
+        });
+        if let Some(view_id) = loaded {
+            let event_id = self.event();
+            out.push(Inbound::ViewStatus {
+                event_id,
+                view_id,
+                status: VIEW_STATUS_READY,
+            });
+        }
         if !self.spawned {
             out.push(Inbound::RequestSpawn);
             return out;
@@ -228,9 +346,9 @@ impl Client {
         self.open_bundle = None;
     }
 
-    /// Takes one packet the server sent to this client. A reliable event is taken once and in order (the packets of
-    /// one bundle share its id); a repeat is dropped, as the game drops it.
-    pub(super) fn receive(&mut self, packet: &Outbound) {
+    /// Takes one packet the server sent to this client, arriving at `now`. A reliable event is taken once and in order
+    /// (the packets of one bundle share its id); a repeat is dropped, as the game drops it.
+    pub(super) fn receive(&mut self, packet: &Outbound, now: Instant) {
         if let Some(event_id) = packet.event_id() {
             if event_id == self.taken + 1 {
                 self.taken = event_id;
@@ -239,10 +357,10 @@ impl Client {
                 return;
             }
         }
-        self.apply(packet);
+        self.apply(packet, now);
     }
 
-    fn apply(&mut self, packet: &Outbound) {
+    fn apply(&mut self, packet: &Outbound, now: Instant) {
         match packet {
             Outbound::ServerHello { id, .. } => self.id = Some(PlayerId(*id)),
             Outbound::ConnectReject { text, .. } => self.close(text_of(text)),
@@ -313,6 +431,63 @@ impl Client {
             Outbound::PlayerLeave { id, .. } => {
                 self.tokens.remove(id);
             }
+            Outbound::ViewOpen {
+                view_id, name, entry, ..
+            } => {
+                self.view = Some(OpenView {
+                    id: *view_id,
+                    resource: text_of(name),
+                    entry: text_of(entry),
+                    topics: BTreeMap::new(),
+                    revision: 0,
+                    reported: false,
+                    partial: BTreeMap::new(),
+                });
+            }
+            Outbound::ViewClose { view_id, .. } if self.view.as_ref().is_some_and(|v| v.id == *view_id) => {
+                self.view = None;
+            }
+            Outbound::ViewData {
+                view_id,
+                revision,
+                topic,
+                part,
+                parts,
+                len,
+                data,
+                ..
+            } => {
+                if let Some(view) = self.view.as_mut().filter(|v| v.id == *view_id) {
+                    view.take_part(
+                        text_of(topic),
+                        *revision,
+                        *part,
+                        *parts,
+                        &data[..usize::from(*len).min(VIEW_DATA_LEN)],
+                    );
+                }
+            }
+            Outbound::OfferShow {
+                offer_id,
+                remaining_ms,
+                title,
+                text,
+                accept,
+                decline,
+                ..
+            } => {
+                self.offer = Some(ShownOffer {
+                    id: *offer_id,
+                    title: text_of(title),
+                    text: text_of(&text[..]),
+                    accept: text_of(accept),
+                    decline: text_of(decline),
+                    until: now + Duration::from_millis(u64::from(*remaining_ms)),
+                });
+            }
+            Outbound::OfferHide { offer_id, .. } if self.offer.as_ref().is_some_and(|o| o.id == *offer_id) => {
+                self.offer = None;
+            }
             _ => {}
         }
     }
@@ -325,8 +500,90 @@ impl Client {
         self.frame.armor = 0.0;
     }
 
-    /// The connection ended for `reason`; the first reason stays.
+    /// The connection ended for `reason`; the first reason stays. The game takes its view and offer card down with it.
     pub(super) fn close(&mut self, reason: String) {
         self.closed.get_or_insert(reason);
+        self.view = None;
+        self.offer = None;
+    }
+}
+
+impl OpenView {
+    // Part `part` of `parts` of the snapshot of `topic` at `revision`. A part 0 starts the snapshot over, the last one
+    // completes it, and a part out of order drops the assembly: the latest complete snapshot stays.
+    fn take_part(&mut self, topic: String, revision: u32, part: u8, parts: u8, bytes: &[u8]) {
+        if part == 0 {
+            let assembly = Assembly {
+                revision,
+                parts,
+                next: 0,
+                json: Vec::new(),
+            };
+            self.partial.insert(topic.clone(), assembly);
+        }
+        let complete = match self.partial.get_mut(&topic) {
+            Some(a) if a.revision == revision && a.parts == parts && a.next == part => {
+                a.json.extend_from_slice(bytes);
+                a.next += 1;
+                a.next == parts
+            }
+            _ => {
+                self.partial.remove(&topic);
+                return;
+            }
+        };
+        if complete && let Some(assembly) = self.partial.remove(&topic) {
+            self.topics
+                .insert(topic, String::from_utf8_lossy(&assembly.json).into_owned());
+            self.revision = self.revision.max(revision);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view() -> OpenView {
+        OpenView {
+            id: 1,
+            resource: "probe".to_string(),
+            entry: "ui/index.html".to_string(),
+            topics: BTreeMap::new(),
+            revision: 0,
+            reported: true,
+            partial: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_snapshot_assembles_its_parts_in_order() {
+        let mut v = view();
+        v.take_part("state".to_string(), 2, 0, 3, b"{\"a\":");
+        v.take_part("state".to_string(), 2, 1, 3, b"[1,");
+        assert!(v.topics.is_empty(), "an incomplete snapshot is not shown");
+        v.take_part("state".to_string(), 2, 2, 3, b"2]}");
+        assert_eq!(v.topics["state"], "{\"a\":[1,2]}");
+        assert_eq!(v.revision, 2);
+    }
+
+    #[test]
+    fn a_part_out_of_order_drops_the_assembly_and_keeps_the_last_snapshot() {
+        let mut v = view();
+        v.take_part("state".to_string(), 1, 0, 1, b"{}");
+        v.take_part("state".to_string(), 2, 0, 3, b"{\"a\":");
+        v.take_part("state".to_string(), 2, 2, 3, b"2]}");
+        v.take_part("state".to_string(), 2, 1, 3, b"[1,");
+        assert_eq!((v.topics["state"].as_str(), v.revision), ("{}", 1), "a skipped part");
+        v.take_part("state".to_string(), 3, 0, 2, b"{\"a\":");
+        v.take_part("state".to_string(), 3, 1, 3, b"1}");
+        assert_eq!(
+            (v.topics["state"].as_str(), v.revision),
+            ("{}", 1),
+            "another part count"
+        );
+        v.take_part("state".to_string(), 4, 0, 2, b"{\"a\":");
+        v.take_part("state".to_string(), 5, 1, 2, b"1}");
+        assert_eq!((v.topics["state"].as_str(), v.revision), ("{}", 1), "another revision");
     }
 }

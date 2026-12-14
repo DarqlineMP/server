@@ -1,6 +1,6 @@
 # Resources are tested without the game: a headless world and a developer MCP server
 
-Status: Accepted (2026-12-02)
+Status: Accepted (2026-12-02); revised 2026-12-12: a virtual player shows views and answers offers
 
 ## Context
 
@@ -22,7 +22,9 @@ and the server's own tests drive the session and the resource host without socke
 - **Virtual players are clients, not shortcuts.** A virtual player sends what the game sends: each packet is encoded,
   decoded and handled by the session as a datagram from the network, on the same reliable lane, and the resources hear
   its events before the next packet. It keeps what a game keeps of the server's packets (its spawn, position and
-  vitals, the actions and pickups it was shown, the lines it was told) and acknowledges them. The server checks it
+  vitals, the actions and pickups it was shown, the lines it was told, its open view with the latest snapshot of each
+  topic, the offer on its screen) and acknowledges them. It has no browser: a view's page counts as loaded as soon as
+  the view opens, and its actions go through the view's schema and revision checks like a page's. The server checks it
   like any other client: a walk stays under the speed limit, a kill needs the killer within reach. A test can do only
   what a game could; there is no privileged path.
 - **Tests are Lua files of the resource.** `tests/*.lua` in the resource's folder registers tests with `test(name, fn)`.
@@ -49,7 +51,8 @@ and the server's own tests drive the session and the resource host without socke
   `darqlinemp-server test` and `check-map`.
 - The virtual player moves with the protocol: it is part of the server and uses the server's codec, so a change of the
   wire is tested by the same build.
-- A virtual player is a simple game. It walks in straight lines, does not drive or shoot, and kills only with its fists.
+- A virtual player is a simple game. It walks in straight lines, does not drive or shoot, kills only with its fists
+  and leaves dialogs unanswered.
   What depends on the game's physics or weapons is checked with the game; the test API grows when a resource needs one
   more action of a player, like the rest of the SDK.
 - The MCP server has the full power of the server console. Whoever starts the process owns that server; the tools do
