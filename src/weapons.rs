@@ -73,6 +73,75 @@ pub(crate) const fn slot_for(weapon: u32) -> Option<usize> {
     })
 }
 
+/// The name players know each weapon type by: the weapons (0 the fist), the projectiles of a weapon (19 rocket,
+/// 20 heat-seeking rocket, 21 freefall bomb) and the causes of damage without a weapon that `player_damage` and
+/// `player_death` report. The weapon catalog of the SDK docs shows the same names (a test compares them).
+const NAMES: [(u32, &str); 52] = [
+    (0, "Fist"),
+    (1, "Brass Knuckles"),
+    (2, "Golf Club"),
+    (3, "Nite Stick"),
+    (4, "Knife"),
+    (5, "Baseball Bat"),
+    (6, "Shovel"),
+    (7, "Pool Cue"),
+    (8, "Katana"),
+    (9, "Chainsaw"),
+    (10, "Purple Dildo"),
+    (11, "Dildo"),
+    (12, "Vibrator"),
+    (13, "Silver Vibrator"),
+    (14, "Flowers"),
+    (15, "Cane"),
+    (16, "Grenade"),
+    (17, "Teargas"),
+    (18, "Molotov Cocktail"),
+    (19, "Rocket"),
+    (20, "Heat-Seeking Rocket"),
+    (21, "Freefall Bomb"),
+    (22, "Colt 45"),
+    (23, "Silenced Pistol"),
+    (24, "Desert Eagle"),
+    (25, "Shotgun"),
+    (26, "Sawn-off Shotgun"),
+    (27, "Combat Shotgun"),
+    (28, "UZI"),
+    (29, "MP5"),
+    (30, "AK47"),
+    (31, "M4"),
+    (32, "TEC9"),
+    (33, "Rifle"),
+    (34, "Sniper Rifle"),
+    (35, "Rocket Launcher"),
+    (36, "Heat Seeker"),
+    (37, "Flamethrower"),
+    (38, "Minigun"),
+    (39, "Satchel Explosives"),
+    (40, "Detonator"),
+    (41, "Spray Can"),
+    (42, "Fire Extinguisher"),
+    (43, "Camera"),
+    (44, "Night Vision Goggles"),
+    (45, "Thermal Goggles"),
+    (46, "Parachute"),
+    (49, "Rammed by Vehicle"),
+    (50, "Run Over by Vehicle"),
+    (51, "Explosion"),
+    (53, "Drowning"),
+    (54, "Fall"),
+];
+
+/// The name of weapon type `weapon`; None for a type no weapon or cause of damage has.
+pub(crate) fn name(weapon: u32) -> Option<&'static str> {
+    NAMES.iter().find(|&&(w, _)| w == weapon).map(|&(_, name)| name)
+}
+
+/// The weapons the game fires only from their aiming view (the sniper rifle and both rocket launchers), unless the player
+/// burns.
+pub(crate) fn fires_only_aimed(weapon: u32) -> bool {
+    matches!(weapon, 34..=36)
+}
+
 /// Whether a slot pools ammo across the weapons that share it (native shared-ammo slots): the shotguns
 /// (3), sub-machine guns (4) and assault rifles (5). Giving a different weapon into one of these carries
 /// the displaced weapon's total over instead of dropping it (the game's own give semantics, ADR 0024).
@@ -571,6 +640,12 @@ pub(crate) fn driveby_index(weapon: u32) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_weapon_type_has_one_name() {
+        assert!(NAMES.windows(2).all(|w| w[0].0 < w[1].0), "ascending, each type once");
+        assert!(NAMES.iter().all(|(_, name)| !name.is_empty()));
+    }
 
     #[test]
     fn a_damage_multiplier_floor_takes_the_lowest_value_until_the_client_surely_has_the_table() {

@@ -2,9 +2,9 @@
 //! console. See docs/adr/0048-game-event-stream.md.
 
 use super::*;
-use crate::event::{ActorDamage, ActorDeath, PlayerDamage, PlayerDeath};
-use crate::resource::handles::LuaActor;
-use crate::sdk::ActorId;
+use crate::event::{ActorDamage, ActorDeath, PlayerDamage, PlayerDeath, PlayerRoleChange, RedirectEvent};
+use crate::resource::handles::{LuaActor, LuaWorldWeapon};
+use crate::sdk::{ActorId, WorldWeaponId};
 
 /// What the core answers a `select_group` naming an entity of another resource with.
 const STUDIO_FOREIGN: &str = "only zones of this map";
@@ -49,6 +49,19 @@ impl ResourceHost {
         fail_fast: bool,
         args: impl Fn(ResourceId, &Lua) -> mlua::Result<MultiValue>,
     ) -> Result<Refusal, ResourceError> {
+        self.dispatch_request_in(only, event, source, fail_fast, None, args)
+    }
+
+    /// `dispatch_event_in` for an event that is a request of `issuer`: each handler gets it from `dlmp.issuer()`.
+    fn dispatch_request_in(
+        &self,
+        only: Option<ResourceId>,
+        event: &str,
+        source: ElementId,
+        fail_fast: bool,
+        issuer: Option<&crate::sdk::Issuer>,
+        args: impl Fn(ResourceId, &Lua) -> mlua::Result<MultiValue>,
+    ) -> Result<Refusal, ResourceError> {
         let matched: Vec<(ResourceId, mlua::Function)> = {
             let reg = self.registries.borrow();
             let mut m: Vec<_> = reg
@@ -71,7 +84,9 @@ impl ResourceHost {
             let Some(entry) = self.entry_of(rid) else { continue };
             set_context(&entry.lua, Some(event), Some(source));
             let guard = entry.watchdog.arm(Call::new(CallKind::Event, event, &func));
-            let result = args(rid, &entry.lua).and_then(|a| func.call::<MultiValue>(a));
+            let result = self.with_issuer(rid, issuer.cloned(), || {
+                args(rid, &entry.lua).and_then(|a| func.call::<MultiValue>(a))
+            });
             // A handler that caught the guard's error itself (`pcall`) still ran past its time.
             let result = match result {
                 Ok(_) if guard.expired() => Err(mlua::Error::RuntimeError(dispatch::TIME_LIMIT_ERROR.into())),
@@ -134,6 +149,37 @@ impl ResourceHost {
         PlayerArg(LuaPlayer::new(id, &self.dispatch))
     }
 
+    /// The issuer of a request that player `id` makes now; None when no player has the id.
+    fn player_issuer(&self, id: PlayerId) -> Option<crate::sdk::Issuer> {
+        dispatch::read(&self.dispatch, |api| api.player_issuer(id))
+            .ok()
+            .flatten()
+    }
+
+    /// Runs `f` as resource `rid` handling the request of `issuer` (ADR 0132 §Issuers): `dlmp.issuer()` in `f`, and in
+    /// the tasks `f` starts, returns it; with None, `f` handles no request. Each call is a request of its own, so an
+    /// issuer kept from one fails in the next. The request was made in the step its event was raised in, or now.
+    fn with_issuer<R>(&self, rid: ResourceId, issuer: Option<crate::sdk::Issuer>, f: impl FnOnce() -> R) -> R {
+        let binding = issuer.map(|issuer| {
+            let at = {
+                let ctx = self.dispatch.borrow();
+                ctx.raised.or(ctx.now).unwrap_or_else(std::time::Instant::now)
+            };
+            let mut reg = self.registries.borrow_mut();
+            reg.next_issuer_serial += 1;
+            let binding = registry::IssuerBinding {
+                serial: reg.next_issuer_serial,
+                issuer,
+                at,
+            };
+            (rid, binding)
+        });
+        let outer = std::mem::replace(&mut self.registries.borrow_mut().issuer_binding, binding);
+        let result = f();
+        self.registries.borrow_mut().issuer_binding = outer;
+        result
+    }
+
     fn player_connected(&self, id: PlayerId) -> bool {
         matches!(dispatch::read(&self.dispatch, |api| api.player(id).is_some()), Ok(true))
     }
@@ -154,9 +200,37 @@ impl ResourceHost {
         }
     }
 
-    // The actor for resource `rid` when it owns it (`owner`), nil for any other resource.
-    fn owned_actor(&self, actor: Option<ActorId>, owner: Option<ResourceId>, rid: ResourceId) -> Option<LuaActor> {
-        actor.filter(|_| owner == Some(rid)).map(|a| self.actor_handle(a))
+    // The actor or world weapon whose shot it was, and the resource that owns it: only that resource is given it.
+    fn shooter_owner(&self, actor: Option<ActorId>, weapon: Option<WorldWeaponId>) -> Option<ResourceId> {
+        let owned = &self.registries.borrow().owned;
+        actor
+            .and_then(|a| owned.owner_of(a))
+            .or_else(|| weapon.and_then(|w| owned.owner_of(w)))
+    }
+
+    // The handle of the actor or world weapon whose shot it was for resource `rid` when it owns it (`owner`), nil for
+    // any other resource.
+    fn owned_shooter(
+        &self,
+        lua: &Lua,
+        actor: Option<ActorId>,
+        weapon: Option<WorldWeaponId>,
+        owner: Option<ResourceId>,
+        rid: ResourceId,
+    ) -> mlua::Result<Value> {
+        if owner != Some(rid) {
+            return Ok(Value::Nil);
+        }
+        if let Some(a) = actor {
+            return Ok(Value::UserData(lua.create_userdata(self.actor_handle(a))?));
+        }
+        match weapon {
+            Some(id) => Ok(Value::UserData(lua.create_userdata(LuaWorldWeapon {
+                id,
+                ctx: self.dispatch.clone(),
+            })?)),
+            None => Ok(Value::Nil),
+        }
     }
 
     /// One vehicle as a fresh handle for the given dispatch.
@@ -398,7 +472,7 @@ impl ResourceHost {
     /// `player_death(victim, killer|nil, weapon, body_part)` (ADR 0029); appended args keep 1-arg handlers working.
     /// Observe-only.
     pub fn dispatch_player_death(&self, death: &PlayerDeath) {
-        let owner = death.actor.and_then(|a| self.actor_owner(a));
+        let owner = self.shooter_owner(death.actor, death.world_weapon);
         let _ =
             self.dispatch_event_per_resource("player_death", ElementId::Player(death.player.0), false, |rid, lua| {
                 (
@@ -406,16 +480,16 @@ impl ResourceHost {
                     death.killer.map(|k| self.player_handle(k)),
                     death.weapon,
                     death.body_part,
-                    self.owned_actor(death.actor, owner, rid),
+                    self.owned_shooter(lua, death.actor, death.world_weapon, owner, rid)?,
                 )
                     .into_lua_multi(lua)
             });
     }
 
-    /// `player_damage(victim, attacker|nil, weapon, body_part, amount, actor|nil)`, source = the victim; the actor whose
-    /// shot it was goes only to the resource that owns it. Observe-only.
+    /// `player_damage(victim, attacker|nil, weapon, body_part, amount, shooter|nil)`, source = the victim; the actor or
+    /// world weapon whose shot it was goes only to the resource that owns it. Observe-only.
     pub fn dispatch_player_damage(&self, damage: &PlayerDamage) {
-        let owner = damage.actor.and_then(|a| self.actor_owner(a));
+        let owner = self.shooter_owner(damage.actor, damage.world_weapon);
         let _ = self.dispatch_event_per_resource(
             "player_damage",
             ElementId::Player(damage.victim.0),
@@ -427,7 +501,7 @@ impl ResourceHost {
                     damage.weapon,
                     damage.body_part,
                     damage.amount,
-                    self.owned_actor(damage.actor, owner, rid),
+                    self.owned_shooter(lua, damage.actor, damage.world_weapon, owner, rid)?,
                 )
                     .into_lua_multi(lua)
             },
@@ -599,6 +673,26 @@ impl ResourceHost {
         );
     }
 
+    /// `player_role_change(player, role, held, reason)` (ADR 0132). Observe-only.
+    pub fn dispatch_player_role_change(&self, change: &PlayerRoleChange) {
+        let _ = self.dispatch_event_with("player_role_change", ElementId::Player(change.player.0), false, |lua| {
+            (
+                self.player_handle(change.player),
+                change.role.as_str(),
+                change.held,
+                change.reason.name(),
+            )
+                .into_lua_multi(lua)
+        });
+    }
+
+    /// `audit(entry)` at the root (ADR 0132 §Audit): a role change or a resource's entry, as plain data. Observe-only.
+    pub fn dispatch_audit(&self, entry: &crate::sdk::AuditEntry) {
+        let _ = self.dispatch_event_with("audit", ElementId::Root, false, |lua| {
+            bindings::roles::audit_table(lua, entry)?.into_lua_multi(lua)
+        });
+    }
+
     /// `player_stealth_kill(player, victim)`, sourced at the attacker. Returns whether a handler refused it.
     pub fn dispatch_player_stealth_kill(&self, request: &StealthKillRequest) -> bool {
         self.dispatch_refusable("player_stealth_kill", ElementId::Player(request.attacker.0), |lua| {
@@ -607,10 +701,21 @@ impl ResourceHost {
     }
 
     /// A declared input action's key went down or up -> `player_action(player, name, pressed)`, sourced at the player.
+    /// A key the player's client sent is a request: each handler gets the player from `dlmp.issuer()`.
     pub fn dispatch_player_action(&self, input: &crate::sdk::PlayerActionInput) {
-        let _ = self.dispatch_event_with("player_action", ElementId::Player(input.player.0), false, |lua| {
-            (self.player_handle(input.player), input.name.as_str(), input.pressed).into_lua_multi(lua)
-        });
+        let issuer = if input.from_client {
+            self.player_issuer(input.player)
+        } else {
+            None
+        };
+        let _ = self.dispatch_request_in(
+            None,
+            "player_action",
+            ElementId::Player(input.player.0),
+            false,
+            issuer.as_ref(),
+            |_, lua| (self.player_handle(input.player), input.name.as_str(), input.pressed).into_lua_multi(lua),
+        );
     }
 
     /// Player-initiated seat change -> `player_enter_vehicle(player, vehicle, seat, jacked)` or
@@ -922,7 +1027,7 @@ impl ResourceHost {
     pub fn dispatch_view_ready(&self, event: &ViewReady) {
         self.call_view(
             event.view,
-            false,
+            (false, false),
             |entry| entry.on_ready.clone(),
             |_| Ok(MultiValue::new()),
         );
@@ -933,18 +1038,18 @@ impl ResourceHost {
         let reason = event.reason.as_str();
         self.call_view(
             event.view,
-            true,
+            (true, false),
             |entry| entry.on_close.clone(),
             |lua| reason.into_lua_multi(lua),
         );
     }
 
     /// An accepted action -> `on_action(view, name, args, revision)`, `args` by field name; an integral number is a Lua
-    /// integer.
+    /// integer. The action is a request of the view's player: `dlmp.issuer()` returns the player.
     pub fn dispatch_view_action(&self, event: &ViewActionEvent) {
         self.call_view(
             event.view,
-            false,
+            (false, true),
             |entry| entry.on_action.clone(),
             |lua| {
                 let args = lua.create_table()?;
@@ -964,11 +1069,12 @@ impl ResourceHost {
         );
     }
 
-    // Calls one callback of the view's entry with the view handle first; `remove` takes the entry out.
+    // Calls one callback of the view's entry with the view handle first; `remove` takes the entry out, and with `request`
+    // the callback handles a request of the view's player.
     fn call_view(
         &self,
         view: crate::sdk::ViewId,
-        remove: bool,
+        (remove, request): (bool, bool),
         pick: impl FnOnce(&registry::ViewEntry) -> Option<mlua::Function>,
         args: impl FnOnce(&Lua) -> mlua::Result<MultiValue>,
     ) {
@@ -977,14 +1083,15 @@ impl ResourceHost {
             let at = reg.views.iter().position(|v| v.view == view);
             at.map(|at| {
                 let func = pick(&reg.views[at]);
-                let (resource, handle) = (reg.views[at].resource, reg.views[at].handle.clone());
+                let entry = &reg.views[at];
+                let (resource, player, handle) = (entry.resource, entry.player, entry.handle.clone());
                 if remove {
                     reg.views.remove(at);
                 }
-                (resource, handle, func)
+                (resource, player, handle, func)
             })
         };
-        let Some((resource, handle, Some(func))) = found else {
+        let Some((resource, player, handle, Some(func))) = found else {
             return;
         };
         let Some(host) = self.entry_of(resource) else {
@@ -1001,8 +1108,9 @@ impl ResourceHost {
         let mut all = MultiValue::new();
         all.push_back(Value::UserData(handle));
         all.extend(args);
+        let issuer = if request { self.player_issuer(player) } else { None };
         let guard = host.watchdog.arm(Call::new(CallKind::Callback, "view", &func));
-        let result = func.call::<Value>(all);
+        let result = self.with_issuer(resource, issuer, || func.call::<Value>(all));
         drop(guard);
         if let Err(e) = result {
             warn!(target: SCRIPT_ERRORS, resource = %host.name, "view callback failed: {e}");
@@ -1010,7 +1118,7 @@ impl ResourceHost {
     }
 
     /// The answer to a dialog -> the callback of the resource that showed it: `callback(player, button, item, text,
-    /// values)`, with a 1-based button and item.
+    /// values)`, with a 1-based button and item. The answer is a request: `dlmp.issuer()` returns the player.
     pub fn dispatch_dialog_response(&self, response: &DialogResponse) {
         let entry = {
             let mut reg = self.registries.borrow_mut();
@@ -1036,14 +1144,17 @@ impl ResourceHost {
             }
             None => None,
         };
+        let issuer = self.player_issuer(response.player);
         let guard = host.watchdog.arm(Call::new(CallKind::Callback, "dialog", &entry.func));
-        let result = entry.func.call::<Value>((
-            self.player_handle(response.player),
-            u32::from(response.button) + 1,
-            response.item.map(|i| u32::from(i) + 1),
-            response.text.clone(),
-            values,
-        ));
+        let result = self.with_issuer(entry.resource, issuer, || {
+            entry.func.call::<Value>((
+                self.player_handle(response.player),
+                u32::from(response.button) + 1,
+                response.item.map(|i| u32::from(i) + 1),
+                response.text.clone(),
+                values,
+            ))
+        });
         drop(guard);
         if let Err(e) = result {
             warn!(target: SCRIPT_ERRORS, resource = %host.name, "dialog callback failed: {e}");
@@ -1169,7 +1280,7 @@ impl ResourceHost {
                 });
                 result
             }
-            EditEventKind::Reshape { colshape, form } => {
+            EditEventKind::Reshape { colshape, ref form } => {
                 let entity = EditEntity::Colshape(colshape);
                 let rev = dispatch::read(&self.dispatch, |api| api.colshape_rev(colshape))
                     .ok()
@@ -1301,7 +1412,8 @@ impl ResourceHost {
         });
     }
 
-    /// A move, a pick or a close in a menu -> the callback of the resource that showed it. A close ends the entry.
+    /// A move, a pick or a close in a menu -> the callback of the resource that showed it. A close ends the entry. A pick
+    /// and a close answer the menu, a request of the player: `dlmp.issuer()` returns the player.
     pub fn dispatch_menu_event(&self, event: &MenuEvent) {
         let (resource, func) = {
             let mut reg = self.registries.borrow_mut();
@@ -1332,11 +1444,15 @@ impl ResourceHost {
         };
         set_context(&host.lua, None, None);
         let player = self.player_handle(event.player);
+        let issuer = match event.kind {
+            MenuEventKind::Hover(_) => None,
+            MenuEventKind::Select(_) | MenuEventKind::Close => self.player_issuer(event.player),
+        };
         let guard = host.watchdog.arm(Call::new(CallKind::Callback, "menu", &func));
-        let result = match &event.kind {
+        let result = self.with_issuer(resource, issuer, || match &event.kind {
             MenuEventKind::Hover(name) | MenuEventKind::Select(name) => func.call::<Value>((player, name.clone())),
             MenuEventKind::Close => func.call::<Value>(player),
-        };
+        });
         drop(guard);
         if let Err(e) = result {
             warn!(target: SCRIPT_ERRORS, resource = %host.name, "menu callback failed: {e}");
@@ -1375,6 +1491,37 @@ impl ResourceHost {
         drop(guard);
         if let Err(e) = result {
             warn!(target: SCRIPT_ERRORS, resource = %host.name, "offer callback failed: {e}");
+        }
+    }
+
+    /// An answer to a move -> the callback of the resource that offered it, once.
+    pub fn dispatch_redirect_event(&self, event: &RedirectEvent) {
+        let (resource, func) = {
+            let mut reg = self.registries.borrow_mut();
+            let Some(at) = reg
+                .redirects
+                .iter()
+                .position(|r| r.redirect == event.redirect && r.player == event.player)
+            else {
+                return;
+            };
+            let entry = reg.redirects.remove(at);
+            (entry.resource, entry.on_answer)
+        };
+        let Some(func) = func else {
+            return;
+        };
+        let Some(host) = self.entry_of(resource) else {
+            return;
+        };
+        set_context(&host.lua, None, None);
+        let player = self.player_handle(event.player);
+        let answer = if event.accepted { "accept" } else { "decline" };
+        let guard = host.watchdog.arm(Call::new(CallKind::Callback, "redirect", &func));
+        let result = func.call::<Value>((player, answer));
+        drop(guard);
+        if let Err(e) = result {
+            warn!(target: SCRIPT_ERRORS, resource = %host.name, "redirect callback failed: {e}");
         }
     }
 
@@ -1507,7 +1654,8 @@ impl ResourceHost {
 
     /// Dispatches a command line (without `/`) to command handlers in priority order, each token after the name a string
     /// arg. A handler returning `true` consumes it; returns whether consumed (else the caller sends "unknown command"). A bare
-    /// line is silently consumed; a handler error neither consumes nor blocks lower handlers.
+    /// line is silently consumed; a handler error neither consumes nor blocks lower handlers. The command is a request:
+    /// `dlmp.issuer()` returns the player in each handler.
     pub fn dispatch_command(&self, id: PlayerId, text: &str) -> bool {
         let mut parts = text.split_whitespace();
         let Some(name) = parts.next() else {
@@ -1532,11 +1680,14 @@ impl ResourceHost {
             m.iter().map(|c| (c.resource, c.func.clone())).collect()
         };
 
+        let issuer = self.player_issuer(id);
         for (rid, func) in matched {
             let Some(entry) = self.entry_of(rid) else { continue };
             set_context(&entry.lua, None, None);
             let guard = entry.watchdog.arm(Call::new(CallKind::Command, name, &func));
-            let result = func.call::<Value>((self.player_handle(id), mlua::Variadic::from_iter(args.iter().cloned())));
+            let result = self.with_issuer(rid, issuer.clone(), || {
+                func.call::<Value>((self.player_handle(id), mlua::Variadic::from_iter(args.iter().cloned())))
+            });
             drop(guard);
             if let Some(entry) = self.entry_of(rid) {
                 clear_context(&entry.lua);
@@ -1550,14 +1701,26 @@ impl ResourceHost {
         false
     }
 
-    /// A console line for a resource's `add_console_command`; false when none holds its first word.
+    /// A line of the local console for a resource's `add_console_command`; false when none holds its first word.
     pub fn dispatch_console_command(&self, line: &str) -> bool {
-        self.run_console_command(line).is_some()
+        self.run_console_command(line, &crate::sdk::Issuer::Console).is_some()
     }
 
-    /// Runs the resource console command that `line` names: what its handler printed, or the error it failed with. None
-    /// when no resource holds the command.
-    pub fn run_console_command(&self, line: &str) -> Option<Result<String, String>> {
+    /// The right of the resource console command `name`: `Some(None)` for one that names no right, None when no
+    /// resource holds it (ADR 0132).
+    pub fn console_command_right(&self, name: &str) -> Option<Option<String>> {
+        self.registries
+            .borrow()
+            .console_commands
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| c.right.clone())
+    }
+
+    /// Runs the resource console command that `line` names, in the name of `issuer`: what its handler printed, as an
+    /// error when the handler returned `false` (it refused or failed), or the error it raised. None when no resource holds
+    /// the command. The handler, and the tasks it starts, get the issuer from `dlmp.issuer()`.
+    pub fn run_console_command(&self, line: &str, issuer: &crate::sdk::Issuer) -> Option<Result<String, String>> {
         let mut parts = line.split_whitespace();
         let name = parts.next()?;
         let found = self
@@ -1573,11 +1736,14 @@ impl ResourceHost {
         set_context(&entry.lua, None, None);
         self.dispatch.borrow_mut().console_output = Some(String::new());
         let guard = entry.watchdog.arm(Call::new(CallKind::Console, name, &func));
-        let result = func.call::<Value>(mlua::Variadic::from_iter(args));
+        let result = self.with_issuer(rid, Some(issuer.clone()), || {
+            func.call::<Value>(mlua::Variadic::from_iter(args))
+        });
         drop(guard);
         let output = self.dispatch.borrow_mut().console_output.take().unwrap_or_default();
         clear_context(&entry.lua);
         Some(match result {
+            Ok(Value::Boolean(false)) => Err(output),
             Ok(_) => Ok(output),
             Err(e) => {
                 warn!(target: SCRIPT_ERRORS, "console command '{name}' failed: {e}");

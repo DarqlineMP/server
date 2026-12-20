@@ -21,9 +21,7 @@ local kills, deaths = {}, {}
 local pickup_effects = {}
 
 local function broadcast(text)
-    for _, player in ipairs(dlmp.players()) do
-        player:send_message({ { text = text, color = INFO } })
-    end
+    dlmp.send_message(dlmp.root, { { text = text, color = INFO } })
 end
 
 local function show_kills(player)

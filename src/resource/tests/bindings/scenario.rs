@@ -390,6 +390,7 @@ fn every_trigger_condition_and_action_runs_through_the_public_api() {
         player,
         killer: None,
         actor: None,
+        world_weapon: None,
         weapon: 0,
         body_part: 0,
     }));

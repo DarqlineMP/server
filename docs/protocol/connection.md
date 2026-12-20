@@ -261,7 +261,8 @@ of another player (`attacker_token`, `target_token`, the `hit` target) and authe
 
 ## Server query
 
-A request for server information before connecting: name, players, revision and proof of the server identity. The
+A request for server information before connecting: name, players, revision, the fields the server list shows and proof
+of the server identity. The
 launcher uses it to decide whether to trust the server; the public server list (`api.darqline.com`) polls with the same
 request. It goes to the game UDP port as a plain datagram, outside any connection: the server tells it apart by its
 first byte and magic; a game datagram that starts with them by chance is lost, as any datagram may be. The format is frozen and independent of `PROTOCOL_VERSION`: answer fields are only ever appended to the end of the body, so a launcher of any version tells an
@@ -272,12 +273,14 @@ Request:
 ```
 [u8  packet_id = 0xFF]
 [u8  magic[4] = "DQRY"]
-[u8  query_version]      // the newest version the asker reads; currently 1
+[u8  query_version]      // the newest version the asker reads; currently 2
 [u8  nonce[32]]          // random per request
-[u8  zero...]            // zeros up to 512 bytes: an answer is never larger than the request
+[u8  zero...]            // zeros up to 512 or 1024 bytes: an answer is never larger than the request
 ```
 
 The server answers only a request of at least 512 bytes with this `packet_id` and magic; anything else gets no answer.
+A request of at least 1024 bytes gets the listing fields after the rotations; a shorter one gets the answer up to the
+rotations. The server does not read `query_version`.
 Limits: 4 answers at once and 1 per second per IP address or IPv6 /64, 1000 per second for the whole server; past either
 limit there is no answer. Addresses share the per-address budgets by a keyed hash, so their memory is fixed and a new
 address is never refused for want of room. A request leaves no state.
@@ -287,7 +290,7 @@ Answer:
 ```
 [u8  packet_id = 0xFF]
 [u8  magic[4] = "DQRY"]
-[u8  query_version]          // the server's format version, currently 1
+[u8  query_version]          // the server's format version, currently 2
 [u8  server_key[32]]         // public key of the server identity
 [u8  signature[64]]          // Ed25519 over "DarqlineMP query\0" (17 bytes) ‖ request nonce ‖ header with the key ‖ body
 --- body ---
@@ -304,17 +307,35 @@ rotation_count × {
   [u8 previous_key[32]]      // the identity key before this rotation
   [u8 signature[64]]         // Ed25519 by previous_key over "DarqlineMP rotation\0" (20 bytes) ‖ previous_key ‖ next key
 }
+--- listing fields: only for a request of at least 1024 bytes; empty strings when unset ---
+[str map]                    // dlmp.set_map_text, up to 32 bytes
+[str language]               // `language` from the config, up to 48 bytes: English names separated by commas
+[str website]                // `website` from the config, up to 128 bytes: an https:// link to a DNS name
+[str discord]                // `discord` from the config, up to 64 bytes: https://discord.gg/<code> or
+                             // https://discord.com/invite/<code>, a code of 2..32 letters, digits and hyphens
 ```
 
 `str` is `[u8 n][n bytes of UTF-8]`. The "header with the key" is the first 38 bytes (`packet_id`, magic,
-`query_version`, `server_key`). The answer is at most 466 bytes. An answer that ends before `flags` means no password,
-and one that ends before `rotation_count` means no rotations.
+`query_version`, `server_key`). The answer is at most 466 bytes without the listing fields and 742 bytes with them. An
+answer that ends before `flags` means no password, one that ends before `rotation_count` means no rotations, and one
+that ends before a listing field leaves it and the fields after it empty.
+
+A website link is `https://`, a DNS name of two or more labels whose last label is letters only (no IP address), an
+optional port, and an optional path, query and fragment of the characters RFC 3986 allows, with `%` only in a `%XX`
+escape; it carries no credentials. The server refuses to start with a link that breaks these rules, and the launcher
+shows a link only if it follows them, so it never opens anything else.
+
 The launcher accepts only an answer with a valid signature over its own `nonce` and strings without control or format
-characters, and skips fields after the ones it knows. Byte examples:
+characters, and skips fields after the ones it knows. A listing field that is broken, longer than its limit, or a link
+that breaks the rules above does not void the answer: the launcher leaves it and the fields after it empty. Byte
+examples (key seed `0x42`×32, `nonce` `0x5A`×32, password required):
 [`query_request.bin`](../fixtures/protocol/query_request.bin) and
-[`query_answer.bin`](../fixtures/protocol/query_answer.bin) (key seed `0x42`×32, `nonce` `0x5A`×32, password required),
-and [`query_answer_rotated.bin`](../fixtures/protocol/query_answer_rotated.bin), the same answer after two rotations,
-from the keys of seeds `0x40`×32 and `0x41`×32.
+[`query_answer.bin`](../fixtures/protocol/query_answer.bin) for a 512-byte request;
+[`query_request_fields.bin`](../fixtures/protocol/query_request_fields.bin) and
+[`query_answer_fields.bin`](../fixtures/protocol/query_answer_fields.bin) for a 1024-byte request, with the map
+`Las Venturas`, the language `English, Russian`, the website `https://example.org/server` and the Discord link
+`https://discord.gg/darqline`; and [`query_answer_rotated.bin`](../fixtures/protocol/query_answer_rotated.bin), the
+512-byte answer after two rotations, from the keys of seeds `0x40`×32 and `0x41`×32.
 
 ### Key rotation
 
@@ -397,6 +418,22 @@ getting `name_taken` ([ADR 0111](../adr/0111-rejoin-replaces-the-session-of-the-
   the old connection is closed with code `ended`;
 - the new connection joins as a new one: the lowest free id, a new session token and `player_token`, and on a server
   with an auth resource PreAuth again. Nothing carries over from the old session.
+
+### Moving to another server
+
+A resource offers a player a move to another server with
+[`dlmp.redirect_player`](../../resources/.types/dlmp.lua#dlmp.redirect_player)
+([ADR 0125](../adr/0125-moving-a-player-to-another-server.md)):
+
+1. The server sends [`RedirectOffer`](#redirectoffer-0xd2) with the address and, if the other server has one, its
+   password. A newer offer replaces the open one, and the server no longer takes an answer to the replaced one.
+2. The client asks the player on its own card, in its own words, with the address; the server sets no text of it. An
+   answer comes back as [`RedirectResponse`](#redirectresponse-0xd3). A question that runs out of time or gives way to
+   another question of the client is declined. The server keeps no timer.
+3. On an accepted move the client hands the address and the password to the launcher, which joins that server with the
+   same identity checks as a join from its server list. The client leaves this server with code `bye` only once the
+   launcher's join starts, after the server has acknowledged the answer or at most 1 s later. A client that cannot make the move, such as one without a launcher, declines it without
+   asking.
 
 Resends of reliable events are limited to 32 per connection per tick (100 ms), oldest first; the rest wait for the next
 tick.
@@ -525,7 +562,7 @@ Server → Client, in a hello frame, the answer to `ClientHello`.
 [u32 player_token]              // public generation of this connection
 [u8  time_hours]                // world baseline: CURRENT time of the global clock, hour (0..23)
 [u8  time_minutes]              //   minute (0..59)
-[u8  weather]                   //   global forced weather (the game's weather id)
+[u8  weather]                   //   world weather (the game's weather id)
 [u16 driveby_interval × 12]     // drive-by intervals of weapons 22..=33 (see DriveByIntervals)
 [u64 garage_doors]              // open garage doors, one bit per id (see GarageDoors)
 [u16 client_files_port]         // TCP port of the client files on the game server's address, 1..65535; 0 rejects the packet
@@ -561,21 +598,23 @@ there is no player.
 - The server accepts from it `RequestSpawn` (never granted), `ClientAck`, `ClientPong`, the close of its connection,
   [`ViewStatus`](resources.md#viewstatus-0x9b) and [`ViewAction`](resources.md#viewaction-0x9c) of that
   view, and [`AuthAssertion`](#authassertion-0xa2); everything else is dropped before any decision.
-- An accepted connection gets [`AuthAccepted`](#authaccepted-0xa1) as the next event of the same lane, then the same as a
-  guest right after `ServerHello` ([`PlayerSkills`](player.md#playerskills-0x10), weapon properties, manifests,
-  streaming).
+- An accepted connection gets [`AuthAccepted`](#authaccepted-0xa1) as the next event of the same lane, then the world's
+  current time and weather, which may have changed since its `ServerHello` ([`SetTime`](world.md#settime-0x21) while
+  the global clock is frozen, [`SetWeather`](world.md#setweather-0x22)), then the same as a guest right after
+  `ServerHello` ([`PlayerSkills`](player.md#playerskills-0x10), weapon properties, manifests, streaming, `RunClock`
+  while the clock runs).
 - A refusal by the resource, a failure of its handler, a decision timeout (`[auth] timeout_seconds`, 120 s by default)
   and the resource stopping each end the connection with [`KickNotify`](#kicknotify-0x14) carrying the reason.
   `PlayerLeave` is not broadcast: for the others the player never existed.
 
 `time_*` and `weather` are the server-owned **world baseline**
-([ADR 0010](../adr/0010-frozen-server-owned-world-baseline.md)): the initial presentation of the world, the same for
-everyone. The client applies it when the world is revealed: it forces the weather and holds the time. The time is
-**frozen** by default (noon): the client keeps it at the server's value. `time_*` carries the **current** value of the
-global clock, so with a running clock a newcomer enters at the right time. Runtime changes (per-player
-[`SetTime`](world.md#settime-0x21) / [`SetWeather`](world.md#setweather-0x22)) and the **running clock**
-([`RunClock`](world.md#runclock-0x23)) come in their own packets on top of the baseline; the continuous `PlayerSync`
-frame does not carry them.
+([ADR 0010](../adr/0010-frozen-server-owned-world-baseline.md)): the presentation of the world a newcomer enters, the
+same for everyone. The client applies it when the world is revealed: it forces the weather and holds the time. The time
+is **frozen** by default (noon): the client keeps it at the server's value. `time_*` carries the **current** value of the
+global clock, so with a running clock a newcomer enters at the right time, and `weather` the current world weather.
+Runtime changes ([`SetTime`](world.md#settime-0x21) / [`SetWeather`](world.md#setweather-0x22)) and the **running
+clock** ([`RunClock`](world.md#runclock-0x23)) come in their own packets on top of the baseline; the continuous
+`PlayerSync` frame does not carry them.
 
 ### PlayerLeave (0x06)
 
@@ -693,3 +732,38 @@ Any assertion that passes the rate limits spends the connection's ticket: one ti
 the auth resource's callback: `(provider, subject)`, or the reason `invalid` (malformed, unknown issuer, bad signature,
 bad `sub`, `exp` too far ahead or a missing claim), `audience` (signed for another server), `ticket` (no current ticket,
 another provider's, or a different `nonce`) or `expired` (`exp` passed or `nbf` not reached).
+
+### RedirectOffer (0xD2)
+
+Server → Client, reliable event lane, to one player: a move to another server for the player to agree to (see
+[Moving to another server](#moving-to-another-server)).
+
+```
+[u8  packet_id = 0xD2]
+[u32 event_id]
+[u32 redirect_id]      // monotonic: an answer to a replaced move never matches the open one
+[u8  host[253]]        // a DNS name or an IPv4 address, ASCII, NUL-padded; empty: the address the player joined this server by
+[u16 port]             // 1..=65535
+[u8  password[64]]     // the other server's password, NUL-padded UTF-8 without control characters; empty: none
+```
+
+Total: 328 bytes. A host is ASCII letters, digits, `-` and `.`, in labels of 1..=63 bytes that neither start nor end with
+`-`; the server sends it in lowercase. The client drops a packet with another host, a port of 0, a password that is not
+UTF-8 or has a control character, or a nonzero byte after the padding of either field. The password is never shown or
+logged. Example: [`redirect_offer.bin`](../fixtures/protocol/redirect_offer.bin).
+
+### RedirectResponse (0xD3)
+
+Client → Server, reliable event lane: the player's answer to the open move.
+
+```
+[u8  packet_id = 0xD3]
+[u32 event_id]         // position in the Client → Server reliable stream
+[u32 redirect_id]
+[u8  accept]           // 1 the player goes, 0 the player stays
+```
+
+Total: 10 bytes. Dropped silently (but acknowledged): no move is open on this connection, another `redirect_id`,
+`accept` other than 0 or 1, above the per-connection limit of 5 at once and 2 per second; rejected answers also spend the
+limit. An accepted answer closes the move, and the resource that offered it gets `"accept"` or `"decline"` once. Example:
+[`redirect_response.bin`](../fixtures/protocol/redirect_response.bin).

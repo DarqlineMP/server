@@ -34,21 +34,28 @@ impl<T: Ord + Copy> Deadlines<T> {
     }
 }
 
-/// Players due at a moment, earliest first, each at one moment at most: setting a player's moment again replaces the
-/// one before, so the queue never holds more entries than players.
+/// Ids (players, vehicles) due at a moment, earliest first, each at one moment at most: setting an id's moment again
+/// replaces the one before, so the queue never holds more entries than ids.
 #[derive(Default)]
-pub(super) struct PlayerDeadlines {
+pub(super) struct IdDeadlines {
     queue: BTreeSet<(Instant, u32)>,
     at: IdMap<u32, Instant>,
 }
 
-impl PlayerDeadlines {
+impl IdDeadlines {
     /// Makes `at` the moment of `player`, in place of any set before.
     pub(super) fn set(&mut self, player: u32, at: Instant) {
         if let Some(old) = self.at.insert(player, at) {
             self.queue.remove(&(old, player));
         }
         self.queue.insert((at, player));
+    }
+
+    /// Takes the moment of `id` off the queue, if it has one.
+    pub(super) fn clear(&mut self, id: u32) {
+        if let Some(old) = self.at.remove(&id) {
+            self.queue.remove(&(old, id));
+        }
     }
 
     /// The earliest player due at `now`, taken off the queue.
@@ -103,12 +110,16 @@ mod tests {
     #[test]
     fn a_player_is_due_at_its_last_moment_alone() {
         let t0 = Instant::now();
-        let mut d = PlayerDeadlines::default();
+        let mut d = IdDeadlines::default();
         d.set(7, t0 + Duration::from_secs(5));
         d.set(7, t0 + Duration::from_secs(1));
         d.set(3, t0 + Duration::from_secs(2));
         d.set(7, t0 + Duration::from_secs(3));
         assert_eq!(d.queue.len(), 2, "one entry per player");
+        d.set(9, t0 + Duration::from_secs(4));
+        d.clear(9);
+        d.clear(11);
+        assert_eq!(d.queue.len(), 2, "a cleared id leaves the queue");
         let at = t0 + Duration::from_secs(5);
         assert_eq!((d.pop_due(at), d.pop_due(at), d.pop_due(at)), (Some(3), Some(7), None));
         assert!(d.at.is_empty());

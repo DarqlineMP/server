@@ -114,6 +114,7 @@ fn world(rng: &mut Rng) -> (Roster, Vec<u32>) {
             clockwise: false,
             variant: None,
             dirt: None,
+            damage_proof: false,
         };
         let scope = rng.scope();
         let (id, _) = r.add_vehicle(spec, scope);
@@ -122,7 +123,7 @@ fn world(rng: &mut Rng) -> (Roster, Vec<u32>) {
             let player = player_ids(&r)[rng.below(PLAYERS.into()) as usize];
             if r.vehicles.seat_of(player).is_none() {
                 let at = r.vehicles.get(id).expect("added").pos;
-                r.vehicles.set_occupant(id, 0, Some(player));
+                r.vehicles.set_occupant(id, 0, Some(player), r.now);
                 let c = r.clients.by_id_mut(player).expect("a player");
                 (c.player.last_pos, c.player.scope, c.player.hidden) = (at, scope, false);
             }
@@ -302,13 +303,13 @@ fn wander(r: &mut Roster, objects: &[u32], rng: &mut Rng) {
                 r.clients.by_id_mut(player).expect("a player").player.last_pos = pos;
             }
             if rng.chance(0.1) {
-                r.vehicles.set_occupant(id, 0, None);
+                r.vehicles.set_occupant(id, 0, None, r.now);
             }
         } else if rng.chance(0.1) {
             let player = ids[rng.below(ids.len() as u32) as usize];
             if r.vehicles.seat_of(player).is_none() {
                 let at = r.vehicles[i].pos;
-                r.vehicles.set_occupant(id, 0, Some(player));
+                r.vehicles.set_occupant(id, 0, Some(player), r.now);
                 let c = r.clients.by_id_mut(player).expect("a player");
                 (c.player.last_pos, c.player.scope, c.player.hidden) = (at, scope, false);
             }
@@ -407,7 +408,15 @@ fn the_tick_skips_the_viewers_near_which_nothing_changed() {
     let near =
         [(20.0, still), (3070.0, walker)].map(|(x, a)| (r.add_pickup_scoped(pickup(x), WorldScope::default()).0, a));
     for (id, a) in near {
-        assert!(r.clients.get_mut(&a).expect("registered").player.streamed.remove(&id));
+        assert!(
+            r.clients
+                .get_mut(&a)
+                .expect("registered")
+                .player
+                .streamed
+                .remove(&id)
+                .is_some()
+        );
     }
     let c = r.clients.get_mut(&walker).expect("registered");
     c.player.last_pos[0] += 5.0;
@@ -527,12 +536,26 @@ fn a_part_of_the_tick_leaves_the_other_viewers_a_change_touched_to_their_own() {
     let _ = r.step_world(&clock, TickPart::WHOLE);
     ack_all(&mut r);
     for a in [first, second] {
-        assert!(r.clients.get(&a).expect("registered").player.streamed.contains(&pickup));
+        assert!(
+            r.clients
+                .get(&a)
+                .expect("registered")
+                .player
+                .streamed
+                .contains_key(&pickup)
+        );
     }
 
     // The pickup goes: the first part hides it from its own viewer only, the second part from the other.
     r.pickups.iter_mut().for_each(|p| p.active = false);
-    let shown = |a: SocketAddr, r: &Roster| r.clients.get(&a).expect("registered").player.streamed.contains(&pickup);
+    let shown = |a: SocketAddr, r: &Roster| {
+        r.clients
+            .get(&a)
+            .expect("registered")
+            .player
+            .streamed
+            .contains_key(&pickup)
+    };
     let sends = r.stream_changes(part(first, &r));
     assert!(
         sends.iter().all(|s| s.to == [first]),
@@ -582,7 +605,14 @@ fn a_viewer_that_goes_away_and_back_before_its_part_still_sees_what_changed_mean
     r.set_now(start + Duration::from_secs(1));
     let _ = r.step_world(&clock, TickPart::WHOLE);
     ack_all(&mut r);
-    let shown = |a: SocketAddr, r: &Roster| r.clients.get(&a).expect("registered").player.streamed.contains(&pickup);
+    let shown = |a: SocketAddr, r: &Roster| {
+        r.clients
+            .get(&a)
+            .expect("registered")
+            .player
+            .streamed
+            .contains_key(&pickup)
+    };
     assert!(!shown(first, &r) && !shown(second, &r));
 
     // The second camera is far away when the pickup comes back and the first part runs, and back before its own part.

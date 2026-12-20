@@ -18,6 +18,7 @@ fn mule(s: &mut Session, variant: Option<VehicleVariant>) -> Result<(VehicleId, 
         clockwise: true,
         variant,
         dirt: None,
+        damage_proof: false,
     })
 }
 

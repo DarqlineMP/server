@@ -103,7 +103,7 @@ pub(crate) fn deliver_departures(s: &mut Session) {
     let mut left = s.waiting_events().filter(|e| is_departure(e)).count();
     while left > 0 {
         match s.next_event() {
-            Some(e) if is_departure(&e) => left -= 1,
+            Some((_, e)) if is_departure(&e) => left -= 1,
             Some(_) => {}
             None => return,
         }
@@ -201,8 +201,10 @@ pub(crate) fn test_frame() -> Frame {
         jet_stop: false,
         jet_strafe: 0.0,
         jet_angle: 0.0,
+        special_uses: 0,
         aim_target: NO_AIM_TARGET,
         physics_rev: 0,
+        carrier: None,
         vital_rev: 0,
         damage_seq: 0,
     }

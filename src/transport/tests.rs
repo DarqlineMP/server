@@ -47,25 +47,28 @@ fn listening(limits: Limits) -> Listening {
 }
 
 fn socket() -> UdpSocket {
-    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
-    socket
-        .set_read_timeout(Some(Duration::from_millis(50)))
-        .expect("timeout");
-    socket
+    UdpSocket::bind("127.0.0.1:0").expect("bind")
 }
 
-// The next datagram from `server` within `limit`.
+// The next datagram from `server` within `limit`. One receive waits for all the time left: on Windows a datagram that
+// arrives while a timed-out receive is being cancelled is lost, so short receives in a loop would drop some.
 fn receive(socket: &UdpSocket, server: SocketAddr, limit: Duration) -> Option<Vec<u8>> {
     let deadline = Instant::now() + limit;
     let mut buf = [0u8; 2048];
-    while Instant::now() < deadline {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        socket
+            .set_read_timeout(Some(left.max(Duration::from_millis(1))))
+            .expect("timeout");
         if let Ok((n, sender)) = socket.recv_from(&mut buf)
             && sender == server
         {
             return Some(buf[..n].to_vec());
         }
     }
-    None
 }
 
 // The handshake from `socket`, resending as a client does; None when no answer completes it within `limit`.
@@ -79,6 +82,10 @@ fn handshake_within(
     let deadline = Instant::now() + limit;
     let mut buf = [0u8; 2048];
     let mut resend = Instant::now();
+    // Short receives, so the handshake is sent again on time; a datagram they lose is answered again after a resend.
+    socket
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .expect("timeout");
     while Instant::now() < deadline {
         if Instant::now() >= resend {
             socket.send_to(handshake.datagram(), server).expect("send");

@@ -9,6 +9,30 @@ pub(super) fn install(
     _registries: &SharedRegistries,
     dispatch: &SharedDispatch,
 ) -> mlua::Result<()> {
+    // dlmp.weapon_info(weapon) -> { name, slot? } | nil  (weapons, the fist, projectiles and causes of damage)
+    dlmp.set(
+        "weapon_info",
+        lua.create_function(|lua, weapon: i64| {
+            let Some(info) = u32::try_from(weapon).ok().and_then(crate::sdk::weapon_info) else {
+                return Ok(None);
+            };
+            let t = lua.create_table()?;
+            t.set("name", info.name)?;
+            t.set("slot", info.slot)?;
+            Ok(Some(t))
+        })?,
+    )?;
+
+    // dlmp.find_weapon(text?) -> weapon | nil, err  (a command argument: a weapon type or a name)
+    dlmp.set(
+        "find_weapon",
+        lua.create_function(|lua, text: Value| {
+            find_by_name(lua, text, crate::sdk::FindTarget::Weapon, |text| {
+                Ok(crate::sdk::find_weapon(text))
+            })
+        })?,
+    )?;
+
     // dlmp.set_driveby_interval(weapon, ms|nil) -> true | nil, err / dlmp.driveby_interval(weapon) -> ms | nil
     // (server-wide; nil restores the on-foot default)
     let ctx = dispatch.clone();
@@ -115,6 +139,19 @@ pub(super) fn install(
             let args = args::parse_explosion(&t)?;
             actions::act(lua, &ctx, |api| {
                 api.create_explosion(args.pos, args.kind, args.scope, args.creator)
+            })
+        })?,
+    )?;
+
+    // dlmp.create_projectile({type, x, y, z, dx?, dy?, dz?, speed?, target?, creator?, virtual_world?, interior?})
+    //     -> true | nil, err
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "create_projectile",
+        lua.create_function(move |lua, t: Table| {
+            let args = args::parse_projectile(&t)?;
+            actions::act(lua, &ctx, |api| {
+                api.create_projectile(args.spec, args.scope, args.creator)
             })
         })?,
     )?;

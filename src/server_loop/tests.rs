@@ -1,3 +1,5 @@
+mod player_console;
+
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -15,23 +17,14 @@ use crate::control::listener::{self, Limits as ControlLimits};
 use crate::control::{Operator, OperatorCall, Output as ControlOutput};
 use crate::operator::OperatorStatus;
 use crate::resource::ResourceHost;
+use crate::roles::{RoleBook, RoleDef, RoleSet, RoleStore};
+use crate::sdk::Issuer;
 use crate::session::Session;
 
-use super::console::{Audit, audit_command, installed_dir};
+use super::console::{Audit, installed_dir};
 use super::{
     FRAME_SHARE_MAX, JOIN_SLOW_TICKS, JOINS_PER_TICK, Load, Pace, Parts, SHED_AFTER, ServerLoop, TAKE_BACK_AFTER,
 };
-
-#[test]
-fn the_audit_trail_keeps_a_line_whole_but_never_a_password() {
-    assert_eq!(audit_command("ban 5 10 bad manners"), "ban 5 10 bad manners");
-    assert_eq!(
-        audit_command("password set hunter2 and more"),
-        "password set <redacted>"
-    );
-    assert_eq!(audit_command("password clear"), "password clear");
-    assert_eq!(audit_command("players"), "players");
-}
 
 #[test]
 fn a_resource_is_started_only_from_a_folder_of_the_resources_root() {
@@ -79,11 +72,42 @@ fn the_peer_log_limit_drops_no_audit_line() {
 
 const TOKEN: [u8; 32] = [0x5A; 32];
 
+// The roles the tests' operators act with: `owner` holds every right, `watch` reads and sets the password, `starter`
+// runs resources.
+fn roles() -> RoleBook {
+    let role = |name: &str, rank: Option<i64>, rights: &[&str]| RoleDef {
+        name: name.into(),
+        rank,
+        rights: rights.iter().map(|r| r.to_string()).collect(),
+        ..RoleDef::default()
+    };
+    RoleBook {
+        set: RoleSet::resolve(vec![
+            role("owner", Some(50), &["*"]),
+            role("watch", Some(10), &["players", "info", "password", "demo:kick"]),
+            role("starter", None, &["resources_manage"]),
+        ])
+        .expect("roles"),
+        store: RoleStore::in_memory(None),
+    }
+}
+
 // The loop around a control channel listener on loopback; its address.
 async fn server(operators: Vec<Operator>) -> (ServerLoop, SocketAddr) {
+    server_with(operators, roles(), ".".into()).await
+}
+
+// The loop around a control channel listener on loopback, with `roles` and the resources root `resources_dir`; its
+// address.
+async fn server_with(
+    operators: Vec<Operator>,
+    roles: RoleBook,
+    resources_dir: std::path::PathBuf,
+) -> (ServerLoop, SocketAddr) {
     let now = Instant::now();
     let mut session = Session::new(now);
     session.set_operators(operators);
+    session.set_roles(roles);
     let tls = crate::control::tls::server_config(session.identity()).expect("TLS config");
     let (control, acceptor) = listener::channel(tls, ControlLimits::SERVER);
     let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -99,7 +123,7 @@ async fn server(operators: Vec<Operator>) -> (ServerLoop, SocketAddr) {
         session,
         resources: ResourceHost::new(),
         config: ServerConfig::default(),
-        resources_dir: ".".into(),
+        resources_dir,
         rotations: Vec::new(),
         control,
         suppressed_warnings: crate::log_limit::PeerLogLimit::default().suppressed_counter(),
@@ -112,7 +136,7 @@ fn admin() -> Operator {
     Operator {
         name: "admin".into(),
         token_hash: Sha256::digest(TOKEN).into(),
-        allow: vec!["players".into(), "status".into(), "password".into(), "nosuch".into()],
+        roles: vec!["watch".into()],
     }
 }
 
@@ -192,7 +216,7 @@ async fn a_remote_operator_gets_the_local_console_s_answer_and_every_line_is_aud
     .await;
 
     // The same line on the local console, in the same state.
-    let local = server.run_console_line("players").expect("an answer");
+    let local = server.run_console_line("players", &Issuer::Console).expect("an answer");
     let (status, players) = &replies[0];
     let players = players.as_ref().expect("a console reply");
     assert_eq!(*status, Status::Done);
@@ -208,7 +232,7 @@ async fn a_remote_operator_gets_the_local_console_s_answer_and_every_line_is_aud
     assert_eq!(
         replies[2],
         (Status::Forbidden, None),
-        "a line outside the operator's list"
+        "a line the operator's rights do not allow"
     );
     assert!(server.shutdown.is_none(), "a forbidden shutdown stops nothing");
     assert_eq!(
@@ -233,21 +257,110 @@ async fn a_remote_shutdown_stops_the_server_only_for_an_operator_allowed_to() {
     let (mut server, _) = server(vec![Operator {
         name: "owner".into(),
         token_hash: Sha256::digest(TOKEN).into(),
-        allow: vec!["*".into()],
+        roles: vec!["owner".into()],
     }])
     .await;
-    let call = OperatorCall {
+    let call = |roles: &[&str]| OperatorCall {
         session: crate::control::SessionKey::Operator {
             operator: 0,
             session: [1; 16],
         },
         request_id: 1,
         operator: "owner".into(),
+        roles: roles.iter().map(|r| r.to_string()).collect(),
         ip: "127.0.0.1".parse().expect("ip"),
         line: "shutdown update".into(),
     };
-    let done = server.run_remote(ControlOutput::Operator(call));
+    let done = server.run_remote(ControlOutput::Operator(call(&["watch"])));
+    assert_eq!(done.shutdown, None, "no right to shut down");
+    assert_eq!(done.audit.map(|a| a.outcome), Some(None), "audited as forbidden");
+    let done = server.run_remote(ControlOutput::Operator(call(&["owner"])));
     assert_eq!(done.shutdown.as_deref(), Some("update (operator 'owner')"));
+}
+
+#[tokio::test]
+async fn every_built_in_command_and_subcommand_needs_a_right_of_its_own_and_help_none() {
+    let (mut server, _) = server(Vec::new()).await;
+    let right_of = |line: &str| match crate::console::core_need(line) {
+        Some(crate::console::Need::Right(right)) => Some(right),
+        Some(crate::console::Need::Nothing) => None,
+        other => panic!("{line}: {other:?}"),
+    };
+    let table = [
+        ("help", None),
+        ("status", Some("info")),
+        ("uptime", Some("info")),
+        ("version", Some("info")),
+        ("sver", Some("info")),
+        ("perf memory", Some("info")),
+        ("players", Some("players")),
+        ("password set x", Some("password")),
+        ("password clear", Some("password")),
+        ("shutdown", Some("shutdown")),
+        ("resource list", Some("resources_view")),
+        ("resource start demo", Some("resources_manage")),
+        ("resource stop demo", Some("resources_manage")),
+        ("resource reload demo", Some("resources_manage")),
+        ("resource reload_models demo", Some("resources_manage")),
+        ("role list", Some("roles_view")),
+        ("role add 1 helper 0", None),
+        ("role remove 1 helper", None),
+    ];
+    for (line, right) in table {
+        assert_eq!(right_of(line).as_deref(), right, "{line}");
+        if let Some(right) = right {
+            assert!(crate::roles::SERVER_RIGHTS.contains(&right), "{right}");
+        }
+    }
+    for word in crate::event_dispatch::CORE_CONSOLE_COMMANDS {
+        assert!(crate::console::core_need(word).is_some(), "{word} has a right");
+    }
+
+    // A resource's console command: its right, or only "*" without one; a word nobody answers needs nothing.
+    let root = crate::test_support::TempDir::new("console-rights");
+    let dir = root.0.join("demo");
+    std::fs::create_dir_all(&dir).expect("make resource dir");
+    std::fs::write(
+        dir.join("resource.toml"),
+        "name = \"demo\"\ntype = \"gamemode\"\n\n[server]\nscripts = [\"s.lua\"]\nrights = [\"kick\"]\n",
+    )
+    .expect("write manifest");
+    std::fs::write(
+        dir.join("s.lua"),
+        "dlmp.add_console_command('open', function() end)\n\
+         dlmp.add_console_command('kick', function() end, { right = 'kick' })",
+    )
+    .expect("write script");
+    let (result, _) = {
+        let mut api = server.session.api();
+        server
+            .resources
+            .with_api(&mut api, |host| host.start_resource_from_dir(&dir))
+    };
+    result.expect("started");
+    let watch = Issuer::Operator {
+        name: "w".into(),
+        roles: vec!["watch".into()],
+    };
+    let owner = Issuer::Operator {
+        name: "o".into(),
+        roles: vec!["owner".into()],
+    };
+    let starter = Issuer::Operator {
+        name: "s".into(),
+        roles: vec!["starter".into()],
+    };
+    assert!(server.permits(&watch, "kick 3"), "the command's right");
+    assert!(!server.permits(&starter, "kick 3"));
+    assert!(!server.permits(&watch, "open"), "no right: only \"*\"");
+    assert!(server.permits(&owner, "open"));
+    assert!(server.permits(&Issuer::Console, "open"), "and the local console");
+    assert!(server.permits(&starter, "nosuch 1"), "an unknown word answers itself");
+    assert!(server.permits(&starter, "help"));
+    assert!(!server.permits(&starter, "resource list"));
+    assert!(server.permits(&starter, "resource stop demo"));
+    assert!(!server.permits(&watch, "shutdown"));
+    assert!(server.permits(&watch, "status"));
 }
 
 // A resources root with the resource `demo`, whose script sets a global.
@@ -264,6 +377,11 @@ fn demo_root(tag: &str) -> crate::test_support::TempDir {
     root
 }
 
+// The names of the resources whose folders are being read.
+fn loading(server: &ServerLoop) -> Vec<&str> {
+    server.loading.iter().map(|(name, _)| name.as_str()).collect()
+}
+
 #[tokio::test]
 async fn a_console_start_reads_the_folder_off_the_loop_and_starts_when_it_is_read() {
     let root = demo_root("console-start");
@@ -277,7 +395,7 @@ async fn a_console_start_reads_the_folder_off_the_loop_and_starts_when_it_is_rea
     );
     server.console_line("resource start demo");
     assert_eq!(
-        server.loading,
+        loading(&server),
         ["demo"],
         "a second line for the resource begins nothing"
     );
@@ -338,9 +456,9 @@ async fn models_reload_off_the_loop_for_the_console_and_for_a_script() {
     let id = server.resources.resource_id("props").expect("running");
 
     server.console_line("resource reload_models props");
-    assert_eq!(server.loading, ["props"]);
+    assert_eq!(loading(&server), ["props"]);
     server.console_line("resource reload_models props");
-    assert_eq!(server.loading, ["props"], "a second line begins nothing");
+    assert_eq!(loading(&server), ["props"], "a second line begins nothing");
     let done = server.loaded_rx.recv().await.expect("read");
     server.loaded(done);
     assert!(server.loading.is_empty());
@@ -356,10 +474,10 @@ async fn models_reload_off_the_loop_for_the_console_and_for_a_script() {
     )
     .expect("edit model");
     server.console_line("remodel");
-    assert_eq!(server.loading, ["props"], "the script's reload began after its step");
+    assert_eq!(loading(&server), ["props"], "the script's reload began after its step");
     let done = server.loaded_rx.recv().await.expect("read");
     server.loaded(done);
-    let answer = server.run_console_line("ended").expect("an answer");
+    let answer = server.run_console_line("ended", &Issuer::Console).expect("an answer");
     assert_eq!(answer.text.trim(), "changed crate");
     assert_eq!(server.resources.resource_id("props"), Some(id));
 }
@@ -372,7 +490,7 @@ async fn a_remote_start_is_answered_and_audited_when_the_resource_starts() {
     let (mut server, addr) = server(vec![Operator {
         name: "admin".into(),
         token_hash: Sha256::digest(TOKEN).into(),
-        allow: vec!["resource".into()],
+        roles: vec!["starter".into()],
     }])
     .await;
     server.resources_dir = root.0.clone();
@@ -431,12 +549,16 @@ async fn a_shutdown_line_on_the_local_console_ends_the_loop() {
 async fn perf_memory_measures_the_live_lua_memory_and_leaves_the_window_open() {
     let (mut server, _) = server(Vec::new()).await;
     server.step(crate::perf::StepKind::Packet, |_| {});
-    let memory = server.run_console_line("perf memory").expect("an answer");
+    let memory = server
+        .run_console_line("perf memory", &Issuer::Console)
+        .expect("an answer");
     assert_eq!(memory.status, OperatorStatus::Success);
     assert!(memory.text.starts_with("perf memory lua_live_kib="), "{}", memory.text);
-    let report = server.run_console_line("perf").expect("an answer");
+    let report = server.run_console_line("perf", &Issuer::Console).expect("an answer");
     assert!(report.text.contains("perf step kind=packet n=1 "), "{}", report.text);
-    let wrong = server.run_console_line("perf memory now").expect("an answer");
+    let wrong = server
+        .run_console_line("perf memory now", &Issuer::Console)
+        .expect("an answer");
     assert_eq!(wrong.status, OperatorStatus::Usage);
 }
 

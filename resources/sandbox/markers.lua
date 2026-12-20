@@ -1,6 +1,7 @@
+local find_player = require("util").find_player
 local report = require("util").report
 
--- /marker: a point ahead of you; /marker <id>: on that player; /marker off.
+-- /marker: a point ahead of you; /marker <player>: on that player; /marker off.
 local markers = {}
 dlmp.add_command_handler("marker", function(player, arg)
     if arg == "off" then
@@ -12,10 +13,8 @@ dlmp.add_command_handler("marker", function(player, arg)
     end
     local spec
     if arg then
-        local target_id = math.tointeger(tonumber(arg))
-        local target = target_id and dlmp.get_player(target_id)
+        local target = find_player(player, arg)
         if not target then
-            player:send_message("no such player")
             return true
         end
         spec = { attach_player = target, icon = "person", text = target:name(), color = 0xFF8040 }

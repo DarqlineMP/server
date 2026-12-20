@@ -437,7 +437,7 @@ impl ServerApi<'_> {
             for shape in &document.colshapes {
                 loaded
                     .colshapes
-                    .push(api.add_colshape(shape.form, scope_of(shape.interior))?);
+                    .push(api.add_colshape(shape.form.clone(), scope_of(shape.interior))?);
             }
             for effect in &document.effects {
                 let (id, v) = api.add_effect(
@@ -565,6 +565,7 @@ impl ServerApi<'_> {
             highlight: p.highlight,
             behavior: p.behavior,
             respawn: (p.respawn_delay > 0).then(|| Duration::from_secs(u64::from(p.respawn_delay))),
+            viewer: None,
         };
         let scope = WorldScope {
             virtual_world,
@@ -582,6 +583,7 @@ impl ServerApi<'_> {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         };
         let scope = WorldScope {
             virtual_world,
@@ -613,6 +615,7 @@ impl ServerApi<'_> {
             if v.frozen {
                 sends.extend(self.set_vehicle_frozen(id, true)?);
             }
+            self.set_vehicle_respawn_delay(id, v.respawn_delay)?;
             Ok(())
         };
         match apply() {

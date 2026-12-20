@@ -47,6 +47,7 @@ fn a_kill_counts_for_the_killer_and_the_tenth_resets_the_round() {
             player: PlayerId(1),
             killer: Some(PlayerId(0)),
             actor: None,
+            world_weapon: None,
             weapon: 24,
             body_part: 3,
         })
@@ -69,6 +70,7 @@ fn a_kill_counts_for_the_killer_and_the_tenth_resets_the_round() {
                 player: PlayerId(1),
                 killer: Some(PlayerId(0)),
                 actor: None,
+                world_weapon: None,
                 weapon: 24,
                 body_part: 3,
             })

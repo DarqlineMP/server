@@ -396,6 +396,13 @@ impl Actors {
             .map(|a| a.id)
     }
 
+    /// Whether an actor sits in vehicle `vehicle`.
+    pub(crate) fn any_in(&self, vehicle: u32) -> bool {
+        self.items
+            .iter()
+            .any(|a| a.spec.seat.is_some_and(|s| s.vehicle == vehicle))
+    }
+
     /// Stops the actors aiming at player `id` under a new revision: its id goes to the next player who joins.
     pub(crate) fn forget_player(&mut self, id: u32) {
         for actor in &mut self.items {

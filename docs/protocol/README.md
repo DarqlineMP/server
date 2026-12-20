@@ -3,7 +3,7 @@
 DarqlineMP runs over an encrypted UDP connection on the game's UDP port ([Connection](connection.md#transport)): after
 its handshake, `ClientHello` and `ServerHello` travel in hello frames and every other packet is one datagram, except the
 frames the server relays, which share datagrams ([Packets](connection.md#session-datagrams)). Every multi-byte value is little-endian,
-and every packet starts with `packet_id: u8`. The current wire revision is **`PROTOCOL_VERSION = 250`** (`u16`). The
+and every packet starts with `packet_id: u8`. The current wire revision is **`PROTOCOL_VERSION = 261`** (`u16`). The
 server compares it only during the [handshake](connection.md#handshake), by strict equality: a `ClientHello` with any
 other revision gets no `ServerHello`. The revision is unrelated to the release versions of the client and the server;
 those are not sent on the wire and do not decide compatibility. The connection authenticates and encrypts every packet
@@ -25,7 +25,8 @@ examples.
 - [Combat](combat.md): shots, projectiles, damage, health and armor, weapons, explosions and fire.
 - [Vehicles](vehicles.md): vehicle state relay, seats, damage, attachments, trains and the server-applied vehicle
   state.
-- [World](world.md): pickups, clock and weather, garage doors, world markers, colshapes, objects and waypoints.
+- [World](world.md): pickups, clock and weather, garage doors, world markers, colshapes, objects, world weapons and
+  waypoints.
 - [Chat, HUD and dialogs](ui.md): chat and commands, nametags, the player list, actions, dialogs, menus, offers and HUD
   elements.
 - [Resource files and views](resources.md): resource client files and resource views.
@@ -244,6 +245,13 @@ examples.
 | 0xCD | [EntityEffects](world.md#entityeffects-0xcd) | Server → Client | [World](world.md) |
 | 0xCE | [VehicleDirt](vehicles.md#vehicledirt-0xce) | Server → Client | [Vehicles](vehicles.md) |
 | 0xD1 | [ActorDamage](combat.md#actordamage-0xd1) | Client → Server | [Combat](combat.md) |
+| 0xD2 | [RedirectOffer](connection.md#redirectoffer-0xd2) | Server → Client | [Connection](connection.md) |
+| 0xD3 | [RedirectResponse](connection.md#redirectresponse-0xd3) | Client → Server | [Connection](connection.md) |
+| 0xD4 | [CreateProjectile](combat.md#createprojectile-0xd4) | Server → Client | [Combat](combat.md) |
+| 0xD5 | [WorldWeaponState](world.md#worldweaponstate-0xd5) | Server → Client | [World](world.md) |
+| 0xD6 | [VehicleMovingParts](vehicles.md#vehiclemovingparts-0xd6) | Server → Client | [Vehicles](vehicles.md) |
+| 0xD7 | [SetDamageProof](player.md#setdamageproof-0xd7) | Server → Client | [Player](player.md) |
+| 0xD8 | [SetDisabledControls](player.md#setdisabledcontrols-0xd8) | Server → Client | [Player](player.md) |
 | 0xFF | [Server query](connection.md#server-query) | Both directions | [Connection](connection.md) |
 
 `0xFF` is outside the revision: the server query keeps its own frozen format, so a launcher of any revision can read it.

@@ -118,19 +118,23 @@ sampled about every 16 ms:
 - `on_ground`, because a step off a low ledge with unchanged input can start and end between heartbeats;
 - `hp` or `armor`, so damage reaches the others within a frame;
 - `weapon`, `state`, `clip` or `total`, so clip use and the start and end of a reload are timely;
-- `special_action`, `jet_thrust` or `jet_stop` (the jetpack controls are not in `keys`).
+- `special_action`, `jet_thrust` or `jet_stop` (the jetpack controls are not in `keys`);
+- `special_uses`, so a sip or a puff plays on the copies at once;
+- the carrier (`carrier_kind`, `carrier_id`, `carriage`), so a step onto, off or between carriers goes out at once.
 
 ```
 [u8  packet_id = 0x03]
 [u32 seq]               // monotonic per connection; stale and out-of-order frames are dropped
-[i24 x]                 // ─┐ motion (41 bytes + 6 with the jetpack block): world position, 1/1024 m
+[i24 x]                 // ─┐ motion (41 bytes, + 6 with the jetpack block, + 1 with the use count, + 15 with the
+                        //  │ carrier block): world position, 1/1024 m
 [i24 y]                 //  │
 [i24 z]                 //  │
 [u16 yaw]               //  │ body heading, turn in degrees, -180..<180
 [u32 keys]              //  │ the keys bitmask, see "The keys bitmask"
 [u8  flags]             //  │ bit0 ducked (crouched, a pose, not a key), bit1 on_ground (standing on ground, not in the
                         //  │ air), bit2 alive, bit3 paused (the sender's game menu is open), bit4 on_fire (the
-                        //  │ sender's body burns), bit5 the jetpack block follows; bits 6..7 are 0
+                        //  │ sender's body burns), bit5 the jetpack block follows, bit6 the use count follows, bit7
+                        //  │ the carrier block follows
 [i16 cam_x]             //  │ aim direction, unit world vector, 1/32768
 [i16 cam_y]             //  │
 [i16 cam_z]             //  │
@@ -146,11 +150,19 @@ sampled about every 16 ms:
 [u16 clip]              //  │ rounds in the clip
 [u16 total]             //  │ total rounds of the held weapon
 [u16 cam_yaw]           //  │ the sender's camera orientation for movement controls, turn in radians, -π..<π
-[u8  special_action]    //  │ 0 none, 1 jetpack, 2 hands up, 3 phone, 4..7 dance styles 1..4, 8 carry
+[u8  special_action]    //  │ 0..14, see the table below
 [i8  jet_thrust]        //  │ ─┐ jetpack block, only with flags bit5: the controls after the sender's input step:
 [u8  jet_stop]          //  │  │ thrust -1 down / 0 / 1 up, stop,
 [i16 jet_strafe]        //  │  │ strafe -3..3, 1/8192,
-[i16 jet_angle]         // ─┘ ─┘ thrust angle, radians, 1/8192
+[i16 jet_angle]         //  │ ─┘ thrust angle, radians, 1/8192
+[u8  special_uses]      //  │ only with flags bit6: uses of the special action's item, wrapping
+[u8  carrier_kind]      //  │ ─┐ carrier block, only with flags bit7: what the body stands on, 1 a vehicle, 2 an object
+[u32 carrier_id]        //  │  │ the server's id of the vehicle or object
+[u8  carriage]          //  │  │ a vehicle: 0 the vehicle itself, 1..3 that carriage behind a train's locomotive; an
+                        //  │  │ object: 0
+[i24 carrier_x]         //  │  │ the body's position in the carrier's axes (right, forward, up), 1/1024 m
+[i24 carrier_y]         //  │  │
+[i24 carrier_z]         // ─┘ ─┘
 [u16 weapon_rev]        // ─┐ echoes (14 bytes): last applied inventory revision
 [u16 special_rev]       //  │ last taken SetSpecialAction revision
 [u16 aim_target]        //  │ player id under the sender's aim, 0xFFFF none
@@ -159,8 +171,10 @@ sampled about every 16 ms:
 [u32 damage_seq]        // ─┘ seq of the last DamageReport sent
 ```
 
-Total: 60 bytes, 66 with the jetpack block. The sender is identified by its game connection; there is no player id in
-the packet. The sender writes the jetpack block while a jetpack control is not 0.
+Total: 60 bytes, 66 with the jetpack block, one more with the use count, 15 more with the carrier block. The sender is
+identified by its game connection; there is no player id in the packet. The sender writes the jetpack block while a
+jetpack control is not 0, the use count while it is not 0, and the carrier block while its living, on-foot body stands
+on a server vehicle or object (see `carrier` below).
 
 Example: [`player_sync.bin`](../fixtures/protocol/player_sync.bin).
 
@@ -172,19 +186,20 @@ Example: [`player_sync.bin`](../fixtures/protocol/player_sync.bin).
 - The server applies and relays a frame only if `seq` is newer than the last accepted one from this connection (serial
   number arithmetic on the wrapping u32). A duplicate or overtaken frame is dropped whole, so it cannot roll back
   `paused`, the position or the life state.
-- A `flags` bit past bit5 or a `jet_stop` other than 0 or 1 fails decoding
-  ([strict decoding](README.md#strict-decoding)).
-- A frame is dropped if its position is outside the world (|x|, |y| ≤ 6650, z in `-200..=4000`), `special_action > 8`
+- A `jet_stop` other than 0 or 1, a `carrier_kind` other than 1 or 2, a `carriage` above 3, or an object's `carriage`
+  other than 0 fails decoding ([strict decoding](README.md#strict-decoding)).
+- A frame is dropped if its position is outside the world (|x|, |y| ≤ 6650, z in `-200..=4000`), `special_action > 14`
   or `jet_thrust` outside `-1..=1`.
 - The server takes the position and the pose (heading, `move_state`, crouch) only from the frame of a living player
   (alive both on the server and in the frame). A living player's position is held to what the body could have covered
-  since the previous frame (the movement check, see `physics_rev` below).
+  since the previous frame, its carrier's speed included (the movement check, see `carrier` and `physics_rev` below).
 - While the player has world bounds ([SetWorldBounds](#setworldbounds-0x94)), an on-foot position beyond an edge counts
   as on the edge, without velocity outward through that edge, before the movement check and every
   other reader. A seated player's frame is not touched: the vehicle is held by its driver's bounds
   ([VehicleFrame](vehicles.md#vehicleframe-0x3a)). A teleport or new bounds that leave the body outside start the
   movement check from the edge.
-- While the player is frozen, [SetFrozen](#setfrozen-0x72) rules apply.
+- While the player is frozen, [SetFrozen](#setfrozen-0x72) rules apply; while it has disabled controls,
+  [SetDisabledControls](#setdisabledcontrols-0xd8) rules apply.
 
 #### Fields
 
@@ -193,17 +208,19 @@ carries.
 
 | Field | Relay value |
 |-------|-------------|
-| `x`, `y`, `z` | The owner's, after world bounds, freeze and the movement check. While the server holds the player dead: the server's last position of the player. |
-| `yaw`, `ducked`, `move_state`, `on_ground`, `cam_yaw`, `parachute_stage` | The owner's. |
-| `keys` | The owner's bits 0..8; 0 while paused or frozen; the fire bit is cleared for a weapon that uses ammo when the server's inventory has none. |
+| `x`, `y`, `z` | The owner's, after world bounds, freeze and the movement check; on an accepted carrier, where the server's carrier and the offset put the body. While the server holds the player dead: the server's last position of the player. |
+| `yaw`, `on_ground`, `cam_yaw`, `parachute_stage` | The owner's. |
+| `ducked`, `move_state` | The owner's, held by disabled crouch and sprint ([SetDisabledControls](#setdisabledcontrols-0xd8)). |
+| `keys` | The owner's bits 0..8; 0 while paused or frozen; the bits of disabled controls are cleared; the fire bit is cleared for a weapon that uses ammo when the server's inventory has none. |
 | `cam` | Normalized by the server. |
 | `vel` | The owner's, capped to a length of 5 units per step (250 m/s). |
 | `hp`, `armor` | The server's ledger, not the owner's values. |
 | `alive` | The server's life state. |
 | `weapon`, `clip`, `total` | From the server's inventory: the frame's weapon if it is in the inventory (or 0), otherwise the last confirmed one; `clip` and `total` from the inventory. |
-| `state` | The owner's; a value above 4 becomes 0. |
+| `state` | The owner's; a value above 4 becomes 0, and 1 or 4 does while fire is disabled ([SetDisabledControls](#setdisabledcontrols-0xd8)). |
 | `paused`, `on_fire`, `special_action` | The server's value. |
 | `jet_*` | With the jetpack: the owner's, `jet_strafe` clamped to ±3 and `jet_angle` to ±1.5; otherwise 0. |
+| `carrier_*`, `carriage` | The carrier the server accepted, with the owner's offset; otherwise no carrier block. |
 | echoes | Not relayed. |
 
 **Position, velocity and `on_ground`.** A receiver writes `vel` into the copy once per new packet and lets the game's
@@ -257,7 +274,8 @@ revision: the armed weapon only within the inventory, ammo only downward. A fram
 ignored, so a frame cannot lower the inventory early, and a client cannot grant itself weapons or ammo through a frame.
 
 **Ammo of continuous weapons.** The flamethrower, the spray can and the fire extinguisher with fire held spend at least
-10 rounds per second of holding from the server's inventory, whatever the frame shows.
+10 rounds per second of holding from the server's inventory, whatever the frame shows. A cuffed player's frames fire
+nothing: they neither spend ammo nor credit the fire's damage to it.
 
 **`parachute_stage`.** The sender's parachute stage, owned by the sender (latest wins, tolerant of loss). The server
 relays it without interpretation. A receiver plays the same stage animations and the canopy on the copy; the pose
@@ -291,20 +309,78 @@ right next to the copy: environmental damage, as touching a burning body in the 
 | 3 | phone (walks with a phone at the ear) |
 | 4..7 | dance styles 1..4 (dances in place; direction keys play moves, and copies play them from the frame's `keys`) |
 | 8 | carry (walks as if carrying a load, no sprint or jump: the owner's client keeps both out of the game and out of `keys`) |
+| 9 | beer (a bottle in the hand; the attack key takes a sip) |
+| 10 | smoke (a cigarette in the hand; the attack key takes a puff, smoke is breathed out after it) |
+| 11 | wine (a bottle in the hand; the attack key takes a sip) |
+| 12 | Sprunk (a can in the hand; the attack key takes a sip) |
+| 13 | cuffed (hands behind the back; also in a passenger seat) |
+| 14 | urinate (stands in place) |
+
+With an item (9..12), cuffed or urinating, the owner's client holds the fists and keeps the attack and aim keys out of
+the game and out of `keys`; cuffed on foot, the enter key too. Cuffs keep the body from climbing. While the server's
+action is one of these, it clears the fire and aim bits and sets `weapon` to 0 (fists) in every frame of the player
+before anything reads it. A seat ends the server's action as the owner's game drops it there, except the cuffs in a
+passenger seat.
 
 The frame carries what the sender's body shows and the echo of the revision of the last `SetSpecialAction` taken
 (applied or refused: a dead or seated player does not take an action). The owner can only end an action (its game ended
 it: the jetpack dropped with the enter key, entering a vehicle): the server clears it on a frame of a living player with
-`special_action = 0` and the current echo. A frame that overtook a `SetSpecialAction`, or a frame claiming an action,
+`special_action = 0` and the current echo. Cuffs are the exception: the server ignores such a frame, and only a
+`SetSpecialAction`, death or respawn ends them. A frame that overtook a `SetSpecialAction`, or a frame claiming an action,
 changes nothing. A receiver keeps the copy in the same action while the relay carries it and the copy is alive and on
-foot; it flies the jetpack by the `jet_*` fields and the frame's heading, not by its own input. `PlayerSpawned` clears
+foot (cuffed: or in a passenger seat); it flies the jetpack by the `jet_*` fields and the frame's heading, not by its own
+input.
+
+**`special_uses`.** How many times the owner used its item (a sip or a puff) since it took the item, wrapping; 0 for
+none. A `SetSpecialAction` with the action already held keeps the count. The server takes a change only from a frame of a living player with the current echo that shows the
+server's item action, at most once a second: uses a faster client claims count as one. Each accepted sip of beer raises
+the player's drunk level by 10, of wine by 15, up to 255 (a `SetDrunkLevel` to the owner). The relay carries the
+server's accepted count, and only with an item action; a receiver plays a use on the copy whenever the count it relays
+changes, as soon as the copy's item can start one. `PlayerSpawned` clears
 the copy of the previous life until the next `RemotePlayerSync`.
+
+**`carrier`.** What the sender's body stands on: a server vehicle, a carriage of a train (named by the train and its
+place behind the locomotive, 1 the first), or a server object, with the body's position in the carrier's axes
+([ADR 0128](../adr/0128-standing-on-moving-vehicles-and-objects.md)). The owner names it while its living body stands on
+foot on such a carrier, and only then.
+
+The server accepts the carrier of a frame of a living player who is on foot and not frozen, only if:
+
+- it exists in the player's world scope and is shown to the player;
+- a vehicle is not one the player drives remotely, or syncs with nobody active at the wheel, unless it is a train on
+  its rails;
+- a vehicle's `carriage` is one its train has, and the train is on its rails at a place on its track the server knows;
+- an object is solid (with collision, not broken, not a weapon model) and hangs on no player;
+- the offset is no longer than the carrier's model reaches from its origin plus 2 m: the vehicle's or the carriage's
+  model, the larger of a resource vehicle model and the game model it shows, the object's model at its size;
+- the frame's position is within 3 m plus the distance the carrier covers in 0.5 s of where the server's carrier and
+  the offset put the body; an object's movement counts for 0.5 s after it ends;
+- a frame that names a carrier the previous frame did not have accepted before the movement check fits what the body
+  may do on its own since its accepted position.
+
+The server lays a train's carriages behind its locomotive along the track, each its model's length after the one before,
+from the train's place on its track. A refused carrier leaves the frame without one. An accepted carrier puts the
+player at that spot: it is the position every check, event and the relay see, and the movement check allows the
+carrier's speed on top of the player's own limits, for the frame's own move only. The carrier's speed is that of the
+point the body stands on, at most 200 m/s. A frame whose claim the movement check holds back has no carrier, and the
+next frame naming the same carrier still rides it.
+When a frame has no accepted carrier after one that had, that carrier's speed stays allowed and fades out over 4 s, so
+a jump or a fall off a moving carrier keeps its speed; a refused claim lends no speed. Dying, a seat, a teleport, a
+respawn and a move to another virtual world end the carrier. `player:carrier()` reads the accepted carrier while the
+player is in the world on foot, not frozen, not on its way to a server move, and the carrier is still shown to it.
+
+A receiver aims the copy at its own copy of the carrier plus the offset when the frame arrives, instead of at `x, y, z`:
+the copy stands on the spot of its carrier that the owner stands on, wherever each client's copy of the carrier is.
+Between frames the copy rides its copy of the carrier, and a turning object carries it around, as it carries the local
+player. A receiver that does not have the carrier, or not the carriage, uses `x, y, z`. A receiver ignores an offset
+longer than 1000 m.
 
 **`aim_target`.** The sender's claim of the player under its aim. The server accepts it only if the target is alive,
 shown to the sender and no farther than 10 m + the target's speed × 0.5 s from the sender's camera ray, and the sender
-is alive, not paused and not frozen; otherwise there is no target and the frame still stands. The server remembers the
+is alive, not paused, not frozen and has aim ([SetDisabledControls](#setdisabledcontrols-0xd8)); otherwise there is
+no target and the frame still stands. The server remembers the
 target with its token. `player:target()` reads it, and on reading the target (same token, alive, shown) and the sender
-(alive, not paused, not frozen) are checked again.
+(alive, not paused, not frozen, with aim) are checked again.
 
 **`physics_rev`.** The revision of the last [SetVelocity](#setvelocity-0x90) / [SetGravity](#setgravity-0x91) the
 client applied (or dropped by its own rules), in reliable lane order.
@@ -358,13 +434,14 @@ owner's echoes.
 [u32 player_id]
 [u32 player_token]     // the sender's generation: guards against a reused player_id
 [u32 seq]              // relayed from PlayerSync; the receiver drops stale and out-of-order frames
-[motion]               // 39 bytes, 45 with the jetpack block: as in PlayerSync with `keys` a u16, with the relay values
+[motion]               // 39 bytes, + 6 with the jetpack block, + 1 with the use count, + 15 with the carrier block:
+                       // as in PlayerSync with `keys` a u16, with the relay values
 ```
 
-Total: 52 bytes, 58 with the jetpack block. The receiver is generation-aware (see
-[Sequence and generation](README.md#sequence-and-generation)). The receiver builds the copy on the first frame once it
-has the [PlayerTraits](#playertraits-0xc7) of the same generation; a frame that came first only updates the stored state.
-For what a receiver does with each motion field, see [PlayerSync](#playersync-0x03).
+Total: 52 bytes, 58 with the jetpack block, one more with the use count, 15 more with the carrier block. The receiver is
+generation-aware (see [Sequence and generation](README.md#sequence-and-generation)). The receiver builds the copy on the
+first frame once it has the [PlayerTraits](#playertraits-0xc7) of the same generation; a frame that came first only
+updates the stored state. For what a receiver does with each motion field, see [PlayerSync](#playersync-0x03).
 
 Example: [`remote_player_sync.bin`](../fixtures/protocol/remote_player_sync.bin).
 
@@ -387,17 +464,19 @@ shown to.
 [u8  headless]         // 1 head hidden, see SetHeadless
 [u32 damage_group]     // the subject's damage group
 [f32 gravity]          // the subject's body gravity, see SetGravity
+[u8  damage_proof]     // the damage classes the subject is protected from, see SetDamageProof
 [u32 relation_rev]     // revision of the relation
 [u8  teammate]         // 1: the subject is a teammate of THIS recipient
 ```
 
-Total: 35 bytes. A `gravity` outside `|g| <= 0.1` or non-finite fails decoding. The fields are those of the subject's own
-`SetSkin`, `SetWalkingStyle`, `SetFightingStyle`, `SetHeadless` and `SetGravity`, which the client checks the same way
-before applying them to the copy; `damage_group` and the relation: see [Damage groups and
-relations](combat.md#damage-groups-and-relations).
+Total: 36 bytes. A `gravity` outside `|g| <= 0.1` or non-finite, or a `damage_proof` with a bit other than `0x01` and
+`0x02`, fails decoding. The fields are those of the subject's own `SetSkin`, `SetWalkingStyle`, `SetFightingStyle`,
+`SetHeadless`, `SetGravity` and `SetDamageProof`, which the client checks the same way before applying them to the copy;
+`damage_group` and the relation: see [Damage groups and relations](combat.md#damage-groups-and-relations).
 
-- The server sends the traits after the change, with the next streaming pass. A change of a player's damage group also
-  sends the player the traits of every player shown to it: their relation to it changed.
+- The server sends the traits after the change, with the next streaming pass, or earlier, right before a
+  [`VehicleDeath`](vehicles.md#vehicledeath-0x3e) of the vehicle the subject sits in. A change of a player's damage
+  group also sends the player the traits of every player shown to it: their relation to it changed.
 - A recipient keeps the traits of the generation `player_token` until that generation leaves or is hidden
   ([PlayerStreamOut](#playerstreamout-0x45)); the next show sends them again. A copy whose traits have not arrived yet is
   not built; a copy that has one keeps its look until they arrive.
@@ -441,18 +520,22 @@ Example: [`player_stream_out.bin`](../fixtures/protocol/player_stream_out.bin).
 
 ### RespawnRequest (0x0C)
 
-Client → Server, unreliable. A dead player asks to be respawned. It sends it on a timer, repeating while dead. This is
-only a request: the server decides eligibility and timing by its policy (see [RespawnPlayer](#respawnplayer-0x0d)); the
-client does not revive until `RespawnPlayer` arrives.
+Client → Server, unreliable. A dead player asks to be respawned. It sends it on a timer, repeating while dead, once the
+server has acked the [DeathReport](#deathreport-0x1b) of that death: the server then has the report before it grants
+the respawn, so a report that arrives while the grant is unconfirmed belongs to the new life. This is only a request:
+the server decides eligibility and timing by its policy (see [RespawnPlayer](#respawnplayer-0x0d)); the client does
+not revive until `RespawnPlayer` arrives.
 
 ```
 [u8  packet_id = 0x0C]
 ```
 
 Total: 1 byte. The server identifies the player by its game connection. A request from a living player, from a
-player that has not completed its connect spawn, or before the server's minimum time dead has passed is ignored. The
-request is idempotent: repeats before the grant are safe. While a grant is in flight, a repeat sends it again, on
-average at most once a second with a burst of two; the client repeats the request every second.
+player that has not completed its connect spawn, or before the server's minimum time dead has passed is ignored, and
+so is one while the player has not acked a [TeleportPlayer](#teleportplayer-0x15) or the `SetHealth` with which the
+server committed its death: the grant reaches the client after both. The request is idempotent: repeats before the
+grant are safe. While a grant is in flight, a repeat sends it again, on average at most once a second with a burst of
+two; the client repeats the request every second.
 
 Example: [`respawn_request.bin`](../fixtures/protocol/respawn_request.bin).
 
@@ -470,10 +553,14 @@ relay, and the new life commits with the grant and the client's first confirming
 [f32 spawn_z]
 [f32 heading]             // facing, radians
 [i32 area]                // interior of the point, 0..=255 (0 = outside)
+[u16 life]                // the life this grant starts; the same on a repeated grant
 ```
 
-Total: 21 bytes. The client drops the packet if a number is non-finite, the point is outside the world or `area` is
-outside `0..=255`. The spawn point
+Total: 23 bytes. The client drops the packet if a number is non-finite, the point is outside the world or `area` is
+outside `0..=255`. `life` counts the player's lives in this connection: each new grant raises it by one (wrapping), and
+a grant sent again in the respawn window repeats it. The client applies a grant only if its `life` is newer than that of
+the last grant it applied in this connection, so a repeated grant that arrives after the new life has already died
+cannot end the next death. The spawn point
 comes from the server's spawn policy ([ADR 0012](../adr/0012-server-owned-spawn-policy.md)); it is the same point the
 connect `SpawnPlayer` uses unless the gamemode overrides it. `RespawnPlayer` goes only to the respawning player. The
 other clients rebuild its copy from [PlayerSpawned](#playerspawned-0x1d), which the server broadcasts on the same grant,
@@ -553,6 +640,11 @@ Total: 26 bytes.
   outside `0..=255` (the server refuses such a teleport too) or `ground` is neither 0 nor 1.
 - The client teleports its player, sets the area and waits for the destination's map and collision to load. Latest
   wins: a new teleport overrides one not yet applied.
+- The server does not send it from a death it counts until the first living frame of the respawn
+  ([ADR 0017](../adr/0017-lifecycle-reliable-events.md)). A client whose player is dead and has not applied its
+  [RespawnPlayer](#respawnplayer-0x0d) yet drops it: the packet left before the server learned of the death, and the
+  respawn places the player. The server grants the respawn only once this packet is acked, so it never reaches a client
+  after the respawn.
 - With `ground`, the server treats `z` as a guess until a client frame arrives within 25 m horizontally of the point
   with `on_ground = 1`: the client sets the landing height. The server waits for the landing 30 s from the packet's
   `ClientAck`, the client 25 s from receiving it. Until the ground is found the client holds the player in the air above
@@ -665,11 +757,14 @@ and `ClientCommand`). The victim reports its own death and its death pose
 Total: 10 bytes. The dying client reports the death the game picked for its player. The server commits the death into
 its life state (only for a spawned living player, once per life) and sends [PlayerWasted](#playerwasted-0x1c) to the
 players it is shown to. A death the server has already committed from its ledger is not committed again by the report.
+A report that arrives while a granted respawn is still unconfirmed ends the new life: the client applied the grant and
+died before its first `alive = 1` frame arrived.
 This is the death edge; the life state (`alive`) stays in the Frame.
 
 The pose must be one the game produces: `weapon` 0..=54, and either group 0 with anim 15..20, 22..27, 36, 39, 140 or
 191, groups 33..43 with anim 219..221, or group 87 with anim 352. The server replaces any other pose with the default
-`(0, 0, 15)`, and so does a receiver of `PlayerWasted`.
+`(0, 0, 15)`, and so does a receiver of `PlayerWasted`. A client that cannot read its death pose reports the death
+in that default pose: its respawn request waits for the report.
 
 Example: [`death_report.bin`](../fixtures/protocol/death_report.bin).
 
@@ -897,6 +992,23 @@ the game; only this state hides it.
 
 Example: [`set_headless.bin`](../fixtures/protocol/set_headless.bin).
 
+### SetDamageProof (0xD7)
+
+Server → Client, reliable event lane. The classes of damage the recipient's own player is protected from
+([Damage protection](combat.md#damage-protection), [ADR 0133](../adr/0133-damage-protection-of-players.md)). Stored
+state, sent to observers in `PlayerTraits.damage_proof`.
+
+```
+[u8  packet_id = 0xD7]
+[u32 event_id]         // position in the per-recipient reliable stream
+[u8  classes]          // 0x01 damage another player deals, 0x02 everything else; 0 = none
+```
+
+Total: 6 bytes. The client drops a packet with any other bit set. The value replaces the previous one and survives death,
+respawn and a skin change; a new connection starts at 0. The server sends it only on a change.
+
+Example: [`set_damage_proof.bin`](../fixtures/protocol/set_damage_proof.bin).
+
 ### SetFrozen (0x72)
 
 Server → Client, reliable event lane. Takes away or returns control of the recipient's own player. Control is taken
@@ -928,6 +1040,57 @@ Total: 6 bytes. While the player is frozen, the server:
   it drives and is frozen; the gamemode's own vehicle freeze is a separate cause, and neither clears the other.
 
 Example: [`set_frozen.bin`](../fixtures/protocol/set_frozen.bin).
+
+### SetDisabledControls (0xD8)
+
+Server → Client, reliable event lane. The controls of the recipient's own player that the gamemode disabled. Stored
+server state, not sent to observers: the relayed frames carry none of their keys.
+
+```
+[u8  packet_id = 0xD8]
+[u32 event_id]         // position in the per-recipient reliable stream
+[u16 controls]         // one bit per disabled control, see below; 0 = none
+```
+
+Total: 7 bytes. The client drops a packet with any other bit set. The value replaces the previous one and survives death
+and respawn; a new connection starts at 0. The server sends it only on a change.
+
+| Bit | Control | What the client ignores | Keys cleared |
+|-----|---------|-------------------------|--------------|
+| 0x0001 | fire | attacks with the player's own weapons: shooting (a drive-by included), throwing, punching, melee weapons, stealth kills, detonating satchels | fire |
+| 0x0002 | aim | aiming a weapon, a passenger leaning out for a drive-by | aim |
+| 0x0004 | weapon switch | the next and previous weapon, the quick slots and the weapon wheel | none |
+| 0x0008 | enter / exit | getting into a vehicle, taking an RC vehicle, getting out of a vehicle and dropping the jetpack by the player's own key | enter / exit |
+| 0x0010 | sprint | sprinting | sprint |
+| 0x0020 | jump | jumping | jump |
+| 0x0040 | crouch | crouching | crouch |
+| 0x0080 | vehicle fire | firing the weapons of the vehicle the player drives, its water cannon included (a driver's drive-by is fire) | vehicle fire |
+
+The client ignores a disabled control on every input device. The server applies a change at once, so what the client did
+before it received the packet is refused too, a request still waiting for the gamemode's handlers included. While a
+control is disabled, the server:
+
+- in every `PlayerSync`, before every check and the relay: clears its keys ([The keys bitmask](#the-keys-bitmask));
+  without sprint, turns a `move_state` of 7 (sprint) into 6 (run); without crouch, keeps `ducked` from turning on (a
+  crouch the player was in when it lost the control lasts until it stands up); without fire, turns a weapon `state` of
+  1 (firing) or 4 (a melee hit) into 0;
+- without fire: drops `WeaponShot`, a `ProjectileCreate` not launched from a vehicle, `SatchelDetonate` and
+  `StealthKillRequest`, and does not credit the player with contact damage in a `DamageReport`: such a report of the
+  victim is refused;
+- without aim: drops `StealthKillRequest`, since a stealth kill takes aim at the victim, a `WeaponShot` from a
+  passenger seat, since a passenger fires only leaning out, and a `WeaponShot` of the sniper rifle or a
+  `ProjectileCreate` of a rocket launcher, burning or not, since the game fires them only from their aiming view unless
+  the player burns, and the client does not fire them then; the player has no aim target ([`aim_target`](#fields));
+- without vehicle fire: drops `VehicleShot` and a `ProjectileCreate` launched from a vehicle, clears the water cannon
+  bit of the player's `VehicleFrame`, and does not take the player's explosion of its RC as a detonation
+  ([VehicleExplode](vehicles.md#vehicleexplode-0x3d)), except for an RC Bandit, which a crash also blows up;
+- without enter / exit: refuses `VehicleEnter` and ignores `VehicleRemoteEnter`. It accepts `VehicleExit`, since a fall
+  off a bike or a burning vehicle throws the player out, and the gamemode may still move and seat the player.
+
+Weapon switch has no server check: the relayed weapon still comes from the server's inventory
+([PlayerSync](#playersync-0x03)).
+
+Example: [`set_disabled_controls.bin`](../fixtures/protocol/set_disabled_controls.bin).
 
 ### SetCamera (0x73)
 
@@ -1010,14 +1173,14 @@ the action and a revision `rev` (incremented on every `SetSpecialAction`); obser
 ```
 [u8  packet_id = 0x59]
 [u32 event_id]         // position in the per-recipient reliable stream
-[u8  action]           // 0 none, 1 jetpack, 2 hands up, 3 phone, 4..7 dances 1..4, 8 carry
+[u8  action]           // 0..14, as Frame.special_action
 [u16 rev]              // revision; echoed in Frame.special_rev
 ```
 
-Total: 8 bytes. An `action` above 8 fails decoding.
+Total: 8 bytes. An `action` above 14 fails decoding.
 
 - The server sends it only to a living spawned player whose new life is confirmed, and a non-zero action only to a
-  player on foot.
+  player on foot, the cuffs also to a passenger.
 - An action replaces a playing animation: the server sends `ClearAnimations` first, having checked in advance that the
   queue has room for both packets.
 - Death ends the action. If an action went out in the previous life, a new respawn grant sends `SetSpecialAction(0)`

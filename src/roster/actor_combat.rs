@@ -11,7 +11,7 @@ const MAX_BODY_PART: u32 = 9;
 // How far from an accepted ray a standing actor may be: it does not move, so only the capsule and the ray's lag count.
 const ACTOR_SHOT_REACH: f32 = 3.0;
 // The pellets one shotgun shot traces at most, each a hit of its own.
-const SHOTGUN_PELLETS: u32 = 15;
+pub(super) const SHOTGUN_PELLETS: u32 = 15;
 // Blows of one attacker on one actor with one weapon count at most once in this time: a swing takes longer. A
 // chainsaw's continuous damage is summed by its client over the same time.
 const BLOW_INTERVAL: Duration = Duration::from_millis(200);
@@ -21,14 +21,14 @@ const BLAST_LOSS_CAP: f32 = 2.0 * MAX_VITAL_SET;
 const TICK_LOSS_CAP: f32 = 25.0;
 // Taken on top of every cap: the attacker's loss is its own floats.
 const LOSS_CAP_MARGIN: f32 = 0.01;
-// An actor's shot at a player: how far off the line from the actor to its target the victim may stand, on top of the
-// ray's lag; the client fires along the line with this much spread (radians, as a slope).
-const ACTOR_FIRE_REACH: f32 = 3.0;
-const ACTOR_FIRE_SPREAD: f32 = 0.1;
-// How long the victim's way counts for an actor's shot: no shooter RTT to wait for, only the victim's report delay.
-const ACTOR_FIRE_WAY_AGE: Duration = Duration::from_millis(500);
-// Reports of one actor's shots at one victim count as one shot within this share of the weapon's fire interval.
-const ACTOR_SHOT_WINDOW_SHARE: f32 = 0.5;
+// A shot of an actor or a world weapon at a player: how far off the line from the shooter to its target the victim may
+// stand, on top of the ray's lag; the client fires along the line with this much spread (radians, as a slope).
+const SERVER_FIRE_REACH: f32 = 3.0;
+const SERVER_FIRE_SPREAD: f32 = 0.1;
+// How long the victim's way counts for such a shot: no shooter RTT to wait for, only the victim's report delay.
+const SERVER_FIRE_WAY_AGE: Duration = Duration::from_millis(500);
+// Reports of one such shooter's shots at one victim count as one shot within this share of its fire interval.
+pub(super) const SERVER_SHOT_WINDOW_SHARE: f32 = 0.5;
 // The order an actor's shots at a player take in its credits; a player's shot order never reaches it.
 const ACTOR_FIRE_ORDER: u32 = u32::MAX;
 
@@ -224,6 +224,39 @@ impl Roster {
         Some(shot.cap)
     }
 
+    /// How far a shot of `weapon` that a server shooter fires at skill tier `skill` may reach, by the weapon properties.
+    pub(super) fn server_fire_range(&self, weapon: u32, skill: u8) -> Option<f32> {
+        weapons::hitscan_spec(weapon).map(|s| s.range * self.weapon_properties.range_scale(weapon, skill))
+    }
+
+    /// Whether the player at `victim` stood near the line a server shooter at `pos` fires along toward `target`, extended
+    /// to `range`, in the last `SERVER_FIRE_WAY_AGE`: within its lag and its spread. An actor's shots and a world weapon's
+    /// alike.
+    pub(super) fn on_fire_line(&self, victim: SocketAddr, pos: [f32; 3], target: [f32; 3], range: f32) -> bool {
+        let dir = [0, 1, 2].map(|i| target[i] - pos[i]);
+        let len = dir.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if len < f32::EPSILON {
+            return false;
+        }
+        let far = [0, 1, 2].map(|i| pos[i] + dir[i] / len * range);
+        let now = self.now;
+        let from = now.checked_sub(SERVER_FIRE_WAY_AGE).unwrap_or(now);
+        let Some(vc) = self.clients.get(&victim) else {
+            return false;
+        };
+        let victim_pos = vc.player.last_pos();
+        let off_line = vc
+            .player
+            .history
+            .distance_to_ray(pos, far, from, now)
+            .unwrap_or_else(|| dist2_to_segment(victim_pos, pos, far).sqrt());
+        let distance = (0..3).map(|i| (victim_pos[i] - pos[i]).powi(2)).sum::<f32>().sqrt();
+        let reach = SERVER_FIRE_REACH
+            + vc.player.last_speed.min(MAX_FIRE_SPEED) * SHOT_VICTIM_FRAME_AGE
+            + distance * SERVER_FIRE_SPREAD;
+        off_line <= reach
+    }
+
     /// Credits damage the player at `victim` reports from actor `claim.attacker_id`'s shot: the actor is alive, firing a
     /// hand gun of the reported weapon from where it stands, shown to the victim in its scope, and the victim stood near
     /// the line from the actor to its target within the weapon's reach. Reports of one shot count up to its pellets.
@@ -265,37 +298,16 @@ impl Roster {
             },
             None => return DamageOutcome::NoMatchingShot,
         };
-        let Some(spec_range) = weapons::hitscan_spec(weapon).map(|s| s.range) else {
-            return DamageOutcome::NoMatchingShot;
-        };
         // Every client fires an actor's gun at the poor tier (skill 0), so its shots read alike everywhere.
-        let range = spec_range * self.weapon_properties.range_scale(weapon, WEAPON_SKILL_POOR);
-        let dir: Vec<f32> = (0..3).map(|i| target[i] - pos[i]).collect();
-        let len = dir.iter().map(|v| v * v).sum::<f32>().sqrt();
-        if len < f32::EPSILON {
+        let Some(range) = self.server_fire_range(weapon, WEAPON_SKILL_POOR) else {
             return DamageOutcome::NoMatchingShot;
-        }
-        let far = [0, 1, 2].map(|i| pos[i] + dir[i] / len * range);
-        let now = self.now;
-        let from = now.checked_sub(ACTOR_FIRE_WAY_AGE).unwrap_or(now);
-        let Some(vc) = self.clients.get(&victim) else {
-            return DamageOutcome::Duplicate;
         };
-        let victim_pos = vc.player.last_pos();
-        let off_line = vc
-            .player
-            .history
-            .distance_to_ray(pos, far, from, now)
-            .unwrap_or_else(|| dist2_to_segment(victim_pos, pos, far).sqrt());
-        let distance = (0..3).map(|i| (victim_pos[i] - pos[i]).powi(2)).sum::<f32>().sqrt();
-        let reach = ACTOR_FIRE_REACH
-            + vc.player.last_speed.min(MAX_FIRE_SPEED) * SHOT_VICTIM_FRAME_AGE
-            + distance * ACTOR_FIRE_SPREAD;
-        if off_line > reach {
+        if !self.on_fire_line(victim, pos, target, range) {
             return DamageOutcome::NoMatchingShot;
         }
+        let now = self.now;
         let window = weapons::game_fire_interval(weapon, WEAPON_SKILL_POOR)
-            .map_or(SHOT_CORRELATION_WINDOW, |i| i.mul_f32(ACTOR_SHOT_WINDOW_SHARE));
+            .map_or(SHOT_CORRELATION_WINDOW, |i| i.mul_f32(SERVER_SHOT_WINDOW_SHARE));
         let pellets = if matches!(weapon, 25..=27) { SHOTGUN_PELLETS } else { 1 };
         let key = HitCreditKey {
             attacker: (victim_id, victim_token),
@@ -316,6 +328,7 @@ impl Roster {
         vc.player.last_damage = Some(LastDamage {
             attacker: None,
             actor: Some(actor),
+            world_weapon: None,
             weapon,
             body_part,
         });

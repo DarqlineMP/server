@@ -53,6 +53,178 @@ fn set_weather_validates_range_and_targets_the_owner() {
     );
 }
 
+// The weather of one ServerHello, the join's first packet.
+fn hello_weather(s: &mut Session, a: SocketAddr) -> u8 {
+    let sends = s.client_hello(&crate::test_support::hello_of(nm_at(a)), a);
+    s.seal_reliable();
+    match sends[0].packet {
+        Outbound::ServerHello { weather, .. } => weather,
+        ref other => panic!("expected ServerHello, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_world_weather_reaches_players_without_their_own_and_joining_players() {
+    let mut s = session();
+    assert_eq!(hello_weather(&mut s, addr(1)), crate::roster::DEFAULT_WEATHER);
+    connect(&mut s, addr(2)); // id 1
+    assert_eq!(s.api().world_weather(), crate::roster::DEFAULT_WEATHER);
+    s.api().set_weather(PlayerId(0), 8).expect("own weather");
+
+    let sends = s.api().set_world_weather(5).expect("valid weather");
+    assert_eq!(sends.len(), 1, "the player with its own weather is skipped: {sends:?}");
+    assert_eq!(sends[0].to, vec![addr(2)]);
+    assert!(matches!(sends[0].packet, Outbound::SetWeather { weather: 5, .. }));
+    assert_eq!(s.api().world_weather(), 5);
+    assert_eq!(s.api().player_weather(PlayerId(0)), Some(8));
+    assert_eq!(s.api().player_weather(PlayerId(1)), Some(5));
+    assert_eq!(s.api().player_weather(PlayerId(42)), None);
+
+    assert_eq!(
+        s.api().set_world_weather(5),
+        Ok(Vec::new()),
+        "no change, nothing goes out"
+    );
+    assert_eq!(
+        s.api().set_world_weather(MAX_WEATHER + 1),
+        Err(ApiError::InvalidWeather(MAX_WEATHER + 1))
+    );
+    assert_eq!(s.api().world_weather(), 5);
+
+    assert_eq!(
+        hello_weather(&mut s, addr(3)),
+        5,
+        "a joining player gets the world weather"
+    );
+    assert_eq!(s.api().player_weather(PlayerId(2)), Some(5));
+}
+
+#[test]
+fn the_world_weather_is_critical_on_a_full_reliable_queue() {
+    use crate::reliable::MAX_PENDING_RELIABLE;
+    let mut s = session();
+    connect(&mut s, addr(1)); // id 0
+    for _ in 0..MAX_PENDING_RELIABLE + 1 {
+        if s.api().set_wanted(PlayerId(0), 1) == Err(ApiError::ReliableQueueFull) {
+            break;
+        }
+        s.seal_reliable();
+    }
+    assert_eq!(s.api().set_wanted(PlayerId(0), 1), Err(ApiError::ReliableQueueFull));
+    let sends = s.api().set_world_weather(9).expect("valid weather");
+    assert_eq!(
+        sends.len(),
+        1,
+        "the weather has no resync, so a full queue still takes it"
+    );
+}
+
+#[test]
+fn own_weather_holds_until_its_reset() {
+    let mut s = session();
+    connect(&mut s, addr(1)); // id 0
+    s.api().set_world_weather(3).expect("world weather");
+    assert_eq!(
+        s.api().reset_weather(PlayerId(0)),
+        Ok(Vec::new()),
+        "already on the world weather"
+    );
+
+    s.api().set_weather(PlayerId(0), 8).expect("own weather");
+    assert!(s.api().set_world_weather(4).expect("world weather").is_empty());
+    assert_eq!(s.api().player_weather(PlayerId(0)), Some(8), "the own weather holds");
+
+    let sends = s.api().reset_weather(PlayerId(0)).expect("reset");
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].to, vec![addr(1)]);
+    assert!(matches!(sends[0].packet, Outbound::SetWeather { weather: 4, .. }));
+    assert_eq!(s.api().player_weather(PlayerId(0)), Some(4));
+    let sends = s.api().set_world_weather(6).expect("world weather");
+    assert_eq!(sends.len(), 1, "back on the world weather");
+    assert_eq!(s.api().reset_weather(PlayerId(0)), Ok(Vec::new()));
+    assert_eq!(
+        s.api().reset_weather(PlayerId(42)),
+        Err(ApiError::PlayerNotFound(PlayerId(42)))
+    );
+}
+
+#[test]
+fn own_time_holds_over_the_world_clock_until_its_reset() {
+    let mut s = session();
+    connect(&mut s, addr(1)); // id 0
+    connect(&mut s, addr(2)); // id 1
+    assert_eq!(
+        s.api().reset_time(PlayerId(0)),
+        Ok(Vec::new()),
+        "already on the world clock"
+    );
+    s.api().set_time(PlayerId(0), 23, 0).expect("own time");
+
+    // A frozen and a running world clock both skip the player with its own time.
+    let sends = s.api().freeze_clock(9, 15).expect("freeze");
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    assert_eq!(sends[0].to, vec![addr(2)]);
+    let sends = s.api().run_clock(6, 0, 1000).expect("run");
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    assert_eq!(sends[0].to, vec![addr(2)]);
+    s.advance(Duration::from_secs(61));
+    assert_eq!(s.api().player_time(PlayerId(0)), Some((23, 0)), "the own time holds");
+    assert_eq!(s.api().player_time(PlayerId(1)), Some((7, 1)));
+    assert_eq!(s.api().player_time(PlayerId(42)), None);
+
+    // Back to a running clock: RunClock at its time now.
+    let sends = s.api().reset_time(PlayerId(0)).expect("reset");
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].to, vec![addr(1)]);
+    assert!(matches!(
+        sends[0].packet,
+        Outbound::RunClock {
+            hours: 7,
+            minutes: 1,
+            minute_ms: 1000,
+            ..
+        }
+    ));
+    assert_eq!(s.api().player_time(PlayerId(0)), Some((7, 1)));
+    assert_eq!(
+        s.api().run_clock(8, 0, 1000).expect("run").len(),
+        2,
+        "back on the world clock"
+    );
+
+    // Back to a frozen clock: SetTime at its time.
+    s.api().freeze_clock(10, 30).expect("freeze");
+    s.api().set_time(PlayerId(0), 1, 2).expect("own time");
+    let sends = s.api().reset_time(PlayerId(0)).expect("reset");
+    assert!(matches!(
+        sends[0].packet,
+        Outbound::SetTime {
+            hours: 10,
+            minutes: 30,
+            ..
+        }
+    ));
+    assert_eq!(s.api().reset_time(PlayerId(0)), Ok(Vec::new()));
+    assert_eq!(
+        s.api().reset_time(PlayerId(42)),
+        Err(ApiError::PlayerNotFound(PlayerId(42)))
+    );
+}
+
+#[test]
+fn the_clock_reads_its_time_running_and_frozen() {
+    let mut s = session();
+    assert_eq!(s.api().clock_time(), (12, 0), "frozen noon by default");
+    s.api().freeze_clock(9, 15).expect("freeze");
+    s.advance(Duration::from_secs(3600));
+    assert_eq!(s.api().clock_time(), (9, 15), "a frozen clock stands still");
+
+    s.api().run_clock(23, 59, 500).expect("run");
+    assert_eq!(s.api().clock_time(), (23, 59));
+    s.advance(Duration::from_millis(1500));
+    assert_eq!(s.api().clock_time(), (0, 2), "a running clock advances across midnight");
+}
+
 #[test]
 fn set_garage_open_validates_and_broadcasts_changes_to_all() {
     let mut s = session();
@@ -274,4 +446,133 @@ fn add_pickup_scoped_validates_position() {
             .err(),
         Some(ApiError::InvalidPosition)
     );
+}
+
+#[test]
+fn a_pickup_reads_back_its_position_and_who_it_is_shown_to_until_it_is_removed() {
+    let mut s = session();
+    connect(&mut s, addr(1)); // id 0
+    connect(&mut s, addr(2)); // id 1
+    let spawn = s.api().spawn_point().pos;
+    let mut api = s.api();
+    let (pickup, _) = api
+        .add_pickup(PickupSpec {
+            model: 1212,
+            pos: spawn,
+            ..Default::default()
+        })
+        .expect("a pickup");
+    let moved = [spawn[0] + 5.0, spawn[1], spawn[2]];
+    api.set_pickup_position(pickup, moved).expect("moved");
+    let p = api.pickup(pickup).expect("there");
+    assert_eq!((p.model, p.pos, p.viewer), (1212, moved, None));
+
+    api.set_pickup_visible(pickup, Some(PlayerId(1)), false)
+        .expect("hidden from one");
+    assert_eq!(api.pickup_shown(pickup, PlayerId(0)), Ok(true));
+    assert_eq!(api.pickup_shown(pickup, PlayerId(1)), Ok(false));
+    api.set_pickup_visible(pickup, None, true).expect("shown to everyone");
+    assert_eq!(api.pickup_shown(pickup, PlayerId(1)), Ok(true));
+    assert_eq!(
+        api.pickup_shown(pickup, PlayerId(7)),
+        Err(ApiError::PlayerNotFound(PlayerId(7)))
+    );
+
+    // A pickup of one player is shown to nobody else.
+    let (own, _) = api
+        .add_pickup(PickupSpec {
+            model: 1212,
+            pos: spawn,
+            viewer: Some(PlayerId(0)),
+            ..Default::default()
+        })
+        .expect("a pickup of one player");
+    assert_eq!(api.pickup(own).expect("there").viewer, Some(PlayerId(0)));
+    assert_eq!(api.pickup_shown(own, PlayerId(0)), Ok(true));
+    assert_eq!(api.pickup_shown(own, PlayerId(1)), Ok(false));
+
+    api.remove_pickup(pickup).expect("removed");
+    assert!(api.pickup(pickup).is_none());
+    assert_eq!(
+        api.pickup_shown(pickup, PlayerId(0)),
+        Err(ApiError::PickupNotFound(pickup))
+    );
+}
+
+#[test]
+fn an_object_reads_back_its_movement_and_attachment_until_it_is_removed() {
+    let mut s = session();
+    connect(&mut s, addr(1)); // id 0
+    let crate_at = |pos: [f32; 3], parent: Option<ObjectParentId>| ObjectParams {
+        model: 1225,
+        pos,
+        rot: [0.0, 0.0, 90.0],
+        stream_distance: 100.0,
+        parent,
+        viewer: None,
+        scope: WorldScope::default(),
+        scale: 1.0,
+        collision: true,
+    };
+    let (object, _) = s.api().add_object(crate_at([0.0, 0.0, 10.0], None)).expect("an object");
+    assert_eq!(s.api().object_movement(object), Some(None), "it stands");
+    assert_eq!(s.api().object_attachment(object), Some(None), "it is free");
+
+    // 30 m in 2 s; without a target rotation it ends at its own.
+    s.api()
+        .move_object(object, [30.0, 0.0, 10.0], None, 2000)
+        .expect("moving");
+    s.advance(Duration::from_millis(500));
+    let m = s.api().object_movement(object).expect("there").expect("moving");
+    assert_eq!(
+        (m.target, m.rotation, m.speed),
+        ([30.0, 0.0, 10.0], [0.0, 0.0, 90.0], 15.0)
+    );
+    s.api()
+        .move_object(object, [30.0, 0.0, 20.0], Some([0.0, 0.0, 180.0]), 1000)
+        .expect("a new movement");
+    let m = s.api().object_movement(object).expect("there").expect("moving");
+    assert_eq!((m.target, m.rotation), ([30.0, 0.0, 20.0], [0.0, 0.0, 180.0]));
+    s.api().stop_object(object).expect("stopped");
+    assert_eq!(s.api().object_movement(object), Some(None));
+
+    let (parent, _) = s.api().add_object(crate_at([5.0, 5.0, 10.0], None)).expect("a parent");
+    s.api()
+        .attach_object(
+            object,
+            ObjectParentId::Object(parent),
+            [0.0, 0.0, 1.5],
+            [0.0, 0.0, 45.0],
+        )
+        .expect("attached");
+    assert_eq!(
+        s.api().object_attachment(object),
+        Some(Some(ObjectAttachment {
+            parent: ObjectParentId::Object(parent),
+            offset: [0.0, 0.0, 1.5],
+            rotation: [0.0, 0.0, 45.0],
+        }))
+    );
+    s.api()
+        .attach_object(
+            object,
+            ObjectParentId::PlayerBone(PlayerId(0), PedBone::Head),
+            [0.1, 0.0, 0.0],
+            [0.0; 3],
+        )
+        .expect("on a bone");
+    assert_eq!(
+        s.api()
+            .object_attachment(object)
+            .expect("there")
+            .expect("attached")
+            .parent,
+        ObjectParentId::PlayerBone(PlayerId(0), PedBone::Head)
+    );
+    s.api().detach_object(object).expect("detached");
+    assert_eq!(s.api().object_attachment(object), Some(None));
+
+    s.api().remove_object(object).expect("removed");
+    assert_eq!(s.api().object_movement(object), None);
+    assert_eq!(s.api().object_attachment(object), None);
 }

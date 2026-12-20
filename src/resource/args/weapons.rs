@@ -1,11 +1,13 @@
-//! Arguments of explosions and fire.
+//! Arguments of explosions, fire, projectiles and world weapons.
 
 use mlua::{AnyUserData, Table};
 
-use crate::resource::handles::player_arg;
-use crate::sdk::{DEFAULT_EXTINGUISH_RADIUS, DEFAULT_FIRE_SIZE, EffectScope, PlayerId};
+use crate::resource::handles::{player_arg, vehicle_arg};
+use crate::sdk::{
+    DEFAULT_EXTINGUISH_RADIUS, DEFAULT_FIRE_SIZE, EffectScope, PlayerId, ProjectileSpec, WorldWeaponParams,
+};
 
-use super::{opt, req};
+use super::{opt, parse_scope, req};
 
 /// `{x, y, z, radius = DEFAULT_EXTINGUISH_RADIUS, virtual_world?, interior?}` -> (pos, radius, scope).
 pub(crate) fn parse_extinguish(t: &Table) -> mlua::Result<([f32; 3], f32, EffectScope)> {
@@ -62,6 +64,60 @@ pub(crate) fn parse_fire(t: &Table) -> mlua::Result<FireArgs> {
         size: opt::<f32>(t, "size", DEFAULT_FIRE_SIZE)?,
         scope: parse_effect_scope(t)?,
         creator: parse_effect_creator(t)?,
+    })
+}
+
+/// A projectile request: what it is, its scope fields given and creator.
+pub(crate) struct ProjectileArgs {
+    pub spec: ProjectileSpec,
+    pub scope: EffectScope,
+    pub creator: Option<PlayerId>,
+}
+
+/// `{type, x, y, z, dx?, dy?, dz?, speed?, target?, creator?, virtual_world?, interior?}` -> ProjectileArgs; a direction
+/// is all three of `dx, dy, dz` or none, `target` a vehicle.
+pub(crate) fn parse_projectile(t: &Table) -> mlua::Result<ProjectileArgs> {
+    let direction = match (
+        t.get::<Option<f32>>("dx")?,
+        t.get::<Option<f32>>("dy")?,
+        t.get::<Option<f32>>("dz")?,
+    ) {
+        (Some(x), Some(y), Some(z)) => Some([x, y, z]),
+        (None, None, None) => None,
+        _ => {
+            return Err(mlua::Error::RuntimeError(
+                "a direction is all three of 'dx', 'dy' and 'dz'".into(),
+            ));
+        }
+    };
+    let target = match t.get::<Option<AnyUserData>>("target")? {
+        Some(ud) => Some(vehicle_arg(&ud)?),
+        None => None,
+    };
+    Ok(ProjectileArgs {
+        spec: ProjectileSpec {
+            weapon: req::<u32>(t, "type")?,
+            pos: parse_effect_pos(t)?,
+            direction,
+            speed: t.get::<Option<f32>>("speed")?,
+            target,
+        },
+        scope: parse_effect_scope(t)?,
+        creator: parse_effect_creator(t)?,
+    })
+}
+
+/// `{weapon, x, y, z, rx = 0, ry = 0, rz = 0, virtual_world = 0, interior = 0}` -> WorldWeaponParams.
+pub(crate) fn parse_world_weapon(t: &Table) -> mlua::Result<WorldWeaponParams> {
+    Ok(WorldWeaponParams {
+        weapon: req::<u32>(t, "weapon")?,
+        pos: parse_effect_pos(t)?,
+        rot: [
+            opt::<f32>(t, "rx", 0.0)?,
+            opt::<f32>(t, "ry", 0.0)?,
+            opt::<f32>(t, "rz", 0.0)?,
+        ],
+        scope: parse_scope(t)?,
     })
 }
 

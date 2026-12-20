@@ -436,6 +436,261 @@ fn touch_rejected_until_pickup_streamed() {
     );
 }
 
+// Sends an in-range PickupTouch from `a` for `pid` at reliable `event_id`.
+fn touch_from(s: &mut Session, a: SocketAddr, event_id: u32, pid: u32) {
+    s.handle(
+        Inbound::PickupTouch {
+            event_id,
+            pickup_id: pid,
+        },
+        a,
+    );
+}
+
+// Joins players 0 (addr 1) and 1 (addr 2) and moves both to `pos`.
+fn two_players_at(s: &mut Session, pos: [f32; 3]) {
+    join(s, addr(1));
+    join(s, addr(2));
+    sync_pos(s, 2, addr(1), pos);
+    sync_pos(s, 2, addr(2), pos);
+}
+
+#[test]
+fn a_pickup_for_one_player_streams_and_is_collected_only_by_it() {
+    let mut s = session();
+    let pos = [200.0, 0.0, 0.0];
+    two_players_at(&mut s, pos);
+    let (PickupId(pid), sends) = s
+        .api()
+        .add_pickup(PickupSpec {
+            model: 1240,
+            pos,
+            viewer: Some(PlayerId(1)),
+            ..Default::default()
+        })
+        .expect("valid pickup");
+    assert_eq!(
+        pickup_sync_to(&sends, addr(2), pid),
+        Some(true),
+        "its player is shown it"
+    );
+    assert!(pickup_sync_to(&sends, addr(1), pid).is_none(), "nobody else is");
+    assert!(pickup_sync_to(&s.tick(), addr(1), pid).is_none(), "nor by the tick");
+
+    touch_from(&mut s, addr(1), 1, pid);
+    assert!(
+        drain!(s, PickupTouch).is_empty(),
+        "a player the pickup is not shown to cannot collect it"
+    );
+    touch_from(&mut s, addr(2), 1, pid);
+    let touches = drain!(s, PickupTouch);
+    assert_eq!(touches.len(), 1);
+    assert_eq!(touches[0].player, PlayerId(1));
+
+    assert!(matches!(
+        s.api().add_pickup(PickupSpec {
+            model: 1240,
+            pos,
+            viewer: Some(PlayerId(7)),
+            ..Default::default()
+        }),
+        Err(ApiError::PlayerNotFound(PlayerId(7)))
+    ));
+}
+
+#[test]
+fn a_hidden_pickup_is_not_streamed_or_collected_until_shown_again() {
+    let mut s = session();
+    let pos = [200.0, 0.0, 0.0];
+    two_players_at(&mut s, pos);
+    let (PickupId(pid), _) = s
+        .api()
+        .add_pickup(PickupSpec {
+            model: 1240,
+            pos,
+            ..Default::default()
+        })
+        .expect("valid pickup");
+    let id = PickupId(pid);
+
+    let hidden = s
+        .api()
+        .set_pickup_visible(id, Some(PlayerId(0)), false)
+        .expect("hidden");
+    assert_eq!(
+        pickup_sync_to(&hidden, addr(1), pid),
+        Some(false),
+        "streamed out of the hidden player"
+    );
+    assert!(
+        pickup_sync_to(&hidden, addr(2), pid).is_none(),
+        "the other player keeps it"
+    );
+    assert!(
+        pickup_sync_to(&s.tick(), addr(1), pid).is_none(),
+        "the tick does not bring it back"
+    );
+    touch_from(&mut s, addr(1), 1, pid);
+    assert!(drain!(s, PickupTouch).is_empty(), "a hidden pickup cannot be collected");
+
+    // Hidden from everyone and shown to one player, then shown to everyone, which drops the per-player choices.
+    let none = s.api().set_pickup_visible(id, None, false).expect("hidden");
+    assert_eq!(pickup_sync_to(&none, addr(2), pid), Some(false));
+    let one = s.api().set_pickup_visible(id, Some(PlayerId(0)), true).expect("shown");
+    assert_eq!(pickup_sync_to(&one, addr(1), pid), Some(true));
+    assert!(pickup_sync_to(&one, addr(2), pid).is_none());
+    let all = s.api().set_pickup_visible(id, None, true).expect("shown");
+    assert_eq!(pickup_sync_to(&all, addr(2), pid), Some(true));
+    touch_from(&mut s, addr(1), 2, pid);
+    touch_from(&mut s, addr(2), 1, pid);
+    assert_eq!(drain!(s, PickupTouch).len(), 2, "shown again, it is collected by both");
+
+    assert!(matches!(
+        s.api().set_pickup_visible(PickupId(pid + 1), None, false),
+        Err(ApiError::PickupNotFound(_))
+    ));
+    assert!(matches!(
+        s.api().set_pickup_visible(id, Some(PlayerId(7)), false),
+        Err(ApiError::PlayerNotFound(PlayerId(7)))
+    ));
+}
+
+#[test]
+fn a_static_pickup_hidden_and_shown_again_counts_a_new_entry() {
+    let mut s = session();
+    touch_player(&mut s); // id 0 at [1, 2, 3]
+    let (id, _) = s
+        .api()
+        .add_pickup(PickupSpec {
+            model: 1239,
+            pos: [1.0, 2.0, 3.0],
+            behavior: PickupBehavior::Static,
+            ..Default::default()
+        })
+        .expect("valid pickup");
+    touch(&mut s, 1, id.0);
+    touch(&mut s, 2, id.0);
+    assert_eq!(drain!(s, PickupTouch).len(), 1, "once per entry");
+
+    s.api()
+        .set_pickup_visible(id, Some(PlayerId(0)), false)
+        .expect("hidden");
+    s.api().set_pickup_visible(id, None, true).expect("shown");
+    touch(&mut s, 3, id.0);
+    assert_eq!(
+        drain!(s, PickupTouch).len(),
+        1,
+        "shown again to a player who stayed on it, the pickup is entered anew"
+    );
+}
+
+#[test]
+fn a_pickup_moved_while_its_hide_waits_for_room_is_shown_again_at_its_new_place() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    let pos = [200.0, 0.0, 0.0];
+    sync_pos(&mut s, 2, addr(1), pos);
+    let (id, _) = s
+        .api()
+        .add_pickup(PickupSpec {
+            model: 1240,
+            pos,
+            ..Default::default()
+        })
+        .expect("valid pickup");
+    s.saturate_reliable_tx(0);
+    s.api()
+        .set_pickup_visible(id, Some(PlayerId(0)), false)
+        .expect("hidden");
+    assert!(s.api().is_pickup_streamed(PlayerId(0), id), "the hide found no room");
+    let to = [202.0, 0.0, 0.0];
+    let moved = s.api().set_pickup_position(id, to).expect("moved");
+    assert!(
+        pickup_sync_to(&moved, addr(1), id.0).is_none(),
+        "a player it is hidden from is not sent the move"
+    );
+
+    s.handle(Inbound::ClientAck { ack: 10_000 }, addr(1));
+    assert!(s.api().is_pickup_streamed(PlayerId(0), id), "its copy is still there");
+    let shown = s.api().set_pickup_visible(id, None, true).expect("shown");
+    let at = shown.iter().find_map(|send| match send.packet {
+        Outbound::PickupSync {
+            pickup_id,
+            active: true,
+            pos,
+            ..
+        } if pickup_id == id.0 && send.to == [addr(1)] => Some(pos),
+        _ => None,
+    });
+    assert_eq!(at, Some(to), "its copy is shown again where the pickup is now");
+}
+
+#[test]
+fn a_pickup_for_one_player_refuses_a_choice_for_another() {
+    let mut s = session();
+    two_players_at(&mut s, [200.0, 0.0, 0.0]);
+    let (id, _) = s
+        .api()
+        .add_pickup(PickupSpec {
+            model: 1240,
+            pos: [200.0, 0.0, 0.0],
+            viewer: Some(PlayerId(1)),
+            ..Default::default()
+        })
+        .expect("valid pickup");
+    assert!(matches!(
+        s.api().set_pickup_visible(id, Some(PlayerId(0)), true),
+        Err(ApiError::InvalidPrimitive(_))
+    ));
+    let hidden = s
+        .api()
+        .set_pickup_visible(id, None, false)
+        .expect("hidden from its player");
+    assert_eq!(pickup_sync_to(&hidden, addr(2), id.0), Some(false));
+    let shown = s
+        .api()
+        .set_pickup_visible(id, Some(PlayerId(1)), true)
+        .expect("shown to its player");
+    assert_eq!(pickup_sync_to(&shown, addr(2), id.0), Some(true));
+    assert!(pickup_sync_to(&shown, addr(1), id.0).is_none());
+}
+
+#[test]
+fn a_pickup_for_one_player_goes_with_it_and_so_do_its_choices() {
+    let mut s = session();
+    let pos = [200.0, 0.0, 0.0];
+    two_players_at(&mut s, pos);
+    let spec = PickupSpec {
+        model: 1240,
+        pos,
+        ..Default::default()
+    };
+    let (own, _) = s
+        .api()
+        .add_pickup(PickupSpec {
+            viewer: Some(PlayerId(1)),
+            ..spec
+        })
+        .expect("valid pickup");
+    let (open, _) = s.api().add_pickup(spec).expect("valid pickup");
+    s.api()
+        .set_pickup_visible(open, Some(PlayerId(1)), false)
+        .expect("hidden");
+
+    s.closed(addr(2));
+    assert!(
+        matches!(s.api().set_pickup_position(own, pos), Err(ApiError::PickupNotFound(_))),
+        "removed with its player"
+    );
+
+    // A newcomer that takes id 1 neither gets the departed player's pickup nor inherits its hide.
+    assert_eq!(join(&mut s, addr(3)).id, PlayerId(1));
+    sync_pos(&mut s, 2, addr(3), pos);
+    let sends = s.tick();
+    assert_eq!(pickup_sync_to(&sends, addr(3), open.0), Some(true));
+    assert!(pickup_sync_to(&sends, addr(3), own.0).is_none());
+}
+
 #[test]
 fn streamed_state_does_not_survive_disconnect_on_id_reuse() {
     // The streamed-pickup set is per-player state dropped with the Client on disconnect, so a reused id starts
@@ -487,6 +742,7 @@ fn vehicle_streams_with_player_movement_and_not_across_id_reuse() {
                 clockwise: true,
                 variant: None,
                 dirt: None,
+                damage_proof: false,
             },
             WorldScope::default(),
         )

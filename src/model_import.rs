@@ -2141,8 +2141,8 @@ pub fn import(
         return Err(fail(format!("cannot write {resource}/resource.toml: {e}"), report));
     }
     let options = crate::resource::PrepareOptions {
-        storage_backend: None,
         image_cache,
+        ..Default::default()
     };
     if let Err(e) = crate::resource::ResourceHost::check_client(&dir, &options) {
         undo(&written);

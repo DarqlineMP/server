@@ -13,12 +13,13 @@ Everything it reads and writes is stored next to `resources/`:
 | `server_identity.rotation` | The signed record of identity key rotations, written by `rotate-identity`. |
 | `server_secrets.key` | The key that encrypts what resources seal in their storage, created on the first start. |
 | `bans.toml` | The ban list, updated when a resource adds or removes a ban. |
+| `roles.toml` | Who holds which [role](roles.md), updated when a role is given, taken away or ends. |
 | `data/` | Storage for resources that declare `[storage]`. |
 
-Back up `server_identity.key`, `server_identity.rotation`, `server_secrets.key` and `data/`. An update replaces the
+Back up `server_identity.key`, `server_identity.rotation`, `server_secrets.key`, `roles.toml` and `data/`. An update replaces the
 server binary and never touches these files or `resources/`.
 
-On Unix the server creates the key files and `bans.toml` readable by its own user only, and `data/` as a directory
+On Unix the server creates the key files, `bans.toml` and `roles.toml` readable by its own user only, and `data/` as a directory
 only that user can open. Files and folders that already exist keep their permissions.
 
 ### Resources run as trusted code
@@ -87,17 +88,20 @@ The server reads commands from standard input:
 | `status`, `uptime`, `version` | Shows the server version, uptime and current state. |
 | `perf` | Prints a [performance report](#performance-report) for the time since the previous one. |
 | `perf memory` | Prints the live memory of the resources' Lua states (see [Performance report](#performance-report)). |
-| `players` | Lists connected players. |
+| `players` | Lists connected players with their accounts and roles, and their addresses for a holder of `players_ip`. |
 | `password set <text>`, `password clear` | Sets or removes the join password until the server restarts; `server.toml` is not changed. |
 | `resource list` | Lists installed resources and shows which are running. |
 | `resource start <name>`, `resource stop <name>`, `resource reload <name>` | Starts, stops or restarts a resource. A start or restart reads the resource's files in the background and answers once the resource runs; a restart whose files fail keeps the running resource. |
-| `shutdown [reason]` | Stops all resources, waits for their pending storage writes and exits. |
+| `role list [<target>]`, `role add <target> <role> <minutes> [reason]`, `role remove <target> <role> [reason]` | Lists and changes the roles of accounts; see [Roles and rights](roles.md#handing-out-roles). |
+| `shutdown [reason]` | Stops all resources, waits for their pending storage writes and exits. A start or restart still reading its files starts nothing and answers that the server is stopping. |
 
 Ctrl-C and SIGTERM trigger the same shutdown as `shutdown`. Resources can register their own commands with
 [`dlmp.add_console_command`](../../resources/.types/dlmp.lua#dlmp.add_console_command).
 
 The same commands run from another machine through the [remote console](remote-console.md), for the operators the
-configuration lists.
+configuration lists, each line within the rights of the operator's [roles](roles.md). Players run them from the game
+with `/rcon <line>`, within the rights of their roles; `password` never runs from the game
+([The console from the game](roles.md#the-console-from-the-game)).
 
 ## Developer tools
 
@@ -218,7 +222,7 @@ time they start the launcher. From then on they can't join a server on the old r
 as incompatible.
 
 The server prints its version and protocol revision when it starts and on the `version` command:
-`DarqlineMP server v0.1.0-alpha.5 (build …), protocol v250`. In the launcher, **Settings** shows the revision of the
+`DarqlineMP server v0.1.0-alpha.6 (build …), protocol v261`. In the launcher, **Settings** shows the revision of the
 installed client, and a server's details show the server's revision next to it. The [protocol](../protocol/README.md)
 documents the current revision.
 

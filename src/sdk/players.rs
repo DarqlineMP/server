@@ -1,13 +1,14 @@
 //! Players: listing and lookup, spawn, vitals, money, position, skin, name tags, teams and chat.
 
+use std::fmt;
 use std::net::IpAddr;
 use std::time::Duration;
 
 use crate::event::SpectateTarget;
-use crate::ids::{PlayerId, TeamId, VehicleId};
+use crate::ids::{ObjectId, PlayerId, TeamId, VehicleId};
 use crate::players::PlayerLifeState;
 use crate::protocol::{
-    CHAT_BUBBLE_MAX_MS, CHAT_COLOR_DEFAULT, CHAT_LEN, CHAT_SEGMENTS, ChatSegment, MAX_AREA, MAX_MONEY,
+    CHAT_BUBBLE_MAX_MS, CHAT_COLOR_DEFAULT, CHAT_LEN, CHAT_SEGMENTS, CarrierKind, ChatSegment, MAX_AREA, MAX_MONEY,
     MAX_VITAL_REWARD, MAX_VITAL_SET, MAX_WANTED_LEVEL, MAX_WEAPON_AMMO, MIN_MONEY, NAME_LEN, NAMETAG_DEFAULT_DISTANCE,
     NAMETAG_TEXT_LEN, PLAYER_COLOR_DEFAULT, UI_COLOR_MAX, WEAPON_SKILL_COUNT, is_valid_weapon_type, pos_in_world,
     waypoint_ok,
@@ -17,6 +18,7 @@ use crate::roster::{
 };
 use crate::send::Send;
 use crate::spawn::SpawnPoint;
+use crate::text::{name_key, name_str};
 use crate::vitals::Vital;
 use crate::weapons::WeaponSlot;
 use crate::weapons::{self, WEAPON_SLOT_COUNT};
@@ -94,12 +96,67 @@ fn validate_team_fields(name: &str, color: u32) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// The most candidates a `FindPlayerError::Ambiguous` message names; the rest it counts.
+const FIND_PLAYER_CANDIDATES: usize = 5;
+
+/// Why `find_player` names no player.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FindPlayerError {
+    /// The text is empty or only spaces.
+    Empty,
+    /// The text is an id that no connected player has.
+    NoSuchId(String),
+    /// No connected player's name is or contains the text.
+    NoMatch(String),
+    /// The text is part of several names and the whole of none; their players by id.
+    Ambiguous {
+        text: String,
+        players: Vec<(PlayerId, String)>,
+    },
+}
+
+impl fmt::Display for FindPlayerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("no player id or name given"),
+            Self::NoSuchId(id) => write!(f, "no such player id {id}"),
+            Self::NoMatch(text) => write!(f, "no player name matches '{text}'"),
+            Self::Ambiguous { text, players } => {
+                write!(f, "'{text}' matches {} players: ", players.len())?;
+                for (i, (id, name)) in players.iter().take(FIND_PLAYER_CANDIDATES).enumerate() {
+                    let sep = if i == 0 { "" } else { ", " };
+                    write!(f, "{sep}{name} ({})", id.0)?;
+                }
+                match players.len().checked_sub(FIND_PLAYER_CANDIDATES) {
+                    Some(more) if more > 0 => write!(f, " and {more} more"),
+                    _ => Ok(()),
+                }
+            }
+        }
+    }
+}
+
 /// Read-only view of a team; its members are `team_players`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeamView {
     pub name: String,
     pub color: u32,
     pub friendly_fire: bool,
+}
+
+/// What a player stands on (`Api::player_carrier`): a vehicle, `carriage` n > 0 for the n-th carriage of its train, or an
+/// object, with the body's position in the carrier's axes (right, forward, up), m.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PlayerCarrier {
+    Vehicle {
+        vehicle: VehicleId,
+        carriage: u8,
+        offset: [f32; 3],
+    },
+    Object {
+        object: ObjectId,
+        offset: [f32; 3],
+    },
 }
 
 /// Read-only view of one connected player for lookup/list. Minimal on purpose: only fields a
@@ -115,6 +172,9 @@ pub struct PlayerView {
     pub spawned: bool,
     /// The player's game is paused (menu open), from its latest `PlayerSync`.
     pub paused: bool,
+    /// The time since its input last changed, by its accepted frames; a paused game shows none. See `player:idle_ms()`
+    /// in resources/.types/dlmp.lua.
+    pub idle: Duration,
     /// Last server-known position from the player's `PlayerSync`. Like `alive`, it is the
     /// latest relayed value, not a tick-accurate authoritative position.
     pub pos: [f32; 3],
@@ -133,10 +193,14 @@ pub struct PlayerView {
     pub fighting_style: u8,
     /// Server-owned headless state (`set_headless`); kept across skin changes, cleared by the respawn grant.
     pub headless: bool,
+    /// The damage classes the player is protected from (`set_damage_proof`, `DAMAGE_PROOF_*`).
+    pub damage_proof: u8,
     /// The gamemode's say, `set_visible`.
     pub visible: bool,
     /// The gamemode took the player's controls away (`set_frozen`).
     pub frozen: bool,
+    /// The controls the player may not use (`set_controls_enabled`, `CONTROL_*`).
+    pub disabled_controls: u16,
     /// Whether others see its nametag, unless a viewer has its own say (`set_nametag_visible_for`).
     pub nametag_visible: bool,
     /// The text its nametag shows instead of its name (`set_nametag_text`), zero-padded; empty shows the name.
@@ -241,11 +305,61 @@ pub const PLAYER_KEY_NAMES: [&str; 18] = [
     "nitro",
 ];
 
-/// Who gets a `ServerApi::send_chat` line.
+/// Who gets a `ServerApi::send_chat` or `ServerApi::send_message_to` line.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatRecipients {
     Everyone,
     Players(Vec<PlayerId>),
+}
+
+impl ChatRecipients {
+    fn includes(&self, id: PlayerId) -> bool {
+        match self {
+            Self::Everyone => true,
+            Self::Players(players) => players.contains(&id),
+        }
+    }
+}
+
+// A server message line of colored runs: the text field, the segment count and the segments (see `send_message_segments`).
+// The runs lose control and format characters as a chat line does: a NUL would end the text field early on the client,
+// before the ends of the runs, and a newline or a bidi override would fake another line.
+fn message_line(runs: &[(&str, Option<u32>)]) -> Result<([u8; CHAT_LEN], u8, [ChatSegment; CHAT_SEGMENTS]), ApiError> {
+    let mut buf = [0u8; CHAT_LEN];
+    let mut segments = [ChatSegment::default(); CHAT_SEGMENTS];
+    let mut segment_count = 0;
+    let mut len = 0;
+    let colored = runs.iter().any(|(_, color)| color.is_some());
+    let runs: Vec<(String, Option<u32>)> = runs
+        .iter()
+        .map(|(text, color)| (crate::text::strip_controls(text), *color))
+        .filter(|(text, _)| !text.is_empty())
+        .collect();
+    if runs.len() > CHAT_SEGMENTS {
+        return Err(ApiError::TooManyChatSegments(runs.len()));
+    }
+    if let Some(c) = runs.iter().find_map(|(_, color)| color.filter(|&c| c > UI_COLOR_MAX)) {
+        return Err(ApiError::InvalidUiColor(c));
+    }
+    for (text, color) in runs {
+        let mut n = text.len().min(CHAT_LEN - len);
+        while n > 0 && !text.is_char_boundary(n) {
+            n -= 1; // back off to a UTF-8 boundary so the truncated tail stays valid
+        }
+        buf[len..len + n].copy_from_slice(&text.as_bytes()[..n]);
+        len += n;
+        if colored && n > 0 {
+            segments[segment_count] = ChatSegment {
+                end: len as u16, // len <= CHAT_LEN
+                color: color.unwrap_or(CHAT_COLOR_DEFAULT),
+            };
+            segment_count += 1;
+        }
+        if n < text.len() {
+            break;
+        }
+    }
+    Ok((buf, segment_count as u8, segments)) // segment_count <= CHAT_SEGMENTS
 }
 
 // Grant validation: a weapon must be givable (in range and outside 19..=21) so it never reaches the client's weapon
@@ -286,6 +400,7 @@ fn view_from(s: PlayerSummary) -> PlayerView {
         alive: s.alive,
         spawned: s.spawned,
         paused: s.paused,
+        idle: s.idle,
         pos: s.pos,
         health: s.health,
         armor: s.armor,
@@ -293,8 +408,10 @@ fn view_from(s: PlayerSummary) -> PlayerView {
         walking_style: s.walk_style,
         fighting_style: s.fight_style,
         headless: s.headless,
+        damage_proof: s.damage_proof,
         visible: s.visible,
         frozen: s.frozen,
+        disabled_controls: s.disabled_controls,
         nametag_visible: s.nametag.visible,
         nametag_text: s.nametag.text,
         nametag_distance: s.nametag.distance,
@@ -394,6 +511,48 @@ impl ServerApi<'_> {
         self.roster.player_summary(id.0).map(view_from)
     }
 
+    /// The connected player a command argument names. Text of digits alone is an id, so a name made of digits is
+    /// reached by its id. Other text is a name compared as `text::name_key` does (case aside, `_` for a space): the whole
+    /// name first, then the part of exactly one name.
+    pub fn find_player(&self, text: &str) -> Result<PlayerId, FindPlayerError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(FindPlayerError::Empty);
+        }
+        if text.bytes().all(|b| b.is_ascii_digit()) {
+            return text
+                .parse()
+                .ok()
+                .map(PlayerId)
+                .filter(|&id| self.player(id).is_some())
+                .ok_or_else(|| FindPlayerError::NoSuchId(text.to_string()));
+        }
+        let key = name_key(text);
+        let mut named: Vec<(PlayerId, String, String)> = self
+            .players()
+            .into_iter()
+            .map(|view| {
+                let name = name_str(&view.name);
+                (view.id, name_key(&name), name)
+            })
+            .collect();
+        if let Some(&(id, ..)) = named.iter().find(|(_, held, _)| *held == key) {
+            return Ok(id);
+        }
+        named.retain(|(_, held, _)| held.contains(&key));
+        match named.as_slice() {
+            [] => Err(FindPlayerError::NoMatch(text.to_string())),
+            [(id, ..)] => Ok(*id),
+            _ => {
+                named.sort_by_key(|(id, ..)| id.0);
+                Err(FindPlayerError::Ambiguous {
+                    text: text.to_string(),
+                    players: named.into_iter().map(|(id, _, name)| (id, name)).collect(),
+                })
+            }
+        }
+    }
+
     /// What a connected player is doing in the world.
     pub fn player_life_state(&self, id: PlayerId) -> Option<PlayerLifeState> {
         self.roster.player_life_state(id.0)
@@ -413,6 +572,22 @@ impl ServerApi<'_> {
     /// The living player this player aims at and is shown to, per its latest frame.
     pub fn player_aim_target(&self, id: PlayerId) -> Option<PlayerId> {
         self.roster.player_aim_target(id.0).map(PlayerId)
+    }
+
+    /// The vehicle or object the player stands on, as its latest frame named it and the server took it (ADR 0128).
+    pub fn player_carrier(&self, id: PlayerId) -> Option<PlayerCarrier> {
+        let carrier = self.roster.player_carrier(id.0)?;
+        Some(match carrier.kind {
+            CarrierKind::Vehicle { carriage } => PlayerCarrier::Vehicle {
+                vehicle: VehicleId(carrier.id),
+                carriage,
+                offset: carrier.offset,
+            },
+            CarrierKind::Object => PlayerCarrier::Object {
+                object: ObjectId(carrier.id),
+                offset: carrier.offset,
+            },
+        })
     }
 
     /// Sets a player's server-owned wanted level (0..=6), delivered on its reliable lane. Rejects an
@@ -438,13 +613,16 @@ impl ServerApi<'_> {
     }
 
     /// Teleports a player (the client applies it and settles streaming). Validates the point like a spawn point. `area`
-    /// is also the destination interior, so the player's scope follows it. Returns the teleport plus pickup stream deltas.
+    /// is also the destination interior, so the player's scope follows it. Refused (`PlayerNotAlive`) from the player's
+    /// death, counted or reported, until its client confirms the respawn: the respawn point is `set_respawn`'s. Returns
+    /// the teleport plus pickup stream deltas.
     pub fn teleport(&mut self, id: PlayerId, pos: [f32; 3], heading: f32, area: i32) -> Result<Vec<Send>, ApiError> {
         check_spawn_point(&SpawnPoint {
             pos,
             heading,
             interior: area,
         })?;
+        self.check_teleport(id)?;
         self.roster
             .teleport(id.0, pos, heading, area, false)
             .map_err(ApiError::reliable(id))
@@ -464,9 +642,19 @@ impl ServerApi<'_> {
             heading,
             interior: area,
         })?;
+        self.check_teleport(id)?;
         self.roster
             .teleport(id.0, pos, heading, area, true)
             .map_err(ApiError::reliable(id))
+    }
+
+    // A teleport reaches only a player who is not dead: its client drops one that arrives before its respawn.
+    fn check_teleport(&self, id: PlayerId) -> Result<(), ApiError> {
+        match self.roster.takes_teleport(id.0) {
+            None => Err(ApiError::PlayerNotFound(id)),
+            Some(false) => Err(ApiError::PlayerNotAlive(id)),
+            Some(true) => Ok(()),
+        }
     }
 
     /// The waypoint (x, y) on the player's map: the last its client reported or `set_waypoint` put there.
@@ -785,39 +973,24 @@ impl ServerApi<'_> {
     /// The same line built of colored runs (`None` = the theme's text color, else 0xRRGGBB); at most `CHAT_SEGMENTS`, empty
     /// runs do not count. The line is truncated like `send_message`, runs past the cut are dropped.
     pub fn send_message_segments(&mut self, id: PlayerId, runs: &[(&str, Option<u32>)]) -> Result<Send, ApiError> {
-        let mut buf = [0u8; CHAT_LEN];
-        let mut segments = [ChatSegment::default(); CHAT_SEGMENTS];
-        let mut segment_count = 0;
-        let mut len = 0;
-        let colored = runs.iter().any(|(_, color)| color.is_some());
-        let runs: Vec<_> = runs.iter().filter(|(text, _)| !text.is_empty()).collect();
-        if runs.len() > CHAT_SEGMENTS {
-            return Err(ApiError::TooManyChatSegments(runs.len()));
-        }
-        if let Some(c) = runs.iter().find_map(|(_, color)| color.filter(|&c| c > UI_COLOR_MAX)) {
-            return Err(ApiError::InvalidUiColor(c));
-        }
-        for (text, color) in runs {
-            let mut n = text.len().min(CHAT_LEN - len);
-            while n > 0 && !text.is_char_boundary(n) {
-                n -= 1; // back off to a UTF-8 boundary so the truncated tail stays valid
-            }
-            buf[len..len + n].copy_from_slice(&text.as_bytes()[..n]);
-            len += n;
-            if colored && n > 0 {
-                segments[segment_count] = ChatSegment {
-                    end: len as u16, // len <= CHAT_LEN
-                    color: color.unwrap_or(CHAT_COLOR_DEFAULT),
-                };
-                segment_count += 1;
-            }
-            if n < text.len() {
-                break;
-            }
-        }
+        let (text, segment_count, segments) = message_line(runs)?;
         self.roster
-            .send_message(id.0, buf, segment_count as u8, segments)
+            .send_message(id.0, text, segment_count, segments)
             .map_err(ApiError::reliable(id))
+    }
+
+    /// The `send_message_segments` line to the players who hold the listed ids now (an id is reused once its player
+    /// leaves), each on its own stream. An id nobody holds is skipped, a duplicate gets one line, a full queue skips that
+    /// recipient; only an invalid line fails.
+    pub fn send_message_to(
+        &mut self,
+        recipients: &ChatRecipients,
+        runs: &[(&str, Option<u32>)],
+    ) -> Result<Vec<Send>, ApiError> {
+        let (text, segment_count, segments) = message_line(runs)?;
+        Ok(self
+            .roster
+            .send_message_to(text, segment_count, segments, |id| recipients.includes(PlayerId(id))))
     }
 
     /// Default chat broadcast to everyone including the sender, attributed; called by `event_dispatch` for uncancelled lines.
@@ -846,13 +1019,11 @@ impl ServerApi<'_> {
             n -= 1;
         }
         buf[..n].copy_from_slice(&clean.as_bytes()[..n]);
-        let to = |id| match recipients {
-            ChatRecipients::Everyone => true,
-            ChatRecipients::Players(players) => players.contains(&PlayerId(id)),
-        };
         Ok(self
             .roster
-            .send_chat(sender.0, summary.name, summary.nametag.color, buf, to)
+            .send_chat(sender.0, summary.name, summary.nametag.color, buf, |id| {
+                recipients.includes(PlayerId(id))
+            })
             .into_iter()
             .collect())
     }

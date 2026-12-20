@@ -21,6 +21,7 @@ mod marshal;
 mod ownership;
 mod patterns;
 mod registry;
+mod settings;
 mod stdlib;
 mod tasks;
 
@@ -114,6 +115,8 @@ pub enum ResourceError {
     NotReloadable,
     /// Its storage namespace did not open or a migration failed (ADR 0054).
     Storage(String),
+    /// The operator's values of its settings did not read or do not fit what it declares (ADR 0130).
+    Settings(String),
 }
 
 impl std::fmt::Display for ResourceError {
@@ -144,6 +147,7 @@ impl std::fmt::Display for ResourceError {
             }
             ResourceError::NotReloadable => write!(f, "resource has no on-disk directory to reload from"),
             ResourceError::Storage(m) => write!(f, "storage: {m}"),
+            ResourceError::Settings(m) => write!(f, "settings: {m}"),
         }
     }
 }
@@ -169,10 +173,16 @@ struct ResourceEntry {
 struct StartSpec {
     dependencies: Vec<String>,
     exports: Vec<String>,
+    /// The short names of the events it raises (ADR 0129).
+    events: Vec<String>,
+    /// The short names of the rights it checks (ADR 0132).
+    rights: Vec<String>,
     dir: Option<PathBuf>,
     client: Option<ClientResource>,
     /// The migrations of a resource with `[storage]`.
     storage: Option<Vec<Migration>>,
+    /// The values its settings take in this run (ADR 0130).
+    settings: std::collections::BTreeMap<String, settings::Value>,
 }
 
 /// A resource read from disk and checked, ready to start (`ResourceHost::prepare`); it holds no Lua, so it may be made on
@@ -201,6 +211,9 @@ pub struct PrepareOptions {
     pub storage_backend: Option<&'static str>,
     /// Where compiled model images are kept between starts; None compiles every image.
     pub image_cache: Option<PathBuf>,
+    /// The server config whose `[resources.settings]` gives the operator's values of resource settings (ADR 0130); None
+    /// starts every resource with its defaults.
+    pub settings_file: Option<PathBuf>,
 }
 
 /// What the handlers of a refusable event decided; `reason` is the first one a refusing handler gave.
@@ -238,6 +251,8 @@ pub struct ResourceHost {
     auth_resource: Option<String>,
     /// Where compiled model images are kept between starts (ADR 0074); None compiles every image at every start.
     image_cache: Option<PathBuf>,
+    /// The server config each start reads the operator's values of the resource's settings from (ADR 0130).
+    settings_file: Option<PathBuf>,
     /// The resources' Lua time since the last `perf` report.
     lua_clock: LuaClock,
     /// Last field: dropped after the VMs, it waits for the writes they queued.
@@ -251,8 +266,9 @@ impl Default for ResourceHost {
 }
 
 /// What the callback context is made of, once per VM: the `dlmp` table the bindings made, its keys, the resource's own
-/// element and the names of the events the VM heard so far. The context is written raw into that table, never through
-/// the globals or a metamethod: both are the resource's to change, and code they would run here has no time limit.
+/// element, its watchdog and the names of the events the VM heard so far. The context is written raw into that table,
+/// never through the globals or a metamethod: both are the resource's to change, and code they would run here has no
+/// time limit.
 struct ContextValues {
     dlmp: Table,
     event_name: mlua::LuaString,
@@ -260,6 +276,7 @@ struct ContextValues {
     this_resource: mlua::LuaString,
     resource: Value,
     resource_name: String,
+    watchdog: Watchdog,
     events: RefCell<HashMap<String, mlua::LuaString>>,
 }
 
@@ -275,7 +292,7 @@ impl ContextValues {
 }
 
 /// Keeps the `dlmp` table of resource `rid` for its callback context. The bindings call it once, as they install it.
-fn install_context(lua: &Lua, rid: ResourceId, name: &str, dlmp: &Table) -> mlua::Result<()> {
+fn install_context(lua: &Lua, rid: ResourceId, name: &str, dlmp: &Table, watchdog: &Watchdog) -> mlua::Result<()> {
     let values = ContextValues {
         dlmp: dlmp.clone(),
         event_name: lua.create_string("event_name")?,
@@ -283,6 +300,7 @@ fn install_context(lua: &Lua, rid: ResourceId, name: &str, dlmp: &Table) -> mlua
         this_resource: lua.create_string("this_resource")?,
         resource: LuaElement(ElementId::Resource(rid)).into_lua(lua)?,
         resource_name: name.to_string(),
+        watchdog: watchdog.clone(),
         events: RefCell::default(),
     };
     lua.set_app_data(values);
@@ -296,11 +314,50 @@ pub(crate) fn this_resource_name(lua: &Lua) -> mlua::Result<String> {
         .ok_or_else(|| mlua::Error::RuntimeError("callback context values are missing".into()))
 }
 
-/// The `dlmp` table of the VM as the bindings installed it.
-fn context_table(lua: &Lua) -> mlua::Result<Table> {
+/// The watchdog of the resource whose VM this is: the time limit a call into it from another resource runs under.
+fn vm_watchdog(lua: &Lua) -> mlua::Result<Watchdog> {
     lua.app_data_ref::<ContextValues>()
-        .map(|values| values.dlmp.clone())
+        .map(|values| values.watchdog.clone())
         .ok_or_else(|| mlua::Error::RuntimeError("callback context values are missing".into()))
+}
+
+/// The callback context of a VM that another resource calls into (an export, an event between resources): set on
+/// `enter`, with the VM's own resource as `dlmp.this_resource`, and the context it replaced put back on drop, since the
+/// VM may be inside a callback of its own.
+struct NestedContext {
+    dlmp: Table,
+    event_name: Value,
+    source: Value,
+    this_resource: Value,
+}
+
+impl NestedContext {
+    // Raw, on the table the bindings installed: this runs outside the callee's time limit, where no code of the
+    // resource may run.
+    fn enter(lua: &Lua, event: Option<&str>, source: Option<ElementId>) -> mlua::Result<NestedContext> {
+        let values = lua
+            .app_data_ref::<ContextValues>()
+            .ok_or_else(|| mlua::Error::RuntimeError("callback context values are missing".into()))?;
+        let saved = NestedContext {
+            dlmp: values.dlmp.clone(),
+            event_name: values.dlmp.raw_get(&values.event_name)?,
+            source: values.dlmp.raw_get(&values.source)?,
+            this_resource: values.dlmp.raw_get(&values.this_resource)?,
+        };
+        let event = event.map(|e| values.event(lua, e)).transpose()?;
+        values.dlmp.raw_set(&values.event_name, event)?;
+        values.dlmp.raw_set(&values.source, source.map(LuaElement))?;
+        values.dlmp.raw_set(&values.this_resource, &values.resource)?;
+        Ok(saved)
+    }
+}
+
+impl Drop for NestedContext {
+    fn drop(&mut self) {
+        let _ = self.dlmp.raw_set("event_name", self.event_name.clone());
+        let _ = self.dlmp.raw_set("source", self.source.clone());
+        let _ = self.dlmp.raw_set("this_resource", self.this_resource.clone());
+    }
 }
 
 /// Exposes the callback context for the duration of a dispatch:

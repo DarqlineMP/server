@@ -5,15 +5,11 @@ local spawn = require("spawn")
 
 local M = {}
 
-M.MODELS = {
-    { model = 560, name = "Sultan" },
-    { model = 411, name = "Infernus" },
-    { model = 429, name = "Banshee" },
-    { model = 402, name = "Buffalo" },
-    { model = 579, name = "Huntley" },
-    { model = 522, name = "NRG-500" },
-    { model = 468, name = "Sanchez" },
-}
+-- The models the garage offers, each with its name.
+M.MODELS = {}
+for i, model in ipairs({ 560, 411, 429, 402, 579, 522, 468 }) do
+    M.MODELS[i] = { model = model, name = dlmp.vehicle_model_info(model).name }
+end
 
 -- By player id: the vehicle the player owns, and the model it last took.
 local vehicles = {}

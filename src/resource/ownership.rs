@@ -9,6 +9,7 @@ use crate::event::EditEntity;
 use crate::sdk::{
     ActorId, ApiError, BlipId, BuildingRemovalId, CheckpointId, ColshapeId, GangZoneId, LabelId, MarkerId, ObjectId,
     PickupId, SeaLevelId, ServerApi, SoundId, TeamId, VehicleId, VoiceChannelId, WorldGravityId, WorldMarkerId,
+    WorldWeaponId,
 };
 use crate::session::Send;
 
@@ -66,6 +67,7 @@ owned_kinds! {
     Colshape(ColshapeId) => remove_colshape,
     Object(ObjectId) => remove_object,
     Actor(ActorId) => remove_actor,
+    WorldWeapon(WorldWeaponId) => remove_world_weapon,
     Sound(SoundId) => remove_sound,
     Team(TeamId) => remove_team,
     VoiceChannel(VoiceChannelId) => remove_voice_channel,

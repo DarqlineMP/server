@@ -1,7 +1,8 @@
 # DarqlineMP server configuration.
 #
-# The server reads this file once at start from the folder that holds `resources/`. Every value below is the built-in
-# default, so a missing file or key behaves exactly like this file. Each value can also be set by an environment variable
+# The server reads this file once at start from the folder that holds `resources/`; only `[resources.settings]` is read
+# again, whenever a resource starts. Every value below is the built-in default, so a missing file or key behaves exactly
+# like this file. Each value can also be set by an environment variable
 # (shown next to it), which wins over the file; the ports given on the command line (`darqlinemp-server
 # [game_port [client_files_port]]`) win over both.
 #
@@ -20,6 +21,22 @@ max_players = 1000
 # they prove they know it. Change it while running with `password set <text>` / `password clear` or Lua.
 # Env: DARQLINEMP_PASSWORD
 password = ""
+
+# What the launcher's server list shows besides the name, the mode and the players; empty shows nothing. A resource
+# sets the map with `dlmp.set_map_text`.
+#
+# Languages spoken on the server: up to 48 bytes of printable text, as English names separated by commas
+# ("English, Russian"), which the launcher's language filter reads. A listed server shows the language of its list entry.
+# Env: DARQLINEMP_LANGUAGE
+language = ""
+
+# Website: an https:// link to a domain name, at most 128 bytes, such as "https://example.org/forum".
+# Env: DARQLINEMP_WEBSITE
+website = ""
+
+# Discord invite: "https://discord.gg/<code>" or "https://discord.com/invite/<code>".
+# Env: DARQLINEMP_DISCORD
+discord = ""
 
 [network]
 # UDP port of the game: 1..65535.
@@ -59,6 +76,14 @@ limit_local_connections = false
 # Env: DARQLINEMP_RESOURCES_STARTUP (comma-separated, e.g. "accounts,demo,sandbox"; empty starts none)
 startup = ["accounts", "demo"]
 
+# Values of the settings a resource declares under `[settings]` in its `resource.toml`, one table per resource, named
+# after its folder; a setting without a value here takes the resource's default. A table for a resource that is not
+# installed stops the server. A key the resource does not declare, a value of the wrong type or outside the setting's
+# range keeps that resource from starting. Each start of a resource reads its table again, so `resource reload <name>`
+# applies a change without a server restart. Not settable by environment.
+# [resources.settings.local_chat]
+# say_distance = 30
+
 [auth]
 # The resource that decides who gets in (logins, accounts, whitelists). Until it accepts a connection, the other
 # resources do not see that player. Unset or empty lets everyone in as a guest. The name must be in
@@ -81,14 +106,30 @@ timeout_seconds = 120
 # origin = "http://127.0.0.1:8090"
 # public_key = "..."
 
+# Roles of staff (docs/server/roles.md): up to 128, each named [a-z0-9_-], 1..32 bytes, with `rights` (the server's
+# rights, "<resource>:<right>" or "*" for every right), `rank` (1..100 for a staff level; a role without one adds rights
+# only), `includes` (roles whose rights and grants it has too; only a higher rank includes a role with a rank), `grants`
+# (the roles its holders may hand out with `role add`, or "*") and `confirm` (it acts only once the auth resource
+# confirms the session). Who holds which role is kept in roles.toml. Not settable by environment.
+# [roles.moderator]
+# rank = 20
+# rights = ["players", "info", "demo:ban", "demo:unban"]
+#
+# [roles.admin]
+# rank = 30
+# includes = ["moderator"]
+# rights = ["demo:ban_permanent", "demo:ban_ip", "players_ip", "resources_view", "roles_view"]
+# grants = ["moderator"]
+
 # Operators of the remote console: up to 16, each `name` ([a-z0-9_-], 1..32 bytes), `token_sha256` (SHA-256 of the
-# operator's token, 64 hex digits) and `allow` (the console commands the operator may run, or ["*"] for all of them).
-# `darqlinemp-server operator-token` makes a token and prints the entry for it; `darqlinemp-server rcon` is the console
-# client. Without an entry nobody can use the remote console. Not settable by environment.
+# operator's token, 64 hex digits) and `roles` (roles from [roles] above, at most one with a rank; their rights decide
+# which console lines the operator may run). `darqlinemp-server operator-token` makes a token and prints the entry for
+# it; `darqlinemp-server rcon` is the console client. Without an entry nobody can use the remote console. Not settable by
+# environment.
 # [[operators]]
 # name = "admin"
 # token_sha256 = "..."
-# allow = ["players", "status", "resource"]
+# roles = ["admin"]
 
 [storage]
 # Where resources keep their data (`dlmp.db`): "sqlite" keeps one file per resource in `data/` next to `resources/`;

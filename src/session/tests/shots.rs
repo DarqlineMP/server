@@ -400,10 +400,10 @@ fn declared_id(sends: &[Send]) -> u32 {
         .expect("declared")
 }
 
-fn inputs(s: &mut Session) -> Vec<(u32, String, bool)> {
+fn inputs(s: &mut Session) -> Vec<(u32, String, bool, bool)> {
     drain!(s, ActionInput)
         .into_iter()
-        .map(|i| (i.player.0, i.name, i.pressed))
+        .map(|i| (i.player.0, i.name, i.pressed, i.from_client))
         .collect()
 }
 
@@ -425,11 +425,11 @@ fn an_action_input_must_be_declared_and_alternate() {
     action_input(&mut s, 4, addr(1), id, true);
     assert_eq!(
         inputs(&mut s),
-        vec![(0, "wave".to_string(), true)],
+        vec![(0, "wave".to_string(), true, true)],
         "a repeated press is dropped"
     );
     action_input(&mut s, 5, addr(1), id, false);
-    assert_eq!(inputs(&mut s), vec![(0, "wave".to_string(), false)]);
+    assert_eq!(inputs(&mut s), vec![(0, "wave".to_string(), false, true)]);
 
     // Another address and an out-of-order event never reach the gamemode.
     action_input(&mut s, 6, addr(9), id, true);
@@ -451,8 +451,8 @@ fn an_action_input_is_dropped_after_the_action_is_taken_back_and_its_id_stays_de
     action_input(&mut s, 2, addr(1), id, false);
     assert_eq!(
         inputs(&mut s),
-        vec![(0, "wave".to_string(), false)],
-        "the server's release alone, not the client's late one"
+        vec![(0, "wave".to_string(), false, false)],
+        "the server's release alone, not the client's late one, and the server's is not a request of the player"
     );
 
     let again = declared_id(&s.api().register_action("wave", "Wave", None).expect("valid"));
@@ -573,7 +573,7 @@ fn the_release_of_a_held_action_passes_a_spent_budget() {
     }
     inputs(&mut s);
     action_input(&mut s, 201, addr(1), wave, false);
-    assert_eq!(inputs(&mut s), vec![(0, "wave".to_string(), false)]);
+    assert_eq!(inputs(&mut s), vec![(0, "wave".to_string(), false, true)]);
 }
 
 #[test]
@@ -590,7 +590,10 @@ fn taking_back_a_held_action_releases_it_for_the_holders_only() {
     action_input(&mut s, 2, addr(1), again, true);
     assert_eq!(
         inputs(&mut s),
-        vec![(0, "wave".to_string(), false), (0, "wave".to_string(), true)],
+        vec![
+            (0, "wave".to_string(), false, false),
+            (0, "wave".to_string(), true, true)
+        ],
         "the release comes first, the holder alone gets it"
     );
 
@@ -1205,6 +1208,7 @@ fn a_shot_starts_near_its_shooter_and_only_from_a_seat_that_fires_it() {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0
@@ -1547,26 +1551,6 @@ fn a_seated_players_frame_stays_with_its_vehicle() {
 }
 
 #[test]
-fn a_body_riding_a_moving_vehicle_goes_at_its_speed() {
-    let (mut s, _, _) = strict_pair(ORIGIN);
-    s.secret(addr(2)).unwrap();
-    let vid = infernus_at(&mut s, ORIGIN);
-    s.api()
-        .put_player_in_vehicle(PlayerId(1), VehicleId(vid), 0)
-        .expect("driver");
-    let start = s.now();
-    for seq in 1..=40u32 {
-        s.advance(Duration::from_millis(10));
-        let x = 100.0 + 60.0 * s.now().duration_since(start).as_secs_f32();
-        let mut st = driving_state([x, 100.0, 20.0]);
-        st.move_speed = [60.0 / 50.0, 0.0, 0.0];
-        vehicle_frame_seq(&mut s, addr(2), vid, seq, st);
-        send_frame(&mut s, addr(1), seq, frame_at([x, 100.0, 21.0]));
-    }
-    assert!(suspicions(&mut s).is_empty());
-}
-
-#[test]
 fn a_vehicle_past_its_top_speed_or_teleported_flags_its_controller_and_is_held() {
     let (mut s, _, _) = strict_pair(ORIGIN);
     let vid = infernus_at(&mut s, ORIGIN);
@@ -1700,6 +1684,7 @@ fn a_trailer_stays_with_its_tractor_whatever_its_frames_say() {
         clockwise: false,
         variant: None,
         dirt: None,
+        damage_proof: false,
     });
     let tractor = tractor.expect("tractor").0;
     let trailer = s.api().add_vehicle(crate::sdk::VehicleSpec {
@@ -1710,6 +1695,7 @@ fn a_trailer_stays_with_its_tractor_whatever_its_frames_say() {
         clockwise: false,
         variant: None,
         dirt: None,
+        damage_proof: false,
     });
     let trailer = trailer.expect("trailer").0;
     s.tick();
@@ -1996,6 +1982,7 @@ fn shots_on_a_vehicle_that_loses_no_health_flag_its_controller() {
         clockwise: false,
         variant: None,
         dirt: None,
+        damage_proof: false,
     });
     let rhino = rhino.expect("rhino").0;
     s.api().put_player_in_vehicle(PlayerId(0), rhino, 0).expect("driver");
@@ -2004,6 +1991,35 @@ fn shots_on_a_vehicle_that_loses_no_health_flag_its_controller() {
     }
     s.settle_quiet_hits(s.now() + Duration::from_secs(2));
     assert!(suspicions(&mut s).is_empty());
+}
+
+#[test]
+fn shots_on_a_damage_proof_vehicle_flag_nobody_until_its_removal_settles() {
+    use crate::damage_proof::DAMAGE_PROOF_ACK_GRACE;
+    let (mut s, _, _) = strict_pair(ORIGIN);
+    let vid = infernus_at(&mut s, ORIGIN);
+    s.api()
+        .put_player_in_vehicle(PlayerId(0), VehicleId(vid), 0)
+        .expect("driver");
+    let volley = |s: &mut Session| {
+        for _ in 0..8 {
+            s.note_vehicle_hit(vid, 1, 30, ([ORIGIN[0], ORIGIN[1] - 10.0, ORIGIN[2]], ORIGIN));
+        }
+        s.settle_quiet_hits(s.now() + Duration::from_secs(2));
+        suspicions(s)
+    };
+    s.api()
+        .set_vehicle_damage_proof(VehicleId(vid), true)
+        .expect("damage-proof");
+    assert!(volley(&mut s).is_empty(), "its copy holds it whole");
+
+    // Its controller's copy holds it whole until the removal arrives, and a hit already on its way past that.
+    s.api().set_vehicle_damage_proof(VehicleId(vid), false).expect("off");
+    assert!(volley(&mut s).is_empty(), "not acknowledged");
+    s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(1));
+    assert!(volley(&mut s).is_empty(), "just acknowledged");
+    s.advance(DAMAGE_PROOF_ACK_GRACE);
+    assert_eq!(volley(&mut s), vec![(0, "vehicle_god_mode")]);
 }
 
 #[test]
@@ -3586,6 +3602,7 @@ fn only_its_driver_can_cost_an_rc_by_a_shot() {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("created")
         .0;

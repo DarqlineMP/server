@@ -15317,7 +15317,7 @@
  {
   "kind": "weapon",
   "id": 10,
-  "name": "Dildo",
+  "name": "Purple Dildo",
   "model": "gun_dildo1",
   "model_id": 321,
   "file": "weapon/10.webp"
@@ -15341,7 +15341,7 @@
  {
   "kind": "weapon",
   "id": 13,
-  "name": "Vibrator",
+  "name": "Silver Vibrator",
   "model": "gun_vibe2",
   "model_id": 324,
   "file": "weapon/13.webp"
@@ -15501,7 +15501,7 @@
  {
   "kind": "weapon",
   "id": 36,
-  "name": "Heat Seaker",
+  "name": "Heat Seeker",
   "model": "heatseek",
   "model_id": 360,
   "file": "weapon/36.webp"
@@ -15533,7 +15533,7 @@
  {
   "kind": "weapon",
   "id": 40,
-  "name": "Bomb",
+  "name": "Detonator",
   "model": "bomb",
   "model_id": 364,
   "file": "weapon/40.webp"

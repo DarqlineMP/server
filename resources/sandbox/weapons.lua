@@ -3,33 +3,41 @@
 local util = require("util")
 local report = util.report
 
-dlmp.add_command_handler("weapon", function(player, weapon, ammo)
-    local w = tonumber(weapon)
+-- A name with spaces is typed with `_` in place of each one: a word after the name is an argument, so a non-number
+-- there or a word too many is refused rather than read as the default or dropped.
+dlmp.add_command_handler("weapon", function(player, weapon, ammo, extra)
+    if not weapon or (ammo and not tonumber(ammo)) or extra then
+        player:send_message("usage: /weapon <type 1..46 or name, _ for spaces> [ammo]")
+        return true
+    end
+    local w = util.find_weapon(player, weapon)
     if w then
         report(player, player:give_weapon(w, tonumber(ammo) or 100, true))
-    else
-        player:send_message("usage: /weapon <type 1..46> [ammo]")
     end
     return true
 end)
 
-dlmp.add_command_handler("takeweapon", function(player, weapon)
-    local w = tonumber(weapon)
+dlmp.add_command_handler("takeweapon", function(player, weapon, extra)
+    if not weapon or extra then
+        player:send_message("usage: /takeweapon <type 1..46 or name, _ for spaces>")
+        return true
+    end
+    local w = util.find_weapon(player, weapon)
     if w then
         report(player, player:take_weapon(w))
-    else
-        player:send_message("usage: /takeweapon <type 1..46>")
     end
     return true
 end)
 
-dlmp.add_command_handler("setammo", function(player, weapon, ammo, clip)
-    local w = tonumber(weapon)
+dlmp.add_command_handler("setammo", function(player, weapon, ammo, clip, extra)
     local a = tonumber(ammo)
-    if w and a then
+    if not weapon or not a or (clip and not tonumber(clip)) or extra then
+        player:send_message("usage: /setammo <type 1..46 or name, _ for spaces> <ammo> [clip]")
+        return true
+    end
+    local w = util.find_weapon(player, weapon)
+    if w then
         report(player, player:set_ammo(w, a, tonumber(clip)))
-    else
-        player:send_message("usage: /setammo <type 1..46> <ammo> [clip]")
     end
     return true
 end)
@@ -158,4 +166,76 @@ end)
 
 dlmp.add_event_handler("player_weapon_switch", dlmp.root, function(player, previous, current)
     player:send_message(string.format("weapon %d -> %d", previous, current))
+end)
+
+-- The caller's world weapon, by caller id: /turret places it, again takes it away.
+local turrets = {}
+
+-- /turret [weapon 22..34, 38] [player]: a weapon 6 m ahead of the caller firing at a player (default the caller);
+-- again, takes it away. /turretshot fires it once; /turretstop stops it firing.
+dlmp.add_command_handler("turret", function(player, weapon, who)
+    local own = turrets[player:id()]
+    if own then
+        dlmp.destroy_weapon(own)
+        turrets[player:id()] = nil
+        player:send_message("turret removed")
+        return true
+    end
+    local target = util.find_player(player, who, player)
+    if not target then
+        return true
+    end
+    local x, y, z = player:position()
+    local h = math.rad(player:heading() or 0)
+    local turret, err = dlmp.create_weapon({
+        weapon = tonumber(weapon) or 31,
+        x = x - math.sin(h) * 6.0,
+        y = y + math.cos(h) * 6.0,
+        z = z + 0.5,
+        virtual_world = player:virtual_world(),
+        interior = player:interior(),
+    })
+    if not turret then
+        report(player, nil, err)
+        return true
+    end
+    turrets[player:id()] = turret
+    turret:aim_at(target)
+    report(player, turret:set_firing(true))
+    return true
+end)
+
+dlmp.add_command_handler("turretshot", function(player)
+    local own = turrets[player:id()]
+    if own then
+        own:set_firing(false)
+        report(player, own:fire())
+    else
+        player:send_message("no turret: /turret")
+    end
+    return true
+end)
+
+dlmp.add_command_handler("turretstop", function(player)
+    local own = turrets[player:id()]
+    if own then
+        report(player, own:set_firing(false))
+    else
+        player:send_message("no turret: /turret")
+    end
+    return true
+end)
+
+dlmp.add_event_handler("player_disconnect", dlmp.root, function(player)
+    local own = turrets[player:id()]
+    if own then
+        dlmp.destroy_weapon(own)
+        turrets[player:id()] = nil
+    end
+end)
+
+dlmp.add_event_handler("player_damage", dlmp.root, function(victim, attacker, weapon, part, amount, shooter)
+    if shooter and tostring(shooter):find("^weapon:") then
+        victim:send_message(("hit by %s: weapon %d, %.1f"):format(tostring(shooter), weapon, amount))
+    end
 end)

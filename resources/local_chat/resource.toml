@@ -3,3 +3,10 @@ type = "library"
 
 [server]
 scripts = ["server.lua"]
+
+[settings.say_distance]
+type = "number"
+default = 40
+min = 1
+max = 50
+description = "How far a chat line carries, in meters. A whisper carries a quarter of it and a shout twice as far."

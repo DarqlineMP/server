@@ -26,7 +26,7 @@ impl EditTarget {
 }
 
 /// A player's edit session. See docs/protocol/editor.md §EntityEdit.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct EditSession {
     pub(super) grid: f32,
     pub(super) angle: f32,
@@ -34,6 +34,68 @@ pub(super) struct EditSession {
     pub(super) selected: Option<EditTarget>,
     pub(super) front: [f32; 3],
     pub(super) camera_seq: Option<u32>, // of the last report taken; each session starts over
+    pub(super) polygon: Option<PolygonCommit>,
+}
+
+/// The parts of a polygon colshape's commit taken so far: every part repeats the commit's fields and goes on from
+/// where the one before it ended.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct PolygonCommit {
+    id: u32,
+    rev: u32,
+    pos: [f32; 3],
+    rot: [f32; 3],
+    points: u16,
+    taken: Vec<[f32; 2]>,
+}
+
+/// What a commit's part makes of the points of its colshape.
+enum Gathered {
+    /// All of them, none for a form without points.
+    Whole(Vec<[f32; 2]>),
+    /// More parts are to come.
+    Part,
+    /// It does not go on from the parts before it: the commit is refused.
+    Broken,
+}
+
+/// Takes a part of a colshape's commit into `slot`: a first part starts it over, any other has to go on from the parts
+/// taken.
+fn gather_points(
+    slot: &mut Option<PolygonCommit>,
+    id: u32,
+    rev: u32,
+    pos: [f32; 3],
+    rot: [f32; 3],
+    points: &EditPoints,
+) -> Gathered {
+    let taken = slot.take();
+    if points.points() == 0 {
+        return Gathered::Whole(Vec::new());
+    }
+    let mut commit = match taken {
+        _ if points.first() == 0 => PolygonCommit {
+            id,
+            rev,
+            pos,
+            rot,
+            points: points.points(),
+            taken: Vec::with_capacity(usize::from(points.points())),
+        },
+        Some(c)
+            if (c.id, c.rev, c.pos, c.rot, c.points) == (id, rev, pos, rot, points.points())
+                && c.taken.len() == usize::from(points.first()) =>
+        {
+            c
+        }
+        _ => return Gathered::Broken,
+    };
+    commit.taken.extend_from_slice(points.part());
+    if commit.taken.len() < usize::from(commit.points) {
+        *slot = Some(commit);
+        return Gathered::Part;
+    }
+    Gathered::Whole(commit.taken)
 }
 
 impl EditSession {
@@ -82,7 +144,7 @@ pub(crate) struct EditUpdate {
 pub(crate) type EditOutcome = (Option<(u32, EditInput)>, Vec<Send>);
 
 /// What an accepted `EntityEdit` proposes to the session's resource.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum EditInput {
     Select(EditTarget),
     Deselect,
@@ -132,6 +194,7 @@ impl Roster {
             selected: None,
             front: camera.map_or([1.0, 0.0, 0.0], |(_, front)| front),
             camera_seq: None,
+            polygon: None,
         };
         let start = camera;
         let camera = Camera::Free {
@@ -143,7 +206,7 @@ impl Roster {
             .reliable
             .enqueue_critical(now, |event_id| camera.packet(event_id, 0))
             .ok_or(EditError::QueueFull)?;
-        c.player.camera = camera;
+        c.player.show_camera(camera);
         c.player.camera_move = None;
         out.push(Send::one(addr, camera_packet));
         let state = c
@@ -183,7 +246,7 @@ impl Roster {
                 .enqueue_critical(now, |event_id| Camera::Own.packet(event_id, 0))
                 .map(|packet| Send::one(addr, packet)),
         );
-        c.player.camera = Camera::Own;
+        c.player.show_camera(Camera::Own);
         let taken = c.player.frozen_by_mode;
         out.extend(sync_camera_controls(addr, c, taken, now));
         out.extend(self.reconcile_streaming());
@@ -211,7 +274,7 @@ impl Roster {
         }
         let now = self.now;
         let (&addr, c) = self.clients.entry_by_id_mut(id).ok_or(EditError::PlayerNotFound)?;
-        let mut edit = c.player.edit.ok_or(EditError::NotOpen)?;
+        let mut edit = c.player.edit.clone().ok_or(EditError::NotOpen)?;
         edit.grid = update.grid.unwrap_or(edit.grid);
         edit.angle = update.angle.unwrap_or(edit.angle);
         edit.pick = update.pick.unwrap_or(edit.pick);
@@ -238,8 +301,17 @@ impl Roster {
         self.clients.by_id(id).is_some_and(|c| c.player.edit.is_some())
     }
 
+    /// Drops the parts of a polygon's commit gathered for the connection at `addr`: after a part the limit dropped, the
+    /// next parts must not complete it with the points of another commit.
+    pub(crate) fn break_polygon_commit(&mut self, addr: SocketAddr) {
+        if let Some(edit) = self.clients.get_mut(&addr).and_then(|c| c.player.edit.as_mut()) {
+            edit.polygon = None;
+        }
+    }
+
     /// An `EntityEdit` of the connection at `addr`, an accepted proposal or none, with what a refusal sends: a commit
     /// gets the entity's state again, so the proposed pose goes away; a pick gets the session's state, so its mark does.
+    /// A part of a polygon's commit before its last is taken without either.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn accept_entity_edit(
         &mut self,
@@ -250,12 +322,13 @@ impl Roster {
         rev: u32,
         pos: [f32; 3],
         rot: [f32; 3],
+        points: &EditPoints,
     ) -> EditOutcome {
         let now = self.now;
         let Some(c) = self.clients.get_mut(&addr) else {
             return (None, Vec::new());
         };
-        let Some(mut edit) = c.player.edit else {
+        let Some(mut edit) = c.player.edit.clone() else {
             return (None, Vec::new());
         };
         let player = c.player.id;
@@ -321,11 +394,12 @@ impl Roster {
                 })
             }
             EDIT_KIND_PICKUP => {
-                // Streamed to this player, so active, in range and in its scope (re-checked live). A pickup has no turn.
+                // Streamed to this player, so in range, and shown to it in its scope (re-checked live). A pickup has no
+                // turn.
                 let pickup = self
                     .pickups
                     .iter()
-                    .find(|p| p.id == id && p.active && c.player.streamed.contains(&id) && p.scope == c.player.scope);
+                    .find(|p| p.id == id && c.player.streamed.contains_key(&id) && p.shown_to(player, c.player.scope));
                 pickup.and_then(|p| match action {
                     EDIT_SELECT => Some(EditInput::Select(EditTarget::Pickup(id))),
                     EDIT_PICK => edit.pick.then_some(EditInput::Pick(EditTarget::Pickup(id))),
@@ -366,21 +440,34 @@ impl Roster {
             }
             EDIT_KIND_COLSHAPE => {
                 // Shown to this player and in its scope (re-checked live). The commit carries the form in `ColshapeShape`
-                // terms, `a` in `pos` and `b` in `rot`, of the form it has now: a proposal does not change its kind.
+                // terms, `a` in `pos`, `b` in `rot` and a polygon's points in parts, of the kind it has now: a proposal
+                // does not change its kind, a polygon's may change how many points it has.
                 let shape = self
                     .colshapes
                     .shown_for(id, player, c.player.scope)
                     .filter(|_| c.shown_elements.has_colshape(id));
-                shape.and_then(|(form, shape_rev)| match action {
-                    EDIT_SELECT => Some(EditInput::Select(EditTarget::Colshape(id))),
-                    EDIT_PICK => edit.pick.then_some(EditInput::Pick(EditTarget::Colshape(id))),
-                    EDIT_COMMIT if edit.selected == Some(EditTarget::Colshape(id)) && shape_rev == rev => {
-                        ColshapeForm::from_wire(form.wire().0, pos, rot)
-                            .filter(ColshapeForm::is_valid)
-                            .map(|form| EditInput::Reshape { id, form })
+                match (shape, action) {
+                    (Some(_), EDIT_SELECT) => Some(EditInput::Select(EditTarget::Colshape(id))),
+                    (Some(_), EDIT_PICK) => edit.pick.then_some(EditInput::Pick(EditTarget::Colshape(id))),
+                    // Points on another form are refused with their first part, not gathered up to their last.
+                    (Some((kind, shape_rev)), EDIT_COMMIT)
+                        if edit.selected == Some(EditTarget::Colshape(id))
+                            && shape_rev == rev
+                            && (kind == COLSHAPE_POLYGON) == (points.points() != 0) =>
+                    {
+                        match gather_points(&mut edit.polygon, id, rev, pos, rot, points) {
+                            Gathered::Whole(points) => ColshapeForm::from_wire(kind, pos, rot, points)
+                                .filter(ColshapeForm::is_valid)
+                                .map(|form| EditInput::Reshape { id, form }),
+                            Gathered::Part => {
+                                c.player.edit = Some(edit);
+                                return (None, Vec::new());
+                            }
+                            Gathered::Broken => None,
+                        }
                     }
                     _ => None,
-                })
+                }
             }
             _ => None,
         };
@@ -410,6 +497,8 @@ impl Roster {
                 (None, Vec::new())
             }
             None if action == EDIT_COMMIT && kind == EDIT_KIND_COLSHAPE => {
+                edit.polygon = None;
+                c.player.edit = Some(edit);
                 c.shown_elements.stale_colshape(id);
                 (None, Vec::new())
             }
@@ -440,17 +529,23 @@ impl Roster {
     /// Sends player `player` the pickup `id` the server holds, at its current revision: a pose proposed on its copy goes
     /// away. Only to that player and only for a pickup streamed to it, as `resend_vehicle_pose`.
     pub(crate) fn resend_pickup_pose(&mut self, player: u32, id: u32) -> Option<Send> {
-        let p = *self.pickups.iter().find(|p| p.id == id)?;
+        let p = self.pickups.iter().find(|p| p.id == id)?;
         let now = self.now;
         let (&addr, c) = self.clients.entry_by_id_mut(player)?;
-        // A hide the queue could not take leaves the id in `streamed`: the scope and the life are checked live.
-        if !(c.player.streamed.contains(&id) && p.active && p.scope == c.player.scope) {
+        if !c.player.streamed.contains_key(&id) {
+            return None;
+        }
+        // A hide the queue could not take leaves the id in `streamed`: the scope, the visibility and the life are
+        // checked live. Such a copy keeps the proposed pose, so a show before the hide gets through sends it anew.
+        if !p.shown_to(player, c.player.scope) {
+            c.player.streamed.insert(id, None);
             return None;
         }
         // Critical: the client holds the proposed pose until a PickupSync of this pickup comes.
         let packet = c
             .reliable
             .enqueue_critical(now, |event_id| pickup_event(event_id, p, true))?;
+        c.player.streamed.insert(id, Some(p.rev));
         Some(Send::one(addr, packet))
     }
 
@@ -484,7 +579,7 @@ impl Roster {
         let Some(c) = self.clients.get_mut(&addr) else {
             return;
         };
-        let Some(mut edit) = c.player.edit else {
+        let Some(mut edit) = c.player.edit.clone() else {
             return;
         };
         if !c.flood.edit_camera.allow(now) || !camera_point_ok(pos) {
@@ -498,10 +593,17 @@ impl Roster {
         if edit.camera_seq.is_some_and(|last| seq.wrapping_sub(last) as i32 <= 0) {
             return;
         }
+        let front = front.map(|v| v / length);
+        // The client repeats an unmoved camera every second, and its first report may not match the start the server
+        // knows: only a report that differs from the last one is the player flying it.
+        let flew = edit.camera_seq.is_some() && (c.player.camera != Camera::Free { pos } || edit.front != front);
         edit.camera_seq = Some(seq);
-        edit.front = front.map(|v| v / length);
+        edit.front = front;
         c.player.edit = Some(edit);
         c.player.camera = Camera::Free { pos };
+        if flew {
+            c.player.input.note(now);
+        }
     }
 
     /// Sends the object to the player again, whatever it holds: its copy may stand where a proposal left it.

@@ -45,7 +45,7 @@ impl Server {
         session.set_operators(vec![Operator {
             name: "admin".into(),
             token_hash: Sha256::digest(OPERATOR_TOKEN).into(),
-            allow: vec!["players".into(), "big".into()],
+            roles: vec!["admin".into()],
         }]);
         let key = session.identity().public_key();
         let config = super::tls::server_config(session.identity()).expect("TLS config");
@@ -565,18 +565,19 @@ async fn a_peer_that_does_not_read_its_replies_is_dropped() {
 }
 
 #[tokio::test]
-async fn an_operator_runs_an_allowed_line_and_a_player_cannot_reach_the_console() {
+async fn an_operator_s_lines_reach_the_console_and_a_player_cannot_reach_it() {
     let mut server = Server::start(Limits::SERVER, false).await;
     let peer = pending_player(&mut server);
     let (addr, key) = (server.addr, server.key);
 
-    let (ran, denied, as_player, wrong_token) = server
+    // The channel checks no rights: the console checks every line against the operator's roles.
+    let (ran, second, as_player, wrong_token) = server
         .drive(move || {
             let mut conn = opened(addr, key, operator(1));
             conn.send(&console_frame(1, "players")).expect("send");
             let ran = reply(&mut conn);
             conn.send(&console_frame(2, "shutdown")).expect("send");
-            let denied = reply(&mut conn);
+            let second = reply(&mut conn);
 
             let mut game = opened(addr, key, player(peer));
             game.send(&console_frame(1, "players")).expect("send");
@@ -588,7 +589,7 @@ async fn an_operator_runs_an_allowed_line_and_a_player_cannot_reach_the_console(
                 session: [2; 16],
             };
             let wrong_token = open(addr, key, wrong).map(|(_, answer)| answer);
-            (ran, denied, as_player, wrong_token)
+            (ran, second, as_player, wrong_token)
         })
         .await;
     assert_eq!((ran.0, ran.1), (1, Status::Done));
@@ -596,7 +597,10 @@ async fn an_operator_runs_an_allowed_line_and_a_player_cannot_reach_the_console(
         OperatorReply::decode(&ran.2).map(|r| r.text),
         Some("ran players".to_string())
     );
-    assert_eq!((denied.0, denied.1), (2, Status::Forbidden));
+    assert_eq!(
+        OperatorReply::decode(&second.2).map(|r| r.text),
+        Some("ran shutdown".to_string())
+    );
     assert_eq!(as_player.1, Status::Forbidden);
     assert!(
         matches!(
@@ -608,7 +612,11 @@ async fn an_operator_runs_an_allowed_line_and_a_player_cannot_reach_the_console(
         ),
         "{wrong_token:?}"
     );
-    assert_eq!(server.ran, vec!["players"], "only the allowed line ran");
+    assert_eq!(
+        server.ran,
+        vec!["players", "shutdown"],
+        "the player's line reached nothing"
+    );
 }
 
 #[tokio::test]

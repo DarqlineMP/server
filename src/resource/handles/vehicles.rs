@@ -6,7 +6,7 @@ use crate::resource::actions;
 use crate::resource::args;
 use crate::resource::dispatch::{self, SharedDispatch};
 use crate::roster::EntityKey;
-use crate::sdk::{NitroMode, TrainView, VehicleId, VehicleView};
+use crate::sdk::{NitroMode, TrainView, VehicleId, VehicleView, WorldEntity};
 
 use super::players::{LuaPlayer, player_arg};
 
@@ -94,6 +94,9 @@ impl UserData for LuaVehicle {
                 }
             });
         }
+        methods.add_method("distance_to", |lua, this, to: (Value, Option<f64>, Option<f64>)| {
+            super::distance_to(lua, &this.ctx, WorldEntity::Vehicle(this.id), to)
+        });
         methods.add_method("heading", |lua, this, ()| {
             actions::read_or_gone(lua, &this.ctx, ("vehicle", this.id.0), |api| {
                 api.vehicle(this.id).map(|v| v.heading)
@@ -173,7 +176,43 @@ impl UserData for LuaVehicle {
                 api.vehicle(this.id).map(|v| v.wrecked)
             })
         });
-        // The server-owned params - engine and lights on, doors locked, alarm sounding, siren on or present.
+        // Seconds it may stand idle before the core respawns it (0 = never).
+        methods.add_method("respawn_delay", |lua, this, ()| {
+            actions::read_or_gone(lua, &this.ctx, ("vehicle", this.id.0), |api| {
+                api.vehicle(this.id).map(|v| v.respawn_delay)
+            })
+        });
+        // Seconds until the core respawns it if nobody uses it before: nil while no idle count runs, or nil, err when the
+        // vehicle is gone.
+        methods.add_method("respawn_in", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.vehicle(this.id))? {
+                Some(v) => Ok((
+                    v.respawn_in
+                        .map_or(Value::Nil, |left| Value::Number(left.as_secs_f64())),
+                    Value::Nil,
+                )),
+                None => actions::fail(lua, &format!("vehicle {} not found", this.id.0)),
+            }
+        });
+        // Where a respawn puts it: x, y, z and heading (degrees), or nil, err when the vehicle is gone.
+        methods.add_method("respawn_point", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.vehicle(this.id))? {
+                Some(v) => {
+                    let [x, y, z] = v.respawn_pos;
+                    Ok(MultiValue::from_vec(
+                        [x, y, z, v.respawn_heading]
+                            .iter()
+                            .map(|&n| Value::Number(n.into()))
+                            .collect(),
+                    ))
+                }
+                None => {
+                    let (a, b) = actions::fail(lua, &format!("vehicle {} not found", this.id.0))?;
+                    Ok(MultiValue::from_vec(vec![a, b]))
+                }
+            }
+        });
+        // The server-owned params - engine and lights on, doors locked, alarm sounding, siren on or present, damage-proof.
         for (name, read) in [
             ("engine", (|v: &VehicleView| v.engine) as fn(&VehicleView) -> bool),
             ("lights", |v: &VehicleView| v.lights),
@@ -182,6 +221,7 @@ impl UserData for LuaVehicle {
             ("alarm", |v: &VehicleView| v.alarm),
             ("siren", |v: &VehicleView| v.siren),
             ("has_siren", |v: &VehicleView| v.has_siren),
+            ("is_damage_proof", |v: &VehicleView| v.damage_proof),
             ("is_frozen", |v: &VehicleView| v.frozen),
         ] {
             methods.add_method(name, move |lua, this, ()| {
@@ -190,6 +230,38 @@ impl UserData for LuaVehicle {
                 })
             });
         }
+        // The landing gear down (or going down), the turret's yaw and pitch (degrees) and how far the moving part is
+        // moved (0 ..= 1); nil, err for a vehicle without one.
+        methods.add_method("is_landing_gear_down", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.vehicle(this.id))? {
+                Some(VehicleView {
+                    landing_gear_down: Some(down),
+                    ..
+                }) => Ok((Value::Boolean(down), Value::Nil)),
+                Some(_) => actions::fail(lua, &format!("vehicle {} has no landing gear that retracts", this.id.0)),
+                None => actions::fail(lua, &format!("vehicle {} not found", this.id.0)),
+            }
+        });
+        methods.add_method("turret", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.vehicle(this.id))? {
+                Some(VehicleView {
+                    turret: Some([yaw, pitch]),
+                    ..
+                }) => Ok((Value::Number(f64::from(yaw)), Value::Number(f64::from(pitch)))),
+                Some(_) => actions::fail(lua, &format!("vehicle {} has no turret", this.id.0)),
+                None => actions::fail(lua, &format!("vehicle {} not found", this.id.0)),
+            }
+        });
+        methods.add_method("moving_part", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.vehicle(this.id))? {
+                Some(VehicleView {
+                    moving_part: Some(position),
+                    ..
+                }) => Ok((Value::Number(f64::from(position)), Value::Nil)),
+                Some(_) => actions::fail(lua, &format!("vehicle {} has no moving part", this.id.0)),
+                None => actions::fail(lua, &format!("vehicle {} not found", this.id.0)),
+            }
+        });
         // Tuning: the parts it carries (by kind), paintjob and plate (nil when the game's own), taxi light.
         methods.add_method("components", |lua, this, ()| {
             match dispatch::read(&this.ctx, |api| api.vehicle(this.id))? {
@@ -309,8 +381,9 @@ impl UserData for LuaVehicle {
                 None => actions::fail(lua, &format!("vehicle {} not found", this.id.0)),
             }
         });
-        // A train's speed (km/h where it faces, negative = backing), whether it faces along its track and whether it is
-        // off its rails; nil, err for another vehicle.
+        // A train's speed (km/h where it faces, negative = backing), whether it faces along its track, whether it is
+        // off its rails, whether the game may derail it, and its place on its track (nil until known); nil, err for
+        // another vehicle.
         for (name, read) in [
             (
                 "train_speed",
@@ -318,6 +391,13 @@ impl UserData for LuaVehicle {
             ),
             ("train_clockwise", |t: &TrainView| Value::Boolean(t.clockwise)),
             ("is_derailed", |t: &TrainView| Value::Boolean(t.derailed)),
+            ("is_derailable", |t: &TrainView| Value::Boolean(t.derailable)),
+            ("train_position", |t: &TrainView| {
+                t.position.map_or(Value::Nil, |m| Value::Number(f64::from(m)))
+            }),
+            ("train_track", |t: &TrainView| {
+                t.track.map_or(Value::Nil, |k| Value::Integer(k.into()))
+            }),
         ] {
             methods.add_method(name, move |lua, this, ()| {
                 match dispatch::read(&this.ctx, |api| api.vehicle(this.id))? {

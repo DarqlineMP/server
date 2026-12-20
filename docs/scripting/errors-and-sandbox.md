@@ -107,6 +107,9 @@ error at a bad sequence, and `utf8.offset` with any `n` but `0` raises an error 
 A resource has no general file, process or network access. It reaches only:
 
 - its own `.lua` modules, read through `require`;
+- any file of its folder, read whole as a string through
+  [`dlmp.read_file`](../../resources/.types/dlmp.lua#dlmp.read_file), up to 4 MiB and without writing
+  ([Data files](resources.md#data-files), [ADR 0131](../adr/0131-resource-reads-its-own-files.md));
 - its own map documents in `maps/<name>.toml`, read and written through `dlmp.read_map`, `dlmp.save_map`,
   `dlmp.list_maps` and `dlmp.load_map` ([ADR 0043](../adr/0043-edit-session-and-map-documents.md));
 - its own storage namespace through `dlmp.db` ([ADR 0054](../adr/0054-resource-storage.md));
@@ -115,10 +118,10 @@ A resource has no general file, process or network access. It reaches only:
   ([ADR 0076](../adr/0076-outbound-https-from-resources.md)). Loopback, private and link-local addresses stay out of
   reach, also through a name that resolves to one.
 
-Every file the server reads for a resource (`resource.toml`, scripts, modules, migrations, client files and maps) is
-followed through links and must end at a regular file inside the resource folder. A link to another place in the folder
-works; a link out of it fails the start, the `require` or the map call, and the error names the path, never the content
-of the file. The resource folder itself may be a link.
+Every file the server reads for a resource (`resource.toml`, scripts, modules, migrations, client files, maps and data
+files) is followed through links and must end at a regular file inside the resource folder. A link to another place in
+the folder works; a link out of it fails the start, the `require`, the map call or the read, and the error names the
+path, never the content of the file. The resource folder itself may be a link.
 
 ### Time limit
 
@@ -141,7 +144,8 @@ loads share one second. A task runs on the budget of the code that starts it unt
   noticed only after it returns. Each `utf8` function reads its string at most once, and `utf8.char` writes one
   character per argument. `dlmp.json.encode` and `dlmp.json.decode` stop at 4 MiB of JSON. `dlmp.base64_encode`,
   `dlmp.base64_decode`, `dlmp.url_encode`, `dlmp.sha256` and `dlmp.hmac_sha256` read each argument once and take at
-  most 4 MiB.
+  most 4 MiB. `dlmp.read_file` reads at most 4 MiB from disk, which holds the server's loop for as long as the disk
+  takes: a resource reads its data at start rather than in every event.
 - The error is handled like any other error of that callback ([Errors in callbacks](#errors-in-callbacks)); the VM
   goes on running.
 - A resource that has slow work to do splits it over timers; storage and HTTP requests run off the main loop by
@@ -170,9 +174,11 @@ resource keeps alive ([ADR 0122](../adr/0122-resource-vms-collect-garbage-at-a-p
 - A callback cannot wait. Work that takes time answers later through a callback: storage requests in a later server
   step, a player's dialog answer when it comes, a timer when it is due.
 - A task started with [`dlmp.async`](../../resources/.types/dlmp.lua#dlmp.async) waits in an `_await` call such as
-  [`dlmp.db.query_await`](../../resources/.types/dlmp.lua#DlmpDb.query_await): the server resumes it with the answer in
-  a later step, as a callback of its own. Between two segments other callbacks run and the world changes, so a task
+  [`dlmp.db.query_await`](../../resources/.types/dlmp.lua#DlmpDb.query_await) or in
+  [`dlmp.sleep`](../../resources/.types/dlmp.lua#dlmp.sleep): the server resumes it with the answer, or when the time
+  comes, in a later step, as a callback of its own. Between two segments other callbacks run and the world changes, so a task
   checks again what it relies on ([ADR 0068](../adr/0068-lua-tasks.md)).
 - A server step has one time ([ADR 0046](../adr/0046-server-step-time.md)); timers count from the time of the step
   that set them.
-- Recursion between resources is bounded: an export call nested more than 16 deep raises an error.
+- Recursion between resources is bounded: export calls and events between resources nested more than 16 deep together
+  raise an error.

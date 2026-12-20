@@ -25,9 +25,11 @@ fn start_spec(
         StartSpec {
             dependencies: deps.iter().map(|s| s.to_string()).collect(),
             exports: exports.iter().map(|s| s.to_string()).collect(),
+            events: vec![],
             dir: None,
             client: None,
             storage: None,
+            ..StartSpec::default()
         },
         |_| {},
     )
@@ -81,6 +83,29 @@ fn imports_reject_non_data_and_missing_targets() {
             "local t = {}; t.self = t; return dlmp.import('lib').echo(t)"
         ),
         "a cyclic table is rejected"
+    );
+    // A table shared by both fields of every level is copied once per field: 2^15 copies of a 4 KiB string at the
+    // bottom would be 128 MiB outside every VM's limit.
+    assert!(
+        super::eval_bool(
+            &host,
+            caller,
+            "local t = string.rep('x', 4096) \
+             for _ = 1, 15 do t = { a = t, b = t } end \
+             local ok, err = pcall(dlmp.import('lib').echo, t) \
+             return not ok and tostring(err):find('MiB once copied', 1, true) ~= nil"
+        ),
+        "a copy past its size is refused before it is made"
+    );
+    assert!(
+        super::eval_bool(
+            &host,
+            caller,
+            "local t = string.rep('x', 4096) \
+             for _ = 1, 10 do t = { a = t, b = t } end \
+             return #dlmp.import('lib').echo(t).a.b.a.b.a.b.a.b.a.b == 4096"
+        ),
+        "a shared table within the size is copied whole"
     );
     assert!(
         !call_ok(&host, caller, "return dlmp.import('lib').nope()"),
@@ -442,9 +467,11 @@ fn export_calls_that_each_return_in_time_end_with_their_callers_budget() {
             StartSpec {
                 dependencies: vec!["lib".into()],
                 exports: vec![],
+                events: vec![],
                 dir: None,
                 client: None,
                 storage: None,
+                ..StartSpec::default()
             },
             move |lua| {
                 let l = probe_log.clone();

@@ -23,8 +23,13 @@ const GRENADE_WINDOW: Duration = Duration::from_secs(3);
 const GRENADE_REACH: f32 = 60.0;
 const ROCKET_WINDOW: Duration = Duration::from_secs(4);
 const ROCKET_REACH: f32 = 120.0;
-const ROCKET_FUSE_SECS: f32 = 3.0;
 const ROCKET_HS_WINDOW: Duration = Duration::from_secs(11);
+// A projectile launched faster than a throw (a rocket from a moving vehicle, one of the gamemode's) also flies its launch
+// speed for this long: a rocket's fuse, longer than a grenade's.
+const LAUNCH_FLIGHT_SECS: f32 = 3.0;
+// A freefall bomb has no fuse: it blows up where it lands, falling from up to the world's ceiling; the cause is the column
+// below its launch, as wide as a grenade's reach plus its launch speed's flight.
+const BOMB_WINDOW: Duration = Duration::from_secs(30);
 
 const DETONATION_WINDOW: Duration = Duration::from_secs(1);
 // A detonator press asks the server at most this often: a refused request keeps its satchels, so a
@@ -51,6 +56,14 @@ const GRENADE_WEAPON: u32 = 16;
 const MOLOTOV_WEAPON: u32 = 18;
 const ROCKET_WEAPON: u32 = 19;
 pub(super) const SATCHEL_WEAPON: u32 = 39;
+
+/// Whether a projectile of `weapon` hurts, so its launch is a cause: teargas and the flare do not.
+pub(super) const fn launch_hurts(weapon: u32) -> bool {
+    matches!(
+        weapon,
+        GRENADE_WEAPON | MOLOTOV_WEAPON | ROCKET_WEAPON | WEAPON_ROCKET_HS | WEAPON_FREEFALL_BOMB
+    )
+}
 // Vehicle kill: the controlling copy names its last damager, credited when an accepted action of that player explains
 // the explosion. A car below 250 health burns ~5 s before it blows and a fire on it burns longer; a cause that leaves
 // fire (molotov, flamethrower, rocket, vehicle explosion) also sets alight a car that reaches its fire within the fire
@@ -98,8 +111,10 @@ pub(super) struct ShotRecord {
 pub(super) struct AreaCause {
     weapon: u32,
     origin: [f32; 3],
-    // Extra flight of a rocket fired from a moving vehicle.
+    // Extra flight of a projectile launched faster than a throw.
     reach_bonus: f32,
+    // A freefall bomb's: the cause reaches the column below `origin`, whatever the height.
+    column: bool,
     // The end of a cannon shot's aim ray: its shell explodes on the segment from `origin`.
     aim_end: Option<[f32; 3]>,
     // The vehicle (id, life) a heat-seeking rocket locked onto.
@@ -111,12 +126,17 @@ pub(super) struct AreaCause {
 }
 
 impl AreaCause {
-    // Whether `pos` lies within `reach` of the launch (plus its bonus), of the aim ray or of the locked vehicle, last
-    // seen at `target_pos`.
+    // Whether `pos` lies within `reach` of the launch (plus its bonus), of the aim ray, of the column below a bomb's launch
+    // or of the locked vehicle, last seen at `target_pos`.
     fn reaches(&self, pos: [f32; 3], reach: f32, target_pos: Option<[f32; 3]>) -> bool {
         let within = |from: [f32; 3], r: f32| (0..3).map(|i| (from[i] - pos[i]).powi(2)).sum::<f32>() <= r * r;
         if let Some(end) = self.aim_end {
             return dist2_to_segment(pos, self.origin, end) <= reach * reach;
+        }
+        if self.column {
+            let r = reach + self.reach_bonus;
+            let flat = (0..2).map(|i| (self.origin[i] - pos[i]).powi(2)).sum::<f32>();
+            return flat <= r * r && pos[2] <= self.origin[2] + reach;
         }
         within(self.origin, reach + self.reach_bonus) || target_pos.is_some_and(|t| within(t, reach))
     }
@@ -429,6 +449,7 @@ impl CombatState {
             weapon,
             origin,
             reach_bonus: 0.0,
+            column: false,
             target: None,
             aim_end: None,
             scope,
@@ -437,9 +458,9 @@ impl CombatState {
         });
     }
 
-    /// A rocket launch: `launch_speed` is its move speed when a vehicle fired it (0 on foot), `target` the vehicle a
-    /// heat-seeking rocket locked onto.
-    pub(crate) fn record_rocket_cause(
+    /// A projectile launched faster than a throw: a rocket from a vehicle, any projectile of the gamemode. `launch_speed`
+    /// is its move speed per physics step (0 for a rocket on foot), `target` the vehicle a heat-seeking rocket homes on.
+    pub(crate) fn record_launch_cause(
         &mut self,
         scope: WorldScope,
         weapon: u32,
@@ -451,7 +472,8 @@ impl CombatState {
         self.push_area_cause(AreaCause {
             weapon,
             origin,
-            reach_bonus: launch_speed * STEPS_PER_SECOND * ROCKET_FUSE_SECS,
+            reach_bonus: launch_speed * STEPS_PER_SECOND * LAUNCH_FLIGHT_SECS,
+            column: weapon == WEAPON_FREEFALL_BOMB,
             target,
             aim_end: None,
             scope,
@@ -466,6 +488,7 @@ impl CombatState {
             weapon: WEAPON_EXPLOSION,
             origin: ray.0,
             reach_bonus: 0.0,
+            column: false,
             target: None,
             aim_end: Some(ray.1),
             scope,
@@ -500,6 +523,7 @@ impl CombatState {
         shot || self.area_causes.iter().any(|c| {
             let (window, reach) = match c.weapon {
                 GRENADE_WEAPON => (VEHICLE_KILL_WINDOW, Some(GRENADE_REACH)),
+                WEAPON_FREEFALL_BOMB => (BOMB_WINDOW + VEHICLE_KILL_WINDOW, Some(GRENADE_REACH)),
                 SATCHEL_WEAPON => (VEHICLE_KILL_WINDOW, Some(SATCHEL_REACH)),
                 ROCKET_WEAPON | WEAPON_ROCKET_HS => (VEHICLE_FIRE_KILL_WINDOW, Some(ROCKET_REACH + FIRE_REACH)),
                 MOLOTOV_WEAPON | WEAPON_FLAMETHROWER => (VEHICLE_FIRE_KILL_WINDOW, Some(FIRE_REACH)),
@@ -534,6 +558,7 @@ impl CombatState {
                     (WEAPON_EXPLOSION, GRENADE_WEAPON) => (GRENADE_WINDOW, Some(GRENADE_REACH)),
                     (WEAPON_EXPLOSION, ROCKET_WEAPON) => (ROCKET_WINDOW, Some(ROCKET_REACH)),
                     (WEAPON_EXPLOSION, WEAPON_ROCKET_HS) => (ROCKET_HS_WINDOW, Some(ROCKET_REACH)),
+                    (WEAPON_EXPLOSION, WEAPON_FREEFALL_BOMB) => (BOMB_WINDOW, Some(GRENADE_REACH)),
                     (WEAPON_EXPLOSION, SATCHEL_WEAPON) => (DETONATION_WINDOW, Some(SATCHEL_REACH)),
                     (WEAPON_EXPLOSION, WEAPON_EXPLOSION) => (DETONATION_WINDOW, Some(VEHICLE_BLAST_REACH)),
                     (

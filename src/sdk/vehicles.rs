@@ -1,28 +1,44 @@
 //! Vehicles: creation, seats, pose, look, tuning, damage, trains, trailers and remote control.
 
+use std::time::Duration;
+
 use crate::ids::{PlayerId, VehicleId};
 use crate::protocol::pos_in_world;
 use crate::protocol::{
     HANDLING_ABS, HANDLING_DRIVE_TYPE, HANDLING_HANDBRAKE_REAR_WHEEL_STEER, HANDLING_PROPERTIES,
-    HANDLING_STEER_REAR_WHEELS, MAX_VEHICLE_DIRT, MAX_VEHICLE_NITRO, VEHICLE_COMPONENT_SLOTS, VEHICLE_MAX_COLOR,
-    VEHICLE_PLATE_LEN, VehicleDamageStatus, handling_value_ok, plate_is_valid,
+    HANDLING_STEER_REAR_WHEELS, MAX_VEHICLE_DIRT, MAX_VEHICLE_NITRO, TRAIN_TRACKS, VEHICLE_COMPONENT_SLOTS,
+    VEHICLE_MAX_COLOR, VEHICLE_MAX_RAIL, VEHICLE_PLATE_LEN, VehicleDamageStatus, handling_value_ok, plate_is_valid,
 };
 use crate::protocol::{
-    VEHICLE_FULL_HEALTH, VEHICLE_MAX_DOOR_STATE, VEHICLE_MAX_PANEL_STATE, VEHICLE_MAX_WHEEL_STATE, vehicle_health_ok,
+    VEHICLE_FULL_HEALTH, VEHICLE_GEAR_UP, VEHICLE_MAX_DOOR_STATE, VEHICLE_MAX_PANEL_STATE, VEHICLE_MAX_TURRET_PITCH,
+    VEHICLE_MAX_WHEEL_STATE, vehicle_health_ok, vehicle_max_part,
 };
 use crate::roster::{
     ModelHandlingError, OccupancyError, PlayerVehicleParamsError, RC_MAX_RANGE, RemoteError, STEPS_PER_SECOND,
     TowError, TrainEdit, TuningEdit, VehicleEdit, VehicleEditError, VehiclePose, euler_of_rotation, rotation_of_euler,
 };
 use crate::send::Send;
+use crate::vehicle_models::VehicleKind;
 use crate::vehicles::{NitroMode, PlayerVehicleParams, VehicleParam, VehicleSpec, VehicleVariant, Winch};
 use crate::world_scope::WorldScope;
 use crate::{vehicle_handling, vehicle_models, vehicle_tuning};
 
 use super::ServerApi;
 use super::error::ApiError;
+use super::lookup::{FindError, FindTarget, find_named};
 
 pub use crate::protocol::{MAX_VEHICLE_MODEL, MIN_VEHICLE_MODEL};
+
+/// A vehicle model `create_vehicle` accepts, as `vehicle_model_info` describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VehicleModelInfo {
+    /// The game's name of the model, or the name of a resource vehicle model in its resource's manifest.
+    pub name: String,
+    /// The kind of the model, or of a resource vehicle model's base.
+    pub kind: VehicleKind,
+    /// The seats players sit in, the driver's included: none on a trailer and on a remote-controlled model.
+    pub seats: usize,
+}
 
 /// Read-only view of a server-owned vehicle (server state, not client physics): `health` and `damage` as the
 /// controlling player reports them (0 once blown up), and whether it is a wreck.
@@ -60,6 +76,16 @@ pub struct VehicleView {
     /// Whether it has a siren the driver switches with the horn, and whether that siren is on.
     pub has_siren: bool,
     pub siren: bool,
+    /// Whether it is damage-proof (ADR 0134).
+    pub damage_proof: bool,
+    /// Whether its landing gear is down or going down, by its controller's last accepted frame or the gamemode's last
+    /// command; None for a vehicle whose gear does not retract.
+    pub landing_gear_down: Option<bool>,
+    /// Its turret's yaw (degrees from straight ahead, counterclockwise seen from above) and pitch (degrees, up is
+    /// positive), sourced like the landing gear; None for a model without a turret.
+    pub turret: Option<[f32; 2]>,
+    /// How far its moving part is moved, 0 at rest ..= 1, sourced like the landing gear; None for a model without one.
+    pub moving_part: Option<f32>,
     /// The vehicle towing it.
     pub tractor: Option<VehicleId>,
     /// A train engine's state.
@@ -93,6 +119,13 @@ pub struct VehicleView {
     /// Which of its wheels are on the ground, as its controller's copy reported them within the last half second; None
     /// without a fresh report from its current driver or syncer, and for a boat or a train.
     pub wheels_on_ground: Option<WheelsOnGround>,
+    /// Where a respawn puts it (`set_vehicle_respawn_point`; its creation point until then).
+    pub respawn_pos: [f32; 3],
+    pub respawn_heading: f32,
+    /// Seconds it may stand idle before the core respawns it; 0 = never (`set_vehicle_respawn_delay`).
+    pub respawn_delay: u32,
+    /// How long until the core respawns it, if nobody uses it before; None while no idle count runs.
+    pub respawn_in: Option<Duration>,
 }
 
 /// The wheels of a vehicle on the ground, in `VehicleDamage::wheels` order: a car's (and any four-wheeled vehicle's)
@@ -109,6 +142,9 @@ impl WheelsOnGround {
         &self.on_ground[..self.count]
     }
 }
+
+/// The longest respawn delay, seconds (a day).
+pub const MAX_VEHICLE_RESPAWN_DELAY: u32 = 86_400;
 
 /// The fastest a gamemode sets a vehicle moving (m/s) and turning (rad/s): below what its controller's frames may
 /// report, so the copy that took it keeps sending plausible frames.
@@ -179,13 +215,18 @@ pub fn vehicle_paintjobs(model: u16) -> u8 {
     vehicle_tuning::paintjobs(model)
 }
 
-/// The server state of a train: where it faces (along its track = clockwise), whether it is off its rails, and its
-/// speed in km/h where it faces (negative = backing), as its controller last reported it or the gamemode set it.
+/// The server state of a train: where it faces (along its track = clockwise), whether it is off its rails, whether the
+/// game may derail it, its speed in km/h where it faces (negative = backing) and its place on its track (meters from
+/// the track start; None before a copy reported it and off its rails), as its controller last reported them or the
+/// gamemode set them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TrainView {
     pub clockwise: bool,
     pub derailed: bool,
+    pub derailable: bool,
     pub speed_kmh: f32,
+    pub position: Option<f32>,
+    pub track: Option<u8>,
 }
 
 // Train speeds cross the API in km/h; the game keeps units per physics step (1 = 50 m/s) along its track.
@@ -245,9 +286,14 @@ fn vehicle_edit_error(e: VehicleEditError, vehicle: VehicleId) -> ApiError {
         VehicleEditError::Wrecked => ApiError::VehicleWrecked(vehicle),
         VehicleEditError::NotTrain => ApiError::VehicleNotTrain(vehicle),
         VehicleEditError::Derailed => ApiError::TrainDerailed(vehicle),
+        VehicleEditError::TrackUnknown => ApiError::TrainTrackUnknown(vehicle),
         VehicleEditError::NotHelicopter => ApiError::VehicleNotHelicopter(vehicle),
         VehicleEditError::NoSiren => ApiError::VehicleNoSiren(vehicle),
         VehicleEditError::SirenUnsupported => ApiError::VehicleSirenUnsupported(vehicle),
+        VehicleEditError::NoLandingGear => ApiError::VehicleNoLandingGear(vehicle),
+        VehicleEditError::NoTurret => ApiError::VehicleNoTurret(vehicle),
+        VehicleEditError::NoMovingPart => ApiError::VehicleNoMovingPart(vehicle),
+        VehicleEditError::HasDriver => ApiError::VehicleDriven(vehicle),
         VehicleEditError::ComponentUnfit(c) => ApiError::VehicleComponentUnfit(vehicle, c),
         VehicleEditError::NoComponent(c) => ApiError::VehicleNoComponent(vehicle, c),
         VehicleEditError::NoPaintjob(p) => ApiError::VehicleNoPaintjob(vehicle, p),
@@ -258,6 +304,55 @@ fn vehicle_edit_error(e: VehicleEditError, vehicle: VehicleId) -> ApiError {
         VehicleEditError::Frozen => ApiError::VehicleFrozen(vehicle),
         VehicleEditError::HandlingSuspension => ApiError::InvalidHandlingSuspension(vehicle),
     }
+}
+
+/// Whether `seconds` is a respawn delay a vehicle takes.
+pub(crate) fn check_respawn_delay(seconds: u32) -> Result<(), ApiError> {
+    if seconds > MAX_VEHICLE_RESPAWN_DELAY {
+        return Err(ApiError::InvalidRespawnDelay(seconds));
+    }
+    Ok(())
+}
+
+/// The name, kind and seats of a game vehicle model `add_vehicle` accepts: any but a train carriage.
+pub fn game_vehicle_model_info(model: u16) -> Option<VehicleModelInfo> {
+    if !vehicle_models::is_spawnable(model) {
+        return None;
+    }
+    model_info(vehicle_models::name(model)?.to_string(), model)
+}
+
+fn model_info(name: String, base: u16) -> Option<VehicleModelInfo> {
+    Some(VehicleModelInfo {
+        name,
+        kind: vehicle_models::vehicle_kind(base)?,
+        seats: vehicle_models::seat_count(base),
+    })
+}
+
+/// The game vehicle model `add_vehicle` accepts that a command argument names: digits alone are its number, other text
+/// a name compared by its letters and digits without case, the whole name first, then, for text with a letter, the part
+/// of exactly one name.
+pub fn find_game_vehicle_model(text: &str) -> Result<u16, FindError> {
+    find_vehicle_model_among(text, |m| game_vehicle_model_info(m).is_some(), std::iter::empty())
+}
+
+// The vehicle model `text` names among the game's models and `resource`: numbers and names of resource vehicle models.
+// `known` tells the numbers the text may give.
+fn find_vehicle_model_among(
+    text: &str,
+    known: impl Fn(u16) -> bool,
+    resource: impl Iterator<Item = (u16, String)>,
+) -> Result<u16, FindError> {
+    let game = (MIN_VEHICLE_MODEL..=MAX_VEHICLE_MODEL).filter_map(|m| Some((m, game_vehicle_model_info(m)?.name)));
+    let entries = game.chain(resource).map(|(m, name)| (u32::from(m), name));
+    let found = find_named(
+        FindTarget::VehicleModel,
+        text,
+        |m| u16::try_from(m).is_ok_and(&known),
+        entries,
+    )?;
+    Ok(u16::try_from(found).expect("a vehicle model number"))
 }
 
 // The facade error of a refused gamemode hitch whose vehicles exist and are intact.
@@ -287,6 +382,29 @@ impl ServerApi<'_> {
     /// `model` itself for any other number.
     pub fn vehicle_rules_model(&self, model: u16) -> u16 {
         self.roster.resource_vehicle_base(model).unwrap_or(model)
+    }
+
+    /// The name, kind and seats of a vehicle model `add_vehicle` accepts: a game model as `game_vehicle_model_info`
+    /// gives it, or a running resource vehicle model, whose kind and seats are its base's (ADR 0079).
+    pub fn vehicle_model_info(&self, model: u16) -> Option<VehicleModelInfo> {
+        match self.roster.resource_vehicle_base(model) {
+            None => game_vehicle_model_info(model),
+            Some(base) if vehicle_models::is_spawnable(base) => {
+                model_info(self.roster.resource_model_name(model)?.1, base)
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// The vehicle model `add_vehicle` accepts that a command argument names, as `find_game_vehicle_model` takes it,
+    /// among the game's models and the running resource vehicle models.
+    pub fn find_vehicle_model(&self, text: &str) -> Result<u16, FindError> {
+        let resource = self
+            .roster
+            .resource_vehicle_models()
+            .filter(|&(m, _)| vehicle_models::is_spawnable(self.vehicle_rules_model(m)))
+            .map(|(m, name)| (m, name.to_string()));
+        find_vehicle_model_among(text, |m| self.vehicle_model_info(m).is_some(), resource)
     }
 
     /// Every part vehicles of `model` take: a resource vehicle model takes the parts of its base it has the tuning
@@ -409,6 +527,7 @@ impl ServerApi<'_> {
                 OccupancyError::SeatTaken => ApiError::VehicleSeatTaken(seat),
                 OccupancyError::VehicleWrecked => ApiError::VehicleWrecked(vehicle),
                 OccupancyError::OtherScope => ApiError::VehicleInOtherWorld(vehicle),
+                OccupancyError::DriverCuffed => ApiError::PlayerCuffed(player),
                 // Unreachable here: the facade put neither requires streaming, refuses a seated player, checks the lock
                 // or the rails nor jacks.
                 OccupancyError::NotStreamed
@@ -428,6 +547,35 @@ impl ServerApi<'_> {
             Some(out) => Ok(out),
             None => Err(ApiError::VehicleNotFound(vehicle)),
         }
+    }
+
+    /// Makes the core respawn `vehicle` once it has stood idle for `seconds` (0 = never, at most
+    /// `MAX_VEHICLE_RESPAWN_DELAY`): with no player or actor seated in it and nobody driving it remotely, towing or
+    /// lifting it. The count starts when its last user leaves or it becomes a wreck, and stops when someone uses it; a
+    /// vehicle nobody has used since its spawn and no wreck does not count. A count under way keeps its start under a new delay.
+    pub fn set_vehicle_respawn_delay(&mut self, vehicle: VehicleId, seconds: u32) -> Result<(), ApiError> {
+        check_respawn_delay(seconds)?;
+        self.roster
+            .set_vehicle_respawn_delay(vehicle.0, seconds)
+            .ok_or(ApiError::VehicleNotFound(vehicle))
+    }
+
+    /// Makes `pos` and `heading` (degrees) where a respawn puts `vehicle`; the vehicle stays where it is.
+    pub fn set_vehicle_respawn_point(
+        &mut self,
+        vehicle: VehicleId,
+        pos: [f32; 3],
+        heading: f32,
+    ) -> Result<(), ApiError> {
+        if !pos.iter().all(|v| v.is_finite()) || !pos_in_world(pos) {
+            return Err(ApiError::InvalidPosition);
+        }
+        if !heading.is_finite() {
+            return Err(ApiError::InvalidHeading);
+        }
+        self.roster
+            .set_vehicle_respawn_point(vehicle.0, pos, heading)
+            .ok_or(ApiError::VehicleNotFound(vehicle))
     }
 
     /// Hitches `trailer` to `tractor`: every copy of the trailer is put at the tractor's tow bar, and the tractor's
@@ -595,6 +743,48 @@ impl ServerApi<'_> {
     /// (`VehicleSirenUnsupported`); a wreck only respawns (`VehicleWrecked`).
     pub fn set_vehicle_has_siren(&mut self, vehicle: VehicleId, has: bool) -> Result<Vec<Send>, ApiError> {
         self.edit_vehicle(vehicle, VehicleEdit::HasSiren(has))
+    }
+
+    /// Makes `vehicle` damage-proof (`proof`) or not (ADR 0134). Every copy holds a damage-proof vehicle whole: no health,
+    /// visible damage or tyres lost, no fire and no explosion; it may still drown. Turning it on also puts every copy at
+    /// the server's health and damage; one already burning burns on without blowing up until its health is raised. A
+    /// respawn and a model change keep it; a wreck only respawns (`VehicleWrecked`).
+    pub fn set_vehicle_damage_proof(&mut self, vehicle: VehicleId, proof: bool) -> Result<Vec<Send>, ApiError> {
+        self.edit_vehicle(vehicle, VehicleEdit::DamageProof(proof))
+    }
+
+    /// Puts the landing gear of `vehicle` down or up on every copy, its pilot's too: each copy moves it from where it
+    /// stands, as the gear key does, and the pilot may move it again. Only a plane whose gear retracts
+    /// (`VehicleNoLandingGear`); a respawn puts it down, a wreck only respawns (`VehicleWrecked`).
+    pub fn set_vehicle_landing_gear_down(&mut self, vehicle: VehicleId, down: bool) -> Result<Vec<Send>, ApiError> {
+        self.edit_vehicle(vehicle, VehicleEdit::LandingGear(down))
+    }
+
+    /// Turns the turret of `vehicle` to `yaw` (degrees from straight ahead, counterclockwise seen from above; any finite
+    /// value, wrapped) and `pitch` (degrees, up is positive, -90 ..= 90) on every copy. Only a model with a turret
+    /// (`VehicleNoTurret`) with no player (whose aim turns it) or actor in the driver's seat (`VehicleDriven`); a respawn
+    /// turns it straight ahead, a wreck only respawns (`VehicleWrecked`).
+    pub fn set_vehicle_turret(&mut self, vehicle: VehicleId, yaw: f32, pitch: f32) -> Result<Vec<Send>, ApiError> {
+        if !yaw.is_finite() || !pitch.is_finite() || pitch.abs() > 90.0 {
+            return Err(ApiError::InvalidVehicleTurret(yaw, pitch));
+        }
+        let yaw = (yaw.to_radians() + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        let pitch = pitch
+            .to_radians()
+            .clamp(-VEHICLE_MAX_TURRET_PITCH, VEHICLE_MAX_TURRET_PITCH);
+        self.edit_vehicle(vehicle, VehicleEdit::Turret([yaw, pitch]))
+    }
+
+    /// Moves the moving part of `vehicle` (the Hydra's nozzles, the tow truck's and farm tractor's boom, the Dumper's
+    /// bed, Packer's ramp, Dozer's blade, Forklift's fork, Andromada's cargo door) to `position`, 0 at rest ..= 1 fully
+    /// moved, on every copy at once, with its collision. Only a model with a moving part (`VehicleNoMovingPart`) with no
+    /// player (whose input moves it) or actor in the driver's seat (`VehicleDriven`); a respawn puts it at rest, a wreck
+    /// only respawns (`VehicleWrecked`).
+    pub fn set_vehicle_moving_part(&mut self, vehicle: VehicleId, position: f32) -> Result<Vec<Send>, ApiError> {
+        if !(0.0..=1.0).contains(&position) {
+            return Err(ApiError::InvalidVehicleMovingPart(position));
+        }
+        self.edit_vehicle(vehicle, VehicleEdit::MovingPart(position))
     }
 
     /// Puts part `component` on `vehicle` in place of the part of its kind; every copy streams it in and puts it on.
@@ -878,6 +1068,13 @@ impl ServerApi<'_> {
             alarm: v.alarm,
             has_siren: v.has_siren,
             siren: v.siren,
+            damage_proof: v.damage_proof,
+            landing_gear_down: vehicle_models::has_landing_gear(v.model).then_some(v.gear & VEHICLE_GEAR_UP == 0),
+            turret: vehicle_models::has_turret(v.model).then(|| v.turret.map(f32::to_degrees)),
+            moving_part: match vehicle_max_part(v.model) {
+                0 => None,
+                max => Some(f32::from(v.part) / f32::from(max)),
+            },
             tractor: v.towed_by.map(VehicleId),
             remote: v.remote.map(PlayerId),
             rc_detonation: v.rc_detonation,
@@ -903,9 +1100,16 @@ impl ServerApi<'_> {
                 on_ground: std::array::from_fn(|i| bits & (1 << i) != 0),
                 count: vehicle_models::wheel_count(v.model),
             }),
+            respawn_pos: v.spawn_pos,
+            respawn_heading: v.spawn_heading,
+            respawn_delay: v.respawn_delay,
+            respawn_in: v.idle_respawn_at().map(|at| at.saturating_duration_since(self.now())),
             train: v.train.map(|t| TrainView {
                 clockwise: t.clockwise,
                 derailed: t.derailed,
+                derailable: t.derailable,
+                position: t.rail.map(|r| r.distance),
+                track: t.rail.map(|r| r.track),
                 // `0.0 - v`, not `-v`: a train at rest reads 0, not -0.
                 speed_kmh: if t.clockwise {
                     t.speed * TRAIN_KMH_PER_UNIT
@@ -940,6 +1144,31 @@ impl ServerApi<'_> {
         self.edit_vehicle(train, VehicleEdit::Train(TrainEdit::Derailed(derailed)))
     }
 
+    /// Lets the game derail `train` when its driver takes a curve too fast (`derailable`, the default), or keeps it on
+    /// its rails at any speed; `set_train_derailed` derails it either way. A respawn keeps it.
+    pub fn set_train_derailable(&mut self, train: VehicleId, derailable: bool) -> Result<Vec<Send>, ApiError> {
+        self.edit_vehicle(train, VehicleEdit::Train(TrainEdit::Derailable(derailable)))
+    }
+
+    /// Puts `train` at rest `meters` from the start of `track` (0..`TRAIN_TRACKS`), or of the track it is on, on every
+    /// copy; a distance past the track's end wraps around it. Its controller's frames from before are dropped, as after
+    /// `set_vehicle_position`. Refused off its rails (`TrainDerailed`), and without a track before any copy reported
+    /// the one it is on (`TrainTrackUnknown`).
+    pub fn set_train_position(
+        &mut self,
+        train: VehicleId,
+        meters: f32,
+        track: Option<u8>,
+    ) -> Result<Vec<Send>, ApiError> {
+        if !meters.is_finite() || !(0.0..=VEHICLE_MAX_RAIL).contains(&meters) {
+            return Err(ApiError::InvalidTrainPosition(meters));
+        }
+        if let Some(track) = track.filter(|&t| t >= TRAIN_TRACKS) {
+            return Err(ApiError::InvalidTrainTrack(track));
+        }
+        self.edit_vehicle(train, VehicleEdit::TrainRail(meters, track))
+    }
+
     /// Hands RC `vehicle` to `player`, who drives it remotely while its body stands where it is (its earlier RC, if any,
     /// is let go). The player is alive, on foot, in the RC's world and within the RC range of it; nobody else drives
     /// the RC.
@@ -953,6 +1182,7 @@ impl ServerApi<'_> {
             RemoteError::OtherScope => ApiError::VehicleInOtherWorld(vehicle),
             RemoteError::TooFar | RemoteError::NotStreamed => ApiError::VehicleTooFar(vehicle),
             RemoteError::InVehicle => ApiError::PlayerInVehicle(player),
+            RemoteError::Cuffed => ApiError::PlayerCuffed(player),
             // Locked and Driving are unreachable here: a gamemode hands over a locked RC too, and to a player
             // driving another.
             RemoteError::Taken | RemoteError::Locked | RemoteError::Driving => ApiError::VehicleRemoteTaken(vehicle),

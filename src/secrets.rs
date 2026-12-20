@@ -1,15 +1,26 @@
 //! What a resource needs to keep logins safe without writing cryptography in Lua: password hashes (Argon2id, on a
-//! thread of their own), time-based one-time codes (RFC 6238), sealing of what it stores, and random tokens. The
-//! primitives are the libraries'; this module only fixes the parameters and the formats.
+//! thread of their own) and the check of hashes other servers stored, time-based one-time codes (RFC 6238), sealing of
+//! what it stores, and random tokens. The primitives are the libraries'; this module only fixes the parameters and the
+//! formats.
 
 use std::path::Path;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
+use base64::Engine as _;
+use base64::alphabet::BCRYPT;
+use base64::engine::GeneralPurpose;
+use base64::engine::general_purpose::NO_PAD;
+use blowfish::Blowfish;
+use md5::Md5;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use ring::hmac;
+use sha2::Digest as _;
+use sha2::Sha256;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use whirlpool::Digest as _;
+use whirlpool::Whirlpool;
 
 use crate::web_auth::{base64url_decode, base64url_encode};
 
@@ -31,6 +42,12 @@ const SALT_LEN: usize = 16;
 const ARGON2_MAX_MEMORY_KIB: u32 = 256 * 1024;
 const ARGON2_MAX_PASSES: u32 = 16;
 const ARGON2_MAX_LANES: u32 = 16;
+// The same bound for a bcrypt hash: 2^14 rounds, above the costs of 10 to 12 that account systems use.
+const BCRYPT_MAX_COST: u32 = 14;
+const BCRYPT_MIN_COST: u32 = 4;
+// bcrypt's Base64: its own alphabet, no padding, and no stray bits in the last character.
+const BCRYPT_BASE64: GeneralPurpose = GeneralPurpose::new(&BCRYPT, NO_PAD);
+pub const MAX_LEGACY_SALT_LEN: usize = 256;
 
 const TOTP_STEP_SECS: u64 = 30;
 const TOTP_DIGITS: usize = 6;
@@ -47,6 +64,32 @@ enum Job {
         password: String,
         hash: String,
     },
+    VerifyLegacy {
+        ticket: u64,
+        password: Vec<u8>,
+        hash: LegacyHash,
+    },
+}
+
+/// A password hash from another server's account database. The server only checks such a hash and never makes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegacyHash {
+    /// A `$2a$`, `$2b$`, `$2x$` or `$2y$` string with its cost and salt in it.
+    Bcrypt(String),
+    /// The hex digest, in either case, of the password with `salt` after it, or before it with `salt_first`.
+    Digest {
+        algorithm: LegacyDigest,
+        hex: String,
+        salt: Vec<u8>,
+        salt_first: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyDigest {
+    Whirlpool,
+    Sha256,
+    Md5,
 }
 
 /// The outcome of a password job.
@@ -97,6 +140,152 @@ fn verify_password(password: &str, hash: &str) -> bool {
         && Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok()
 }
 
+fn verify_legacy(password: &[u8], hash: &LegacyHash) -> bool {
+    match hash {
+        LegacyHash::Bcrypt(hash) => bcrypt_matches(password, hash),
+        LegacyHash::Digest {
+            algorithm,
+            hex,
+            salt,
+            salt_first,
+        } => {
+            let Some(stored) = hex_decode(hex) else {
+                return false;
+            };
+            let input = if *salt_first {
+                [salt.as_slice(), password].concat()
+            } else {
+                [password, salt.as_slice()].concat()
+            };
+            let digest = match algorithm {
+                LegacyDigest::Whirlpool => Whirlpool::digest(&input).to_vec(),
+                LegacyDigest::Sha256 => Sha256::digest(&input).to_vec(),
+                LegacyDigest::Md5 => Md5::digest(&input).to_vec(),
+            };
+            stored.len() == digest.len() && stored.iter().zip(&digest).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0
+        }
+    }
+}
+
+// A bcrypt hash string checked as crypt_blowfish, the implementation behind most account systems, checks it: `$2b$` and
+// `$2y$` are the correct algorithm and `$2x$` its old sign-extension flaw. `$2a$` is the correct algorithm as other
+// implementations make it, or crypt_blowfish's countermeasure for a password that the flaw collides with.
+fn bcrypt_matches(password: &[u8], hash: &str) -> bool {
+    // "$2y$10$", 22 characters of salt and 31 of hash.
+    let text = hash.as_bytes();
+    if text.len() != 60
+        || !text.starts_with(b"$2")
+        || text[3] != b'$'
+        || text[6] != b'$'
+        || !text[4..6].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let cost = u32::from(text[4] - b'0') * 10 + u32::from(text[5] - b'0');
+    let (mut salt, mut stored) = ([0u8; 16], [0u8; 23]);
+    if !(BCRYPT_MIN_COST..=BCRYPT_MAX_COST).contains(&cost)
+        || !matches!(BCRYPT_BASE64.decode_slice(&text[7..29], &mut salt), Ok(16))
+        || !matches!(BCRYPT_BASE64.decode_slice(&text[29..], &mut stored), Ok(23))
+    {
+        return false;
+    }
+    let key = bcrypt_key(password);
+    let matches = |first: &[u32; 18], words: &[u32; 18]| {
+        let made = eks_blowfish(cost, &salt, first, words);
+        made.iter().zip(&stored).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0
+    };
+    match text[2] {
+        b'b' | b'y' => matches(&key.correct, &key.correct),
+        b'x' => matches(&key.flawed, &key.flawed),
+        b'a' => {
+            matches(&key.correct, &key.correct)
+                || key.collides && {
+                    let mut first = key.correct;
+                    first[0] ^= 0x1_0000;
+                    matches(&first, &key.correct)
+                }
+        }
+        _ => false,
+    }
+}
+
+// The 18 key words crypt_blowfish makes of a password: its bytes up to the first NUL and that NUL, repeated over 72
+// bytes. `flawed` sign-extends each byte above 127 as `$2x$` does; `collides` tells that such a byte left the words
+// unchanged, so the flaw gives the same words for other passwords.
+struct BcryptKey {
+    correct: [u32; 18],
+    flawed: [u32; 18],
+    collides: bool,
+}
+
+fn bcrypt_key(password: &[u8]) -> BcryptKey {
+    let text = &password[..password.iter().position(|&b| b == 0).unwrap_or(password.len())];
+    let (mut correct, mut flawed) = ([0u32; 18], [0u32; 18]);
+    let (mut extended, mut differ) = (false, false);
+    let mut at = 0;
+    for (word, flawed_word) in correct.iter_mut().zip(flawed.iter_mut()) {
+        for j in 0..4 {
+            let byte = text.get(at).copied().unwrap_or(0);
+            *word = *word << 8 | u32::from(byte);
+            *flawed_word = *flawed_word << 8 | byte as i8 as u32;
+            // The extension of a word's first byte shifts out of it; that of a later byte stays.
+            extended |= j > 0 && byte > 127;
+            at = if at < text.len() { at + 1 } else { 0 };
+        }
+        differ |= word != flawed_word;
+    }
+    BcryptKey {
+        correct,
+        flawed,
+        collides: extended && !differ,
+    }
+}
+
+// Blowfish's expensive key schedule, then "OrpheanBeholderScryDoubt" encrypted 64 times: the 23 bytes a bcrypt hash
+// string holds. `first` keys the salted setup and `words` every round after it.
+fn eks_blowfish(cost: u32, salt: &[u8; 16], first: &[u32; 18], words: &[u32; 18]) -> [u8; 23] {
+    // 72 bytes are 18 words, so the schedule's cycling over the key reads exactly these words.
+    let key = |words: &[u32; 18]| {
+        let mut key = [0u8; 72];
+        for (bytes, word) in key.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *bytes = word.to_be_bytes();
+        }
+        key
+    };
+    let words = key(words);
+    let mut state = Blowfish::bc_init_state();
+    state.salted_expand_key(salt, &key(first));
+    for _ in 0..1u32 << cost {
+        state.bc_expand_key(&words);
+        state.bc_expand_key(salt);
+    }
+    let mut text = *b"OrpheanBeholderScryDoubt";
+    for block in text.as_chunks_mut::<8>().0 {
+        let word = |at: usize| u32::from_be_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]]);
+        let mut half = [word(0), word(4)];
+        for _ in 0..64 {
+            half = state.bc_encrypt(half);
+        }
+        block[..4].copy_from_slice(&half[0].to_be_bytes());
+        block[4..].copy_from_slice(&half[1].to_be_bytes());
+    }
+    let mut made = [0u8; 23];
+    made.copy_from_slice(&text[..23]);
+    made
+}
+
+// Hex digits of either case; None for anything else.
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let digit = |c: u8| char::from(c).to_digit(16);
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| Some((digit(pair[0])? << 4 | digit(pair[1])?) as u8))
+        .collect()
+}
+
 /// The server's secret primitives: the sealing key and the password worker.
 pub struct Secrets {
     seal: LessSafeKey,
@@ -118,6 +307,10 @@ impl Secrets {
                     Job::Verify { ticket, password, hash } => Done::Verified {
                         ticket,
                         matches: verify_password(&password, &hash),
+                    },
+                    Job::VerifyLegacy { ticket, password, hash } => Done::Verified {
+                        ticket,
+                        matches: verify_legacy(&password, &hash),
                     },
                 };
                 if done.send(outcome).is_err() {
@@ -145,6 +338,12 @@ impl Secrets {
     /// Queues the check of `password` against `hash`; its `Done::Verified` follows. False when the queue is full.
     pub fn verify(&self, ticket: u64, password: String, hash: String) -> bool {
         self.queue(Job::Verify { ticket, password, hash })
+    }
+
+    /// Queues the check of `password` against `hash` from another server; its `Done::Verified` follows. False when the
+    /// queue is full.
+    pub fn verify_legacy(&self, ticket: u64, password: Vec<u8>, hash: LegacyHash) -> bool {
+        self.queue(Job::VerifyLegacy { ticket, password, hash })
     }
 
     fn queue(&self, job: Job) -> bool {
@@ -344,6 +543,212 @@ mod tests {
             &costly.replace("m=4194304,t=2", "m=19456,t=1000")
         ));
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "neither was run");
+    }
+
+    fn digest(algorithm: LegacyDigest, hex: &str, salt: &str, salt_first: bool) -> LegacyHash {
+        LegacyHash::Digest {
+            algorithm,
+            hex: hex.into(),
+            salt: salt.into(),
+            salt_first,
+        }
+    }
+
+    #[test]
+    fn legacy_hex_digests_match_their_reference_vectors_in_either_case() {
+        // ISO/IEC 10118-3 (NESSIE) for Whirlpool, FIPS 180-2 for SHA-256, RFC 1321 for MD5.
+        let vectors = [
+            (
+                LegacyDigest::Whirlpool,
+                "abc",
+                "4E2448A4C6F486BB16B6562C73B4020BF3043E3A731BCE721AE1B303D97E6D4C\
+                 7181EEBDB6C57E277D0E34957114CBD6C797FC9D95D8B582D225292076D4EEF5",
+            ),
+            (
+                LegacyDigest::Whirlpool,
+                "The quick brown fox jumps over the lazy dog",
+                "B97DE512E91E3828B40D2B0FDCE9CEB3C4A71F9BEA8D88E75C4FA854DF36725F\
+                 D2B52EB6544EDCACD6F8BEDDFEA403CB55AE31F03AD62A5EF54E42EE82C3FB35",
+            ),
+            (
+                LegacyDigest::Sha256,
+                "abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (LegacyDigest::Md5, "abc", "900150983cd24fb0d6963f7d28e17f72"),
+            (LegacyDigest::Md5, "message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+        ];
+        for (algorithm, password, hex) in vectors {
+            let check =
+                |password: &str, hex: &str| verify_legacy(password.as_bytes(), &digest(algorithm, hex, "", false));
+            assert!(check(password, hex), "{algorithm:?} {password}");
+            assert!(
+                check(password, &hex.to_lowercase()),
+                "{algorithm:?} {password} in lowercase"
+            );
+            assert!(
+                check(password, &hex.to_uppercase()),
+                "{algorithm:?} {password} in uppercase"
+            );
+            assert!(!check("abd", hex), "{algorithm:?}: a wrong password");
+            assert!(!check(password, &hex[2..]), "{algorithm:?}: a short digest");
+            assert!(!check(password, &format!("{hex}00")), "{algorithm:?}: a long digest");
+            assert!(
+                !check(password, &hex.replacen(&hex[..1], "g", 1)),
+                "{algorithm:?}: not hex"
+            );
+        }
+        // A digest of another length is another scheme's.
+        assert!(!verify_legacy(
+            b"abc",
+            &digest(LegacyDigest::Sha256, "900150983cd24fb0d6963f7d28e17f72", "", false)
+        ));
+    }
+
+    #[test]
+    fn a_legacy_salt_goes_after_the_password_unless_it_goes_first() {
+        // SHA-256 of "abc" as the password "ab" with the salt "c", and as "bc" with the salt "a" before it.
+        let abc = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+        assert!(verify_legacy(b"ab", &digest(LegacyDigest::Sha256, abc, "c", false)));
+        assert!(verify_legacy(b"bc", &digest(LegacyDigest::Sha256, abc, "a", true)));
+        assert!(!verify_legacy(b"bc", &digest(LegacyDigest::Sha256, abc, "a", false)));
+        assert!(!verify_legacy(b"ab", &digest(LegacyDigest::Sha256, abc, "c", true)));
+        assert!(
+            !verify_legacy(b"ab", &digest(LegacyDigest::Sha256, abc, "", false)),
+            "the salt counts"
+        );
+    }
+
+    #[test]
+    fn legacy_bcrypt_hashes_match_the_openwall_vectors_of_every_version() {
+        // crypt_blowfish's test vectors; `$2b$` and `$2y$` hash an ASCII password as `$2a$` does.
+        let long = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789chars after 72 are ignored";
+        let vectors: [(&[u8], &str); 6] = [
+            (b"U*U", "$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW"),
+            (b"U*U*", "$2a$05$CCCCCCCCCCCCCCCCCCCCC.VGOzA784oUp/Z0DY336zx7pLYAy0lwK"),
+            (b"U*U*U", "$2a$05$XXXXXXXXXXXXXXXXXXXXXOAcXxm9kjPGEMsLznoKqmqw7tc8WCx4a"),
+            (
+                long.as_bytes(),
+                "$2a$05$abcdefghijklmnopqrstuu5s2v8.iXieOjg/.AySBTTZIIVFJeBui",
+            ),
+            (b"\xa3", "$2a$05$/OK.fbVrR/bpIqNJ5ianF.Sa7shbm4.OzKpvFnX1pQLmQW96oUlCq"),
+            (b"\xa3", "$2y$05$/OK.fbVrR/bpIqNJ5ianF.Sa7shbm4.OzKpvFnX1pQLmQW96oUlCq"),
+        ];
+        for (password, hash) in vectors {
+            assert!(verify_legacy(password, &LegacyHash::Bcrypt(hash.into())), "{hash}");
+        }
+        let u = "$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW";
+        for version in ["2b", "2x", "2y"] {
+            let hash = u.replacen("2a", version, 1);
+            assert!(verify_legacy(b"U*U", &LegacyHash::Bcrypt(hash)), "{version}");
+        }
+        assert!(
+            !verify_legacy(b"U*V", &LegacyHash::Bcrypt(u.into())),
+            "a wrong password"
+        );
+        assert!(
+            !verify_legacy(b"U*U", &LegacyHash::Bcrypt(u[..59].into())),
+            "a cut hash"
+        );
+        assert!(!verify_legacy(b"U*U", &LegacyHash::Bcrypt(u.replacen("2a", "3a", 1))));
+        assert!(!verify_legacy(b"U*U", &LegacyHash::Bcrypt("not a hash".into())));
+        assert!(!verify_legacy(b"U*U", &LegacyHash::Bcrypt(String::new())));
+    }
+
+    #[test]
+    fn legacy_bcrypt_hashes_of_bytes_above_127_match_as_crypt_blowfish_made_them() {
+        // crypt_blowfish's test vectors: `$2x$` reproduces its sign-extension flaw, `$2a$` its countermeasure for a
+        // password the flaw collides with, `$2b$` and `$2y$` the correct algorithm.
+        let ce5 = "/OK.fbVrR/bpIqNJ5ianF.CE5elHaaO4EbggVDjb8P19RukzXSM3e";
+        let n25 = "/OK.fbVrR/bpIqNJ5ianF.o./n25XVfn6oAPaUvHe.Csk4zRfsYPi";
+        let rht = "/OK.fbVrR/bpIqNJ5ianF.nRht2l/HRhr6zmCp9vYUvvsqynflf9e";
+        let ifl = "/OK.fbVrR/bpIqNJ5ianF.6IflQkJytoRVc1yuaNtHfiuq.FRlSIS";
+        let long: &[u8] = b"\xff\xa334\xff\xff\xff\xa3345";
+        let vectors: [(&[u8], &str, &str); 17] = [
+            (b"\xa3", "2x", ce5),
+            (b"\xff\xff\xa3", "2x", ce5),
+            (b"\xff\xff\xa3", "2y", ce5),
+            (b"\xff\xff\xa3", "2b", ce5),
+            (
+                b"\xff\xff\xa3",
+                "2a",
+                "/OK.fbVrR/bpIqNJ5ianF.nqd1wy.pTMdcvrRWxyiGL2eMz.2a85.",
+            ),
+            (b"1\xa3345", "2x", n25),
+            (b"\xff\xa3345", "2x", n25),
+            (long, "2x", n25),
+            (long, "2y", n25),
+            (long, "2a", "/OK.fbVrR/bpIqNJ5ianF.ZC1JEJ8Z4gPfpe1JOr/oyPXTWl9EFd."),
+            (b"\xff\xa3345", "2y", rht),
+            (b"\xff\xa3345", "2a", rht),
+            (b"\xa3ab", "2a", ifl),
+            (b"\xa3ab", "2x", ifl),
+            (b"\xa3ab", "2y", ifl),
+            (
+                b"\xd1\x91",
+                "2x",
+                "6bNw2HLQYeqHYyBfLMsv/OiwqTymGIGzFsA4hOTWebfehXHNprcAS",
+            ),
+            (
+                b"\xd0\xc1\xd2\xcf\xcc\xd8",
+                "2x",
+                "6bNw2HLQYeqHYyBfLMsv/O9LIGgn8OMzuDoHfof8AQimSGfcSWxnS",
+            ),
+        ];
+        let bcrypt = |version: &str, rest: &str| LegacyHash::Bcrypt(format!("${version}$05${rest}"));
+        for (password, version, rest) in vectors {
+            assert!(
+                verify_legacy(password, &bcrypt(version, rest)),
+                "{password:?} ${version}$"
+            );
+        }
+        // Another library's `$2a$` is the correct algorithm, with no countermeasure.
+        assert!(verify_legacy(b"\xff\xff\xa3", &bcrypt("2a", ce5)));
+        // The flaw and the countermeasure belong to their own versions only.
+        let sa7 = "/OK.fbVrR/bpIqNJ5ianF.Sa7shbm4.OzKpvFnX1pQLmQW96oUlCq";
+        assert!(verify_legacy(b"\xa3", &bcrypt("2y", sa7)), "the correct hash of \\xa3");
+        assert!(!verify_legacy(b"\xa3", &bcrypt("2x", sa7)));
+        assert!(!verify_legacy(b"\xa3", &bcrypt("2y", ce5)));
+        assert!(!verify_legacy(
+            b"\xff\xff\xa3",
+            &bcrypt("2y", "/OK.fbVrR/bpIqNJ5ianF.nqd1wy.pTMdcvrRWxyiGL2eMz.2a85.")
+        ));
+        // A password ends at its first NUL, as in C.
+        assert!(verify_legacy(b"\xa3\0tail", &bcrypt("2y", sa7)));
+    }
+
+    #[test]
+    fn a_legacy_bcrypt_hash_that_asks_for_more_than_the_worker_gives_never_matches() {
+        let started = std::time::Instant::now();
+        let costly = "$2a$31$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW";
+        assert!(!verify_legacy(b"U*U", &LegacyHash::Bcrypt(costly.into())));
+        assert!(!verify_legacy(
+            b"U*U",
+            &LegacyHash::Bcrypt(costly.replacen("31", "15", 1))
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "neither was run");
+    }
+
+    #[test]
+    fn a_legacy_check_runs_on_the_password_worker() {
+        let (s, mut done) = secrets();
+        let abc = "900150983CD24FB0D6963F7D28E17F72";
+        assert!(s.verify_legacy(1, b"abc".to_vec(), digest(LegacyDigest::Md5, abc, "", false)));
+        assert!(s.verify_legacy(2, b"abd".to_vec(), digest(LegacyDigest::Md5, abc, "", false)));
+        assert_eq!(
+            done.blocking_recv(),
+            Some(Done::Verified {
+                ticket: 1,
+                matches: true
+            })
+        );
+        assert_eq!(
+            done.blocking_recv(),
+            Some(Done::Verified {
+                ticket: 2,
+                matches: false
+            })
+        );
     }
 
     #[test]

@@ -26,14 +26,21 @@ resource stopping, the player disconnecting or the player's death (event `edit_e
                        // otherwise zeros
 [f32 rx, ry, rz]       // object — as in ObjectState; vehicle — pitch, roll, heading in degrees, as
                        // `dlmp.set_vehicle_rotation`; pickup — zeros; zone — the max corner (x, y) and 0; colshape — `b`
+[u16 points]           // edit of a polygon colshape: its points in all, 3..256; otherwise 0
+[u16 first]            // the index of this packet's first point; otherwise 0
+[u8  count]            // points in this packet, 1..128; otherwise 0
+count × {
+  [f32 x, y]           // a point of the polygon, in its order
+}
 ```
 
-Total: 39 bytes. Dropped silently (but acknowledged) when there is no session, `kind` is unknown, the entity is not
-shown to this player or not in their scope, `action` is unknown, the edit is of an entity that is not selected or is not
-at its current revision, values are not finite, the position is outside the world, an offset is above 1000 on any axis,
-a rotation's absolute value is above 3600, a pick the resource did not ask for, or the
-per-connection limit of 20 at once and 10 per second is exceeded; rejected proposals spend the limit as well. An entity
-of another resource is refused the same way.
+Total: 44 bytes plus 8 per point. The decoder rejects `points` on any edit but a colshape's commit, `first` or `count`
+other than 0 without `points`, `points` outside 3..256, and `count` outside 1..128 or past `points`. Dropped silently (but acknowledged) when there is no
+session, `kind` is unknown, the entity is not shown to this player or not in their scope, `action` is unknown, the edit
+is of an entity that is not selected or is not at its current revision, values are not finite, the position is outside
+the world, an offset is above 1000 on any axis, a rotation's absolute value is above 3600, a pick the resource did not
+ask for, or the per-connection limit of 20 at once and 10 per second is exceeded; rejected proposals spend the limit as
+well. An entity of another resource is refused the same way.
 
 Which entities can be edited:
 
@@ -46,7 +53,12 @@ Which entities can be edited:
   (|x|, |y| ≤ 6650).
 - **Colshape:** its outline is shown to this player ([ColshapeShape](world.md#colshapeshape-0x95)). An edit is read in
   the terms of its current form (an edit does not change the kind of form) and is refused by the same rules as the
-  `ColshapeShape` decoder.
+  `ColshapeShape` decoder and those of `dlmp.create_colshape`. A polygon's edit carries all its points, as many as the
+  player gives it: points may be added and removed. They go in parts as in `ColshapeShape`: each packet repeats the
+  fields before `points`, and the server takes the edit at its last point. A packet that does not go on from the
+  previous one of the same edit is refused together with the parts before it, and a packet over the limit drops them
+  too; a packet with `first = 0` starts a new edit. An edit of another form that carries points, or a polygon's edit
+  without them, is refused at its first packet.
 
 After a refused selection the client receives [EditState](#editstate-0x8f) with the previous selection. The client
 keeps the proposed pose of its copy until the next state of the entity:
@@ -72,12 +84,13 @@ The session's resource applies an edit: `entity_edit(player, entity, x, y, z, rx
 `mode` `"select"` or `"pick"`: a pick names an entity for the resource (a parent to attach to, what a reference field
 names) and leaves the selection as it was.
 
-Example: [`entity_edit.bin`](../fixtures/protocol/entity_edit.bin).
+Examples: [`entity_edit.bin`](../fixtures/protocol/entity_edit.bin),
+[`entity_edit_polygon.bin`](../fixtures/protocol/entity_edit_polygon.bin).
 
 ### EditCamera (0x8E)
 
 Where the session camera is. Client → Server, unreliable, latest wins: sent on a move or turn, at most 5 times a
-second, only in an open session.
+second, and once a second while the camera stays put, only in an open session.
 
 ```
 [u8  packet_id = 0x8E]

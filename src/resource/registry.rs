@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 
 use mlua::{AnyUserData, Function, Lua, UserData, UserDataMethods, Value};
 
-use crate::sdk::{DialogId, MenuId, OfferId, PlatformAction, PlayerId, ViewId};
+use crate::sdk::{DialogId, MenuId, OfferId, PlatformAction, PlayerId, RedirectId, ViewId};
 
 use super::ResourceId;
+use super::actions::{fail, ok_true};
 use super::dispatch::{SharedDispatch, Watchdog};
 use super::elements::ElementId;
 use super::ownership::Ownership;
@@ -74,6 +75,18 @@ pub(crate) struct ConsoleCommand {
     pub resource: ResourceId,
     pub name: String,
     pub func: Function,
+    /// The right that lets an issuer run it, `"<resource>:<right>"`; None: only the local console and holders of `"*"`.
+    pub right: Option<String>,
+}
+
+/// The request being handled (ADR 0132 §Issuers): who made it and when. Its serial tells it from every other request, so
+/// an issuer kept past its request finds the binding changed.
+#[derive(Debug, Clone)]
+pub(crate) struct IssuerBinding {
+    pub serial: u64,
+    pub issuer: crate::sdk::Issuer,
+    /// The step time of the request.
+    pub at: std::time::Instant,
 }
 
 /// An exported function: holds the target VM's `Lua` and `Function` so another VM can call it directly (owned handles
@@ -90,9 +103,19 @@ pub(crate) struct ExportEntry {
     pub watchdog: Watchdog,
 }
 
-/// Resolved export target: VM, function, watchdog (cheap handles) and the owner id for `this_resource`.
-pub(crate) struct ExportTarget {
+/// What the other resources' calls check of a running resource's manifest: a resource it depends on may import it
+/// (ADR 0027), and its dependents subscribe to the events it declares (ADR 0129).
+pub(crate) struct RunningResource {
     pub resource: ResourceId,
+    pub name: String,
+    pub dependencies: Vec<String>,
+    pub events: Vec<String>,
+    /// The short names of the rights it checks (ADR 0132).
+    pub rights: Vec<String>,
+}
+
+/// Resolved export target: VM, function, watchdog (cheap handles).
+pub(crate) struct ExportTarget {
     pub lua: Lua,
     pub func: Function,
     pub watchdog: Watchdog,
@@ -135,6 +158,14 @@ pub(crate) struct OfferEntry {
     pub on_answer: Option<Function>,
 }
 
+/// A move to another server a resource offered: its callback waits for the player's answer (ADR 0125).
+pub(crate) struct RedirectEntry {
+    pub resource: ResourceId,
+    pub player: PlayerId,
+    pub redirect: RedirectId,
+    pub on_answer: Option<Function>,
+}
+
 pub(crate) struct DialogEntry {
     pub resource: ResourceId,
     pub player: PlayerId,
@@ -145,35 +176,78 @@ pub(crate) struct DialogEntry {
 /// State shared between the registry entry and the Lua timer handle, so the handle needs no registry borrow mid-tick.
 #[derive(Debug)]
 pub(crate) struct TimerControl {
+    pub interval: Duration,
     pub cancelled: Cell<bool>,
     pub active: Cell<bool>,
     pub next_due: Cell<Instant>,
+    /// The time the timer had left when it was paused; None while it runs.
+    pub paused_left: Cell<Option<Duration>>,
+    /// Runs left; None = infinite (`repeats=0`).
+    pub remaining: Cell<Option<u32>>,
 }
 
 impl TimerControl {
-    pub(crate) fn new(next_due: Instant) -> TimerControl {
+    /// A running timer first due one `interval` after `now`, for `remaining` runs.
+    pub(crate) fn new(now: Instant, interval: Duration, remaining: Option<u32>) -> TimerControl {
         TimerControl {
+            interval,
             cancelled: Cell::new(false),
             active: Cell::new(true),
-            next_due: Cell::new(next_due),
+            next_due: Cell::new(now + interval),
+            paused_left: Cell::new(None),
+            remaining: Cell::new(remaining),
         }
+    }
+
+    /// Counts a run at `now`: the last one ends the timer, any other is followed by the next one `interval` later.
+    pub(crate) fn count_run(&self, now: Instant) {
+        let left = self.remaining.get().map(|n| n.saturating_sub(1));
+        self.remaining.set(left);
+        if left == Some(0) {
+            self.active.set(false);
+        } else {
+            self.next_due.set(now + self.interval);
+        }
+    }
+
+    /// Not yet past its last run and not cancelled; a paused timer is alive.
+    pub(crate) fn alive(&self) -> bool {
+        self.active.get() && !self.cancelled.get()
+    }
+
+    /// When the timer runs next; None once it ended or while it is paused.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        (self.alive() && self.paused_left.get().is_none()).then(|| self.next_due.get())
+    }
+
+    pub(crate) fn is_due(&self, now: Instant) -> bool {
+        self.deadline().is_some_and(|due| due <= now)
     }
 }
 
 pub(crate) struct TimerEntry {
     pub resource: ResourceId,
-    pub interval: Duration,
-    /// None = infinite (`repeats=0`).
-    pub remaining: Option<u32>,
     pub func: Function,
     pub args: Vec<Value>,
     pub control: Rc<TimerControl>,
 }
 
-/// Opaque Lua handle over a timer: `timer:cancel()`, `timer:is_active()`, `timer:remaining_ms()`.
+/// Opaque Lua handle over a timer: `cancel`, `is_active`, `remaining_ms`, `reset`, `pause`, `resume`, `is_paused`.
 pub(crate) struct LuaTimer {
     pub control: Rc<TimerControl>,
     pub ctx: SharedDispatch,
+}
+
+const TIMER_ENDED: &str = "the timer has ended";
+
+impl LuaTimer {
+    // The step time the handle counts from, as the timer itself does (ADR 0046).
+    fn now(&self) -> mlua::Result<Instant> {
+        self.ctx
+            .borrow()
+            .now
+            .ok_or_else(|| mlua::Error::RuntimeError("a timer call before the first server step".into()))
+    }
 }
 
 impl UserData for LuaTimer {
@@ -183,20 +257,92 @@ impl UserData for LuaTimer {
             this.control.active.set(false);
             Ok(())
         });
-        methods.add_method("is_active", |_, this, ()| {
-            Ok(this.control.active.get() && !this.control.cancelled.get())
-        });
-        // Counted from the step time, as the timer itself is.
+        methods.add_method("is_active", |_, this, ()| Ok(this.control.alive()));
         methods.add_method("remaining_ms", |_, this, ()| {
-            let now = this.ctx.borrow().now;
-            if !this.control.active.get() || this.control.cancelled.get() {
+            if !this.control.alive() {
                 return Ok(0);
             }
-            let left = now.map_or(Duration::ZERO, |now| {
-                this.control.next_due.get().saturating_duration_since(now)
-            });
+            let left = match this.control.paused_left.get() {
+                Some(left) => left,
+                None => this.control.next_due.get().saturating_duration_since(this.now()?),
+            };
             Ok(u64::try_from(left.as_millis()).unwrap_or(u64::MAX))
         });
+        methods.add_method("reset", |lua, this, ()| {
+            if !this.control.alive() {
+                return fail(lua, TIMER_ENDED);
+            }
+            match this.control.paused_left.get() {
+                Some(_) => this.control.paused_left.set(Some(this.control.interval)),
+                None => this.control.next_due.set(this.now()? + this.control.interval),
+            }
+            Ok(ok_true())
+        });
+        methods.add_method("pause", |lua, this, ()| {
+            if !this.control.alive() {
+                return fail(lua, TIMER_ENDED);
+            }
+            if this.control.paused_left.get().is_none() {
+                let left = this.control.next_due.get().saturating_duration_since(this.now()?);
+                this.control.paused_left.set(Some(left));
+            }
+            Ok(ok_true())
+        });
+        methods.add_method("resume", |lua, this, ()| {
+            if !this.control.alive() {
+                return fail(lua, TIMER_ENDED);
+            }
+            if let Some(left) = this.control.paused_left.get() {
+                this.control.next_due.set(this.now()? + left);
+                this.control.paused_left.set(None);
+            }
+            Ok(ok_true())
+        });
+        methods.add_method("is_paused", |_, this, ()| {
+            Ok(this.control.alive() && this.control.paused_left.get().is_some())
+        });
+    }
+}
+
+/// A task waiting in `dlmp.sleep` until the step time reaches `due`; the ticket resumes it (ADR 0068).
+pub(crate) struct SleepCall {
+    pub ticket: u64,
+    pub resource: ResourceId,
+    pub due: Instant,
+}
+
+/// The events a stopping resource raised in its `resource_stop`, waiting for that handler to return (ADR 0129).
+pub(crate) struct StopEvents {
+    pub publisher: ResourceId,
+    /// Full names and the arguments copied out of the publisher.
+    pub queue: Vec<(String, Vec<super::marshal::Owned>)>,
+    /// What the queued arguments may still weigh (`marshal::weight`).
+    pub weight_left: usize,
+}
+
+impl StopEvents {
+    pub(crate) fn new(publisher: ResourceId) -> Self {
+        StopEvents {
+            publisher,
+            queue: Vec::new(),
+            weight_left: super::marshal::MAX_COPY_BYTES,
+        }
+    }
+}
+
+/// The server's name and slot count from its config, as `dlmp.server_name` and `dlmp.max_players` report them.
+pub(crate) struct ServerDetails {
+    pub name: String,
+    pub max_players: usize,
+}
+
+impl Default for ServerDetails {
+    fn default() -> Self {
+        let config = crate::config::ServerConfig::default();
+        ServerDetails {
+            name: config.name,
+            max_players: config.max_players,
+        }
     }
 }
 
@@ -266,6 +412,8 @@ pub(crate) struct Registries {
     pub dialogs: Vec<DialogEntry>,
     pub menus: Vec<MenuEntry>,
     pub offers: Vec<OfferEntry>,
+    /// Moves waiting for an answer. An entry whose move was replaced or whose player left is dropped on the next move.
+    pub redirects: Vec<RedirectEntry>,
     /// Views the resource opened. An entry whose view closed without a callback is dropped on the next open.
     pub views: Vec<ViewEntry>,
     /// Resources whose client files are announced; a stop takes them back.
@@ -277,6 +425,8 @@ pub(crate) struct Registries {
     pub ui_theme_owner: Option<ResourceId>,
     /// The mode text the server query reports and the resource that set it last; its stop clears the text.
     pub mode_text: Option<(ResourceId, String)>,
+    /// The map text the server query reports and the resource that set it last; its stop clears the text.
+    pub map_text: Option<(ResourceId, String)>,
     /// Resources that wrote to the HUD: a stop takes down the entries still theirs.
     pub hud_writers: Vec<ResourceId>,
     /// Resources that created effects: a stop removes the ones still playing.
@@ -288,14 +438,15 @@ pub(crate) struct Registries {
     /// Functions resources expose to each other, resolved from the
     /// manifest `exports` list right after a resource's scripts run.
     pub exports: Vec<ExportEntry>,
-    /// Each running resource's name and `[server] dependencies`: a resource it depends on may import it (ADR 0027).
-    pub dependencies: Vec<(ResourceId, String, Vec<String>)>,
+    /// The manifests of the running resources, from the end of their load on.
+    pub running: Vec<RunningResource>,
     /// Storage requests waiting for their answer. A stop drops the ones with a callback, which never runs; a write
     /// nobody waits for stays, so its failure is still logged.
     pub storage_calls: Vec<StorageCall>,
     /// The latest web auth ticket of each waiting connection, by the auth resource.
     pub web_auth: Vec<WebAuthEntry>,
-    /// The ticket of the latest storage or HTTP request: one sequence, so a task waits on a ticket nothing else answers.
+    /// The ticket of the latest storage, HTTP or sleep request: one sequence, so a task waits on a ticket nothing else
+    /// answers.
     pub next_ticket: u64,
     /// The server's HTTP client; None on a host that was given none.
     pub http: Option<std::sync::Arc<crate::fetch::Fetcher>>,
@@ -312,10 +463,23 @@ pub(crate) struct Registries {
     pub auth_address: Option<std::net::IpAddr>,
     /// Tasks waiting for an answer (ADR 0068). A stop drops its resource's; they never resume.
     pub tasks: Vec<super::tasks::TaskEntry>,
+    /// The resources of the tasks that run now, the innermost last: each will wait or end, so it counts toward
+    /// `MAX_TASKS` as a waiting one does.
+    pub running_tasks: Vec<super::ResourceId>,
     /// The resource whose task started now signs a waiting connection in, and that connection: set while `player_auth`
     /// runs and while a task of that connection runs. A task another resource starts meanwhile, through an export,
     /// signs nothing in.
     pub task_binding: Option<(ResourceId, super::tasks::PendingKey)>,
+    /// The resource whose handler, or whose task the handler started, handles a request now, and that request: what
+    /// `dlmp.issuer()` returns in that resource.
+    pub issuer_binding: Option<(ResourceId, IssuerBinding)>,
+    pub next_issuer_serial: u64,
+    /// Tasks waiting in `dlmp.sleep`; a stop drops its resource's with the tasks.
+    pub sleeps: Vec<SleepCall>,
+    /// The server's name and slots, set once before the resources start.
+    pub server: ServerDetails,
+    /// The events of the resources whose `resource_stop` runs, the innermost stop last.
+    pub stop_events: Vec<StopEvents>,
     seq: u64,
 }
 
@@ -328,9 +492,25 @@ impl Registries {
 
     /// Whether `resource` runs and lists `dependency` in its `[server] dependencies`.
     pub(crate) fn depends_on(&self, resource: &str, dependency: &str) -> bool {
-        self.dependencies
+        self.running
             .iter()
-            .any(|(_, name, deps)| name == resource && deps.iter().any(|d| d == dependency))
+            .any(|r| r.name == resource && r.dependencies.iter().any(|d| d == dependency))
+    }
+
+    /// Whether the running resource `resource` declares the right `right`; None while it does not run.
+    pub(crate) fn declares_right(&self, resource: &str, right: &str) -> Option<bool> {
+        self.running
+            .iter()
+            .find(|r| r.name == resource)
+            .map(|r| r.rights.iter().any(|e| e == right))
+    }
+
+    /// Whether the running resource `resource` declares the event `event`; None while it does not run.
+    pub(crate) fn declares_event(&self, resource: &str, event: &str) -> Option<bool> {
+        self.running
+            .iter()
+            .find(|r| r.name == resource)
+            .map(|r| r.events.iter().any(|e| e == event))
     }
 
     /// Export lookup by (resource, function) name; lazy, so a handle heals after the target reloads.
@@ -339,7 +519,6 @@ impl Registries {
             .iter()
             .find(|e| e.name == func && e.resource_name == resource)
             .map(|e| ExportTarget {
-                resource: e.resource,
                 lua: e.lua.clone(),
                 func: e.func.clone(),
                 watchdog: e.watchdog.clone(),
@@ -453,6 +632,7 @@ impl Registries {
         });
         self.owned.release_all(id);
         self.offers.retain(|o| o.resource != id);
+        self.redirects.retain(|r| r.resource != id);
         self.voice_distance_writers.retain(|r| *r != id);
         self.draw_distance_writers.retain(|r| *r != id);
         self.handling_writers.retain(|r| *r != id);
@@ -471,13 +651,15 @@ impl Registries {
         if self.ui_theme_owner == Some(id) {
             self.ui_theme_owner = None;
         }
-        if self.mode_text.as_ref().is_some_and(|(owner, _)| *owner == id) {
-            self.mode_text = None;
+        for text in [&mut self.mode_text, &mut self.map_text] {
+            if text.as_ref().is_some_and(|(owner, _)| *owner == id) {
+                *text = None;
+            }
         }
         // Dropping the export records releases this resource's `Lua`+`Function`
         // clones, breaking the refcount cycle that kept its VM alive.
         self.exports.retain(|e| e.resource != id);
-        self.dependencies.retain(|(r, _, _)| *r != id);
+        self.running.retain(|r| r.resource != id);
         self.storage_calls.retain(|c| c.resource != id || c.callback.is_none());
         self.web_auth.retain(|w| w.resource != id);
         self.secret_calls.retain(|c| c.resource != id);
@@ -488,6 +670,7 @@ impl Registries {
             c.resource != id
         });
         self.tasks.retain(|t| t.resource != id);
+        self.sleeps.retain(|s| s.resource != id);
         self.model_reloads.retain(|c| c.resource != id);
     }
 }

@@ -17,6 +17,7 @@ pub(crate) enum Kind {
     Actor,
     Effect,
     Sound,
+    WorldWeapon,
 }
 
 /// One entity at one pass: `reach` is the farthest a viewer's stream reads it from (infinite: from anywhere in its

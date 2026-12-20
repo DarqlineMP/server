@@ -1,3 +1,4 @@
+use crate::sdk::Issuer;
 use crate::session::Session;
 
 use std::time::Instant;
@@ -11,15 +12,15 @@ use super::{OperatorStatus, dispatch};
 fn blank_line_is_no_op() {
     let mut session = Session::new(Instant::now());
     let mut api = session.api();
-    assert!(dispatch("", &mut api).is_none());
-    assert!(dispatch("   \t ", &mut api).is_none());
+    assert!(dispatch("", &mut api, &Issuer::Console).is_none());
+    assert!(dispatch("   \t ", &mut api, &Issuer::Console).is_none());
 }
 
 #[test]
 fn unknown_command_reports_unknown() {
     let mut session = Session::new(Instant::now());
     let mut api = session.api();
-    let out = dispatch("frobnicate 1 2", &mut api).expect("outcome");
+    let out = dispatch("frobnicate 1 2", &mut api, &Issuer::Console).expect("outcome");
     assert_eq!(out.reply.status, OperatorStatus::Unknown);
     assert!(out.reply.text.contains("frobnicate"));
     assert!(out.sends.is_empty());
@@ -41,7 +42,7 @@ fn mutating_commands_are_not_built_in() {
         "realtime",
         "giveweapon 0 24 100",
     ] {
-        let out = dispatch(line, &mut api).expect("outcome");
+        let out = dispatch(line, &mut api, &Issuer::Console).expect("outcome");
         assert_eq!(out.reply.status, OperatorStatus::Unknown, "line: {line}");
         assert!(out.sends.is_empty(), "line: {line}");
     }
@@ -50,20 +51,20 @@ fn mutating_commands_are_not_built_in() {
 #[test]
 fn password_sets_and_clears_the_server_password_without_echoing_it() {
     let mut session = Session::new(Instant::now());
-    let out = dispatch("password set  two words ", &mut session.api()).expect("outcome");
+    let out = dispatch("password set  two words ", &mut session.api(), &Issuer::Console).expect("outcome");
     assert_eq!(out.reply.status, OperatorStatus::Success);
     assert!(!out.reply.text.contains("two words"), "{}", out.reply.text);
     assert!(session.password_required());
-    let out = dispatch("password clear", &mut session.api()).expect("outcome");
+    let out = dispatch("password clear", &mut session.api(), &Issuer::Console).expect("outcome");
     assert_eq!(out.reply.status, OperatorStatus::Success);
     assert!(!session.password_required());
 
     for line in ["password", "password set", "password clear now", "password show"] {
-        let out = dispatch(line, &mut session.api()).expect("outcome");
+        let out = dispatch(line, &mut session.api(), &Issuer::Console).expect("outcome");
         assert_eq!(out.reply.status, OperatorStatus::Usage, "{line}");
     }
     let long = format!("password set {}", "x".repeat(65));
-    let out = dispatch(&long, &mut session.api()).expect("outcome");
+    let out = dispatch(&long, &mut session.api(), &Issuer::Console).expect("outcome");
     assert_eq!(out.reply.status, OperatorStatus::Failed);
     assert!(!session.password_required(), "nothing changed");
 }
@@ -72,7 +73,7 @@ fn password_sets_and_clears_the_server_password_without_echoing_it() {
 fn players_on_empty_session_reports_none() {
     let mut session = Session::new(Instant::now());
     let mut api = session.api();
-    let out = dispatch("players", &mut api).expect("outcome");
+    let out = dispatch("players", &mut api, &Issuer::Console).expect("outcome");
     assert_eq!(out.reply.status, OperatorStatus::Success);
     assert_eq!(out.reply.text, "no players connected");
     assert!(out.sends.is_empty());

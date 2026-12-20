@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use crate::ids::PlayerId;
+
 /// Server-side touch policy, never on the wire. `Collectible`: consumed on an accepted touch (despawn + optional
 /// respawn). `Static`: a permanent marker. The effect is always the gamemode's (ADR 0019), via `PickupInteracted`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,7 +13,8 @@ pub enum PickupBehavior {
 }
 
 /// Caller description of a pickup to create (model, transform, policy). `Default` = stock visual (scale 1.0, highlight
-/// on, no respawn), so call sites spell only what they change.
+/// on, no respawn) shown to everyone, so call sites spell only what they change. `viewer` shows it to that player alone,
+/// and the pickup is removed when that player leaves.
 #[derive(Debug, Clone, Copy)]
 pub struct PickupSpec {
     pub model: u32,
@@ -20,6 +23,7 @@ pub struct PickupSpec {
     pub highlight: bool,
     pub behavior: PickupBehavior,
     pub respawn: Option<Duration>,
+    pub viewer: Option<PlayerId>,
 }
 
 impl Default for PickupSpec {
@@ -31,6 +35,7 @@ impl Default for PickupSpec {
             highlight: true,
             behavior: PickupBehavior::Collectible,
             respawn: None,
+            viewer: None,
         }
     }
 }

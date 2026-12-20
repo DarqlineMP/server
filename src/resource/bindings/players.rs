@@ -1,6 +1,9 @@
 //! `dlmp` bindings: player verbs, lookups, spawn point, name tags, chat bubbles and teams.
 
+use mlua::IntoLuaMulti;
+
 use super::*;
+use crate::sdk::FindPlayerError;
 
 pub(super) fn install(
     lua: &Lua,
@@ -19,6 +22,27 @@ pub(super) fn install(
             })?,
         )?;
     }
+
+    // dlmp.send_message(target, message) -> true | nil, err: a player is `Player:send_message`; a list of players or
+    // dlmp.root takes the `send_chat` recipient rules.
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "send_message",
+        lua.create_function(move |lua, (target, message): (Value, Value)| {
+            if let Value::UserData(player) = &target
+                && player.is::<LuaPlayer>()
+            {
+                return player.call_method::<MultiValue>("send_message", message);
+            }
+            let recipients = handles::chat_recipients(&target)
+                .map_err(|_| mlua::Error::runtime("expected a player handle, a list of player handles or dlmp.root"))?;
+            let runs = args::parse_message(&message)?;
+            actions::act(lua, &ctx, |api| {
+                api.send_message_to(&recipients, &args::message_runs(&runs))
+            })?
+            .into_lua_multi(lua)
+        })?,
+    )?;
 
     // dlmp.players() -> array of player handles
     let ctx = dispatch.clone();
@@ -46,6 +70,35 @@ pub(super) fn install(
                 ))
             } else {
                 Ok(Value::Nil)
+            }
+        })?,
+    )?;
+
+    // dlmp.find_player(text?) -> player | nil, err: the player a command argument names by id or name; a missing
+    // argument (nil) names nobody, like empty text, and an integer is always an id. Taken as a `Value` because mlua's
+    // string conversion would turn any number, `1.5` or `-1` too, into name text.
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "find_player",
+        lua.create_function(move |lua, text: Value| {
+            let text = match text {
+                Value::Nil => String::new(),
+                Value::String(s) => s.to_str()?.to_string(),
+                Value::Integer(id) if id >= 0 => id.to_string(),
+                Value::Integer(id) => return fail(lua, &FindPlayerError::NoSuchId(id.to_string()).to_string()),
+                other => {
+                    return Err(mlua::Error::runtime(format!(
+                        "expected a player id or name, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            match dispatch::read(&ctx, |api| api.find_player(&text))? {
+                Ok(id) => Ok((
+                    Value::UserData(lua.create_userdata(LuaPlayer::new(id, &ctx))?),
+                    Value::Nil,
+                )),
+                Err(e) => fail(lua, &e.to_string()),
             }
         })?,
     )?;

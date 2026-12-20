@@ -4,7 +4,7 @@ use super::*;
 use crate::event::StudioValueArg;
 use crate::protocol::{
     COLSHAPE_BOX, COLSHAPE_SPHERE, EDIT_COMMIT, EDIT_KIND_COLSHAPE, EDIT_KIND_GANG_ZONE, EDIT_KIND_OBJECT,
-    EDIT_KIND_VEHICLE, EDIT_SELECT, STUDIO_CATALOG_GAME, STUDIO_CATALOG_NONE, STUDIO_CATALOG_VEHICLE,
+    EDIT_KIND_VEHICLE, EDIT_SELECT, EditPoints, STUDIO_CATALOG_GAME, STUDIO_CATALOG_NONE, STUDIO_CATALOG_VEHICLE,
     STUDIO_FORM_ATTRS, STUDIO_FORM_DETACH, STUDIO_OPEN, STUDIO_PICK, STUDIO_PICKING, STUDIO_PLACE_AREA, STUDIO_ROWS,
     STUDIO_SELECT_GROUP, STUDIO_SET_ATTR, STUDIO_SET_FIELD, STUDIO_SETTING, STUDIO_SOURCE_BUILDING,
     STUDIO_SOURCE_EFFECT, STUDIO_SOURCE_GAME, STUDIO_SOURCE_LOGIC, STUDIO_SOURCE_PICKUP, STUDIO_SOURCE_VEHICLE,
@@ -13,8 +13,8 @@ use crate::protocol::{
 };
 use crate::test_support::Harness;
 
-// The shipped editor over its own copy, with one player spawned; the token is that player's.
-fn map_editor_world(tag: &str) -> (Harness, std::path::PathBuf, u64) {
+// A copy of the shipped editor of its own for test `tag`.
+fn editor_copy(tag: &str) -> std::path::PathBuf {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("resources")
         .join("map_editor");
@@ -27,6 +27,12 @@ fn map_editor_world(tag: &str) -> (Harness, std::path::PathBuf, u64) {
     for file in ["resource.toml", "server.lua", "scenario.lua"] {
         std::fs::copy(source.join(file), dir.join(file)).expect("fixture");
     }
+    dir
+}
+
+// The shipped editor over its own copy, with one player spawned; the token is that player's.
+fn map_editor_world(tag: &str) -> (Harness, std::path::PathBuf, u64) {
+    let dir = editor_copy(tag);
     let mut h = Harness::new();
     let token = connect(&mut h.session, host_addr(1)).token;
     spawn_player(&mut h.session, host_addr(1), 0);
@@ -180,6 +186,7 @@ fn the_editor_shows_the_gang_zones_of_a_map_to_its_player_and_takes_them_at_the_
                 rev,
                 pos: min,
                 rot: max,
+                points: EditPoints::default(),
             },
             host_addr(1),
         );
@@ -388,6 +395,7 @@ fn the_zone_map_draws_new_zones_and_sets_several_in_one_step() {
             rev: 0,
             pos: [0.0; 3],
             rot: [0.0; 3],
+            points: EditPoints::default(),
         },
         host_addr(1),
     );
@@ -521,6 +529,7 @@ attrs = { trigger = \"gate\" }
                 rev,
                 pos: a,
                 rot: b,
+                points: EditPoints::default(),
             },
             host_addr(1),
         );
@@ -542,7 +551,7 @@ attrs = { trigger = \"gate\" }
         panic!("one colshape: {draft}")
     };
     assert_eq!(
-        (c1.id.as_str(), c1.form),
+        (c1.id.as_str(), c1.form.clone()),
         (
             "c1",
             crate::sdk::ColshapeForm::Box {
@@ -605,6 +614,7 @@ fn the_editor_shows_the_checkpoints_of_a_map_by_a_handle_and_keeps_their_radius_
                 rev,
                 pos: a,
                 rot: b,
+                points: EditPoints::default(),
             },
             host_addr(1),
         );
@@ -643,6 +653,98 @@ fn the_end_of_a_session_closes_the_question_of_its_draft() {
     let sends = crate::event_dispatch::console_command(&mut h.session, &mut h.host, "editor_end 0").expect("held");
     assert!(sends.iter().any(|s| matches!(s.packet, Outbound::DialogHide { .. })));
     assert_eq!(player_world(&mut h.session), 0);
+}
+
+// The editor where an auth resource names each player's account by its name and `builder` grants map_editor:edit, with
+// player 0, `neo`, spawned.
+fn editor_with_roles(tag: &str) -> Harness {
+    use crate::roles::{RoleBook, RoleDef, RoleSet, RoleStore};
+    let dir = editor_copy(tag);
+    let mut h = Harness::new();
+    h.session.set_auth(Some(Duration::from_secs(120)));
+    h.host.set_auth_resource(Some("auth".into()));
+    let builder = RoleDef {
+        name: "builder".into(),
+        rights: vec!["map_editor:edit".into()],
+        ..RoleDef::default()
+    };
+    h.session.set_roles(RoleBook {
+        set: RoleSet::resolve(vec![builder]).expect("roles"),
+        store: RoleStore::in_memory(Some("auth".into())),
+    });
+    h.run_in_dispatch(|host| {
+        start_probed(
+            host,
+            "auth",
+            r#"dlmp.add_event_handler("player_auth", dlmp.root, function(p) assert(p:accept(p:name())) end)"#,
+        )
+    });
+    h.run_in_dispatch(|host| host.start_resource_from_dir(&dir))
+        .0
+        .expect("started");
+    super::super::auth_runtime::hello(&mut h, host_addr(1), "neo");
+    spawn_player(&mut h.session, host_addr(1), 0);
+    h
+}
+
+#[test]
+fn edit_opens_a_session_of_one_s_own_by_right_and_the_session_lasts_while_the_right_does() {
+    use crate::sdk::{Issuer, RoleChange, RoleTarget};
+    let mut h = editor_with_roles("by_right");
+    let neo = PlayerId(0);
+    let command = |h: &mut Harness, line: &str| {
+        let sends = host_dispatch(h, |host| {
+            host.dispatch_command(neo, line);
+        });
+        crate::event_dispatch::lifecycle(&mut h.session, &mut h.host);
+        sends
+    };
+    let role = |h: &mut Harness, change: RoleChange| {
+        let target = RoleTarget::Account("neo".into());
+        let result = h
+            .session
+            .api()
+            .change_role(&Issuer::Console, &target, "builder", change, "");
+        assert_eq!(result, Ok(()));
+    };
+    let grant = RoleChange::Add { seconds: None };
+
+    let sends = command(&mut h, "edit work");
+    assert_eq!(player_world(&mut h.session), 0, "no session without the right");
+    assert!(
+        sends
+            .iter()
+            .any(|s| matches!(&s.packet, Outbound::ServerMessage { text, .. }
+            if String::from_utf8_lossy(&text[..]).contains("map_editor:edit"))),
+        "the player hears which right it needs"
+    );
+    role(&mut h, grant);
+    crate::event_dispatch::lifecycle(&mut h.session, &mut h.host);
+    command(&mut h, "edit work");
+    assert_ne!(player_world(&mut h.session), 0, "the session is open");
+    assert!(
+        !objects_shown(&place(&mut h, "game:1238")).is_empty(),
+        "an edit is made"
+    );
+
+    // The right goes, and the edit that comes before the editor hears of it is refused and ends the session.
+    role(&mut h, RoleChange::Remove);
+    let sends = place(&mut h, "game:1238");
+    assert!(
+        !objects_shown(&sends).iter().any(|&(_, active)| active),
+        "nothing is placed"
+    );
+    assert_eq!(player_world(&mut h.session), 0, "the session ended");
+    crate::event_dispatch::lifecycle(&mut h.session, &mut h.host);
+
+    // The change itself ends a session too.
+    role(&mut h, grant);
+    crate::event_dispatch::lifecycle(&mut h.session, &mut h.host);
+    command(&mut h, "edit work");
+    assert_ne!(player_world(&mut h.session), 0, "a session again");
+    role(&mut h, RoleChange::Remove);
+    crate::event_dispatch::lifecycle(&mut h.session, &mut h.host);
+    assert_eq!(player_world(&mut h.session), 0, "player_role_change ended the session");
 }
 
 fn host_dispatch(h: &mut Harness, f: impl FnOnce(&ResourceHost)) -> Vec<crate::session::Send> {
@@ -879,6 +981,7 @@ fn the_studio_proposes_and_the_session_decides() {
                 rev,
                 pos,
                 rot: [0.0; 3],
+                points: EditPoints::default(),
             },
             host_addr(1),
         );
@@ -3175,6 +3278,7 @@ fn press(h: &mut Harness, name: &str) -> Vec<crate::session::Send> {
             player: PlayerId(0),
             name: name.into(),
             pressed: true,
+            from_client: true,
         })
     })
 }

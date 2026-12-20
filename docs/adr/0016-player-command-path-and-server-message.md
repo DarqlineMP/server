@@ -1,6 +1,7 @@
 # Player commands are a packet of their own, handled by resources and answered with server messages
 
-Status: Accepted (2026-06-25)
+Status: Accepted (2026-06-25); revised 2026-12-18: the core takes `/rcon`, a console line under the player's role
+([ADR 0132](0132-player-roles-and-rights.md))
 
 ## Context
 
@@ -22,12 +23,15 @@ not player chat. This builds on the [reliable event lane](0007-reliable-event-la
   resources. The first handler that returns `true` consumes the command and stops the dispatch. A handler that fails or
   times out neither consumes the command nor blocks the handlers after it. A handler is removed with
   `dlmp.remove_command_handler` or goes away with its resource.
+- **The core keeps one command name.** `/rcon <line>` runs a console line under the player's role
+  ([ADR 0132](0132-player-roles-and-rights.md)); the core takes it before any handler, and no resource can register
+  `rcon`.
 - **An unconsumed command gets an answer from the core.** When no handler consumes it, the player receives
   `Unknown command: /<name>`. A bare `/` is ignored silently.
 - **Answers are [ServerMessage](../protocol/ui.md#servermessage-0x1a), not chat.** `Player:send_message` sends one line of
   text to one player, with up to 16 colored runs. The client shows it in the chat log without a player attribution.
-  Commands that only the server operator may run are console commands (`dlmp.add_console_command`), not player
-  commands; see [ADR 0026](0026-operator-control-plane-dispatcher.md).
+  Commands for operators and staff are console commands (`dlmp.add_console_command`), not player commands; see
+  [ADR 0026](0026-operator-control-plane-dispatcher.md).
 
 The player only triggers a command. The server owns its reception and dispatch; the resource that consumes it owns the
 reaction, expressed through the server facade.
@@ -36,7 +40,8 @@ reaction, expressed through the server facade.
 
 - A typo in a command can never leak into public chat, and a chat line can never be mistaken for a command: the two are
   different packets.
-- Permissions are the handler's business: the core has no notion of an admin or a command ACL.
+- The core checks no rights for resource commands: a handler asks `player:has_right` and decides
+  ([ADR 0132](0132-player-roles-and-rights.md)).
 - Client-side autocomplete and history are not part of this decision.
 
 ## Alternatives considered

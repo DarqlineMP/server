@@ -20,7 +20,7 @@ use crate::event::{
 use crate::event::{EditEvent, EditEventKind};
 use crate::handshake::Handshake;
 use crate::identity::Identity;
-use crate::ids::{ActorId, PlayerId, VehicleId};
+use crate::ids::{ActorId, PlayerId, VehicleId, WorldWeaponId};
 pub use dlmp_game::CloseCode;
 
 use crate::protocol::{
@@ -36,16 +36,6 @@ use crate::text::{name_str, password_ok, reject_text, valid_name};
 mod control;
 mod inbound;
 mod voice;
-
-// Initial weather of the world baseline (ADR 0010). Time comes from the global `ClockPolicy` (ServerHello carries its
-// current time) and the spawn point from `SpawnPolicy`. Field semantics: docs/protocol/README.md.
-struct WorldDefaults {
-    weather: u8,
-}
-
-// MVP baseline: default weather id. The weather id's meaning is a wire detail the client maps; see
-// docs/protocol/README.md.
-const WORLD: WorldDefaults = WorldDefaults { weather: 1 };
 
 // The pass over the players' life states and interiors runs at most this often: at the server's step of 20 per second, a
 // change and its reversal within one raise nothing.
@@ -227,6 +217,8 @@ pub struct Session {
     // The roster's password and its proof key: the derivation is slow on purpose, so it runs once per password.
     password_key: Option<(String, [u8; PASSWORD_PROOF_LEN])>,
     bans: BanList,
+    // The role definitions and who holds them (ADR 0132).
+    roles: crate::roles::RoleBook,
     // Server-owned spawn policy (ADR 0012): selects the spawn point for both connect and
     // respawn. A server-domain decision, separate from the wire grant that carries it.
     spawn: SpawnPolicy,
@@ -249,6 +241,15 @@ pub struct Session {
     auth_timeout: Option<Duration>,
     // Connections whose packets wait in the server loop's inbox, as the loop saw before the tick.
     inbound_waiting: HashSet<SocketAddr>,
+    // In-game console lines (`/rcon`) the server loop runs after the step.
+    player_console: Vec<PlayerConsoleLine>,
+}
+
+/// A player's in-game console line (`/rcon <line>`), for the server loop to run in the player's name (ADR 0132).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayerConsoleLine {
+    pub issuer: crate::sdk::Issuer,
+    pub line: String,
 }
 
 impl Session {
@@ -261,6 +262,7 @@ impl Session {
             identity: Identity::generate().expect("the OS random source is required to start the server"),
             password_key: None,
             bans: BanList::in_memory(),
+            roles: crate::roles::RoleBook::default(),
             spawn: SpawnPolicy::new(),
             clock: ClockPolicy::new(now),
             last_player_changes: None,
@@ -271,6 +273,7 @@ impl Session {
             voice: crate::voice::Voice::default(),
             auth_timeout: None,
             inbound_waiting: HashSet::new(),
+            player_console: Vec::new(),
         }
     }
 
@@ -346,6 +349,22 @@ impl Session {
         Ok(Some(hello.credential.key))
     }
 
+    /// Queues the in-game console line of player `id` for the server loop, in the name of the player as it is now;
+    /// nothing when no player has the id.
+    pub fn queue_player_console(&mut self, id: PlayerId, line: &str) {
+        if let Some(issuer) = self.api().player_issuer(id) {
+            self.player_console.push(PlayerConsoleLine {
+                issuer,
+                line: line.to_string(),
+            });
+        }
+    }
+
+    /// The in-game console lines queued since the last call, oldest first.
+    pub fn take_player_console(&mut self) -> Vec<PlayerConsoleLine> {
+        std::mem::take(&mut self.player_console)
+    }
+
     /// The game connections to close without a packet since the last call, with their codes: sessions that ended (a
     /// timeout, a stuck lane, a removal that sent nothing) and hellos that get no session.
     pub fn take_closing(&mut self) -> Vec<(SocketAddr, CloseCode)> {
@@ -361,6 +380,12 @@ impl Session {
     /// Replaces the ban list (the one the server loaded from its file at start).
     pub fn set_bans(&mut self, bans: BanList) {
         self.bans = bans;
+    }
+
+    /// Replaces the role definitions and who holds them (the configuration's and those the server loaded from its file
+    /// at start).
+    pub fn set_roles(&mut self, roles: crate::roles::RoleBook) {
+        self.roles = roles;
     }
 
     /// The TCP port of the client files that `ServerHello` announces (the server config's). Panics on 0.
@@ -610,6 +635,8 @@ impl Session {
             sends.extend(self.leave_sends(id, token));
         }
         sends.extend(self.roster.step_world(&self.clock, part));
+        // The tick anchors the wall clock anew after `set_now`, which may move the step's unix second.
+        self.api().expire_roles();
         sends
     }
 
@@ -658,9 +685,11 @@ impl Session {
         self.roster.census()
     }
 
-    /// Opens a server step: every decision until the next call reads `now` (ADR 0046). Only the server loop calls it.
+    /// Opens a server step: every decision until the next call reads `now` (ADR 0046), and the roles that ended by then
+    /// are taken away before any of them (ADR 0132). Only the server loop calls it.
     pub fn set_now(&mut self, now: Instant) {
         self.roster.set_now(now);
+        self.api().expire_roles();
     }
 
     /// Ends every connection's open reliable bundle: the sends produced so far are being handed to the wire, and a later
@@ -702,20 +731,21 @@ impl Session {
             &mut self.spawn,
             &mut self.clock,
             &mut self.bans,
+            &mut self.roles,
             &mut self.control,
             &mut self.voice,
         )
     }
 
-    /// The next event for the resources (ADR 0048), oldest first; None once the stream is empty. An event whose source
-    /// went after it was raised is dropped here (docs/scripting/elements.md §Events with a removed source); a taken
-    /// `player_disconnect` frees its player's id slot.
-    pub fn next_event(&mut self) -> Option<GameEvent> {
+    /// The next event for the resources (ADR 0048) with the step it was raised in, oldest first; None once the stream is
+    /// empty. An event whose source went after it was raised is dropped here (docs/scripting/elements.md §Events with a
+    /// removed source); a taken `player_disconnect` frees its player's id slot.
+    pub fn next_event(&mut self) -> Option<(Instant, GameEvent)> {
         loop {
-            let mut event = self.roster.events_mut().pop()?;
+            let (at, mut event) = self.roster.events_mut().pop_entry()?;
             if self.still_live(&mut event) {
                 self.taken(&event);
-                return Some(event);
+                return Some((at, event));
             }
         }
     }
@@ -884,6 +914,7 @@ impl Session {
             player: PlayerId(player_id),
             killer: ctx.killer.map(PlayerId),
             actor: ctx.actor.map(ActorId),
+            world_weapon: ctx.world_weapon.map(WorldWeaponId),
             weapon: ctx.weapon,
             body_part: ctx.body_part,
         }));

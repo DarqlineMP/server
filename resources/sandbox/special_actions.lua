@@ -1,6 +1,9 @@
 -- Special actions of the caller.
 
--- /jetpack, /handsup, /phone, /dance [1..4] and /carry toggle the caller's special action; the enter key drops a jetpack too.
+local find_player = require("util").find_player
+
+-- /jetpack, /handsup, /phone, /dance [1..4], /carry, /beer, /smoke, /wine, /sprunk, /cuff and /urinate toggle the
+-- caller's special action; the enter key drops a jetpack too. /cuff <player> toggles another player's cuffs.
 local function toggle_special_action(player, action)
     local next_action = player:special_action() == action and "none" or action
     local ok, err = player:set_special_action(next_action)
@@ -35,4 +38,18 @@ end)
 
 dlmp.add_command_handler("carry", function(player)
     return toggle_special_action(player, "carry")
+end)
+
+for _, action in ipairs({ "beer", "smoke", "wine", "sprunk", "urinate" }) do
+    dlmp.add_command_handler(action, function(player)
+        return toggle_special_action(player, action)
+    end)
+end
+
+dlmp.add_command_handler("cuff", function(player, who)
+    local target = find_player(player, who, player)
+    if not target then
+        return true
+    end
+    return toggle_special_action(target, "cuffed")
 end)

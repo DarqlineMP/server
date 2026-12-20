@@ -1,5 +1,5 @@
--- Vehicles: spawning, state toggles, health and damage, doors, repair, seating, transform and colors, jacking and the
--- respawn of a blown-up sandbox vehicle.
+-- Vehicles: spawning, state toggles, health, damage and damage-proofing, doors, repair, seating, transform and colors,
+-- jacking and the respawn of a blown-up sandbox vehicle.
 
 local own = require("own_vehicles")
 local current_vehicle, target_vehicle = own.current_vehicle, own.target_vehicle
@@ -36,13 +36,19 @@ dlmp.add_event_handler("vehicle_damage", dlmp.resource_root, function(vehicle, p
     end
 end)
 
-dlmp.add_command_handler("veh", function(player, model, color1, color2)
-    local m = tonumber(model)
-    local x, y, z = player:position()
-    if not m then
-        player:send_message("usage: /veh <model 400..611> [color1] [color2]")
+-- A name with spaces is typed with `_` in place of each one: a word after it is a color, so a non-number there or a
+-- word too many is refused rather than read as the default or dropped.
+dlmp.add_command_handler("veh", function(player, model, color1, color2, extra)
+    if not model or (color1 and not tonumber(color1)) or (color2 and not tonumber(color2)) or extra then
+        player:send_message("usage: /veh <model 400..611 or name, _ for spaces> [color1] [color2]")
         return true
     end
+    local m, err = dlmp.find_vehicle_model(model)
+    if not m then
+        player:send_message("veh: " .. err)
+        return true
+    end
+    local x, y, z = player:position()
     if not x then
         return true
     end
@@ -112,6 +118,47 @@ end, dlmp.set_vehicle_has_siren)
 toggle_param("taxilight", function(v)
     return v:taxi_light()
 end, dlmp.set_vehicle_taxi_light)
+
+-- /vgear lowers or raises the landing gear of a plane whose gear retracts, with or without a pilot; /vturret aims the
+-- turret of a vehicle without a driver; /vpart moves the moving part of a vehicle without a driver (0 at rest .. 1).
+dlmp.add_command_handler("vgear", function(player, id)
+    local vehicle = target_vehicle(player, id)
+    if vehicle then
+        local down, err = vehicle:is_landing_gear_down()
+        if down == nil then
+            report(player, nil, err)
+        else
+            report(player, dlmp.set_vehicle_landing_gear_down(vehicle, not down))
+        end
+    end
+    return true
+end)
+
+dlmp.add_command_handler("vturret", function(player, yaw, pitch, id)
+    local y, p = tonumber(yaw), tonumber(pitch)
+    if not (y and p) then
+        player:send_message("usage: /vturret <yaw degrees, + turns left> <pitch degrees, + up> [vehicle id]")
+        return true
+    end
+    local vehicle = target_vehicle(player, id)
+    if vehicle then
+        report(player, dlmp.set_vehicle_turret(vehicle, y, p))
+    end
+    return true
+end)
+
+dlmp.add_command_handler("vpart", function(player, position, id)
+    local p = tonumber(position)
+    if not p then
+        player:send_message("usage: /vpart <0..1> [vehicle id]")
+        return true
+    end
+    local vehicle = target_vehicle(player, id)
+    if vehicle then
+        report(player, dlmp.set_vehicle_moving_part(vehicle, p))
+    end
+    return true
+end)
 
 dlmp.add_event_handler("vehicle_syncer", dlmp.resource_root, function(vehicle, syncer, previous)
     print(
@@ -205,6 +252,35 @@ dlmp.add_command_handler("flip", function(player, id)
             report(player, dlmp.set_vehicle_rotation(vehicle, 0.0, 0.0, heading))
         else
             report(player, nil, err)
+        end
+    end
+    return true
+end)
+
+-- /vroof puts the vehicle on its roof.
+dlmp.add_command_handler("vroof", function(player, id)
+    local vehicle = target_vehicle(player, id)
+    if vehicle then
+        local heading, err = vehicle:heading()
+        if heading then
+            report(player, dlmp.set_vehicle_rotation(vehicle, 0.0, 180.0, heading))
+        else
+            report(player, nil, err)
+        end
+    end
+    return true
+end)
+
+-- /vproof makes the vehicle damage-proof, or takes that off.
+dlmp.add_command_handler("vproof", function(player, id)
+    local vehicle = target_vehicle(player, id)
+    if vehicle then
+        local proof = not vehicle:is_damage_proof()
+        local ok, err = dlmp.set_vehicle_damage_proof(vehicle, proof)
+        if ok then
+            player:send_message(string.format("vehicle %d damage-proof: %s", vehicle:id(), tostring(proof)))
+        else
+            report(player, ok, err)
         end
     end
     return true
@@ -337,6 +413,18 @@ dlmp.add_command_handler("vinfo", function(player, id)
             #extras > 0 and table.concat(extras, ",") or "none"
         )
     )
+    -- Each reader fails for a vehicle without that part.
+    local down = vehicle:is_landing_gear_down()
+    local yaw, pitch = vehicle:turret()
+    local part = vehicle:moving_part()
+    player:send_message(
+        string.format(
+            "landing gear %s, turret %s, moving part %s",
+            down == nil and "none" or (down and "down" or "up"),
+            yaw and string.format("%.1f %.1f", yaw, pitch) or "none",
+            part and string.format("%.2f", part) or "none"
+        )
+    )
     return true
 end)
 
@@ -344,13 +432,22 @@ dlmp.add_event_handler("vehicle_respawn", dlmp.resource_root, function(vehicle)
     print(string.format("vehicle %d respawned", vehicle:id()))
 end)
 
-dlmp.add_command_handler("vdmg", function(player)
-    local vehicle = current_vehicle(player)
+-- /vdmg [vehicle id] tells the health and damage of the vehicle, the one the player sits in or spawned by default.
+dlmp.add_command_handler("vdmg", function(player, id)
+    local vehicle = target_vehicle(player, id)
     if vehicle then
         local status = vehicle:damage_status()
         local hp = vehicle:health()
         if status and hp then
-            player:send_message(string.format("health %.0f, %s", hp, damage_summary(status)))
+            player:send_message(
+                string.format(
+                    "vehicle %d health %.0f%s, %s",
+                    vehicle:id(),
+                    hp,
+                    vehicle:is_damage_proof() and " (damage-proof)" or "",
+                    damage_summary(status)
+                )
+            )
         end
     end
     return true

@@ -335,3 +335,64 @@ fn set_weapon_skill_mutates_and_rebroadcasts_the_snapshot() {
         Err(ApiError::PlayerNotFound(PlayerId(42)))
     );
 }
+
+#[test]
+fn weapon_info_names_weapons_projectiles_and_causes_of_damage_and_gives_the_slot_of_a_weapon() {
+    let info = |w: u32| weapon_info(w).map(|i| (i.name, i.slot));
+    assert_eq!(info(31), Some(("M4", Some(5))));
+    assert_eq!(info(24), Some(("Desert Eagle", Some(2))));
+    assert_eq!(info(40), Some(("Detonator", Some(12))));
+    assert_eq!(info(46), Some(("Parachute", Some(11))));
+    assert_eq!(info(0), Some(("Fist", None)), "nobody is given the fist");
+    assert_eq!(info(19), Some(("Rocket", None)));
+    assert_eq!(info(51), Some(("Explosion", None)));
+    assert_eq!(info(54), Some(("Fall", None)));
+    for w in [47, 48, 52, 55, u32::MAX] {
+        assert_eq!(info(w), None, "{w}");
+    }
+}
+
+#[test]
+fn every_weapon_a_player_is_given_is_found_by_its_name_and_only_those_are_found() {
+    for w in (1..=MAX_WEAPON_TYPE).filter(|&w| crate::protocol::is_valid_weapon_type(w)) {
+        let info = weapon_info(w).expect("named");
+        assert!(info.slot.is_some(), "{w} has a slot");
+        assert_eq!(find_weapon(info.name), Ok(w), "{}", info.name);
+    }
+    assert_eq!(find_weapon("ak-47"), Ok(30));
+    assert_eq!(find_weapon("dildo"), Ok(11), "the whole name before the Purple Dildo");
+    // The rocket (19) is a projectile: "rocket" is part of the launcher's name only.
+    assert_eq!(find_weapon("rocket"), Ok(35));
+    assert_eq!(
+        find_weapon("explosion"),
+        Err(FindError::NoMatch(FindTarget::Weapon, "explosion".into()))
+    );
+    assert_eq!(
+        find_weapon("0"),
+        Err(FindError::NoSuchNumber(FindTarget::Weapon, "0".into()))
+    );
+    // Text without a letter is no name, so a mistyped number is not part of "M4".
+    assert_eq!(
+        find_weapon("4."),
+        Err(FindError::NoMatch(FindTarget::Weapon, "4.".into()))
+    );
+    assert_eq!(
+        find_weapon("goggles").expect_err("ambiguous").to_string(),
+        "'goggles' matches 2 weapons: Night Vision Goggles (44), Thermal Goggles (45)"
+    );
+}
+
+#[test]
+fn the_weapon_catalog_shows_the_names_of_the_server() {
+    // Every weapon `give_weapon` accepts, once.
+    let shown = catalog_names("weapon");
+    let mut listed: Vec<u32> = shown.iter().map(|&(weapon, _)| weapon).collect();
+    listed.sort_unstable();
+    let givable: Vec<u32> = (0..=MAX_WEAPON_TYPE)
+        .filter(|&w| crate::protocol::is_valid_weapon_type(w))
+        .collect();
+    assert_eq!(listed, givable);
+    for (weapon, name) in shown {
+        assert_eq!(crate::weapons::name(weapon), Some(name.as_str()), "weapon {weapon}");
+    }
+}

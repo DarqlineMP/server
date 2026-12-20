@@ -148,7 +148,10 @@ fn a_train_takes_speed_direction_and_derail_from_the_gamemode() {
         TrainView {
             clockwise: false,
             derailed: false,
-            speed_kmh: 0.0
+            derailable: true,
+            speed_kmh: 0.0,
+            position: None,
+            track: None,
         }
     );
     assert_eq!(s.api().vehicle(car).unwrap().train, None);
@@ -160,6 +163,14 @@ fn a_train_takes_speed_direction_and_derail_from_the_gamemode() {
     );
     assert_eq!(
         s.api().set_train_derailed(car, true),
+        Err(ApiError::VehicleNotTrain(car))
+    );
+    assert_eq!(
+        s.api().set_train_derailable(car, false),
+        Err(ApiError::VehicleNotTrain(car))
+    );
+    assert_eq!(
+        s.api().set_train_position(car, 10.0, Some(0)),
         Err(ApiError::VehicleNotTrain(car))
     );
     for bad in [f32::NAN, TRAIN_MAX_SPEED_KMH + 1.0, -TRAIN_MAX_SPEED_KMH - 1.0] {
@@ -204,8 +215,78 @@ fn a_train_takes_speed_direction_and_derail_from_the_gamemode() {
         TrainView {
             clockwise: false,
             derailed: false,
-            speed_kmh: 0.0
+            derailable: true,
+            speed_kmh: 0.0,
+            position: None,
+            track: None,
         }
+    );
+}
+
+#[test]
+fn a_train_takes_its_place_on_the_track_and_its_derail_protection_from_the_gamemode() {
+    let mut s = session();
+    let spawn = s.api().spawn_point().pos;
+    let (train, _) = s
+        .api()
+        .add_vehicle(VehicleSpec {
+            model: 537,
+            ..vehicle_at(spawn)
+        })
+        .unwrap();
+    let view = |s: &mut Session| s.api().vehicle(train).unwrap().train.unwrap();
+    for bad in [f32::NAN, -1.0, crate::protocol::VEHICLE_MAX_RAIL + 1.0] {
+        assert!(matches!(
+            s.api().set_train_position(train, bad, Some(0)),
+            Err(ApiError::InvalidTrainPosition(_))
+        ));
+    }
+    assert_eq!(
+        s.api().set_train_position(train, 10.0, Some(4)),
+        Err(ApiError::InvalidTrainTrack(4))
+    );
+    // No copy has said which track it is on yet.
+    assert_eq!(
+        s.api().set_train_position(train, 10.0, None),
+        Err(ApiError::TrainTrackUnknown(train))
+    );
+
+    s.api().set_train_speed(train, 90.0).unwrap();
+    s.api().set_train_position(train, 1200.0, Some(3)).unwrap();
+    let t = view(&mut s);
+    assert_eq!(
+        (t.position, t.track, t.speed_kmh),
+        (Some(1200.0), Some(3), 0.0),
+        "at rest there"
+    );
+    // Past its end the distance wraps round the track.
+    let length = crate::train_tracks::length(3).unwrap();
+    s.api().set_train_position(train, 1200.0 + length, Some(3)).unwrap();
+    assert!((view(&mut s).position.unwrap() - 1200.0).abs() < 0.01);
+    s.api().set_train_position(train, 30.5, None).unwrap();
+    assert_eq!(
+        (view(&mut s).position, view(&mut s).track),
+        (Some(30.5), Some(3)),
+        "on the same track"
+    );
+
+    assert!(view(&mut s).derailable);
+    assert!(s.api().set_train_derailable(train, false).unwrap().is_empty());
+    assert!(!view(&mut s).derailable);
+    // The gamemode still derails it, and then it has no place on its track.
+    s.api().set_train_derailed(train, true).unwrap();
+    assert_eq!((view(&mut s).position, view(&mut s).track), (None, None));
+    assert_eq!(
+        s.api().set_train_position(train, 10.0, Some(0)),
+        Err(ApiError::TrainDerailed(train))
+    );
+
+    // A new life keeps the protection and starts at the track point nearest its spawn.
+    s.api().respawn_vehicle(train).unwrap();
+    let t = view(&mut s);
+    assert_eq!(
+        (t.derailable, t.derailed, t.position, t.track),
+        (false, false, None, None)
     );
 }
 
@@ -299,4 +380,79 @@ fn vehicle_streaming_respects_distance_and_world_scope() {
         s.packet,
         Outbound::VehicleSync { vehicle_id, active: false, .. } if vehicle_id == vw_id.0
     )));
+}
+
+#[test]
+fn vehicle_model_info_gives_the_name_kind_and_seats_of_the_models_create_vehicle_takes() {
+    let mut s = session();
+    let info = |s: &mut Session, model: u16| s.api().vehicle_model_info(model).map(|i| (i.name, i.kind, i.seats));
+    let named = |name: &str, kind, seats| Some((name.to_string(), kind, seats));
+    assert_eq!(info(&mut s, 411), named("Infernus", VehicleKind::Car, 2));
+    assert_eq!(info(&mut s, 522), named("NRG-500", VehicleKind::Bike, 2));
+    assert_eq!(info(&mut s, 487), named("Maverick", VehicleKind::Helicopter, 4));
+    assert_eq!(info(&mut s, 432), named("Rhino", VehicleKind::Car, 1));
+    // A train seats its engine's crew and five passengers in each of its three carriages.
+    assert_eq!(info(&mut s, 537), named("Freight", VehicleKind::Train, 21));
+    assert_eq!(info(&mut s, 435), named("Trailer 1", VehicleKind::Trailer, 0));
+    assert_eq!(
+        info(&mut s, 441),
+        named("RC Bandit", VehicleKind::Car, 0),
+        "driven from outside"
+    );
+    for model in [0, 399, 569, 570, 590, 612] {
+        assert_eq!(info(&mut s, model), None, "{model}: no vehicle create_vehicle takes");
+    }
+}
+
+#[test]
+fn every_game_vehicle_model_is_found_by_its_name_and_the_part_of_one_name_finds_its_model() {
+    let mut s = session();
+    for model in MIN_VEHICLE_MODEL..=MAX_VEHICLE_MODEL {
+        let Some(info) = s.api().vehicle_model_info(model) else {
+            continue;
+        };
+        assert_eq!(s.api().find_vehicle_model(&info.name), Ok(model), "{}", info.name);
+    }
+    // The whole name first: the Fire Truck Ladder holds "fire truck" too.
+    assert_eq!(s.api().find_vehicle_model("fire_truck"), Ok(407));
+    assert_eq!(s.api().find_vehicle_model("nrg500"), Ok(522));
+    assert_eq!(s.api().find_vehicle_model(" INFER "), Ok(411));
+    // Text without a letter is never part of a name, so a mistyped number is not part of "NRG-500", but it still matches
+    // a whole name such as a resource model may have.
+    assert_eq!(
+        s.api().find_vehicle_model("+500"),
+        Err(FindError::NoMatch(FindTarget::VehicleModel, "+500".into()))
+    );
+    assert_eq!(
+        crate::sdk::lookup::find_named(
+            FindTarget::VehicleModel,
+            "500_1",
+            |_| false,
+            [(15_000, "500-1".to_string())]
+        ),
+        Ok(15_000)
+    );
+    let err = s.api().find_vehicle_model("trailer").expect_err("ambiguous");
+    assert_eq!(
+        err.to_string(),
+        "'trailer' matches 9 vehicle models: Trailer 1 (435), Trailer 2 (450), Trailer (Tanker Commando) (584), \
+         Trailer 3 (591), Baggage Trailer (covered) (606) and 4 more"
+    );
+}
+
+#[test]
+fn the_vehicle_catalog_shows_the_names_of_the_server() {
+    // Every model `create_vehicle` accepts, once, but the trains: the catalog shows the models a map can place.
+    let shown = catalog_names("vehicle");
+    let mut listed: Vec<u32> = shown.iter().map(|&(model, _)| model).collect();
+    listed.sort_unstable();
+    let accepted: Vec<u32> = (MIN_VEHICLE_MODEL..=MAX_VEHICLE_MODEL)
+        .filter(|&m| game_vehicle_model_info(m).is_some_and(|info| info.kind != VehicleKind::Train))
+        .map(u32::from)
+        .collect();
+    assert_eq!(listed, accepted);
+    for (model, name) in shown {
+        let model = u16::try_from(model).expect("a vehicle model");
+        assert_eq!(crate::vehicle_models::name(model), Some(name.as_str()), "model {model}");
+    }
 }

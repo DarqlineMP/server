@@ -47,10 +47,232 @@ pub(crate) fn is_vehicle_model(model: u16) -> bool {
     (400..=611).contains(&model)
 }
 
+/// The name players know each vehicle model `400..=611` by. The vehicle catalog of the SDK docs shows the same names
+/// (a test compares them).
+const NAMES: [(u16, &str); 212] = [
+    (400, "Landstalker"),
+    (401, "Bravura"),
+    (402, "Buffalo"),
+    (403, "Linerunner"),
+    (404, "Perennial"),
+    (405, "Sentinel"),
+    (406, "Dumper"),
+    (407, "Fire Truck"),
+    (408, "Trashmaster"),
+    (409, "Stretch"),
+    (410, "Manana"),
+    (411, "Infernus"),
+    (412, "Voodoo"),
+    (413, "Pony"),
+    (414, "Mule"),
+    (415, "Cheetah"),
+    (416, "Ambulance"),
+    (417, "Leviathan"),
+    (418, "Moonbeam"),
+    (419, "Esperanto"),
+    (420, "Taxi"),
+    (421, "Washington"),
+    (422, "Bobcat"),
+    (423, "Mr. Whoopee"),
+    (424, "BF Injection"),
+    (425, "Hunter"),
+    (426, "Premier"),
+    (427, "Enforcer"),
+    (428, "Securicar"),
+    (429, "Banshee"),
+    (430, "Predator"),
+    (431, "Bus"),
+    (432, "Rhino"),
+    (433, "Barracks"),
+    (434, "Hotknife"),
+    (435, "Trailer 1"),
+    (436, "Previon"),
+    (437, "Coach"),
+    (438, "Cabbie"),
+    (439, "Stallion"),
+    (440, "Rumpo"),
+    (441, "RC Bandit"),
+    (442, "Romero"),
+    (443, "Packer"),
+    (444, "Monster 1"),
+    (445, "Admiral"),
+    (446, "Squalo"),
+    (447, "Seasparrow"),
+    (448, "Pizzaboy"),
+    (449, "Tram"),
+    (450, "Trailer 2"),
+    (451, "Turismo"),
+    (452, "Speeder"),
+    (453, "Reefer"),
+    (454, "Tropic"),
+    (455, "Flatbed"),
+    (456, "Yankee"),
+    (457, "Caddy"),
+    (458, "Solair"),
+    (459, "Berkley's RC Van"),
+    (460, "Skimmer"),
+    (461, "PCJ-600"),
+    (462, "Faggio"),
+    (463, "Freeway"),
+    (464, "RC Baron"),
+    (465, "RC Raider"),
+    (466, "Glendale"),
+    (467, "Oceanic"),
+    (468, "Sanchez"),
+    (469, "Sparrow"),
+    (470, "Patriot"),
+    (471, "Quadbike"),
+    (472, "Coastguard"),
+    (473, "Dinghy"),
+    (474, "Hermes"),
+    (475, "Sabre"),
+    (476, "Rustler"),
+    (477, "ZR-350"),
+    (478, "Walton"),
+    (479, "Regina"),
+    (480, "Comet"),
+    (481, "BMX"),
+    (482, "Burrito"),
+    (483, "Camper"),
+    (484, "Marquis"),
+    (485, "Baggage"),
+    (486, "Dozer"),
+    (487, "Maverick"),
+    (488, "News Chopper"),
+    (489, "Rancher"),
+    (490, "FBI Rancher"),
+    (491, "Virgo"),
+    (492, "Greenwood"),
+    (493, "Jetmax"),
+    (494, "Hotring Racer"),
+    (495, "Sandking"),
+    (496, "Blista Compact"),
+    (497, "Police Maverick"),
+    (498, "Boxville"),
+    (499, "Benson"),
+    (500, "Mesa"),
+    (501, "RC Goblin"),
+    (502, "Hotring Racer 2"),
+    (503, "Hotring Racer 3"),
+    (504, "Bloodring Banger"),
+    (505, "Rancher Lure"),
+    (506, "Super GT"),
+    (507, "Elegant"),
+    (508, "Journey"),
+    (509, "Bike"),
+    (510, "Mountain Bike"),
+    (511, "Beagle"),
+    (512, "Cropduster"),
+    (513, "Stuntplane"),
+    (514, "Tanker"),
+    (515, "Roadtrain"),
+    (516, "Nebula"),
+    (517, "Majestic"),
+    (518, "Buccaneer"),
+    (519, "Shamal"),
+    (520, "Hydra"),
+    (521, "FCR-900"),
+    (522, "NRG-500"),
+    (523, "HPV1000"),
+    (524, "Cement Truck"),
+    (525, "Towtruck"),
+    (526, "Fortune"),
+    (527, "Cadrona"),
+    (528, "FBI Truck"),
+    (529, "Willard"),
+    (530, "Forklift"),
+    (531, "Tractor"),
+    (532, "Combine Harvester"),
+    (533, "Feltzer"),
+    (534, "Remington"),
+    (535, "Slamvan"),
+    (536, "Blade"),
+    (537, "Freight"),
+    (538, "Streak"),
+    (539, "Vortex"),
+    (540, "Vincent"),
+    (541, "Bullet"),
+    (542, "Clover"),
+    (543, "Sadler"),
+    (544, "Fire Truck Ladder"),
+    (545, "Hustler"),
+    (546, "Intruder"),
+    (547, "Primo"),
+    (548, "Cargobob"),
+    (549, "Tampa"),
+    (550, "Sunrise"),
+    (551, "Merit"),
+    (552, "Utility Van"),
+    (553, "Nevada"),
+    (554, "Yosemite"),
+    (555, "Windsor"),
+    (556, "Monster 2"),
+    (557, "Monster 3"),
+    (558, "Uranus"),
+    (559, "Jester"),
+    (560, "Sultan"),
+    (561, "Stratum"),
+    (562, "Elegy"),
+    (563, "Raindance"),
+    (564, "RC Tiger"),
+    (565, "Flash"),
+    (566, "Tahoma"),
+    (567, "Savanna"),
+    (568, "Bandito"),
+    (569, "Freight Train Flatbed"),
+    (570, "Streak Train Trailer"),
+    (571, "Kart"),
+    (572, "Mower"),
+    (573, "Dune"),
+    (574, "Sweeper"),
+    (575, "Broadway"),
+    (576, "Tornado"),
+    (577, "AT-400"),
+    (578, "DFT-30"),
+    (579, "Huntley"),
+    (580, "Stafford"),
+    (581, "BF-400"),
+    (582, "Newsvan"),
+    (583, "Tug"),
+    (584, "Trailer (Tanker Commando)"),
+    (585, "Emperor"),
+    (586, "Wayfarer"),
+    (587, "Euros"),
+    (588, "Hotdog"),
+    (589, "Club"),
+    (590, "Box Freight"),
+    (591, "Trailer 3"),
+    (592, "Andromada"),
+    (593, "Dodo"),
+    (594, "RC Cam"),
+    (595, "Launch"),
+    (596, "Police LS"),
+    (597, "Police SF"),
+    (598, "Police LV"),
+    (599, "Police Ranger"),
+    (600, "Picador"),
+    (601, "S.W.A.T."),
+    (602, "Alpha"),
+    (603, "Phoenix"),
+    (604, "Glendale Damaged"),
+    (605, "Sadler Damaged"),
+    (606, "Baggage Trailer (covered)"),
+    (607, "Baggage Trailer (Uncovered)"),
+    (608, "Trailer (Stairs)"),
+    (609, "Boxville Mission"),
+    (610, "Farm Trailer"),
+    (611, "Street Clean Trailer"),
+];
+
+/// The name of game vehicle model `model`; None for a model that is not a vehicle.
+pub(crate) fn name(model: u16) -> Option<&'static str> {
+    NAMES.get(usize::from(model.checked_sub(400)?)).map(|&(_, name)| name)
+}
+
 /// The kind of a vehicle model: which frames its model has and how the game moves them. The remote-controlled models are
 /// of the kinds of their full-size likes (the RC Baron a plane, the RC Raider and Goblin helicopters, the others cars).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum VehicleKind {
+pub enum VehicleKind {
     Car,
     MonsterTruck,
     Quad,
@@ -178,6 +400,40 @@ pub(crate) fn wheel_count(model: u16) -> usize {
         Some(VehicleKind::Boat | VehicleKind::Train) | None => 0,
         Some(_) => 4,
     }
+}
+
+/// How far the collision box of each vehicle model `400..=611` goes from the model's origin, to its farthest corner, in
+/// decimeters rounded up; measured on the target game build with the model loaded alone (a vehicle in the world can
+/// reach a little lower, to its wheels). Indexed by `model - 400`.
+const REACHES: [u16; 212] = [
+    30, 33, 33, 53, 33, 34, 68, 49, 60, 44, // 400
+    29, 33, 40, 34, 45, 31, 46, 124, 33, 35, // 410
+    34, 35, 31, 37, 25, 101, 34, 46, 39, 29, // 420
+    93, 67, 55, 59, 27, 74, 32, 64, 33, 30, // 430
+    34, 10, 37, 105, 39, 33, 91, 77, 15, 54, // 440
+    72, 31, 77, 87, 123, 55, 57, 21, 34, 33, // 450
+    90, 16, 15, 15, 13, 10, 35, 36, 14, 77, // 460
+    33, 15, 55, 33, 34, 33, 81, 34, 32, 35, // 470
+    30, 13, 33, 35, 139, 24, 51, 80, 69, 33, // 480
+    40, 35, 35, 95, 36, 33, 28, 80, 42, 43, // 490
+    30, 10, 33, 34, 34, 33, 30, 37, 47, 13, // 500
+    11, 153, 66, 64, 55, 56, 35, 36, 34, 145, // 510
+    85, 16, 16, 16, 52, 40, 30, 33, 33, 32, // 520
+    27, 23, 75, 31, 34, 32, 35, 98, 89, 27, // 530
+    34, 28, 36, 33, 69, 28, 34, 33, 127, 31, // 540
+    34, 38, 41, 190, 36, 29, 41, 40, 30, 31, // 550
+    31, 33, 30, 98, 10, 28, 36, 37, 28, 97, // 560
+    110, 17, 18, 43, 25, 34, 36, 472, 63, 36, // 570
+    34, 16, 42, 26, 84, 37, 18, 33, 60, 30, // 580
+    97, 74, 376, 95, 18, 70, 34, 34, 33, 36, // 590
+    34, 43, 31, 34, 35, 33, 25, 24, 41, 42, // 600
+    17, 22, // 610
+];
+
+/// How far a vehicle of game model `model` reaches from its origin, in meters; None for a model that is not a vehicle.
+pub(crate) fn reach(model: u16) -> Option<f32> {
+    let idx = usize::from(model.checked_sub(400)?);
+    REACHES.get(idx).map(|&dm| f32::from(dm) / 10.0)
 }
 
 /// The extras of each vehicle model `400..=611`, measured on the target game build: how many its mesh has, and its rules
@@ -409,6 +665,11 @@ pub(crate) fn is_rc(model: u16) -> bool {
     matches!(model, 441 | 464 | 465 | 501 | 564 | 594)
 }
 
+/// The RC Bandit: a crash blows it up as well as its driver's fire key.
+pub(crate) fn detonates_on_contact(model: u16) -> bool {
+    model == 441
+}
+
 /// Planes and helicopters: the classes whose crash blows them up at once, without burning first.
 pub(crate) fn is_aircraft(model: u16) -> bool {
     matches!(
@@ -556,6 +817,12 @@ pub(crate) fn has_turret(model: u16) -> bool {
     matches!(model, RHINO | FIRETRUCK | SWAT_VAN)
 }
 
+/// Planes whose landing gear retracts, those with a gear-up drag below 1 in the game's flying handling: the Rustler,
+/// Shamal, Hydra, Nevada, AT-400 and Andromada. The game never moves the RC Baron's.
+pub(crate) fn has_landing_gear(model: u16) -> bool {
+    matches!(model, 476 | 519 | 520 | 553 | 577 | 592)
+}
+
 /// Models with a water cannon.
 pub(crate) fn has_water_cannon(model: u16) -> bool {
     matches!(model, FIRETRUCK | SWAT_VAN)
@@ -581,6 +848,14 @@ pub(crate) fn siren_capable(model: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_names_follow_the_models_one_each() {
+        for (i, &(model, name)) in NAMES.iter().enumerate() {
+            assert_eq!(usize::from(model), 400 + i, "{name}");
+            assert!(!name.is_empty(), "{model}");
+        }
+    }
 
     #[test]
     fn a_resource_vehicle_takes_any_spawned_vehicle_as_its_base() {

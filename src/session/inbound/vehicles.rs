@@ -12,7 +12,7 @@ use crate::event::{
     WinchRelease,
 };
 use crate::ids::{PlayerId, VehicleId};
-use crate::protocol::{Outbound, VehicleDamageStatus, VehicleState};
+use crate::protocol::{CONTROL_ENTER_EXIT, Outbound, VehicleDamageStatus, VehicleState};
 use crate::roster::{Flood, FrameSubject};
 use crate::session::{Send, Session};
 
@@ -28,6 +28,26 @@ impl Session {
         if self.roster.player_frozen(delivery.player_id) {
             debug!(
                 "[VEHICLE] player {} enter vehicle {vehicle_id} seat {seat} denied: frozen",
+                delivery.player_id
+            );
+            sends.extend(self.deny_vehicle_enter(from, vehicle_id, seat));
+            return Ok(sends);
+        }
+        if self
+            .roster
+            .player_control_disabled(delivery.player_id, CONTROL_ENTER_EXIT)
+        {
+            debug!(
+                "[VEHICLE] player {} enter vehicle {vehicle_id} seat {seat} denied: entering is disabled",
+                delivery.player_id
+            );
+            sends.extend(self.deny_vehicle_enter(from, vehicle_id, seat));
+            return Ok(sends);
+        }
+        // Before the jack: cuffed hands neither pull a driver out nor drive.
+        if seat == 0 && self.roster.player_cuffed(delivery.player_id) {
+            debug!(
+                "[VEHICLE] player {} enter vehicle {vehicle_id} seat 0 denied: cuffed",
                 delivery.player_id
             );
             sends.extend(self.deny_vehicle_enter(from, vehicle_id, seat));
@@ -199,7 +219,12 @@ impl Session {
         let Some(delivery) = self.roster.accept_vehicle_request(from, event_id) else {
             return Err(Dropped::NoSession);
         };
-        if delivery.deliver && self.roster.allow(from, Flood::Vehicle) && !self.roster.player_frozen(delivery.player_id)
+        if delivery.deliver
+            && self.roster.allow(from, Flood::Vehicle)
+            && !self.roster.player_frozen(delivery.player_id)
+            && !self
+                .roster
+                .player_control_disabled(delivery.player_id, CONTROL_ENTER_EXIT)
         {
             match self.roster.check_remote_enter(delivery.player_id, vehicle_id) {
                 Ok(()) => self.roster.push_event(GameEvent::RemoteEnter(RemoteEnterRequest {

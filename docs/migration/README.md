@@ -42,8 +42,9 @@ by returning `false`. Player commands and console commands are registered separa
 resource changes it: [`dlmp.freeze_clock`](../../resources/.types/dlmp.lua#dlmp.freeze_clock) holds another time,
 [`dlmp.run_clock`](../../resources/.types/dlmp.lua#dlmp.run_clock) runs the clock at a chosen pace, and
 [`dlmp.realtime_clock`](../../resources/.types/dlmp.lua#dlmp.realtime_clock) follows the server's calendar.
-`player:set_time` overrides the time for one player while the clock is frozen. Weather is set per player; loop over
-[`dlmp.players`](../../resources/.types/dlmp.lua#dlmp.players) to set it for everyone.
+[`dlmp.set_world_weather`](../../resources/.types/dlmp.lua#dlmp.set_world_weather) sets the weather for everyone,
+players who join later included. `player:set_time` and `player:set_weather` give one player its own time and weather,
+which the world's changes leave alone until `player:reset_time` and `player:reset_weather`.
 
 **Built-in storage.** A resource declares its schema and queries it through `dlmp.db`, with no database plugin; the
 server keeps the data in SQLite files, PostgreSQL, MySQL or MariaDB.
@@ -71,3 +72,5 @@ end)
 6. Bring the models: [import](model-import.md) each DFF with its TXD and COL files into a resource of your game mode.
    The import adds it to the resource's `resource.toml`; with `--replaces` it stands in for a game model for every
    player.
+7. Bring the accounts: copy them with their password hashes into your resource's storage. Players keep their
+   passwords, and each account moves to a new hash at its first sign-in: [Move accounts from another server](../guides/storage.md#move-accounts-from-another-server).

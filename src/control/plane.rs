@@ -69,14 +69,8 @@ pub struct Operator {
     pub name: String,
     /// SHA-256 of the operator's token.
     pub token_hash: [u8; 32],
-    /// The console command words the operator may run; `*` is every command.
-    pub allow: Vec<String>,
-}
-
-impl Operator {
-    fn allows(&self, command: &str) -> bool {
-        self.allow.iter().any(|a| a == "*" || a == command)
-    }
+    /// The roles the operator acts with (ADR 0132); the console checks each line against their rights.
+    pub roles: Vec<String>,
 }
 
 /// What the game session knows of the connection a player channel names.
@@ -132,13 +126,14 @@ pub struct AuthCall {
     pub request: AuthRequest,
 }
 
-/// A console line admitted for the operator `operator` connected from `ip`. The line may set a password, so this
-/// implements no `Debug`.
+/// A console line of the operator `operator` connected from `ip`, for the console to check against the rights of the
+/// operator's `roles`. The line may set a password, so this implements no `Debug`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OperatorCall {
     pub session: SessionKey,
     pub request_id: u32,
     pub operator: String,
+    pub roles: Vec<String>,
     pub ip: IpAddr,
     pub line: String,
 }
@@ -155,12 +150,6 @@ pub enum Output {
     },
     Auth(AuthCall),
     Operator(OperatorCall),
-    /// A console line the operator's list of commands does not allow; it was answered `Forbidden`.
-    Denied {
-        operator: String,
-        ip: IpAddr,
-        line: String,
-    },
 }
 
 struct Budget {
@@ -569,18 +558,11 @@ impl Plane {
                 SessionKey::Operator { operator, .. } => {
                     let OperatorRequest { line } = OperatorRequest::decode(body).ok_or(Status::Malformed)?;
                     let operator = &self.operators[operator];
-                    if !line.split_whitespace().next().is_some_and(|word| operator.allows(word)) {
-                        out.push(Output::Denied {
-                            operator: operator.name.clone(),
-                            ip: session.ip,
-                            line,
-                        });
-                        return Err(Status::Forbidden);
-                    }
                     Ok(Output::Operator(OperatorCall {
                         session: key,
                         request_id,
                         operator: operator.name.clone(),
+                        roles: operator.roles.clone(),
                         ip: session.ip,
                         line,
                     }))

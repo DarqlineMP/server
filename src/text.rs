@@ -43,12 +43,16 @@ pub(crate) fn is_format_char(c: char) -> bool {
 // None when nothing is left.
 pub(crate) fn sanitize_chat(text: &[u8]) -> Option<String> {
     let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
-    let cleaned: String = String::from_utf8_lossy(&text[..end])
-        .chars()
-        .filter(|&c| !c.is_control() && !is_format_char(c))
-        .collect();
+    let cleaned = strip_controls(&String::from_utf8_lossy(&text[..end]));
     let trimmed = cleaned.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// `text` without control codes (C0/C1 with NUL, DEL) and format characters: what a line of the chat may show.
+pub(crate) fn strip_controls(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !c.is_control() && !is_format_char(c))
+        .collect()
 }
 
 // The nickname a ClientHello may carry and a rename may give: UTF-8 up to the NUL with only zeros after it, 3..=32

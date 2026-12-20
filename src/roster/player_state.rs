@@ -31,7 +31,13 @@ pub(crate) const STEPS_PER_SECOND: f32 = 50.0;
 // dispatch. A change inside it stays owed until a frame past it (a heartbeat comes within 100 ms), so nothing stays stuck.
 const KEY_EDGE_INTERVAL: Duration = Duration::from_millis(50);
 // `Frame::state` of a reloading weapon.
+const WEAPON_STATE_READY: u8 = 0;
+const WEAPON_STATE_FIRING: u8 = 1;
 const WEAPON_STATE_RELOADING: u8 = 2;
+const WEAPON_STATE_MELEE_HIT: u8 = 4;
+// Frame `move_state` speed bands.
+const MOVE_STATE_RUN: u8 = 6;
+const MOVE_STATE_SPRINT: u8 = 7;
 // A reload start counts at most this often, whatever the frames' `state` flips say; no reload is shorter.
 const RELOAD_EDGE_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -100,9 +106,13 @@ pub(super) struct PendingPhysics {
     command: PhysicsCommand,
 }
 const HOVER_DROP: f32 = 2.0;
-// What takes a body along: a vehicle whose roof it stands on, an object that lifts it, each no further than its longest
-// reach; and the speed a blast or a ramming vehicle throws it at.
-pub(super) const CARRIER_VEHICLE_REACH: f32 = 15.0;
+// What takes a body along: the carrier a player names (ADR 0128) is no further from the body than the carrier's model
+// reaches and the height of a body over it; the frame's position is near the spot it gives by a margin and the way the
+// carrier goes in the time its client's copy of it lags the server's. An object carries vehicles within its longest
+// reach. And the speed a blast or a ramming vehicle throws a body at.
+pub(super) const CARRIER_MARGIN: f32 = 2.0;
+pub(super) const CARRIER_SLACK: f32 = 3.0;
+pub(super) const CARRIER_LAG: Duration = Duration::from_millis(500);
 pub(super) const CARRIER_OBJECT_REACH: f32 = 60.0;
 const BLOW_SPEED: f32 = 40.0;
 
@@ -126,6 +136,20 @@ pub(crate) const FROZEN_SEATED_REACH: f32 = 25.0;
 // The same floor for an on_fire edge: a client flipping the bit must not make every observer light and put out its
 // puppet at sync rate.
 pub(crate) const FIRE_EDGE_INTERVAL: Duration = Duration::from_secs(1);
+// The fastest the item of a special action is used: a sip or a puff plays longer than this.
+pub(crate) const SPECIAL_USE_INTERVAL: Duration = Duration::from_secs(1);
+// How much more drunk (of 255) a sip of beer and of wine makes the player.
+pub(crate) const BEER_DRUNK_PER_SIP: u8 = 10;
+pub(crate) const WINE_DRUNK_PER_SIP: u8 = 15;
+
+/// How much more drunk one use of the special action's item makes the player: a sip of beer or wine.
+pub(crate) fn drunk_per_use(action: u8) -> Option<u8> {
+    match action {
+        SPECIAL_ACTION_BEER => Some(BEER_DRUNK_PER_SIP),
+        SPECIAL_ACTION_WINE => Some(WINE_DRUNK_PER_SIP),
+        _ => None,
+    }
+}
 
 // Per-death respawn decision (ADR 0020): how long to hold the player dead (`delay` from the death commit) and where
 // to respawn (`spawn`). Set via `ServerApi::set_respawn`, consumed on the grant. Transient, not a spawn class.
@@ -162,17 +186,20 @@ pub(crate) struct PlayerSummary {
     pub variant: u16,
     pub name: [u8; NAME_LEN],
     pub alive: bool,
-    pub spawned: bool, // in-world (past its connect SpawnPlayer grant) vs still PreSpawn
-    pub paused: bool,  // the client's game is paused (latest PlayerSync)
-    pub pos: [f32; 3], // last server-known PlayerSync position
-    pub health: f32,   // last server-known PlayerSync health/armor (vital-cap pickup gate)
+    pub spawned: bool,  // in-world (past its connect SpawnPlayer grant) vs still PreSpawn
+    pub paused: bool,   // the client's game is paused (latest PlayerSync)
+    pub idle: Duration, // since its input last changed (`InputWatch`)
+    pub pos: [f32; 3],  // last server-known PlayerSync position
+    pub health: f32,    // last server-known PlayerSync health/armor (vital-cap pickup gate)
     pub armor: f32,
     pub money: i32,                                 // server-owned player money
     pub walk_style: u8,                             // server-owned walking style (0 = default gait)
     pub fight_style: u8,                            // server-owned fighting style
     pub headless: bool,                             // server-owned headless state
+    pub damage_proof: u8,                           // server-owned damage protection classes (ADR 0133)
     pub visible: bool,                              // the gamemode's say, `set_visible`
     pub frozen: bool,                               // server-owned: the gamemode took the owner's controls away
+    pub disabled_controls: u16,                     // server-owned: the controls the owner may not use (CONTROL_*)
     pub nametag: Nametag,                           // server-owned: what its nametag shows others
     pub camera: Camera,                             // server-owned: what the owner's camera shows
     pub team: Option<u32>,                          // server-owned team
@@ -239,6 +266,7 @@ pub(crate) struct SyncOutcome {
     pub key_release: Option<u32>, // keys a freeze or death let go, ahead of `key_change`
     pub key_change: Option<(u32, u32)>, // (previous, current)
     pub reload: Option<u32>,      // the weapon whose reload just started
+    pub item_used: Option<u8>,    // the special action whose item was just used (a sip or a puff)
 }
 
 /// What a pass over the players found: `(id, previous, current)` of each life state and interior that changed, `(id, keys)`
@@ -290,8 +318,12 @@ pub(crate) struct PlayerState {
     // The `SetHealth(0)` event of a death the server committed: no respawn grant before the client acked it, or the
     // late command would kill the new life.
     pub(super) death_fence: Option<u32>,
-    // When what carries it was last looked for, and its speed then.
-    pub(super) carrier_scan: Option<(Instant, f32)>,
+    // The carrier its last frame named and the server took, and that carrier's speed (ADR 0128): a frame without one
+    // after it lends that speed for a while. `boarded`: the carrier the server took for the last frame before the
+    // movement check, which a body the check held back still rides.
+    pub(crate) carrier: Option<Carrier>,
+    pub(super) carrier_speed: f32,
+    pub(super) boarded: Option<Carrier>,
     // The report of a blow and the frame loss that pays for it, until both are in; the last blow that threw it.
     pub(super) blow_claim: Option<Instant>,
     pub(super) loss_at: Option<(Instant, f32)>,
@@ -322,6 +354,7 @@ pub(crate) struct PlayerState {
     pub(super) on_fire: bool, // the client's living ped burns, as its frames say (read-only for the gamemode)
     pub(super) pause_edge_at: Option<Instant>, // the last pause edge taken: they count at most every PAUSE_EDGE_INTERVAL
     pub(super) last_frame_at: Option<Instant>, // the last frame taken, whatever it says
+    pub(super) input: InputWatch,              // when its input last changed, by its frames (`player:idle_ms()`)
     pub(super) fire_edge_at: Option<Instant>,  // the last on_fire edge taken: at most every FIRE_EDGE_INTERVAL
     // A SetOnFire(true) went out this life: a new respawn grant then owes a SetOnFire(false) barrier, so a late or
     // retransmitted ignite can't light the new life.
@@ -386,9 +419,12 @@ pub(crate) struct PlayerState {
     // The skills before the latest changes and when they were last changed: until the client has applied the new snapshot
     // its shots may still come at the old tiers (`weapon_tiers`).
     pub(super) previous_skills: Option<([u16; WEAPON_SKILL_COUNT], Instant)>,
-    // Pickups currently STREAMED to this player (a create was delivered and not yet removed). Maintained by
-    // `reconcile_streaming`, checked by the touch path. Dropped with the player, so a reused id starts empty (ADR 0021).
-    pub(super) streamed: HashSet<u32>,
+    // Pickups currently STREAMED to this player (a create was delivered and not yet removed), each with the revision
+    // its copy holds, or None when its pose is unknown (an edit refused while the pickup was not shown to it): a copy
+    // that missed a move or kept a refused pose while its hide waited for room is shown again at the current revision.
+    // Maintained by `reconcile_streaming`, checked by the touch path. Dropped with the player, so a reused id starts
+    // empty (ADR 0021).
+    pub(super) streamed: HashMap<u32, Option<u32>>,
     // The server-owned vehicles currently streamed to this player, same contract as `streamed`
     // (mutated only on a successful reliable enqueue; dropped with the `Client`). Changed only through `Viewers`.
     pub(super) streamed_vehicles: IdSet<u32>,
@@ -466,6 +502,9 @@ pub(crate) struct PlayerState {
     // The player has no controls (owner: `SetFrozen`): the gamemode took them away or its camera is not its own. Kept
     // through death; a new respawn grant clears it like `headless`. What its frames may report is limited by `hold_frozen`.
     pub(crate) frozen: bool,
+    // The controls (`CONTROL_*`) the gamemode took away (owner: `SetDisabledControls`): kept through death and respawn,
+    // gone with the `Client`. What its frames may report is limited by `hold_disabled_controls`.
+    pub(crate) disabled_controls: u16,
     // The gamemode's own say in `frozen`, what `is_frozen` reads.
     pub(super) frozen_by_mode: bool,
     // What its camera shows (owner: `SetCamera`). Kept through death, ended by a new respawn grant.
@@ -481,11 +520,20 @@ pub(crate) struct PlayerState {
     pub(crate) team: Option<u32>,
     // The team's group while its friendly fire is off, kept here for the relay and the damage checks.
     pub(crate) damage_group: u32,
+    // The damage classes the mode protects this player from (ADR 0133): kept through death and respawn, gone with the
+    // `Client`. The owner gets `SetDamageProof`, the players it is shown to its `PlayerTraits`.
+    pub(crate) damage_proof: DamageProof,
+    // The removals of vehicle damage-proofing this client was sent and may not have taken yet (ADR 0134).
+    pub(crate) vehicle_proof_removals: VehicleProofRemovals,
     // Server-owned special action (`SPECIAL_ACTION_*`): set by the facade (`SetSpecialAction` to the owner at
     // `special_rev`), ended by death, by the respawn grant or by the owner's own frame echoing the current rev (it can
     // only report the action gone). The relay carries this value, never the frame's.
     pub(super) special_action: u8,
     pub(super) special_rev: u16,
+    // How many times the owner used the item of the current action (`Frame.special_uses`), as accepted, and when the
+    // last use was: the count restarts at 0 with every SetSpecialAction.
+    pub(super) special_uses: u8,
+    pub(super) special_use_at: Option<Instant>,
     // A non-none SetSpecialAction went out this life: a new respawn grant owes a SetSpecialAction(0) barrier, so a late
     // or retransmitted set can't reach the new life.
     pub(super) special_sent: bool,
@@ -509,6 +557,9 @@ pub(crate) struct PlayerState {
     pub(super) stamina: u16,
     pub(super) lung_capacity: u16,
     pub(super) world_bounds: Option<([f32; 2], [f32; 2])>,
+    // The player's own time of day and weather over the world's (ADR 0010), as last sent; None follows the world.
+    pub(super) own_time: Option<(u8, u8)>,
+    pub(super) own_weather: Option<u8>,
     // Current named animation (see `AnimState`): stored, replayed on stream-in, read back by `get`. Unlike walk_style,
     // cleared by death.
     pub(crate) anim: Option<AnimState>,
@@ -747,11 +798,6 @@ impl PlayerState {
         self.paused || self.frozen
     }
 
-    /// Whether a frame's position fits what the body may do without asking what carries it.
-    pub(crate) fn frame_fits(&self, frame: &Frame, now: Instant) -> bool {
-        self.mover.fits(frame.pos, &self.move_limits(frame), now)
-    }
-
     pub(super) fn move_limits(&self, frame: &Frame) -> MoveLimits {
         let limits = if self.special_action == SPECIAL_ACTION_JETPACK {
             JETPACK_LIMITS
@@ -859,11 +905,41 @@ impl PlayerState {
 
     /// Holds a living body's frame to what it can have done since the last, before anything reads the position: seated
     /// (`seat`: its vehicle's position and speed), within reach of its vehicle; else no further than its limits and
-    /// `carrier` (the speed of what it stands on, m/s) let it. Returns what the claim amounts to, for the gamemode.
+    /// `carrier` (the speed of the carrier the frame names and the server took, m/s) let it. Returns what the claim
+    /// amounts to, for the gamemode.
     // Whether `check_movement` takes this player's frames to its mover. Its own `alive` buys nothing: a death commits only
     // on its report, and until then a frame goes out as alive.
     fn judges_movement(&self) -> bool {
         self.alive && self.strict_checks
+    }
+
+    /// The movement check holds the body at a server move on its way: its frames show where it was before it.
+    pub(crate) fn held_by_warp(&self) -> bool {
+        self.judges_movement() && self.mover.warping()
+    }
+
+    /// Takes the carrier the server accepted for the body after the movement check, or none, and its speed (m/s). A body
+    /// without one keeps the speed of the carrier it last stood on for a while; a claim the server refused lends nothing.
+    /// `boarded` is the carrier the server took for the frame before the check: its next frame naming it again need not
+    /// fit what the body does on its own.
+    pub(crate) fn settle_carrier(
+        &mut self,
+        boarded: Option<Carrier>,
+        carrier: Option<Carrier>,
+        speed: f32,
+        now: Instant,
+    ) {
+        if carrier.is_none() && self.carrier_speed > 0.0 && self.judges_movement() {
+            self.mover.kick(self.carrier_speed, now);
+        }
+        self.boarded = boarded;
+        self.carrier = carrier;
+        self.carrier_speed = if carrier.is_some() { speed } else { 0.0 };
+    }
+
+    /// Whether a frame's position fits what the body may do on its own since the last frame, without what carries it.
+    pub(crate) fn fits_on_its_own(&self, frame: &Frame, now: Instant) -> bool {
+        !self.judges_movement() || self.mover.fits(frame.pos, &self.move_limits(frame), now)
     }
 
     pub(crate) fn check_movement(
@@ -883,7 +959,12 @@ impl PlayerState {
             self.mover.place(frame.pos, now);
             self.seat_speed = Some(speed);
             self.airborne = None;
+            self.carrier_speed = 0.0;
             return None;
+        }
+        // Off its carrier, a jump or a fall keeps the carrier's speed for a while.
+        if carrier == 0.0 && self.carrier_speed > 0.0 {
+            self.mover.kick(self.carrier_speed, now);
         }
         // Out of its seat: it starts from there, at the speed the vehicle had.
         if let Some(speed) = self.seat_speed.take() {
@@ -996,6 +1077,7 @@ impl PlayerState {
     fn warp_with(&mut self, pos: [f32; 3], ground: bool, now: Instant) {
         let pos = self.within_world_bounds(pos);
         self.drop_pending_throws();
+        self.input.settle();
         self.last_pos = pos;
         self.freeze_anchor = pos;
         self.ground_warp_event = None;
@@ -1007,6 +1089,9 @@ impl PlayerState {
         self.history.restart(now);
         self.seat_speed = None;
         self.limit_speed = 0.0;
+        self.carrier = None;
+        self.carrier_speed = 0.0;
+        self.boarded = None;
         self.blow_claim = None;
         self.loss_at = None;
         self.airborne = None;
@@ -1079,6 +1164,12 @@ impl PlayerState {
     /// the command, or apply it to a life the server no longer counts.
     pub(crate) fn takes_vital_commands(&self) -> bool {
         self.in_life() && self.doom.is_none()
+    }
+
+    /// Whether a teleport may go to this player: not from a death the server counts until its client confirms the new
+    /// life. Its client cannot move a dead player without ending the death, so it drops a teleport that arrives then.
+    pub(crate) fn takes_teleport(&self) -> bool {
+        self.alive && !self.respawning && self.doom.is_none()
     }
 
     // The server counted this life out: past `deadline` without a `DeathReport` it commits the death itself, in `pose`.
@@ -1188,6 +1279,7 @@ impl PlayerState {
         if held == self.last_pos {
             return;
         }
+        self.input.settle();
         self.last_pos = held;
         if self.mover.warping() {
             self.mover.rewarp(held, now);
@@ -1212,6 +1304,47 @@ impl PlayerState {
             frame.keys = 0;
         }
         pause_changed
+    }
+
+    /// Takes the input of an accepted frame for the idle count, after every hold and check on the frame and before
+    /// `observe_sync` confirms a new life: `seat` is the seat it sits in and where the server has that vehicle,
+    /// `warp_held` whether a server move on its way held the frame or ended with it, `sent` and `acked` what its
+    /// reliable lane holds.
+    pub(crate) fn observe_input(
+        &mut self,
+        frame: &Frame,
+        seat: Option<(u8, [f32; 3])>,
+        warp_held: bool,
+        (sent, acked): (u32, impl Fn(u32) -> bool),
+        now: Instant,
+    ) {
+        if warp_held || (self.spawn_pending && frame.alive) {
+            self.input.settle_from(now);
+        }
+        let own_camera = self.camera == Camera::Own;
+        // A frame from the menu shows no input even while PAUSE_EDGE_INTERVAL holds back its pause edge.
+        let sample = (self.in_world() && frame.alive && !self.paused && !frame.paused).then(|| {
+            let moves_itself = !self.frozen && !warp_held && frame.carrier.is_none();
+            // A driver's moves are its vehicle's, by the frames of that vehicle: its body's frames show it seated only
+            // once its client has the vehicle there.
+            let pos = match seat {
+                None => Some(frame.pos),
+                Some((0, vehicle_pos)) => Some(vehicle_pos),
+                Some(_) => None,
+            };
+            InputSample {
+                keys: (!self.frozen).then_some(frame.keys),
+                camera: (seat.is_none() && own_camera && frame.cam != [0.0; 3]).then_some(frame.cam),
+                pos: pos.filter(|_| moves_itself),
+            }
+        });
+        self.input.observe(sample, &Lane { sent, acked }, now);
+    }
+
+    /// The server changed what its camera shows.
+    pub(super) fn show_camera(&mut self, camera: Camera) {
+        self.camera = camera;
+        self.input.settle();
     }
 
     /// The server took its body away (a freeze, a death): what its last frames held and aimed at is gone, and comes back
@@ -1290,14 +1423,34 @@ impl PlayerState {
             self.fire_edge_at = Some(now);
         }
         // The owner can only report its special action gone (a dropped jetpack), and only for the current rev: a frame
-        // from before the set, or one claiming an action, changes nothing.
+        // from before the set, or one claiming an action, changes nothing. The cuffs restrain it, so only the server takes
+        // them off.
         if self.alive
             && client_alive
             && !self.respawning
+            && !self.cuffed()
             && frame.special_rev == self.special_rev
             && frame.special_action == SPECIAL_ACTION_NONE
         {
             self.special_action = SPECIAL_ACTION_NONE;
+        }
+        // A use of the action's item counts from a frame of the current rev that still shows the action, at most once per
+        // SPECIAL_USE_INTERVAL: uses a faster client claims merge into the next one.
+        let mut item_used = None;
+        if self.alive
+            && client_alive
+            && !self.respawning
+            && frame.special_rev == self.special_rev
+            && special_action_holds_item(self.special_action)
+            && frame.special_action == self.special_action
+            && frame.special_uses != self.special_uses
+            && self
+                .special_use_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= SPECIAL_USE_INTERVAL)
+        {
+            self.special_uses = frame.special_uses;
+            self.special_use_at = Some(now);
+            item_used = Some(self.special_action);
         }
         // Gate on the server's own `alive` too: a player can die before its first alive frame, leaving spawn_pending set,
         // and a stale or forged alive frame must not surface a spawn for a player the server holds dead.
@@ -1314,6 +1467,7 @@ impl PlayerState {
         let held = frame.weapon as u32;
         let firing_continuous = self.alive
             && client_alive
+            && !self.cuffed()
             && is_continuous_damage_weapon(held)
             && frame.keys & KEY_FIRE != 0
             && matches!(self.shot_inventory_gate(held), ShotInventoryGate::Ok);
@@ -1345,6 +1499,7 @@ impl PlayerState {
                     key_release,
                     key_change,
                     reload,
+                    item_used: None,
                 };
             } else {
                 // Granted but unconfirmed: keep relaying the prior DEAD generation (life_epoch was bumped at
@@ -1358,6 +1513,7 @@ impl PlayerState {
                     key_release,
                     key_change,
                     reload,
+                    item_used: None,
                 };
             }
         }
@@ -1370,6 +1526,7 @@ impl PlayerState {
             key_release,
             key_change,
             reload,
+            item_used,
         }
     }
 
@@ -1440,6 +1597,7 @@ impl PlayerState {
             alive: self.is_alive(),
             spawned: self.is_spawned(),
             paused: self.paused(),
+            idle: self.input.idle(now),
             pos: self.last_pos(),
             health: self.vital().0,
             armor: self.vital().1,
@@ -1447,8 +1605,10 @@ impl PlayerState {
             walk_style: self.walk_style,
             fight_style: self.fight_style,
             headless: self.headless,
+            damage_proof: self.damage_proof.classes(),
             visible: !self.hidden,
             frozen: self.frozen_by_mode,
+            disabled_controls: self.disabled_controls,
             nametag: self.nametag,
             camera: self.camera,
             team: self.team,
@@ -1479,15 +1639,79 @@ impl PlayerState {
         self.paused
     }
 
+    /// The server's special action is the cuffs: the player's hands take no weapon, blow or kill.
+    pub(crate) fn cuffed(&self) -> bool {
+        self.special_action == SPECIAL_ACTION_CUFFED
+    }
+
+    /// A seat ends the special action, as the owner's client drops it there; the cuffs stay on a passenger.
+    pub(super) fn take_seat(&mut self, seat: u8) {
+        if !(self.cuffed() && seat != 0) {
+            self.special_action = SPECIAL_ACTION_NONE;
+            self.special_uses = 0;
+            self.special_use_at = None;
+        }
+    }
+
+    /// What the frame of a player whose hands the server's special action keeps busy (an item, the cuffs, urinating) may
+    /// report, before anything reads it: neither fire nor aim, and the fists.
+    pub(crate) fn hold_busy_hands(&self, frame: &mut Frame) {
+        let busy = special_action_holds_item(self.special_action)
+            || matches!(self.special_action, SPECIAL_ACTION_CUFFED | SPECIAL_ACTION_URINATE);
+        if busy {
+            frame.keys &= !(KEY_FIRE | KEY_AIM);
+            frame.weapon = 0;
+        }
+    }
+
+    /// What the frame of a player with disabled controls may report, before anything reads it: none of their keys, no
+    /// sprint, no crouch it was not already in, no firing weapon.
+    pub(crate) fn hold_disabled_controls(&self, frame: &mut Frame) {
+        frame.keys &= !control_keys(self.disabled_controls);
+        if self.control_disabled(CONTROL_SPRINT) && frame.move_state == MOVE_STATE_SPRINT {
+            frame.move_state = MOVE_STATE_RUN;
+        }
+        // A crouch the player was in when it lost the control lasts until it stands up.
+        if self.control_disabled(CONTROL_CROUCH) && frame.ducked && !self.last_ducked {
+            frame.ducked = false;
+        }
+        if self.control_disabled(CONTROL_FIRE) && matches!(frame.state, WEAPON_STATE_FIRING | WEAPON_STATE_MELEE_HIT) {
+            frame.state = WEAPON_STATE_READY;
+        }
+    }
+
+    /// The gamemode disabled `controls`: their keys are let go at once and a press of theirs still owed is dropped.
+    /// Returns the keys before and after when one of them was down.
+    pub(super) fn drop_control_keys(&mut self, controls: u16) -> Option<(u32, u32)> {
+        let keys = control_keys(controls);
+        self.key_taps &= !keys;
+        let previous = self.keys;
+        if previous & keys == 0 {
+            return None;
+        }
+        self.keys &= !keys;
+        Some((previous, self.keys))
+    }
+
+    /// Whether the gamemode took any of `controls` (`CONTROL_*`) away from the player.
+    pub(crate) fn control_disabled(&self, controls: u16) -> bool {
+        self.disabled_controls & controls != 0
+    }
+
     /// The client's living ped burns (its frames, edge-throttled).
     pub(crate) fn on_fire(&self) -> bool {
         self.on_fire
     }
 
-    /// Puts the server's special action on a relayed frame; the sender's jetpack controls ride only with a jetpack,
-    /// clamped to the game's range.
+    /// Puts the server's special action on a relayed frame with the item uses it accepted; the sender's jetpack controls
+    /// ride only with a jetpack, clamped to the game's range.
     pub(crate) fn relay_special_action(&self, frame: &mut Frame) {
         frame.special_action = self.special_action;
+        frame.special_uses = if special_action_holds_item(self.special_action) {
+            self.special_uses
+        } else {
+            0
+        };
         if self.special_action == SPECIAL_ACTION_JETPACK {
             frame.jet_strafe = frame.jet_strafe.clamp(-JET_STRAFE_MAX, JET_STRAFE_MAX);
             frame.jet_angle = frame.jet_angle.clamp(-JET_ANGLE_MAX, JET_ANGLE_MAX);
@@ -1732,6 +1956,7 @@ impl PlayerState {
             headless: self.headless,
             damage_group: self.damage_group,
             gravity: self.gravity_live,
+            damage_proof: self.damage_proof.classes(),
         }
     }
 
@@ -1815,6 +2040,14 @@ impl PlayerState {
         }
     }
 
+    /// Commits the death its victim reported. A report in the respawn window comes from the granted life: the client asks
+    /// for a respawn only once the server has acked the report of the death before, so it applied the grant and died again
+    /// before a frame of the new life arrived. That life raises no spawn event.
+    pub(crate) fn commit_reported_death(&mut self, now: Instant) -> bool {
+        self.respawning = false;
+        self.commit_death(now)
+    }
+
     /// respawn policy gate: dead AND has stayed dead at least the required delay. The delay is the gamemode's
     /// per-death decision if one was set, else the core `MIN_RESPAWN_TIME` fallback.
     pub(crate) fn respawn_eligible(&self, now: Instant) -> bool {
@@ -1838,6 +2071,11 @@ impl PlayerState {
     /// window. `None` if no grant has happened this life (the caller falls back to the core SpawnPolicy point).
     pub(crate) fn granted_spawn(&self) -> Option<SpawnPoint> {
         self.granted_spawn
+    }
+
+    /// The generation of the current life, raised by each respawn grant.
+    pub(crate) fn life_epoch(&self) -> u16 {
+        self.life_epoch
     }
 
     /// True while a respawn is granted but unconfirmed (no first alive=true yet). A repeated request in
@@ -2039,7 +2277,7 @@ impl PlayerState {
         self.combat.record_area_cause(self.scope, weapon, origin, now)
     }
 
-    pub(crate) fn record_rocket_cause(
+    pub(crate) fn record_launch_cause(
         &mut self,
         weapon: u32,
         origin: [f32; 3],
@@ -2048,7 +2286,7 @@ impl PlayerState {
         now: Instant,
     ) {
         self.combat
-            .record_rocket_cause(self.scope, weapon, origin, launch_speed, target, now)
+            .record_launch_cause(self.scope, weapon, origin, launch_speed, target, now)
     }
 
     pub(crate) fn record_cannon_cause(&mut self, ray: Ray, now: Instant) {

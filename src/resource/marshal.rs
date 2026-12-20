@@ -8,6 +8,9 @@
 //! Only plain data crosses: nil, boolean, integer, number, string and nested
 //! tables of the same. Functions, userdata, threads and cyclic tables are
 //! rejected with a Lua error — they have no meaning in another VM.
+//!
+//! The copy lives outside every VM's memory limit, and a table that several
+//! fields share is copied once per field, so a copy is bounded by its size.
 
 use std::os::raw::c_void;
 
@@ -16,6 +19,11 @@ use mlua::{Lua, MultiValue, Value};
 /// Table nesting cap while marshalling. Deep enough for real payloads, shallow
 /// enough to bound the copy; a struct that hits it is almost certainly cyclic.
 const MAX_DEPTH: u32 = 16;
+
+/// The most one copy of values may weigh, counted as `VALUE_COST` bytes per value and key plus the bytes of every string:
+/// well inside the 256 MiB of the VM that rebuilds it.
+pub(crate) const MAX_COPY_BYTES: usize = 64 * 1024 * 1024;
+const VALUE_COST: usize = 16;
 
 /// A Lua value copied out of its VM: plain data only.
 #[derive(Debug, Clone)]
@@ -32,15 +40,43 @@ pub(crate) enum Owned {
 
 /// Copies a whole argument/return list out of its source VM.
 pub(crate) fn to_owned_multi(values: MultiValue) -> mlua::Result<Vec<Owned>> {
-    values.into_iter().map(|v| to_owned(&v, 0, &mut Vec::new())).collect()
+    let mut left = MAX_COPY_BYTES;
+    values
+        .into_iter()
+        .map(|v| to_owned(&v, 0, &mut Vec::new(), &mut left))
+        .collect()
 }
 
 /// Rebuilds an owned list inside `lua`.
+/// What `values` weighed as they were copied, by the measure of `MAX_COPY_BYTES`.
+pub(crate) fn weight(values: &[Owned]) -> usize {
+    fn one(value: &Owned) -> usize {
+        VALUE_COST
+            + match value {
+                Owned::Str(bytes) => bytes.len(),
+                Owned::Table(pairs) => pairs.iter().map(|(k, v)| one(k) + one(v)).sum(),
+                _ => 0,
+            }
+    }
+    values.iter().map(one).sum()
+}
+
 pub(crate) fn into_multi(lua: &Lua, owned: &[Owned]) -> mlua::Result<MultiValue> {
     owned.iter().map(|o| into_value(lua, o)).collect()
 }
 
-fn to_owned(value: &Value, depth: u32, seen: &mut Vec<*const c_void>) -> mlua::Result<Owned> {
+fn to_owned(value: &Value, depth: u32, seen: &mut Vec<*const c_void>, left: &mut usize) -> mlua::Result<Owned> {
+    let weight = VALUE_COST
+        + match value {
+            Value::String(s) => s.as_bytes().len(),
+            _ => 0,
+        };
+    *left = left.checked_sub(weight).ok_or_else(|| {
+        mlua::Error::RuntimeError(format!(
+            "export value weighs more than {} MiB once copied (a table shared by several fields is copied for each)",
+            MAX_COPY_BYTES / (1024 * 1024)
+        ))
+    })?;
     match value {
         Value::Nil => Ok(Owned::Nil),
         Value::Boolean(b) => Ok(Owned::Bool(*b)),
@@ -61,13 +97,13 @@ fn to_owned(value: &Value, depth: u32, seen: &mut Vec<*const c_void>) -> mlua::R
             let mut pairs = Vec::new();
             for kv in t.clone().pairs::<Value, Value>() {
                 let (k, v) = kv?;
-                let key = to_owned(&k, depth + 1, seen)?;
+                let key = to_owned(&k, depth + 1, seen, left)?;
                 if !is_scalar_key(&key) {
                     return Err(mlua::Error::RuntimeError(
                         "export table keys must be scalars (boolean/number/string)".into(),
                     ));
                 }
-                pairs.push((key, to_owned(&v, depth + 1, seen)?));
+                pairs.push((key, to_owned(&v, depth + 1, seen, left)?));
             }
             seen.pop();
             Ok(Owned::Table(pairs))

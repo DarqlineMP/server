@@ -9,6 +9,7 @@ use std::path::Path;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
+use crate::file_replace::replace;
 use crate::protocol::{SERVER_KEY_LEN, SIGNATURE_LEN};
 
 /// The key file name, next to `resources/`. Its 32 bytes are the Ed25519 seed.
@@ -210,6 +211,9 @@ pub fn rotate(key_path: &Path, rotation_path: &Path) -> Result<(Identity, Identi
     Ok((old, new))
 }
 
+// Keys are rotated by a command of their own, not by a running server: a wait stalls nobody.
+const REPLACE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 // Writes `path` whole, over what is there: to a temporary file of its own, readable by the owner only where the OS has
 // the notion, then renamed into place.
 fn write_over(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -224,9 +228,11 @@ fn write_over(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = options.open(&tmp)?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    written.and_then(|()| fs::rename(&tmp, path)).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
+    written
+        .and_then(|()| replace(&tmp, path, REPLACE_WAIT))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
 }
 
 fn read_key(path: &Path) -> io::Result<[u8; SEED_LEN]> {

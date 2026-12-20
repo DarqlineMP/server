@@ -14,7 +14,7 @@ use super::client::Client;
 use crate::event_dispatch;
 use crate::protocol::{BINDING_LEN, Inbound};
 use crate::resource::{ResourceError, ResourceHost};
-use crate::sdk::{PlayerId, PlayerView};
+use crate::sdk::{Issuer, PlayerId, PlayerView};
 use crate::session::{Hello, Send, Session};
 
 /// How often the clients send their frames and acks, and the server loop runs its reliable tick.
@@ -99,10 +99,26 @@ impl World {
     /// Runs `f` as one step of the server loop: what it sent reaches the clients, then the step waits for the answers
     /// of the storage and password jobs it started.
     fn step<R>(&mut self, f: impl FnOnce(&mut Session, &mut ResourceHost) -> (R, Vec<Send>)) -> Result<R, String> {
-        let (result, sends) = f(&mut self.session, &mut self.host);
+        let (result, mut sends) = f(&mut self.session, &mut self.host);
+        sends.extend(self.refuse_player_console());
         self.deliver(&sends);
         self.settle()?;
         Ok(result)
+    }
+
+    // The server console runs in the server loop, which the world has not: a player's `/rcon` gets an answer that says so.
+    fn refuse_player_console(&mut self) -> Vec<Send> {
+        let lines = self.session.take_player_console();
+        let mut api = self.session.api();
+        lines
+            .iter()
+            .filter_map(|line| match line.issuer {
+                Issuer::Player { id, .. } => api
+                    .send_message(id, "rcon: the developer kit runs no server console")
+                    .ok(),
+                Issuer::Console | Issuer::Operator { .. } => None,
+            })
+            .collect()
     }
 
     // Hands `sends` to the clients. Every hand-off ends the open reliable bundles first, as the server loop's does.

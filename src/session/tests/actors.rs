@@ -393,6 +393,7 @@ fn police_car(s: &mut Session, pos: [f32; 3]) -> crate::sdk::VehicleId {
         clockwise: false,
         variant: None,
         dirt: None,
+        damage_proof: false,
     };
     s.api().add_vehicle(spec).expect("created").0
 }

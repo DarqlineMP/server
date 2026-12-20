@@ -9,6 +9,7 @@ use crate::effects::{EffectLimit, MAX_EFFECTS, MAX_EFFECTS_PER_ENTITY, MAX_EFFEC
 use crate::ids::{
     ActorId, BlipId, BuildingRemovalId, CheckpointId, ColshapeId, EffectId, GangZoneId, LabelId, MarkerId, ObjectId,
     PickupId, PlayerId, SeaLevelId, SoundId, TeamId, VehicleId, VoiceChannelId, WorldGravityId, WorldMarkerId,
+    WorldWeaponId,
 };
 use crate::objects::MAX_OBJECTS;
 use crate::protocol::VEHICLE_MAX_HEALTH;
@@ -20,18 +21,25 @@ use crate::protocol::{
     MAX_PASSWORD_BYTES, MAX_SURFACE_PROPERTIES, MAX_TIME_HOURS, MAX_TIME_MINUTES, MAX_VEHICLE_DIRT, MAX_VEHICLE_NITRO,
     MAX_VITAL_REWARD, MAX_VITAL_SET, MAX_WANTED_LEVEL, MAX_WEAPON_AMMO, MAX_WEAPON_SKILL, MAX_WEAPON_TYPE, MAX_WEATHER,
     MIN_DRIVEBY_INTERVAL_MS, MIN_FIRE_SIZE, MIN_MINUTE_MS, MIN_MODEL_DRAW_DISTANCE, MIN_MONEY,
-    MODEL_PHYSICS_PROPERTIES, VEHICLE_MAX_COLOR, VEHICLE_PLATE_LEN, WEAPON_SKILL_COUNT,
+    MODEL_PHYSICS_PROPERTIES, TRAIN_TRACKS, VEHICLE_MAX_COLOR, VEHICLE_MAX_RAIL, VEHICLE_PLATE_LEN, WEAPON_SKILL_COUNT,
 };
-use crate::protocol::{WORLD_HALF_EXTENT, WORLD_MAX_Z, WORLD_MIN_Z};
+use crate::protocol::{
+    MAX_OBJECT_ROTATION, MAX_WORLD_WEAPON_INTERVAL_MS, MIN_WORLD_WEAPON_INTERVAL_MS, WORLD_HALF_EXTENT, WORLD_MAX_Z,
+    WORLD_MIN_Z,
+};
 use crate::roster::{RC_MAX_RANGE, ReliableSendError, VEHICLE_TOW_DISTANCE};
 use crate::sounds::{MAX_SOUNDS, MAX_SOUNDS_PER_ENTITY, SoundLimit};
 use crate::world_elements::MAX_CHECKPOINTS_PER_PLAYER;
 use crate::world_elements::MAX_ELEMENTS;
+use crate::world_weapons::MAX_WORLD_WEAPONS;
 
 use super::body::MAX_ANIM_TIME_MS;
+use super::places::WorldEntity;
 use super::vehicles::{
-    MAX_VEHICLE_MODEL, MAX_VEHICLE_TURN_VELOCITY, MAX_VEHICLE_VELOCITY, MIN_VEHICLE_MODEL, TRAIN_MAX_SPEED_KMH,
+    MAX_VEHICLE_MODEL, MAX_VEHICLE_RESPAWN_DELAY, MAX_VEHICLE_TURN_VELOCITY, MAX_VEHICLE_VELOCITY, MIN_VEHICLE_MODEL,
+    TRAIN_MAX_SPEED_KMH,
 };
+use super::weapons::MAX_PROJECTILE_START_SPEED;
 
 /// A facade action that could not be performed. Typed, so the console can format it and Lua can match. Not `Eq` (some
 /// variants carry `f32`).
@@ -83,6 +91,7 @@ pub enum ApiError {
     InvalidOffer(&'static str),
     OfferBusy(PlayerId),
     NoOpenOffer(PlayerId),
+    InvalidRedirect(&'static str),
     MarkerNotFound(MarkerId),
     WorldMarkerNotFound(WorldMarkerId),
     InvalidHud(&'static str),
@@ -159,6 +168,8 @@ pub enum ApiError {
     InvalidMoney(i32),
     InvalidWalkingStyle(u8),
     InvalidFightingStyle(u8),
+    InvalidDamageProofClasses(u8),
+    InvalidControls(u16),
     PlayerNotAlive(PlayerId),
     PlayerNotSpawned(PlayerId),
     InvalidAnimName,
@@ -217,9 +228,21 @@ pub enum ApiError {
     VehicleNoSiren(VehicleId),
     /// A siren given to a model that cannot have one (a boat, plane, helicopter, train, trailer or RC model).
     VehicleSirenUnsupported(VehicleId),
-    /// A train off its rails has no speed along its track.
+    /// A landing gear command to a vehicle whose gear does not retract (`vehicle_models::has_landing_gear`).
+    VehicleNoLandingGear(VehicleId),
+    /// A turret command to a model without a turret (the Rhino, Firetruck and SWAT van have one).
+    VehicleNoTurret(VehicleId),
+    /// A moving part command to a model without a moving part.
+    VehicleNoMovingPart(VehicleId),
+    /// A train off its rails has no speed along its track, nor a place on it.
     TrainDerailed(VehicleId),
     InvalidTrainSpeed(f32),
+    /// A train distance off the wire range (meters, finite, 0 ..= `VEHICLE_MAX_RAIL`).
+    InvalidTrainPosition(f32),
+    /// A track number the game does not have.
+    InvalidTrainTrack(u8),
+    /// A place on the track a train is on, which no copy has reported yet.
+    TrainTrackUnknown(VehicleId),
     /// A part the vehicle's model does not take (by the game's own data), or one it does not carry.
     VehicleComponentUnfit(VehicleId, u16),
     VehicleNoComponent(VehicleId, u16),
@@ -273,6 +296,8 @@ pub enum ApiError {
     /// A number plate is up to `VEHICLE_PLATE_LEN` characters of A-Z, 0-9 and space.
     InvalidVehiclePlate,
     InvalidVehicleDirt(u8),
+    /// Seconds above `MAX_VEHICLE_RESPAWN_DELAY`.
+    InvalidRespawnDelay(u32),
     /// Only an RC model is driven remotely.
     VehicleNotRc(VehicleId),
     /// The RC is farther from the player than the RC range (or not shown to it yet).
@@ -281,6 +306,10 @@ pub enum ApiError {
     VehicleRemoteTaken(VehicleId),
     /// The player sits in a vehicle; an RC is driven on foot.
     PlayerInVehicle(PlayerId),
+    /// A cuffed player takes no driver's seat.
+    PlayerCuffed(PlayerId),
+    /// The player drives an RC, which the cuffs do not allow.
+    PlayerDrivesRemote(PlayerId),
     PlayerHidden(PlayerId),
     InvalidRcRange(f32),
     /// A vehicle position outside the world, a non-finite rotation, a velocity past `MAX_VEHICLE_VELOCITY` or
@@ -288,6 +317,10 @@ pub enum ApiError {
     InvalidVehiclePosition,
     InvalidVehicleRotation,
     InvalidVehicleVelocity(f32),
+    /// A turret yaw or pitch that is not finite, or a pitch past a quarter turn (degrees).
+    InvalidVehicleTurret(f32, f32),
+    /// A moving part position outside 0 ..= 1.
+    InvalidVehicleMovingPart(f32),
     InvalidVehicleTurnVelocity(f32),
     InvalidVehicleColor(u8),
     /// A train keeps its place on its track: no transform or freeze.
@@ -318,14 +351,36 @@ pub enum ApiError {
     /// The player has no live satchel to blow up.
     NoSatchels(PlayerId),
     InvalidExplosionType(u8),
+    /// Not a projectile the gamemode launches (`is_server_projectile_weapon`).
+    InvalidProjectileType(u32),
+    /// A projectile's point is not finite or outside the world.
+    InvalidProjectilePosition,
+    /// A projectile's direction is not finite, or zero (a rocket needs one).
+    InvalidProjectileDirection,
+    InvalidProjectileSpeed(f32),
+    /// Only a heat-seeking rocket takes a target; carries the projectile type given one.
+    ProjectileTargetNotHoming(u32),
+    /// A projectile's target or a world weapon's aim is a vehicle in another virtual world or interior.
+    TargetInOtherWorld(VehicleId),
+    WorldWeaponNotFound(WorldWeaponId),
+    TooManyWorldWeapons,
+    /// Not a weapon that stands in the world on its own: a hitscan weapon (`is_hitscan_weapon`).
+    InvalidWorldWeapon(u32),
+    /// A world weapon's point is not finite or outside the world.
+    InvalidWorldWeaponPosition,
+    /// A world weapon's rotation is not finite or above `MAX_OBJECT_ROTATION` degrees on an axis.
+    InvalidWorldWeaponRotation,
+    InvalidWorldWeaponInterval(u32),
     /// An explosion's point is not finite or outside the world.
     InvalidExplosionPosition,
     /// A fire's (or an extinguish's) point is not finite or outside the world.
     InvalidFirePosition,
     InvalidFireSize(f32),
     InvalidExtinguishRadius(f32),
-    /// An explosion's or fire's creator is in another virtual world or interior than it.
+    /// An explosion's, fire's or projectile's creator is in another virtual world or interior than it.
     PlayerInOtherWorld(PlayerId),
+    /// Two entities a distance joins are in different virtual worlds or interiors.
+    EntitiesApart(WorldEntity, WorldEntity),
     /// A ban reason the refusal cannot carry: not printable or over `CONNECT_REJECT_TEXT_LEN` bytes.
     InvalidBanReason,
     /// A ban of 0 seconds or longer than `u32::MAX` seconds.
@@ -338,6 +393,8 @@ pub enum ApiError {
     InvalidPassword,
     /// No connection waits for the auth resource's decision under this id and generation any more.
     PendingNotFound(PlayerId),
+    /// An account key is not 1..64 printable ASCII characters without spaces.
+    InvalidAccount,
     /// The auth request was already answered, cancelled or timed out, or its connection is gone.
     AuthRequestGone,
     InvalidAuthReply(&'static str),
@@ -446,6 +503,7 @@ impl fmt::Display for ApiError {
             ApiError::InvalidOffer(why) => write!(f, "invalid offer: {why}"),
             ApiError::OfferBusy(id) => write!(f, "player {} already has an open offer", id.0),
             ApiError::NoOpenOffer(id) => write!(f, "player {} has no open offer", id.0),
+            ApiError::InvalidRedirect(why) => write!(f, "invalid move: {why}"),
             ApiError::MarkerNotFound(id) => write!(f, "no such objective marker id {}", id.0),
             ApiError::WorldMarkerNotFound(id) => write!(f, "no such world marker id {}", id.0),
             ApiError::InvalidHud(why) => write!(f, "invalid HUD value: {why}"),
@@ -498,7 +556,26 @@ impl fmt::Display for ApiError {
             ApiError::VehicleNotHelicopter(id) => write!(f, "vehicle id {} is not a helicopter", id.0),
             ApiError::VehicleNoSiren(id) => write!(f, "vehicle id {} has no siren", id.0),
             ApiError::VehicleSirenUnsupported(id) => write!(f, "vehicle id {} cannot have a siren", id.0),
+            ApiError::VehicleNoLandingGear(id) => write!(f, "vehicle id {} has no landing gear that retracts", id.0),
+            ApiError::VehicleNoTurret(id) => write!(f, "vehicle id {} has no turret", id.0),
+            ApiError::VehicleNoMovingPart(id) => write!(f, "vehicle id {} has no moving part", id.0),
+            ApiError::InvalidVehicleTurret(yaw, pitch) => write!(
+                f,
+                "turret yaw {yaw} and pitch {pitch} out of range (finite, pitch -90..=90 degrees)"
+            ),
+            ApiError::InvalidVehicleMovingPart(p) => {
+                write!(f, "moving part position {p} out of range (0..=1, finite)")
+            }
             ApiError::TrainDerailed(id) => write!(f, "train id {} is off its rails", id.0),
+            ApiError::TrainTrackUnknown(id) => {
+                write!(f, "the track of train id {} is not known yet: pass one", id.0)
+            }
+            ApiError::InvalidTrainPosition(m) => {
+                write!(f, "train position {m} m out of range (0..={VEHICLE_MAX_RAIL}, finite)")
+            }
+            ApiError::InvalidTrainTrack(t) => {
+                write!(f, "train track {t} out of range (0..{TRAIN_TRACKS})")
+            }
             ApiError::VehicleComponentUnfit(id, c) => write!(f, "vehicle id {} does not take part {c}", id.0),
             ApiError::VehicleNoComponent(id, c) => write!(f, "vehicle id {} does not carry part {c}", id.0),
             ApiError::VehicleNoPaintjob(id, p) => write!(f, "vehicle id {} has no paintjob {p}", id.0),
@@ -549,12 +626,17 @@ impl fmt::Display for ApiError {
                 "a number plate is up to {VEHICLE_PLATE_LEN} characters of A-Z, 0-9 and space"
             ),
             ApiError::InvalidVehicleDirt(d) => write!(f, "dirt level {d} out of range (0..={MAX_VEHICLE_DIRT})"),
+            ApiError::InvalidRespawnDelay(s) => {
+                write!(f, "respawn delay {s} s out of range (0..={MAX_VEHICLE_RESPAWN_DELAY})")
+            }
             ApiError::VehicleNotRc(id) => write!(f, "vehicle id {} is not an RC model", id.0),
             ApiError::VehicleTooFar(id) => {
                 write!(f, "vehicle id {} is farther from the player than the RC range", id.0)
             }
             ApiError::VehicleRemoteTaken(id) => write!(f, "another player drives vehicle id {}", id.0),
             ApiError::PlayerInVehicle(id) => write!(f, "player id {} is in a vehicle", id.0),
+            ApiError::PlayerCuffed(id) => write!(f, "player id {} is cuffed and cannot drive", id.0),
+            ApiError::PlayerDrivesRemote(id) => write!(f, "player id {} drives an RC vehicle", id.0),
             ApiError::PlayerHidden(id) => write!(f, "player id {} is hidden", id.0),
             ApiError::InvalidRcRange(r) => write!(f, "RC range {r} out of range (0..={RC_MAX_RANGE}, finite)"),
             ApiError::InvalidVehiclePosition => write!(
@@ -850,13 +932,13 @@ impl fmt::Display for ApiError {
             ApiError::InvalidFightingStyle(s) => {
                 write!(f, "fighting style {s} not a player style (4..=7, 15 or 16)")
             }
+            ApiError::InvalidDamageProofClasses(c) => {
+                write!(f, "damage protection classes {c:#04x} name no class or an unknown one")
+            }
+            ApiError::InvalidControls(c) => write!(f, "player controls {c:#06x} name no control or an unknown one"),
             ApiError::PlayerNotAlive(id) => write!(f, "player id {} is not alive", id.0),
             ApiError::PlayerNotSpawned(id) => {
-                write!(
-                    f,
-                    "player id {} is not spawned yet (a transient event on a PreSpawn player would be lost)",
-                    id.0
-                )
+                write!(f, "player id {} is not spawned yet", id.0)
             }
             ApiError::InvalidAnimName => {
                 write!(
@@ -885,6 +967,62 @@ impl fmt::Display for ApiError {
             ApiError::InvalidExplosionType(t) => {
                 write!(f, "explosion type {t} out of range (0..={MAX_EXPLOSION_TYPE})")
             }
+            ApiError::InvalidProjectileType(t) => write!(
+                f,
+                "projectile type {t} is not one the server launches (16 grenade, 17 teargas, 18 molotov, 19 rocket, \
+                 20 heat-seeking rocket, 21 freefall bomb, 58 flare)"
+            ),
+            ApiError::InvalidProjectilePosition => write!(
+                f,
+                "projectile position must be finite and within the world (|x|, |y| <= {WORLD_HALF_EXTENT}, \
+                 {WORLD_MIN_Z} <= z <= {WORLD_MAX_Z})"
+            ),
+            ApiError::InvalidProjectileDirection => {
+                write!(
+                    f,
+                    "projectile direction must be finite and not zero; a rocket needs one"
+                )
+            }
+            ApiError::InvalidProjectileSpeed(v) => {
+                write!(
+                    f,
+                    "projectile speed {v} out of range (0..={MAX_PROJECTILE_START_SPEED} m/s)"
+                )
+            }
+            ApiError::ProjectileTargetNotHoming(t) => {
+                write!(
+                    f,
+                    "projectile type {t} takes no target: only a heat-seeking rocket (20) does"
+                )
+            }
+            ApiError::TargetInOtherWorld(id) => write!(
+                f,
+                "vehicle id {} is in another virtual world or interior than the projectile or weapon",
+                id.0
+            ),
+            ApiError::WorldWeaponNotFound(id) => write!(f, "no such world weapon id {}", id.0),
+            ApiError::TooManyWorldWeapons => write!(f, "too many world weapons (at most {MAX_WORLD_WEAPONS})"),
+            ApiError::InvalidWorldWeapon(w) => {
+                write!(
+                    f,
+                    "weapon {w} cannot stand in the world: only a hitscan weapon (22..=34, 38) can"
+                )
+            }
+            ApiError::InvalidWorldWeaponPosition => write!(
+                f,
+                "world weapon position must be finite and within the world (|x|, |y| <= {WORLD_HALF_EXTENT}, \
+                 {WORLD_MIN_Z} <= z <= {WORLD_MAX_Z})"
+            ),
+            ApiError::InvalidWorldWeaponRotation => {
+                write!(
+                    f,
+                    "rotation must be finite and at most {MAX_OBJECT_ROTATION} degrees on each axis"
+                )
+            }
+            ApiError::InvalidWorldWeaponInterval(ms) => write!(
+                f,
+                "fire interval {ms} out of range ({MIN_WORLD_WEAPON_INTERVAL_MS}..={MAX_WORLD_WEAPON_INTERVAL_MS} ms)"
+            ),
             ApiError::InvalidExplosionPosition => write!(
                 f,
                 "explosion position must be finite and within the world (|x|, |y| <= {WORLD_HALF_EXTENT}, \
@@ -907,9 +1045,12 @@ impl fmt::Display for ApiError {
             ApiError::PlayerInOtherWorld(id) => {
                 write!(
                     f,
-                    "player id {} is in another virtual world or interior than the explosion or fire",
+                    "player id {} is in another virtual world or interior than the explosion, fire or projectile",
                     id.0
                 )
+            }
+            ApiError::EntitiesApart(a, b) => {
+                write!(f, "{a} and {b} are in different virtual worlds or interiors")
             }
             ApiError::InvalidBanReason => write!(
                 f,
@@ -930,6 +1071,11 @@ impl fmt::Display for ApiError {
                 "the password must be 1..{MAX_PASSWORD_BYTES} bytes of text without control characters"
             ),
             ApiError::PendingNotFound(id) => write!(f, "no connection waits for login as player id {}", id.0),
+            ApiError::InvalidAccount => write!(
+                f,
+                "an account key is 1..{} printable ASCII characters without spaces",
+                crate::roles::MAX_ACCOUNT_KEY
+            ),
             ApiError::UnknownAuthProvider => write!(f, "the server config names no such auth provider"),
             ApiError::AuthRequestGone => write!(f, "the auth request is no longer waiting for a reply"),
             ApiError::InvalidAuthReply(why) => write!(f, "invalid auth reply: {why}"),

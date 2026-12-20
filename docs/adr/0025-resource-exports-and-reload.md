@@ -1,7 +1,6 @@
 # Resources call each other through marshalled exports and start in dependency order
 
-Status: Accepted (2026-07-07; clarified 2026-11-30: `start` and `reload` read the resource's files off the server
-loop, and a reload whose files fail keeps the running resource)
+Status: Accepted (2026-07-07); revised 2026-12-17: export calls and events between resources share one nesting cap
 
 ## Context
 
@@ -36,7 +35,8 @@ through a neutral layer.
 - **The callee runs under its own watchdog and its own context.** The target's watchdog is armed around the call, and
   `dlmp.this_resource` is the target while it runs (`dlmp.event_name` and `dlmp.source` are cleared), then restored: the
   caller may itself be the target in the middle of its own event. Watchdog scopes nest; a nested arm restores the outer
-  deadline when it ends instead of disarming it. Nested export calls are capped at a depth of 16 as a backstop against
+  deadline when it ends instead of disarming it. Nested export calls, counted together with the events resources raise
+  for each other ([ADR 0129](0129-events-between-resources.md)), are capped at a depth of 16 as a backstop against
   runaway recursion that would exhaust the native stack before the wall-clock watchdog fires.
 - **Dependencies are required and order the start.** `[server] dependencies = ["name", ...]`. The startup set
   (`[resources] startup` in the server config) is sorted topologically, keeping the listed order between independent
@@ -61,8 +61,9 @@ through a neutral layer.
 
 - VMs stay isolated: each keeps its sandbox, its watchdog and a clean teardown; the cost is a copy per call.
 - A reload never leaves dangling references in other resources.
-- There are no optional dependencies, versions or permissions between resources, no client-side resources taking part
-  in exports, and no custom events between resources; each would be its own decision.
+- There are no optional dependencies, versions or permissions between resources, and no client-side resources taking
+  part in exports; each would be its own decision. Events between resources are
+  [ADR 0129](0129-events-between-resources.md).
 - The startup set is explicit; other installed resources start only on demand.
 
 ## Alternatives considered

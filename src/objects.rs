@@ -155,6 +155,14 @@ pub struct ObjectSpec {
     pub collision: bool,
 }
 
+/// Where a moving object's movement ends, `rotation` in degrees, and its speed in m/s.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjectMovement {
+    pub target: [f32; 3],
+    pub rotation: [f32; 3],
+    pub speed: f32,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Movement {
     from: [f32; 3],
@@ -209,7 +217,7 @@ fn compose(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 }
 
 // A controller's frame can carry any finite rotation: placement must not scale by it or overflow into NaN.
-fn unit_or_none(q: [f32; 4]) -> [f32; 4] {
+pub(crate) fn unit_or_none(q: [f32; 4]) -> [f32; 4] {
     let len = q.iter().map(|c| c * c).sum::<f32>().sqrt();
     if len.is_finite() && len > 0.5 {
         q.map(|c| c / len)
@@ -243,6 +251,8 @@ struct Object {
     id: u32,
     spec: ObjectSpec,
     movement: Option<Movement>,
+    // The movements that ended within `ENDED_KEPT`, each with when.
+    ended: Vec<(Movement, Instant)>,
     rev: u32, // a viewer holding an older one gets the object again
     // Where a free object went before its current pose: a shot claim looks back over the shooter's view.
     trail: Vec<Leg>,
@@ -289,6 +299,34 @@ impl Object {
     // Since when its current reach holds: solid again and at its current size.
     fn reach_since(&self) -> Option<Instant> {
         self.solid_since.max(self.sized_since)
+    }
+
+    // How fast a point up to `arm` meters from its origin moved by its own movement at most since `since`, m/s: its way
+    // plus its turn. A movement that ended since then counts, as a copy that lags the server's still moves along it.
+    fn movement_speed(&self, arm: f32, since: Instant) -> f32 {
+        let running = self.movement.map(|m| (m, m.start + m.duration));
+        running
+            .into_iter()
+            .chain(self.ended.iter().copied())
+            .filter(|&(m, end)| !m.duration.is_zero() && end >= since)
+            .map(|(m, _)| {
+                let way = (0..3).map(|i| (m.to[i] - m.from[i]).powi(2)).sum::<f32>().sqrt();
+                let turn = (0..3)
+                    .map(|i| (m.rot_to[i] - m.rot_from[i]).abs())
+                    .fold(0.0, f32::max)
+                    .to_radians();
+                (way + turn * arm) / m.duration.as_secs_f32()
+            })
+            .fold(0.0, f32::max)
+    }
+
+    // Takes the running movement away, kept with the moment it ended for `movement_speed`; the pose is the caller's.
+    fn end_movement(&mut self, now: Instant) {
+        self.ended
+            .retain(|&(_, end)| now.saturating_duration_since(end) <= ENDED_KEPT);
+        if let Some(m) = self.movement.take() {
+            self.ended.push((m, now.min(m.start + m.duration)));
+        }
     }
 
     fn pose(&self, now: Instant) -> ([f32; 3], [f32; 3]) {
@@ -351,6 +389,9 @@ impl Object {
 const TRAIL_KEEP: Duration = Duration::from_secs(2);
 // Enough for a place set 20 times a second over the longest view; a gamemode that sets it faster keeps a shorter look back.
 const TRAIL_MAX: usize = 64;
+// How long a movement that ended counts toward the speed of a carrier: past how far a client's copy of a carrier may lag
+// the server's (ADR 0128).
+const ENDED_KEPT: Duration = Duration::from_secs(1);
 
 /// A straight piece of a free object's way: `from` at `start` to `to` at `end`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -395,6 +436,16 @@ pub(crate) enum ShotMark {
     Player { id: u32, from: Instant, until: Instant },
     /// The vehicle the chain hung on, over `from..=until`.
     Vehicle { id: u32, from: Instant, until: Instant },
+}
+
+/// What an object gives a player who stands on it: its reach at its size, m; how fast the point the body stands on moved
+/// at most by the movements of the object and its parents, m/s; and the vehicle its chain hangs on, whose own speed comes
+/// on top.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ObjectCarrier {
+    pub reach: f32,
+    pub speed: f32,
+    pub vehicle: Option<u32>,
 }
 
 /// Where a player or vehicle is now.
@@ -619,6 +670,7 @@ impl Objects {
             id,
             spec,
             movement: None,
+            ended: Vec::new(),
             rev: 1,
             trail: Vec::new(),
             former: Vec::new(),
@@ -690,6 +742,20 @@ impl Objects {
     #[cfg(test)]
     fn pose_rev(&self, id: u32) -> u32 {
         self.find(id).map_or(0, |o| o.pose_rev)
+    }
+
+    /// The running movement; Some(None) while the object stands, None if it is gone.
+    pub(crate) fn movement(&self, id: u32) -> Option<Option<ObjectMovement>> {
+        self.find(id).map(|o| {
+            o.movement.map(|m| {
+                let distance = (0..3).map(|i| (m.to[i] - m.from[i]).powi(2)).sum::<f32>().sqrt();
+                ObjectMovement {
+                    target: m.to,
+                    rotation: m.rot_to,
+                    speed: distance / m.duration.as_secs_f32(),
+                }
+            })
+        })
     }
 
     pub(crate) fn is_moving(&self, id: u32) -> Option<bool> {
@@ -926,6 +992,40 @@ impl Objects {
         Ok(true)
     }
 
+    /// What object `id` gives a player who stands `arm` meters from its origin (ADR 0128), with the fastest its chain moved
+    /// that point since `since`; None for no such object, one that is not solid, one on a bone or one whose chain hangs on
+    /// a player.
+    pub(crate) fn carrier(&self, id: u32, arm: f32, since: Instant) -> Option<ObjectCarrier> {
+        let object = self.find(id)?;
+        if !object.solid() || on_bone(object) {
+            return None;
+        }
+        let reach = self.reach_of(object.spec.model)? * object.spec.scale;
+        let (mut speed, mut arm, mut at) = (0.0, arm, object);
+        loop {
+            speed += at.movement_speed(arm, since);
+            arm += at.spec.pos.iter().map(|c| c * c).sum::<f32>().sqrt();
+            match at.spec.parent {
+                None => {
+                    return Some(ObjectCarrier {
+                        reach,
+                        speed,
+                        vehicle: None,
+                    });
+                }
+                Some(ObjectParent::Vehicle(v)) => {
+                    return Some(ObjectCarrier {
+                        reach,
+                        speed,
+                        vehicle: Some(v),
+                    });
+                }
+                Some(ObjectParent::Player(_) | ObjectParent::PlayerBone(..)) => return None,
+                Some(ObjectParent::Object(up)) => at = self.find(up)?,
+            }
+        }
+    }
+
     /// The speed of the fastest object moving within `radius` of `pos` in `scope`, m/s (0 with none): a player or vehicle
     /// on it or on what hangs on it goes along. One that is not solid and carries nothing solid carries no one.
     pub(crate) fn moving_speed_near(&self, pos: [f32; 3], scope: WorldScope, radius: f32, now: Instant) -> f32 {
@@ -1160,6 +1260,7 @@ impl Objects {
         let (from, rot_from) = o.pose(now);
         o.spec.pos = from;
         o.spec.rot = rot_from;
+        o.end_movement(now);
         o.movement = Some(Movement {
             from,
             to,
@@ -1182,7 +1283,7 @@ impl Objects {
         }
         o.close_leg(now);
         (o.spec.pos, o.spec.rot) = o.pose(now);
-        o.movement = None;
+        o.end_movement(now);
         o.rev = o.rev.wrapping_add(1);
         o.pose_rev = o.pose_rev.wrapping_add(1);
         Some(true)
@@ -1208,7 +1309,7 @@ impl Objects {
                 o.push_leg(leg, now);
                 o.spec.pos = m.to;
                 o.spec.rot = m.rot_to;
-                o.movement = None;
+                o.end_movement(now);
                 self.move_ends.push(o.id);
             }
         }
@@ -2601,6 +2702,32 @@ mod tests {
             on_way(&objects, rider, [100.0, 0.0, 0.0], now - view, now),
             "before the earlier change"
         );
+    }
+
+    #[test]
+    fn a_carrier_goes_as_fast_as_the_point_the_body_stands_on_moved_since_asked() {
+        use std::f32::consts::PI;
+        let mut objects = Objects::default();
+        let id = objects.add(spec()).expect("room");
+        let start = Instant::now();
+        // A quarter turn in 1 s: a point 2 m from the origin goes at pi m/s, one 8 m away four times as fast.
+        objects
+            .start_move(id, [0.0; 3], [0.0, 0.0, 90.0], Duration::from_secs(1), start)
+            .expect("free");
+        let halfway = start + Duration::from_millis(500);
+        let speed = |objects: &Objects, arm: f32, since: Instant| objects.carrier(id, arm, since).expect("solid").speed;
+        assert!((speed(&objects, 2.0, halfway) - PI).abs() < 0.01);
+        assert!((speed(&objects, 8.0, halfway) - 4.0 * PI).abs() < 0.01);
+        // A short slow movement ends right after it: the turn still counts for a copy that lags behind.
+        let ended = start + Duration::from_secs(1);
+        objects.advance(ended);
+        objects
+            .start_move(id, [0.1, 0.0, 0.0], [0.0, 0.0, 90.0], Duration::from_millis(100), ended)
+            .expect("free");
+        let later = ended + Duration::from_millis(150);
+        objects.advance(later);
+        assert!((speed(&objects, 2.0, later - Duration::from_millis(500)) - PI).abs() < 0.01);
+        assert!((speed(&objects, 2.0, later) - 0.0).abs() < 0.01, "both over by then");
     }
 
     #[test]

@@ -260,7 +260,7 @@ fn a_frame_without_jetpack_controls_carries_no_jetpack_block() {
 }
 
 #[test]
-fn a_frame_flags_bit_outside_the_defined_ones_drops_it() {
+fn a_frame_flag_without_its_block_drops_the_frame() {
     let b = frame_bytes(&frame());
     let flags_at = 9 + 2 + 4;
     for bit in [0x40, 0x80] {
@@ -268,6 +268,55 @@ fn a_frame_flags_bit_outside_the_defined_ones_drops_it() {
         bad[flags_at] |= bit;
         assert_eq!(frame_decoded(&bad), None, "bit {bit:#x}");
     }
+}
+
+fn carried(kind: CarrierKind) -> Frame {
+    Frame {
+        carrier: Some(Carrier {
+            kind,
+            id: 0x0102_0304,
+            offset: [-0.5, 7.25, 3.125],
+        }),
+        ..frame()
+    }
+}
+
+#[test]
+fn a_carrier_travels_after_the_motion_in_both_directions() {
+    for kind in [
+        CarrierKind::Vehicle { carriage: 0 },
+        CarrierKind::Vehicle { carriage: MAX_CARRIAGE },
+        CarrierKind::Object,
+    ] {
+        let f = carried(kind);
+        let b = frame_bytes(&f);
+        assert_eq!(
+            b.len(),
+            Frame::MOTION_SIZE + Frame::JETPACK_SIZE + Carrier::SIZE + Frame::ECHO_SIZE
+        );
+        assert_eq!(frame_decoded(&b), Some(f), "{kind:?}");
+        let mut w = Writer::default();
+        f.encode_motion(&mut w, FrameKeys::Relay);
+        let relayed = w.finish();
+        let mut r = Reader::new(&relayed);
+        let back = Frame::read_motion(&mut r, FrameKeys::Relay).and_then(|m| r.finish(m));
+        assert_eq!(back.and_then(|m| m.carrier), f.carrier, "relay {kind:?}");
+    }
+}
+
+#[test]
+fn a_carrier_of_an_unknown_kind_or_a_carriage_past_the_train_drops_the_frame() {
+    let b = frame_bytes(&carried(CarrierKind::Vehicle { carriage: 1 }));
+    let carrier_at = Frame::MOTION_SIZE + Frame::JETPACK_SIZE;
+    let (kind_at, carriage_at) = (carrier_at, carrier_at + 5);
+    for (at, value) in [(kind_at, 0), (kind_at, 3), (carriage_at, MAX_CARRIAGE + 1)] {
+        let mut bad = b.clone();
+        bad[at] = value;
+        assert_eq!(frame_decoded(&bad), None, "byte {at} = {value}");
+    }
+    let mut object_with_carriage = b.clone();
+    object_with_carriage[kind_at] = 2;
+    assert_eq!(frame_decoded(&object_with_carriage), None);
 }
 
 #[test]
@@ -351,6 +400,7 @@ fn spawn_and_teleport_decode_reject_an_area_out_of_range() {
                 spawn: [1.0, 2.0, 3.0],
                 heading: 0.0,
                 area,
+                life: 1,
             },
             Outbound::TeleportPlayer {
                 event_id: 1,
@@ -840,6 +890,7 @@ fn outbound_roundtrips() {
                 headless: true,
                 damage_group: 7,
                 gravity: 0.004,
+                damage_proof: 3,
             },
             relation: Relation { rev: 9, teammate: true },
         },
@@ -866,6 +917,7 @@ fn outbound_roundtrips() {
             spawn: [1.5, -2.5, 3.5],
             heading: 1.25,
             area: 18,
+            life: 0xFFFE,
         },
         Outbound::PlayerSkills {
             id: 2,
@@ -972,6 +1024,14 @@ fn outbound_roundtrips() {
         Outbound::SetHeadless {
             event_id: 13,
             headless: true,
+        },
+        Outbound::SetDamageProof {
+            event_id: 13,
+            classes: 3,
+        },
+        Outbound::SetDisabledControls {
+            event_id: 13,
+            controls: CONTROLS_ALL,
         },
         Outbound::SetFrozen {
             event_id: 13,
@@ -2589,6 +2649,9 @@ fn car_state() -> VehicleState {
         hydraulics: 0,
         hydraulic_axes: [0; 2],
         pose_rev: 5,
+        gear_rev: 6,
+        turret_rev: 7,
+        part_rev: 8,
         wheels: 0x8F,
     }
 }
@@ -2614,6 +2677,9 @@ fn a_car_frame_carries_the_core_alone() {
         health_rev: 0,
         siren_rev: 0,
         pose_rev: 0,
+        gear_rev: 0,
+        turret_rev: 0,
+        part_rev: 0,
         wheels: 0,
         ..state
     };
@@ -2733,6 +2799,9 @@ fn each_vehicle_block_travels_only_with_a_field_off_its_default() {
             health_rev: 0,
             siren_rev: 0,
             pose_rev: 0,
+            gear_rev: 0,
+            turret_rev: 0,
+            part_rev: 0,
             wheels: 0,
             ..state
         };
@@ -2932,4 +3001,170 @@ fn voice_policy_occlusion_past_full_strength_is_malformed() {
     let mut past = policy(MAX_VOICE_OCCLUSION);
     past[6] = MAX_VOICE_OCCLUSION + 1; // id + event_id + may_transmit, then the occlusion
     assert_eq!(Outbound::decode(&past), None);
+}
+
+#[test]
+fn a_redirect_offer_decodes_only_a_host_a_port_and_a_password_the_server_could_send() {
+    let offer = |host: &str, port: u16, password: &[u8]| {
+        let mut host_field = Box::new([0u8; REDIRECT_HOST_LEN]);
+        host_field[..host.len()].copy_from_slice(host.as_bytes());
+        let mut password_field = [0u8; MAX_PASSWORD_BYTES];
+        password_field[..password.len()].copy_from_slice(password);
+        Outbound::RedirectOffer {
+            event_id: 1,
+            redirect_id: 2,
+            host: host_field,
+            port,
+            password: password_field,
+        }
+        .encode()
+    };
+    for (host, password) in [
+        ("", &b""[..]),
+        ("203.0.113.7", b"pw"),
+        ("hub.example.net", "пароль".as_bytes()),
+    ] {
+        assert!(Outbound::decode(&offer(host, 7777, password)).is_some(), "{host}");
+    }
+    assert_eq!(
+        Outbound::decode(&offer(&"a".repeat(64), 7777, b"")),
+        None,
+        "a label over 63 bytes"
+    );
+    for host in ["a..b", "-a.net", "a-.net", "a b", "a_b", "[::1]", "a/b"] {
+        assert_eq!(Outbound::decode(&offer(host, 7777, b"")), None, "{host}");
+    }
+    assert_eq!(Outbound::decode(&offer("a", 0, b"")), None, "port 0");
+    assert_eq!(Outbound::decode(&offer("a", 1, b"a\tb")), None, "a control character");
+    assert_eq!(Outbound::decode(&offer("a", 1, &[0xFF])), None, "not UTF-8");
+    let mut tail = offer("a", 1, b"");
+    tail[9 + 5] = b'b';
+    assert_eq!(Outbound::decode(&tail), None, "a host byte after the padding");
+    let mut tail = offer("a", 1, b"p");
+    tail[9 + REDIRECT_HOST_LEN + 2 + 3] = b'q';
+    assert_eq!(Outbound::decode(&tail), None, "a password byte after the padding");
+    let bytes = offer("a", 1, b"");
+    assert_eq!(bytes.len(), 9 + REDIRECT_HOST_LEN + 2 + MAX_PASSWORD_BYTES);
+    assert_eq!(Outbound::decode(&bytes[..bytes.len() - 1]), None, "short");
+}
+
+#[test]
+fn an_entity_edit_carries_points_only_in_a_part_that_fits_their_list() {
+    let edit = |points| Inbound::EntityEdit {
+        event_id: 7,
+        action: EDIT_COMMIT,
+        kind: EDIT_KIND_COLSHAPE,
+        id: 9,
+        rev: 3,
+        pos: [0.0, 0.0, 5.0],
+        rot: [0.0, 0.0, 9.0],
+        points,
+    };
+    let part = [[1.0, 2.0]; COLSHAPE_PART_POINTS];
+    let good = edit(EditPoints::new(256, 128, &part).expect("the last part of the most points"));
+    assert_eq!(Inbound::decode(&good.encode()), Some(good));
+    for (name, points, first, count) in [
+        ("a first without points", 0, 1, 0),
+        ("a part without points", 0, 0, 1),
+        ("two points", 2, 0, 2),
+        ("past the most points", 257, 0, 1),
+        ("an empty part", 3, 0, 0),
+        ("past the list", 3, 1, 3),
+        ("a part over the limit", 256, 0, 129),
+    ] {
+        assert_eq!(EditPoints::new(points, first, &vec![[0.0; 2]; count]), None, "{name}");
+        // The same on the wire: the bytes of a valid edit with the three fields and the part replaced.
+        let mut bytes = edit(EditPoints::default()).encode();
+        bytes.truncate(bytes.len() - 5);
+        bytes.extend_from_slice(&points.to_le_bytes());
+        bytes.extend_from_slice(&first.to_le_bytes());
+        bytes.push(count as u8);
+        bytes.extend(std::iter::repeat_n(0u8, count * 8));
+        assert_eq!(Inbound::decode(&bytes), None, "{name} on the wire");
+    }
+    let mut short = good.encode();
+    short.pop();
+    assert_eq!(Inbound::decode(&short), None, "a point cut short");
+    let points = EditPoints::new(3, 0, &[[1.0, 2.0]; 3]).expect("a whole polygon");
+    for (name, action, kind) in [
+        ("a selection", EDIT_SELECT, EDIT_KIND_COLSHAPE),
+        ("a pick", EDIT_PICK, EDIT_KIND_COLSHAPE),
+        ("an object's commit", EDIT_COMMIT, EDIT_KIND_OBJECT),
+    ] {
+        let other = Inbound::EntityEdit {
+            event_id: 7,
+            action,
+            kind,
+            id: 9,
+            rev: 3,
+            pos: [0.0, 0.0, 5.0],
+            rot: [0.0, 0.0, 9.0],
+            points,
+        };
+        assert_eq!(Inbound::decode(&other.encode()), None, "points on {name}");
+    }
+}
+
+#[test]
+fn a_colshape_shape_carries_a_polygons_points_in_parts_and_nothing_else_does() {
+    let shape =
+        |form, a: [f32; 3], b: [f32; 3], points: u16, first: u16, part: Vec<[f32; 2]>| Outbound::ColshapeShape {
+            event_id: 5,
+            colshape_id: 9,
+            active: true,
+            form,
+            a,
+            b,
+            rev: 3,
+            points,
+            first,
+            part,
+        };
+    let (floor, roof) = ([0.0, 0.0, 5.0], [0.0, 0.0, 9.0]);
+    let good = shape(COLSHAPE_POLYGON, floor, roof, 130, 128, vec![[1.0, 2.0], [3.0, 2.0]]);
+    assert_eq!(Outbound::decode(&good.encode()), Some(good));
+    let refused = [
+        (
+            "points on a sphere",
+            shape(COLSHAPE_SPHERE, [1.0; 3], [2.0, 0.0, 0.0], 3, 0, vec![[0.0; 2]; 3]),
+        ),
+        (
+            "a polygon without points",
+            shape(COLSHAPE_POLYGON, floor, roof, 0, 0, Vec::new()),
+        ),
+        (
+            "a roof under the floor",
+            shape(COLSHAPE_POLYGON, roof, floor, 3, 0, vec![[0.0; 2]; 3]),
+        ),
+        (
+            "a floor off its axis",
+            shape(COLSHAPE_POLYGON, [1.0, 0.0, 5.0], roof, 3, 0, vec![[0.0; 2]; 3]),
+        ),
+        (
+            "past the list",
+            shape(COLSHAPE_POLYGON, floor, roof, 3, 2, vec![[0.0; 2]; 2]),
+        ),
+        (
+            "past the most points",
+            shape(COLSHAPE_POLYGON, floor, roof, 257, 0, vec![[0.0; 2]; 3]),
+        ),
+        (
+            "a part over the limit",
+            shape(COLSHAPE_POLYGON, floor, roof, 256, 0, vec![[0.0; 2]; 129]),
+        ),
+        (
+            "a point outside the world",
+            shape(COLSHAPE_POLYGON, floor, roof, 3, 0, vec![[7000.0, 0.0]; 3]),
+        ),
+        (
+            "a NaN point",
+            shape(COLSHAPE_POLYGON, floor, roof, 3, 0, vec![[f32::NAN, 0.0]; 3]),
+        ),
+    ];
+    for (name, packet) in refused {
+        assert_eq!(Outbound::decode(&packet.encode()), None, "{name}");
+    }
+    let mut short = shape(COLSHAPE_POLYGON, floor, roof, 3, 0, vec![[0.0; 2]; 3]).encode();
+    short.pop();
+    assert_eq!(Outbound::decode(&short), None, "a point cut short");
 }

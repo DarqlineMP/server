@@ -5,6 +5,7 @@ use crate::footprints::{Footprint, Footprints, Kind};
 use crate::grid::{Grid, Placed};
 use crate::objects::ObjectPlaces;
 use crate::sounds::{SoundEntity, SoundViewer};
+use crate::world_weapons::world_weapon_grid;
 
 // Pickup stream distance: shown only within this distance of the player's last-known position (and same scope).
 // One conservative default; comfortably above the touch radius so a pickup is always shown before it can be touched.
@@ -77,7 +78,7 @@ pub(super) fn weapon_properties_event(
 }
 
 /// Builds a `PickupSync` for pickup `p` at reliable position `event_id`. `active` = create vs remove.
-pub(super) fn pickup_event(event_id: u32, p: Pickup, active: bool) -> Outbound {
+pub(super) fn pickup_event(event_id: u32, p: &Pickup, active: bool) -> Outbound {
     Outbound::PickupSync {
         event_id,
         pickup_id: p.id,
@@ -149,9 +150,15 @@ pub(super) fn vehicle_event(event_id: u32, v: Vehicle, mine: Option<&PlayerVehic
         lifter: v.lifted_by,
         train_clockwise: v.train.is_some_and(|t| t.clockwise),
         train_derailed: v.train.is_some_and(|t| t.derailed),
+        train_derailable: v.train.is_none_or(|t| t.derailable),
         part: v.part,
+        gear: v.gear,
+        turret: v.turret,
         siren_rev: v.siren_rev,
         pose_rev: v.pose_rev,
+        gear_rev: v.gear_rev,
+        turret_rev: v.turret_rev,
+        part_rev: v.part_rev,
         variant: v.variant,
         dirt: v.dirt,
     }
@@ -183,9 +190,15 @@ pub(super) fn vehicle_hide_event(event_id: u32, vehicle_id: u32) -> Outbound {
         lifter: None,
         train_clockwise: false,
         train_derailed: false,
+        train_derailable: true,
         part: 0,
+        gear: 0,
+        turret: [0.0; 2],
         siren_rev: 0,
         pose_rev: 0,
+        gear_rev: 0,
+        turret_rev: 0,
+        part_rev: 0,
         variant: [None; 2],
         dirt: 0,
     }
@@ -410,6 +423,7 @@ pub(crate) struct StreamScratch {
     actors: Placed,
     effects: Placed,
     sounds: Placed,
+    world_weapons: Placed,
     // By player id: where each viewer looks from in this pass.
     centers: Vec<[f32; 3]>,
     viewer_grid: Grid,
@@ -435,6 +449,7 @@ impl Default for StreamScratch {
             actors: Placed::new(ENTITY_CELL),
             effects: Placed::new(ENTITY_CELL),
             sounds: Placed::new(ENTITY_CELL),
+            world_weapons: world_weapon_grid(),
             centers: vec![[0.0; 3]; MAX_PLAYERS],
             viewer_grid: Grid::new(PLAYER_CELL),
             footprints: Footprints::default(),
@@ -509,12 +524,14 @@ fn vehicle_room(client: &Client) -> bool {
     client.player.streamed_vehicles.len() + client.player.owed_occupied_hides.len() < MAX_SHOWN_VEHICLES
 }
 
-/// The pickups streamed to a player at `center`, nearest first as (squared distance, (id, index in `pickups`)): active
-/// ones in its scope (virtual world and interior, so one at the same coordinates in another world is never streamed)
-/// within the stream distance, up to `MAX_SHOWN_PICKUPS`. `grid` holds `pickups` by index (`fill_pickup_grid`).
+/// The pickups streamed to player `player` at `center`, nearest first as (squared distance, (id, index in `pickups`)):
+/// active ones shown to it in its scope (virtual world and interior, so one at the same coordinates in another world is
+/// never streamed) within the stream distance, up to `MAX_SHOWN_PICKUPS`. `grid` holds `pickups` by index
+/// (`fill_pickup_grid`).
 pub(super) fn shown_pickups(
     pickups: &[Pickup],
     grid: &Grid,
+    player: u32,
     scope: WorldScope,
     center: [f32; 3],
     candidates: &mut Vec<u32>,
@@ -525,7 +542,7 @@ pub(super) fn shown_pickups(
     let mut near: Vec<(f32, (u32, usize))> = candidates
         .iter()
         .map(|&i| (i as usize, &pickups[i as usize]))
-        .filter(|(_, p)| p.active && p.scope == scope)
+        .filter(|(_, p)| p.shown_to(player, scope))
         .map(|(i, p)| ((0..3).map(|i| (center[i] - p.pos[i]).powi(2)).sum::<f32>(), (p.id, i)))
         .filter(|(d2, _)| *d2 <= r2)
         .collect();
@@ -1177,7 +1194,7 @@ pub(super) fn hide_stale_vehicles(
     }
 }
 
-/// Reconciles a client's streamed pickups with what is visible NOW (active, in range, same scope): show newly
+/// Reconciles a client's streamed pickups with what is visible NOW (active, shown to it, in range, same scope): show newly
 /// visible, hide the rest. The set changes only when the reliable enqueue succeeds, so a full queue just retries next
 /// time.
 #[allow(clippy::too_many_arguments)]
@@ -1191,15 +1208,15 @@ pub(super) fn reconcile_client(
     now: Instant,
     out: &mut Vec<Send>,
 ) {
-    let near = shown_pickups(pickups, grid, client.player.scope, center, candidates);
+    let near = shown_pickups(pickups, grid, client.player.id, client.player.scope, center, candidates);
     let wanted: HashSet<u32> = near.iter().map(|(_, (id, _))| *id).collect();
 
-    // Hides: streamed ids no longer visible (out of range, deactivated, or the pickup is gone). Collect first to
+    // Hides: streamed ids no longer visible (out of range, deactivated, hidden, or the pickup is gone). Collect first to
     // release the immutable borrow of `streamed` before mutating it below.
     let stale: Vec<u32> = client
         .player
         .streamed
-        .iter()
+        .keys()
         .copied()
         .filter(|id| !wanted.contains(id))
         .collect();
@@ -1213,16 +1230,17 @@ pub(super) fn reconcile_client(
         }
     }
 
-    // Shows: wanted pickups not yet streamed to this client, nearest first. Collect first for the same borrow reason.
-    let fresh: Vec<Pickup> = near
+    // Shows: wanted pickups not yet streamed to this client, or whose copy holds an older revision, nearest first.
+    // Collect first for the same borrow reason.
+    let fresh: Vec<&Pickup> = near
         .iter()
-        .filter(|(_, (id, _))| !client.player.streamed.contains(id))
-        .map(|(_, (_, i))| pickups[*i])
+        .map(|(_, (_, i))| &pickups[*i])
+        .filter(|p| client.player.streamed.get(&p.id) != Some(&Some(p.rev)))
         .collect();
     for p in fresh {
         match client.reliable.enqueue(now, |event_id| pickup_event(event_id, p, true)) {
             Some(pkt) => {
-                client.player.streamed.insert(p.id);
+                client.player.streamed.insert(p.id, Some(p.rev));
                 out.push(Send::one(addr, pkt));
             }
             None => warn!(from = %addr, "reliable tx queue full - pickup stream-in dropped for this recipient"),
@@ -1546,6 +1564,7 @@ impl Roster {
             actors: placed_actors,
             effects: placed_effects,
             sounds: placed_sounds,
+            world_weapons: placed_world_weapons,
             centers,
             viewer_grid,
             footprints,
@@ -1619,10 +1638,12 @@ impl Roster {
         let actors = &self.actors;
         let effects = &self.effects;
         let sounds = &self.sounds;
+        let world_weapons = &self.world_weapons;
         let primitives = &self.world_elements;
         primitives.place_labels(entities, placed_labels);
         actors.places_into(&entities.vehicles, placed_actors);
         effects.places_into(entities, now, placed_effects);
+        world_weapons.places_into(placed_world_weapons);
         sounds.places_into(
             |entity| match entity {
                 SoundEntity::Player(id) => object_parents.players.get(&id).copied(),
@@ -1632,8 +1653,13 @@ impl Roster {
             },
             placed_sounds,
         );
-        let (placed_labels, placed_actors, placed_effects, placed_sounds) =
-            (&*placed_labels, &*placed_actors, &*placed_effects, &*placed_sounds);
+        let (placed_labels, placed_actors, placed_effects, placed_sounds, placed_world_weapons) = (
+            &*placed_labels,
+            &*placed_actors,
+            &*placed_effects,
+            &*placed_sounds,
+            &*placed_world_weapons,
+        );
 
         // Where each viewer looks from, once its camera moved on to now.
         for c in self.clients.values_mut() {
@@ -1725,6 +1751,7 @@ impl Roster {
             actors.footprints(placed_actors, footprints);
             effects.footprints(placed_effects, footprints);
             sounds.footprints(placed_sounds, footprints);
+            world_weapons.footprints(placed_world_weapons, footprints);
             let mut dirty = dirty;
             if let PassScope::Changed(part) = scope {
                 // Every viewer the changes since the last part touched; those of other parts stay owed until theirs.
@@ -1852,6 +1879,17 @@ impl Roster {
                         placed_effects,
                         candidates,
                         &mut c.shown_effects,
+                        &mut c.reliable,
+                        addr,
+                        now,
+                        &mut out,
+                    );
+                    world_weapons.reconcile(
+                        center,
+                        c.player.scope,
+                        placed_world_weapons,
+                        candidates,
+                        &mut c.shown_world_weapons,
                         &mut c.reliable,
                         addr,
                         now,

@@ -1,6 +1,7 @@
 # A resource waits for storage in a task the server resumes
 
-Status: Accepted (2026-11-28); the stop rule names HTTP requests (2026-12-01)
+Status: Accepted (2026-11-28); revised 2026-12-20: a task also waits for time, in `dlmp.sleep`, and a running task
+counts toward the limit
 
 ## Context
 
@@ -14,7 +15,7 @@ backends will add more requests that answer later, so the way a task waits must 
 
 - **A task is a coroutine the server owns.** `dlmp.async(fn, ...)` creates one for `fn(...)` and runs it at once, inside
   the call, until it first waits or ends. It returns `true`, or `nil, err` when 256 tasks of the resource are already
-  waiting; a non-function raises. The resource gets no handle to the task and cannot resume it: only the server does,
+  waiting, counting the tasks that run at the moment, such as one that starts another; a non-function raises. The resource gets no handle to the task and cannot resume it: only the server does,
   with the answer the task waits for.
 - **Await variants of the storage calls.** `dlmp.db.query_await(sql, params?)`, `exec_await(sql, params?)` and
   `transaction_await(statements)` queue the same request as `query`, `exec` and `transaction`, suspend the task until
@@ -22,6 +23,12 @@ backends will add more requests that answer later, so the way a task waits must 
   returns `nil, err` at once, without suspending. A malformed argument raises, as in the callback variants. Outside a
   task, or where Lua cannot suspend (inside a function the server calls back, an export or a library call such as the
   comparator of `table.sort`), an await variant raises before it queues anything. The callback variants stay.
+- **Waiting for time.** `dlmp.sleep(ms)` suspends the task for `ms` milliseconds of server time
+  ([ADR 0046](0046-server-step-time.md)), counted from the current step and raised to at least 50 ms, the floor of a
+  timer's delay, so a loop of sleeps cannot spin the server loop. The timer step whose time reaches it resumes the task
+  with no values, after the timers due in that step; tasks whose time passed together resume earliest first. Where
+  `dlmp.sleep` can be called is as for the await variants. It replaces a chain of timers in a sequence such as a
+  countdown, and needs no handle: a stop drops the sleeping task like any other.
 - **A resume is a callback of its own.** The server resumes a task in the step that delivers its answer, with a fresh
   1-second time limit, no event context (`dlmp.event_name` and `dlmp.source` are `nil`) and the facade installed, as for
   a timer. The code before the first wait runs inside `dlmp.async`, on the caller's time limit and context. No server
@@ -49,7 +56,7 @@ backends will add more requests that answer later, so the way a task waits must 
   the others wait for the next step in their order. After each answer a delivery pass dispatches the events waiting,
   in the order the server committed them; past the pass limit of [ADR 0048](0048-game-event-stream.md) the rest wait
   for a later pass, so no rule of tasks depends on an event having run.
-- **Limits.** Per resource, 256 waiting tasks. A task waits for one answer at a time, and an answer resumes its task
+- **Limits.** Per resource, 256 waiting tasks; a task that runs counts, since it waits next. A task waits for one answer at a time, and an answer resumes its task
   at most once.
 - **One way to wait.** A task suspends on the ticket of the request it queued, and whatever completes that ticket
   resumes it. A future backend reuses this without a new concept in the SDK.

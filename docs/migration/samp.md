@@ -18,7 +18,7 @@ adapt the part of your game mode that uses that function or event.
 | `IsPlayerConnected(i)` in a `for` loop up to `MAX_PLAYERS` | `for _, player in ipairs(dlmp.players()) do ... end` |
 | A global array indexed by `playerid` | A Lua table keyed by `player:id()`, cleared in `player_disconnect` |
 | An id stored for later | The handle itself. A `Player` handle belongs to one connection: after the player disconnects, `id()` still returns the old id, and calls that need a connected player return `nil, err`, even if another player now has that id. `dlmp.get_player(id)` turns an id from another resource back into a handle. |
-| `GetPlayerPoolSize`, `GetVehiclePoolSize`, `GetActorPoolSize`, `GetPlayers`, `GetVehicles`, `GetActors` | `dlmp.players()`, `dlmp.vehicles()`; keep your own list of actors |
+| `GetPlayerPoolSize`, `GetVehiclePoolSize`, `GetActorPoolSize`, `GetPlayers`, `GetVehicles`, `GetActors` | `dlmp.players()`, `dlmp.vehicles()`; `dlmp.actors()` lists the actors of the calling resource |
 | `IsValidVehicle`, `IsValidObject`, `IsValidActor`, `IsValidPickup`, `IsValid3DTextLabel`, `IsValidGangZone`, `IsValidMenu`, `IsValidPlayerObject`, `IsValidPlayerPickup`, `IsValidPlayer3DTextLabel`, `IsValidPlayerGangZone`, `IsValidTextDraw`, `IsValidPlayerTextDraw` | Methods that need the entity return `nil, err` after it is removed. `id()` still returns its id. |
 
 ## From filterscripts to resources
@@ -29,7 +29,7 @@ adapt the part of your game mode that uses that function or event.
 | Filterscript | A resource of its own: started, stopped and reloaded on its own, and cleaned up on stop |
 | `OnFilterScriptInit`, `OnFilterScriptExit` | `resource_start`, `resource_stop` with `dlmp.resource_root` as the source |
 | `#include` of shared code | `require` within the resource, or an export of a library resource called through `dlmp.import(name)` |
-| `CallRemoteFunction`, `CallLocalFunction` | An export of the other resource through `dlmp.import(name)`; a plain Lua call within one |
+| `CallRemoteFunction`, `CallLocalFunction` | An export of the other resource through `dlmp.import(name)`, or an [event](../scripting/events.md#events-between-resources) raised with `dlmp.trigger_event` for every resource that handles it; a plain Lua call within one |
 | `GameModeExit` | `resource stop` or `resource reload` on the [console](../server/README.md#console) |
 | `server.cfg` (`gamemode0`, `filterscripts`, `plugins`) | `server.toml` and the resources it starts: [Configuration](../server/configuration.md) |
 | `SetSVarInt`, `GetSVarInt` and the other server variables | A Lua table of the resource, or an export for other resources |
@@ -50,7 +50,7 @@ adapt the part of your game mode that uses that function or event.
 | `OnPlayerText` | `player_chat`; return `false` to stop the broadcast |
 | `OnPlayerCommandText` | [`dlmp.add_command_handler`](../../resources/.types/dlmp.lua#dlmp.add_command_handler), one handler per command, with the arguments split |
 | `OnRconCommand` | [`dlmp.add_console_command`](../../resources/.types/dlmp.lua#dlmp.add_console_command) |
-| `OnRconLoginAttempt` | none: the [remote console](../server/remote-console.md) signs operators in by key |
+| `OnRconLoginAttempt` | none: the [remote console](../server/remote-console.md) signs operators in by key, and `/rcon <command>` in the game needs no login: it runs within the rights of the player's [roles](../server/roles.md#the-console-from-the-game) |
 | `OnDialogResponse` | the callback passed to [`dlmp.show_dialog`](../../resources/.types/dlmp.lua#dlmp.show_dialog) |
 | `OnPlayerSelectedMenuRow`, `OnPlayerExitedMenu` | the callbacks passed to [`dlmp.show_menu`](../../resources/.types/dlmp.lua#dlmp.show_menu) |
 | `OnPlayerStateChange` | `player_state_change`; `player_enter_vehicle` and `player_exit_vehicle` for seats |
@@ -73,7 +73,7 @@ adapt the part of your game mode that uses that function or event.
 | `OnPlayerClickMap` | `player_waypoint` |
 | `OnPlayerClickPlayer` | none: open a menu or a dialog of players instead |
 | `OnPlayerClickTextDraw`, `OnPlayerClickPlayerTextDraw` | a menu, a dialog, an action key or a [view](../guides/views.md) |
-| `OnPlayerUpdate` | none: use the events of what changes, or a timer that reads the player |
+| `OnPlayerUpdate` | none: use the events of what changes, or a timer that reads the player; for AFK checks, `player:is_paused()` with `player_pause` for an open menu and [`player:idle_ms()`](../../resources/.types/dlmp.lua#Player:idle_ms) for a player who stopped touching the controls |
 | `OnObjectMoved`, `OnPlayerObjectMoved` | `object_move_end` |
 | `OnPlayerEditObject`, `OnPlayerEditAttachedObject`, `OnPlayerSelectObject` | an edit session ([`dlmp.begin_edit`](../../resources/.types/dlmp.lua#dlmp.begin_edit)), or the `map_editor` Studio |
 | `OnClientCheckResponse` | none: the server checks the client's build and files itself |
@@ -86,9 +86,9 @@ adapt the part of your game mode that uses that function or event.
 |---|---|
 | `SetGameModeText` | `dlmp.set_mode_text(text)` |
 | `SendRconCommand`, `SendRconCommandf` | the matching call: `dlmp.set_server_password` for `password`, `dlmp.ban_ip` for `banip`; other settings live in `server.toml` |
-| `GetConsoleVarAsBool`, `GetConsoleVarAsInt`, `GetConsoleVarAsFloat`, `GetConsoleVarAsString`, `GetServerVarAsBool`, `GetServerVarAsInt`, `GetServerVarAsFloat`, `GetServerVarAsString` | none: settings are the operator's; pass what a resource needs through its own configuration |
-| `AddServerRule`, `SetServerRule`, `RemoveServerRule`, `IsValidServerRule` | none: the server list shows the name, the mode text and the players |
-| `GetMaxPlayers` | none: `server.toml` sets the limit |
+| `GetConsoleVarAsBool`, `GetConsoleVarAsInt`, `GetConsoleVarAsFloat`, `GetConsoleVarAsString`, `GetServerVarAsBool`, `GetServerVarAsInt`, `GetServerVarAsFloat`, `GetServerVarAsString` | [`dlmp.setting(name)`](../../resources/.types/dlmp.lua#dlmp.setting) for a value the operator sets for the resource: the resource declares the setting with its type, default and range under `[settings]` in `resource.toml`, and the operator sets it in `server.toml` ([Settings](../scripting/resources.md#settings)). `hostname` and `maxplayers` are [`dlmp.server_name()`](../../resources/.types/dlmp.lua#dlmp.server_name) and [`dlmp.max_players()`](../../resources/.types/dlmp.lua#dlmp.max_players); the server's other values are not readable |
+| `AddServerRule`, `SetServerRule`, `RemoveServerRule`, `IsValidServerRule` | a fixed set instead of free rules: `dlmp.set_map_text` for `mapname`; `language`, `website` (for `weburl`) and `discord` in [`server.toml`](../server/configuration.md); the launcher shows them in the server's panel |
+| `GetMaxPlayers` | [`dlmp.max_players()`](../../resources/.types/dlmp.lua#dlmp.max_players): `max_players` of `server.toml` |
 | `GetTickCount` | `dlmp.uptime_ms()`: milliseconds since the server started, the same within one server step; `dlmp.set_timer` for delays |
 | `gettime`, `getdate` | [`dlmp.date`](../../resources/.types/dlmp.lua#dlmp.date): the date and the time of day of `dlmp.unix_time()` at a fixed UTC offset in minutes, with the weekday and the day of the year; [`dlmp.time`](../../resources/.types/dlmp.lua#dlmp.time) turns a date back into unix seconds |
 | `GetServerTickRate`, `GetNetworkStats`, `GetPlayerNetworkStats`, `NetStats_BytesReceived`, `NetStats_BytesSent`, `NetStats_ConnectionStatus`, `NetStats_GetConnectedTime`, `NetStats_GetIpPort`, `NetStats_MessagesReceived`, `NetStats_MessagesRecvPerSecond`, `NetStats_MessagesSent`, `NetStats_PacketLossPercent` | `player:ping()`; the console's `perf` command reports the server's load |
@@ -96,15 +96,15 @@ adapt the part of your game mode that uses that function or event.
 | `SetTimer`, `SetTimerEx` | [`dlmp.set_timer(ms, repeats, fn, ...)`](../../resources/.types/dlmp.lua#dlmp.set_timer): `repeats` 0 runs until cancelled |
 | `KillTimer`, `IsValidTimer`, `IsRepeatingTimer`, `GetTimerInterval`, `GetTimerRemaining`, `CountRunningTimers`, `GetRunningTimers` | `timer:cancel()`, `timer:is_active()`, `timer:remaining_ms()`; keep your own list for a count |
 | `HTTP` | [`dlmp.http.request`](../../resources/.types/dlmp.lua#DlmpHttp.request): HTTPS to public addresses only; the callback gets the status, headers and body |
-| `SHA256_PassHash` | [`dlmp.hash_password`](../../resources/.types/dlmp.lua#dlmp.hash_password) and `dlmp.verify_password` (a slow, salted hash) |
+| `SHA256_PassHash` | [`dlmp.hash_password`](../../resources/.types/dlmp.lua#dlmp.hash_password) and `dlmp.verify_password` (a slow, salted hash) for new passwords; [`dlmp.verify_legacy_password`](../../resources/.types/dlmp.lua#dlmp.verify_legacy_password) with `scheme = "sha256"` and the salt checks the hashes it stored: [Move accounts from another server](../guides/storage.md#move-accounts-from-another-server) |
 | `print`, `printf`, `format` | `print`, `string.format` |
 | `floatstr`, `VectorSize`, `acos`, `asin`, `atan`, `atan2` | `tonumber`, `math.sqrt(x*x + y*y + z*z)`, `math.acos`, `math.asin`, `math.atan(y, x)` (degrees through `math.deg`) |
-| `GetWeaponName`, `GetWeaponSlot` | the [weapon catalog](../catalog/weapons.md); `player:weapon(weapon)` gives the slot of a weapon the player has |
+| `GetWeaponName`, `GetWeaponSlot` | `dlmp.weapon_info(weapon)`: its `name` and `slot`; it names the death reasons too |
 | `AllowInteriorWeapons`, `AreInteriorWeaponsAllowed` | `dlmp.set_weapon_allowed(weapon, allowed)` per weapon |
 | `AllowAdminTeleport`, `IsAdminTeleportAllowed`, `AllowPlayerTeleport`, `IsPlayerTeleportAllowed` | `player_waypoint` and `player:teleport` |
 | `AllowNickNameCharacter`, `IsNickNameCharacterAllowed`, `IsValidNickName` | none: the server checks names; refuse others in `player_connecting` |
 | `ToggleChatTextReplacement`, `ChatTextReplacementToggled` | none: chat is sent as typed, without control characters |
-| `LimitGlobalChatRadius` | `player_chat`: return `false` and `player:send_chat(recipients, text)` to the players nearby; the bundled `local_chat` resource does this ([Nearby chat](../guides/chat-and-commands.md#nearby-chat)) |
+| `LimitGlobalChatRadius` | `player_chat`: return `false` and `player:send_chat(recipients, text)` to the players [`dlmp.players_near`](../../resources/.types/dlmp.lua#dlmp.players_near) finds; the bundled `local_chat` resource does this ([Nearby chat](../guides/chat-and-commands.md#nearby-chat)) |
 | `LimitPlayerMarkerRadius`, `ShowPlayerMarkers`, `SetPlayerMarkerForPlayer`, `GetPlayerMarkerForPlayer` | a blip attached to the player: `dlmp.create_blip({ attach_player = player, player = viewer })` |
 | `ShowNameTags`, `SetNameTagDrawDistance`, `DisableNameTagLOS` | `player:set_nametag_visible(visible)`, `player:set_nametag_distance(distance)` |
 | `SetTeamCount` | none: [`dlmp.create_team`](../../resources/.types/dlmp.lua#dlmp.create_team) makes as many as needed |
@@ -120,35 +120,37 @@ adapt the part of your game mode that uses that function or event.
 
 | SA:MP / open.mp | DarqlineMP |
 |---|---|
-| `SetWorldTime`, `GetWorldTime` | `dlmp.freeze_clock(hour, 0)`; `dlmp.run_clock` and `dlmp.realtime_clock` let the clock run |
-| `SetPlayerTime`, `GetPlayerTime` | `player:set_time(hour, minute)`, while the world clock is frozen |
+| `SetWorldTime`, `GetWorldTime` | `dlmp.freeze_clock(hour, 0)`, `dlmp.clock_time()`; `dlmp.run_clock` and `dlmp.realtime_clock` let the clock run |
+| `SetPlayerTime`, `GetPlayerTime` | `player:set_time(hour, minute)` until `player:reset_time()`, `player:time()` |
 | `TogglePlayerClock`, `PlayerHasClockEnabled` | `dlmp.set_game_hud_visible(player, "clock", visible)` |
-| `SetWeather`, `GetWeather` | `player:set_weather(weather)` for each of `dlmp.players()`. If you need to read it later, store the value in your resource. |
-| `SetPlayerWeather`, `GetPlayerWeather` | `player:set_weather(weather)`. If you need to read it later, store the value in your resource. |
+| `SetWeather`, `GetWeather` | `dlmp.set_world_weather(weather)`, `dlmp.world_weather()`: players who join later get it too |
+| `SetPlayerWeather`, `GetPlayerWeather` | `player:set_weather(weather)` until `player:reset_weather()`, `player:weather()`. Unlike `SetWeather`, the world weather does not replace it |
 | `SetGravity`, `GetGravity` | `dlmp.set_world_gravity({ gravity = g })` for each virtual world and interior you use; it pulls vehicles, objects and the bodies of players without their own gravity. If you need to read it later, store the value in your resource. |
 | `CreateExplosion`, `CreateExplosionForPlayer` | `dlmp.create_explosion(spec)` in a virtual world and interior |
-| `RemoveBuildingForPlayer`, `GetPlayerBuildingsRemoved` | `dlmp.remove_buildings(spec)`: for everyone in a virtual world and interior rather than one player, undone by `dlmp.restore_buildings(removal)`; model `-1` is a spec without `model`, limited to 250 m. A mapping's lines become a map's building removals with [`import-map`](map-import.md) |
+| `RemoveBuildingForPlayer`, `GetPlayerBuildingsRemoved` | `dlmp.remove_buildings(spec)`: for everyone in a virtual world and interior rather than one player, undone by `dlmp.restore_buildings(removal)`; model `-1` is a spec without `model`, limited to 250 m; `#dlmp.building_removals()` counts the removals of the calling resource. A mapping's lines become a map's building removals with [`import-map`](map-import.md) |
 
 ## Players
 
 | SA:MP / open.mp | DarqlineMP |
 |---|---|
 | `SendClientMessage`, `SendClientMessagef` | `player:send_message(text)`, or a list of colored runs `{ { text = "...", color = 0xRRGGBB } }` |
-| `SendClientMessageToAll`, `SendClientMessageToAllf` | `player:send_message` for each of `dlmp.players()` |
+| `SendClientMessageToAll`, `SendClientMessageToAllf` | [`dlmp.send_message(dlmp.root, text)`](../../resources/.types/dlmp.lua#dlmp.send_message); a list of players instead of `dlmp.root` reaches only them |
 | `SendPlayerMessageToPlayer`, `SendPlayerMessageToPlayerf`, `SendPlayerMessageToAll`, `SendPlayerMessageToAllf` | `player:send_chat(recipients, text)` |
 | `GetPlayerName`, `SetPlayerName` | `player:name()`, `player:set_name(name)` |
 | `GetPlayerIp`, `GetPlayerRawIp` | `player:ip()`, which returns the address as text, such as `"127.0.0.1"`; there is no integer form; inside `player_disconnect` it returns `nil, err`, so read the address earlier if the disconnect handler logs it |
 | `gpci`, `GetPlayerVersion`, `IsPlayerUsingOfficialClient`, `IsPlayerUsingOmp`, `SendClientCheck` | none: every player runs the DarqlineMP client that the launcher keeps up to date; an account is the stable id of an installation (`accounts` resource) |
 | `IsPlayerNPC` | none: every player is a person |
-| `IsPlayerAdmin`, `SetPlayerAdmin` | none: keep rights in the game mode, for example by account id in its database |
+| `IsPlayerAdmin`, `SetPlayerAdmin` | `player:has_right(right)` and `player:rank()` against the [roles](../server/roles.md) `server.toml` defines; the console's `role add <id> <role> <minutes>` gives a role. There is no RCON password login (`/rcon login`): rights come from the player's account, and `/rcon <command>` runs a console command within them |
 | `SpawnPlayer`, `SetSpawnInfo`, `GetSpawnInfo` | `player:spawn(args)`; `player:set_respawn(args)` decides where a death respawns; `dlmp.set_spawn_point(point)` for the first spawn |
 | `IsPlayerSpawned` | `player:is_spawned()` |
-| `SetPlayerPos`, `SetPlayerPosFindZ`, `SetPlayerFacingAngle`, `SetPlayerInterior` | `player:teleport({ x, y, z, heading, interior })`; `ground = true` finds the ground |
+| `SetPlayerPos`, `SetPlayerPosFindZ`, `SetPlayerFacingAngle`, `SetPlayerInterior` | `player:teleport({ x, y, z, heading, interior })`; `ground = true` finds the ground; it fails for a dead player, whose respawn point `player:set_respawn` sets |
 | `GetPlayerPos`, `GetPlayerFacingAngle`, `GetPlayerInterior` | `player:position()`, `player:heading()`, `player:interior()` |
-| `GetPlayerDistanceFromPoint`, `IsPlayerInRangeOfPoint` | `player:position()` and the distance in Lua |
+| `GetPlayerZoneName`, `GetPlayer2DZone`, `GetPlayer3DZone` and other zone-name helpers from includes | `dlmp.zone_name(x, y, z)` with `player:position()`: the district the game's HUD shows there and its city, in English |
+| `GetPlayerDistanceFromPoint`, `IsPlayerInRangeOfPoint` | [`player:distance_to(x, y, z)`](../../resources/.types/dlmp.lua#Player:distance_to); the player is in range when the distance is at most the range. `player:distance_to(other)` measures to a player or vehicle in the same virtual world and interior |
 | `GetPlayerRotationQuat` | `player:heading()`: a player stands upright |
 | `SetPlayerVirtualWorld`, `GetPlayerVirtualWorld` | `player:set_virtual_world(world)`, `player:virtual_world()` |
 | `SetPlayerHealth`, `GetPlayerHealth` | `player:set_health(value)`, `player:health()`; `player:add_health(amount, max)` heals up to a cap |
+| `SetPlayerHealth(playerid, FLOAT_INFINITY)` or a very large health for god mode, a safe zone or spawn protection | [`player:set_damage_proof(class, true)`](../../resources/.types/dlmp.lua#Player:set_damage_proof) with `"all"`, `"players"` or `"environment"`: health stays within 0..200, and the player's own game refuses the damage before it applies, with no hit reaction; `player:set_damage_proof(class, false)` ends it |
 | `SetPlayerArmour`, `GetPlayerArmour` | `player:set_armor(value)`, `player:armor()`; `player:add_armor(amount, max)` |
 | `GivePlayerMoney`, `GetPlayerMoney`, `ResetPlayerMoney` | `player:give_money(amount)`, `player:money()`, `player:set_money(0)` |
 | `SetPlayerScore`, `GetPlayerScore` | none: keep scores in the game mode; show them with a status line or a table |
@@ -170,12 +172,12 @@ adapt the part of your game mode that uses that function or event.
 | `GetPlayerPing` | `player:ping()` |
 | `IsPlayerConnected` | the handle: `player:name()` returns `nil, err` once the player has left |
 | `IsPlayerStreamedIn` | `player_stream_in`, `player_stream_out` |
-| `IsPlayerCuffed` | none |
-| `GetPlayerSurfingVehicleID`, `GetPlayerSurfingObjectID`, `GetPlayerSurfingOffsets`, `GetPlayerSurfingPlayerObjectID` | none |
+| `IsPlayerCuffed` | `player:special_action() == "cuffed"`; a cuffed passenger keeps the cuffs |
+| `GetPlayerSurfingVehicleID`, `GetPlayerSurfingObjectID`, `GetPlayerSurfingOffsets`, `GetPlayerSurfingPlayerObjectID` | `player:carrier()`: the vehicle or object, the offset in its own axes (right, forward, up) and the carriage of a train; there are no per-player objects to stand on |
 | `GetPlayerTargetPlayer`, `GetPlayerTargetActor` | `player:target()` (a client claim; do not reward or punish by it) |
 | `ApplyAnimation`, `ClearAnimations` | `player:apply_animation(args)`, `player:clear_animations()` |
 | `GetPlayerAnimationIndex`, `GetPlayerAnimationFlags`, `GetPlayerAnimFlags`, `GetAnimationName` | `player:animation()` |
-| `SetPlayerSpecialAction`, `GetPlayerSpecialAction` | `player:set_special_action(action)`, `player:special_action()` |
+| `SetPlayerSpecialAction`, `GetPlayerSpecialAction` | `player:set_special_action(action)`, `player:special_action()`: `SPECIAL_ACTION_USEJETPACK` is `"jetpack"`, `HANDSUP` `"hands_up"`, `USECELLPHONE` `"phone"`, `DANCE1..4` `"dance1".."dance4"`, `CARRY` `"carry"`, `DRINK_BEER` `"beer"`, `SMOKE_CIGGY` `"smoke"`, `DRINK_WINE` `"wine"`, `DRINK_SPRUNK` `"sprunk"`, `CUFFED` `"cuffed"`, `PISSING` `"urinate"`; `STOPUSECELLPHONE` is `"none"`. Entering, leaving or sitting in a vehicle is not a special action: read `player:state()` |
 | `SetPlayerFightingStyle`, `GetPlayerFightingStyle` | `player:set_fighting_style(style)`, `player:fighting_style()` |
 | `SetPlayerChatBubble` | `player:set_chat_bubble(text, time_ms, color, distance)`, `player:clear_chat_bubble()` |
 | `ShowPlayerNameTagForPlayer(viewer, target, show)` | `target:set_nametag_visible_for(viewer, show)`: the method belongs to the player whose nametag it is |
@@ -245,15 +247,18 @@ vehicle's nitro burn while its driver holds the Nitro key, without running out, 
 |---|---|
 | `CreateVehicle`, `AddStaticVehicle`, `AddStaticVehicleEx` | [`dlmp.create_vehicle(spec)`](../../resources/.types/dlmp.lua#dlmp.create_vehicle); a map's vehicles with `dlmp.load_map`. Coordinates carry over: `z` is the height of the bottom of the vehicle |
 | `DestroyVehicle` | `dlmp.destroy_vehicle(vehicle)` |
-| `SetVehicleToRespawn`, `GetVehicleRespawnTick`, `SetVehicleRespawnDelay`, `GetVehicleRespawnDelay` | `dlmp.respawn_vehicle(vehicle)`; a map vehicle has `respawn_delay`, other delays are a timer |
-| `SetVehicleSpawnInfo`, `GetVehicleSpawnInfo` | none: destroy and create the vehicle |
+| `SetVehicleToRespawn`, `SetVehicleRespawnDelay`, `GetVehicleRespawnDelay` | `dlmp.respawn_vehicle(vehicle)`; `respawn_delay` in `dlmp.create_vehicle` and in a map, `dlmp.set_vehicle_respawn_delay(vehicle, seconds)`, `vehicle:respawn_delay()`. 0 means never, where SA:MP uses -1; `vehicle:respawn_in()` tells the seconds left |
+| `GetVehicleRespawnTick` | none: `vehicle_respawn` tells when a vehicle respawns |
+| `SetVehicleSpawnInfo`, `GetVehicleSpawnInfo` | `dlmp.set_vehicle_respawn_point(vehicle, x, y, z, heading)`, `vehicle:respawn_point()`; the colors, interior and world stay the vehicle's own |
 | `PutPlayerInVehicle`, `RemovePlayerFromVehicle` | `dlmp.put_player_in_vehicle(player, vehicle, seat)`, `dlmp.remove_player_from_vehicle(player)` |
 | `GetPlayerVehicleID`, `GetPlayerVehicleSeat`, `IsPlayerInVehicle`, `IsPlayerInAnyVehicle` | `player:vehicle()`: the vehicle and the seat, nil on foot |
 | `GetVehicleDriver`, `GetVehicleOccupant`, `IsVehicleOccupied`, `CountVehicleOccupants`, `GetVehicleLastDriver`, `HasVehicleBeenOccupied`, `GetVehicleOccupiedTick` | `vehicle:occupant(seat)`, `vehicle:occupant_count()`, `vehicle:last_driver()` |
-| `SetVehiclePos`, `GetVehiclePos`, `GetVehicleDistanceFromPoint` | `dlmp.set_vehicle_position(vehicle, x, y, z)`, `vehicle:position()` |
+| `SetVehiclePos`, `GetVehiclePos` | `dlmp.set_vehicle_position(vehicle, x, y, z)`, `vehicle:position()` |
+| `GetVehicleDistanceFromPoint` | [`vehicle:distance_to(x, y, z)`](../../resources/.types/dlmp.lua#Vehicle:distance_to) |
 | `SetVehicleZAngle`, `GetVehicleZAngle`, `GetVehicleRotation`, `GetVehicleRotationQuat`, `GetVehicleMatrix` | `dlmp.set_vehicle_rotation(vehicle, pitch, roll, heading)`, `vehicle:heading()`, `vehicle:rotation()` |
 | `SetVehicleVelocity`, `GetVehicleVelocity`, `SetVehicleAngularVelocity` | `dlmp.set_vehicle_velocity`, `vehicle:velocity()`, `dlmp.set_vehicle_turn_velocity` |
 | `SetVehicleHealth`, `GetVehicleHealth`, `RepairVehicle`, `IsVehicleDead` | `dlmp.set_vehicle_health`, `vehicle:health()`, `dlmp.repair_vehicle`, `vehicle:is_wrecked()` |
+| `SetVehicleHealth` with a very large health for a vehicle that cannot be destroyed | [`dlmp.set_vehicle_damage_proof(vehicle, true)`](../../resources/.types/dlmp.lua#dlmp.set_vehicle_damage_proof) or `damage_proof = true` in `dlmp.create_vehicle`: no health or visible damage lost, no burst tyres, no fire and no explosion, where a large health still loses all of these |
 | `GetVehicleDamageStatus`, `UpdateVehicleDamageStatus` | `vehicle:damage_status()`, `dlmp.set_vehicle_damage_status(vehicle, status)` |
 | `ChangeVehicleColor`, `GetVehicleColor`, `GetRandomCarColPair`, `CarColIndexToColour` | `dlmp.set_vehicle_colors(vehicle, color1, color2)`, `vehicle:colors()`; [vehicle catalog](../catalog/vehicles.md) |
 | `ChangeVehiclePaintjob`, `GetVehiclePaintjob` | `dlmp.set_vehicle_paintjob(vehicle, paintjob)`, `vehicle:paintjob()`; `dlmp.vehicle_paintjobs(model)` |
@@ -262,14 +267,15 @@ vehicle's nitro burn while its driver holds the Nitro key, without running out, 
 | `SetVehicleParamsEx`, `GetVehicleParamsEx`, `ManualVehicleEngineAndLights` | `dlmp.set_vehicle_engine`, `_lights`, `_alarm`, `_locked`, one call per setting; `vehicle:engine()`, `lights()`, `alarm()`, `is_locked()` |
 | `SetVehicleParamsForPlayer` | `dlmp.set_vehicle_objective(vehicle, player, on)` and `dlmp.set_vehicle_locked_for(vehicle, player, locked)` |
 | `SetVehicleParamsCarDoors`, `GetVehicleParamsCarDoors` | `dlmp.set_vehicle_door(vehicle, door, open)`, `vehicle:door(door)` |
-| `SetVehicleParamsCarWindows`, `GetVehicleParamsCarWindows` | none |
+| `SetVehicleParamsCarWindows`, `GetVehicleParamsCarWindows` | none yet: opening side windows is [planned](features.md#vehicles) |
 | `SetVehicleParamsSirenState`, `GetVehicleParamsSirenState`, `GetVehicleSirenState`, `GetPlayerSirenState`, `ToggleVehicleSirenEnabled`, `IsVehicleSirenEnabled` | `dlmp.set_vehicle_siren(vehicle, on)`, `vehicle:siren()`, `dlmp.set_vehicle_has_siren(vehicle, has)`, `vehicle:has_siren()` |
 | `AttachTrailerToVehicle`, `DetachTrailerFromVehicle`, `IsTrailerAttachedToVehicle`, `GetVehicleTrailer`, `GetVehicleCab` | `dlmp.attach_trailer(trailer, tractor)`, `dlmp.detach_trailer(trailer)`, `vehicle:trailer()`, `vehicle:tractor()` |
 | `GetVehicleTrainSpeed`, `GetPlayerTrainSpeed` | `vehicle:train_speed()`; `dlmp.set_train_speed(train, kmh)` |
 | `GetVehicleTower` | `vehicle:lifter()` |
-| `GetVehicleHydraReactorAngle`, `GetPlayerHydraReactorAngle`, `GetVehicleLandingGearState`, `GetPlayerLandingGearState` | none |
+| `GetVehicleHydraReactorAngle`, `GetPlayerHydraReactorAngle`, `GetVehicleLandingGearState`, `GetPlayerLandingGearState` | `vehicle:moving_part()` (the Hydra's nozzles, 0 pointing back ..= 1 pointing down), `vehicle:is_landing_gear_down()`; the gamemode can also move both: `dlmp.set_vehicle_moving_part(vehicle, position)`, `dlmp.set_vehicle_landing_gear_down(vehicle, down)` |
 | `LinkVehicleToInterior`, `GetVehicleInterior`, `SetVehicleVirtualWorld`, `GetVehicleVirtualWorld` | the `interior` and `virtual_world` of `dlmp.create_vehicle`; set when the vehicle is created |
-| `GetVehicleModel`, `GetVehicleModelInfo`, `GetVehicleSeats`, `GetVehicleMaxPassengers`, `GetVehicleModelCount`, `GetVehicleModelsUsed` | `vehicle:model()`; the [vehicle catalog](../catalog/vehicles.md) has the seats |
+| `GetVehicleModel`, `GetVehicleSeats`, `GetVehicleMaxPassengers`, `GetVehicleModelCount`, `GetVehicleModelsUsed` | `vehicle:model()`; `dlmp.vehicle_model_info(model).seats` counts the driver's seat too |
+| `GetVehicleModelInfo` | `dlmp.vehicle_model_info(model)` gives the name, type and seats; none for the sizes and seat positions |
 | `IsVehicleStreamedIn` | none: the server streams vehicles |
 | `EnableVehicleFriendlyFire` | `team:set_friendly_fire(on)` |
 | `IsPlayerInModShop` | none: a garage never tunes a vehicle |
@@ -287,9 +293,9 @@ is shown to that player alone.
 | `SetObjectRot`, `GetObjectRot`, `SetPlayerObjectRot`, `GetPlayerObjectRot` | `object:set_rotation(rx, ry, rz)`, `object:rotation()` |
 | `GetObjectModel`, `GetPlayerObjectModel` | `object:model()` |
 | `MoveObject`, `MovePlayerObject`, `StopObject`, `StopPlayerObject`, `IsObjectMoving`, `IsPlayerObjectMoving` | `object:move(x, y, z, duration_ms, rx, ry, rz)`, `object:stop()`, `object:is_moving()`: a duration instead of a speed |
-| `GetObjectMoveSpeed`, `GetObjectMovingTargetPos`, `GetObjectMovingTargetRot`, `GetPlayerObjectMoveSpeed`, `GetPlayerObjectMovingTargetPos`, `GetPlayerObjectMovingTargetRot` | none: keep the target you passed to `move` |
+| `GetObjectMoveSpeed`, `GetObjectMovingTargetPos`, `GetObjectMovingTargetRot`, `GetPlayerObjectMoveSpeed`, `GetPlayerObjectMovingTargetPos`, `GetPlayerObjectMovingTargetRot` | `object:movement()`: the target position and rotation and the speed in m/s, or nil while the object stands |
 | `AttachObjectToObject`, `AttachObjectToVehicle`, `AttachObjectToPlayer`, `AttachPlayerObjectToObject`, `AttachPlayerObjectToVehicle`, `AttachPlayerObjectToPlayer` | `object:attach(parent, x, y, z, rx, ry, rz)`; `object:attach_in_place(parent)` keeps where it stands; `object:detach()` |
-| `GetObjectAttachedData`, `GetObjectAttachedOffset`, `GetPlayerObjectAttachedData`, `GetPlayerObjectAttachedOffset`, `GetObjectTarget`, `GetPlayerObjectTarget` | none: keep the parent and the offset you passed |
+| `GetObjectAttachedData`, `GetObjectAttachedOffset`, `GetPlayerObjectAttachedData`, `GetPlayerObjectAttachedOffset`, `GetObjectTarget`, `GetPlayerObjectTarget` | `object:attachment()`: the parent, the bone, and the offset and rotation, or nil for a free object |
 | `SetPlayerAttachedObject`, `RemovePlayerAttachedObject`, `IsPlayerAttachedObjectSlotUsed`, `GetPlayerAttachedObject` | `object:attach_bone(player, bone, x, y, z, rx, ry, rz)` on an object of its own, `dlmp.destroy_object(object)`; there are no slots |
 | `SetObjectMaterial`, `SetPlayerObjectMaterial`, `GetObjectMaterial`, `GetPlayerObjectMaterial`, `IsObjectMaterialSlotUsed`, `IsPlayerObjectMaterialSlotUsed` | `object:set_material(slot, look)`, `object:material(slot)`: a color and the material of a slot of another model, not a texture by name |
 | `SetObjectMaterialText`, `SetPlayerObjectMaterialText`, `GetObjectMaterialText`, `GetPlayerObjectMaterialText` | none: a 3D text label at the object (`dlmp.create_label`) |
@@ -303,16 +309,17 @@ is shown to that player alone.
 
 | SA:MP / open.mp | DarqlineMP |
 |---|---|
-| `CreatePickup`, `AddStaticPickup`, `CreatePlayerPickup` | `dlmp.create_pickup(spec)`: `behavior = "collectible"` with `respawn_ms`, or `"static"`; the game mode gives its effect in `pickup_interact` |
+| `CreatePickup`, `AddStaticPickup`, `CreatePlayerPickup` | `dlmp.create_pickup(spec)`: `behavior = "collectible"` with `respawn_ms`, or `"static"`, and `player` for one viewer; the game mode gives its effect in `pickup_interact` |
 | `DestroyPickup`, `DestroyPlayerPickup` | `dlmp.destroy_pickup(pickup)`; `dlmp.collect_pickup(pickup)` takes a collectible |
-| `SetPickupPos`, `GetPickupPos`, `SetPlayerPickupPos`, `GetPlayerPickupPos` | `pickup:set_position(x, y, z)` |
+| `SetPickupPos`, `GetPickupPos`, `SetPlayerPickupPos`, `GetPlayerPickupPos` | `pickup:set_position(x, y, z)`, `pickup:position()` |
 | `SetPickupModel`, `GetPickupModel`, `SetPickupType`, `GetPickupType`, `SetPickupVirtualWorld`, `GetPickupVirtualWorld`, `SetPlayerPickupModel`, `GetPlayerPickupModel`, `SetPlayerPickupType`, `GetPlayerPickupType`, `SetPlayerPickupVirtualWorld`, `GetPlayerPickupVirtualWorld` | Set when the pickup is created. If you need to read them later, store the values in your resource. |
-| `ShowPickupForPlayer`, `HidePickupForPlayer`, `IsPickupHiddenForPlayer`, `IsPickupStreamedIn`, `IsPlayerPickupStreamedIn` | none: a pickup shows in its virtual world and interior |
+| `ShowPickupForPlayer`, `HidePickupForPlayer`, `IsPickupHiddenForPlayer` | `pickup:show(player)`, `pickup:hide(player)`, `pickup:is_shown_to(player)`: `IsPickupHiddenForPlayer` is true where `is_shown_to` returns `false`; a hidden pickup cannot be picked up |
+| `IsPickupStreamedIn`, `IsPlayerPickupStreamedIn` | none: the server streams pickups |
 | `Create3DTextLabel`, `CreatePlayer3DTextLabel` | `dlmp.create_label(spec)`, with `player` for one viewer |
 | `Delete3DTextLabel`, `DeletePlayer3DTextLabel` | `dlmp.destroy_label(label)` |
-| `Update3DTextLabelText`, `UpdatePlayer3DTextLabelText`, `Get3DTextLabelText`, `Get3DTextLabelColor`, `GetPlayer3DTextLabelText`, `GetPlayer3DTextLabelColor` | `label:set_text(text)`, `label:set_color(color)` |
-| `Attach3DTextLabelToPlayer`, `Attach3DTextLabelToVehicle`, `Get3DTextLabelAttachedData`, `GetPlayer3DTextLabelAttached`, `GetPlayer3DTextLabelAttachedData` | the `attach_player` or `attach_vehicle` of the spec |
-| `Get3DTextLabelPos`, `GetPlayer3DTextLabelPos` | `label:set_position(x, y, z)` sets it. If you need to read it later, store the value in your resource. |
+| `Update3DTextLabelText`, `UpdatePlayer3DTextLabelText`, `Get3DTextLabelText`, `Get3DTextLabelColor`, `GetPlayer3DTextLabelText`, `GetPlayer3DTextLabelColor` | `label:set_text(text)`, `label:set_color(color)`, `label:text()`, `label:color()` |
+| `Attach3DTextLabelToPlayer`, `Attach3DTextLabelToVehicle`, `Get3DTextLabelAttachedData`, `GetPlayer3DTextLabelAttached`, `GetPlayer3DTextLabelAttachedData` | the `attach_player` or `attach_vehicle` of the spec; `label:attached_to()` reads it |
+| `Get3DTextLabelPos`, `GetPlayer3DTextLabelPos` | `label:position()`: the offset from the entity for an attached label |
 | `Set3DTextLabelDrawDistance`, `Get3DTextLabelDrawDistance`, `SetPlayer3DTextLabelDrawDistance`, `SetPlayer3DTextLabelDrawDist`, `GetPlayer3DTextLabelDrawDistance`, `GetPlayer3DTextLabelDrawDist` | the `draw_distance` of the spec |
 | `Set3DTextLabelVirtualWorld`, `Get3DTextLabelVirtualWorld`, `GetPlayer3DTextLabelVirtualWorld`, `GetPlayer3DTextLabelVirtualW` | the `virtual_world` of the spec |
 | `Set3DTextLabelLOS`, `Get3DTextLabelLOS`, `SetPlayer3DTextLabelLOS`, `GetPlayer3DTextLabelLOS`, `Is3DTextLabelStreamedIn` | none |
@@ -321,10 +328,10 @@ is shown to that player alone.
 | `IsPlayerInCheckpoint`, `IsPlayerInRaceCheckpoint`, `IsPlayerCheckpointActive`, `IsPlayerRaceCheckpointActive`, `GetPlayerCheckpoint`, `GetPlayerRaceCheckpoint` | `checkpoint:is_inside()`, `checkpoint:player()`; a player may hold several checkpoints |
 | `GangZoneCreate`, `CreatePlayerGangZone` | `dlmp.create_gang_zone(spec)` |
 | `GangZoneDestroy`, `PlayerGangZoneDestroy` | `dlmp.destroy_gang_zone(zone)` |
-| `GangZoneShowForAll`, `GangZoneShowForPlayer`, `GangZoneHideForAll`, `GangZoneHideForPlayer`, `PlayerGangZoneShow`, `PlayerGangZoneHide`, `IsGangZoneVisibleForPlayer`, `IsPlayerGangZoneVisible` | `zone:show(player)`, `zone:hide(player)`; the spec's `visible` for everyone |
-| `GangZoneFlashForAll`, `GangZoneFlashForPlayer`, `GangZoneStopFlashForAll`, `GangZoneStopFlashForPlayer`, `PlayerGangZoneFlash`, `PlayerGangZoneStopFlash`, `IsGangZoneFlashingForPlayer`, `IsPlayerGangZoneFlashing` | `zone:flash(color)`, `zone:stop_flash()` |
-| `GangZoneGetColorForPlayer`, `GangZoneGetColourForPlayer`, `GangZoneGetFlashColorForPlayer`, `GangZoneGetFlashColourForPlayer`, `PlayerGangZoneGetColor`, `PlayerGangZoneGetColour`, `PlayerGangZoneGetFlashColor`, `PlayerGangZoneGetFlashColour` | Set the base color with `zone:set_color(color, alpha)` and the flash color with `zone:flash(color)`. Store both values if you need to read them later. |
-| `GangZoneGetPos`, `PlayerGangZoneGetPos` | `zone:set_area(min_x, min_y, max_x, max_y)` sets it. If you need to read it later, store the value in your resource. |
+| `GangZoneShowForAll`, `GangZoneShowForPlayer`, `GangZoneHideForAll`, `GangZoneHideForPlayer`, `PlayerGangZoneShow`, `PlayerGangZoneHide`, `IsGangZoneVisibleForPlayer`, `IsPlayerGangZoneVisible` | `zone:show(player)`, `zone:hide(player)`, `zone:is_shown_to(player)`; the spec's `visible` for everyone |
+| `GangZoneFlashForAll`, `GangZoneFlashForPlayer`, `GangZoneStopFlashForAll`, `GangZoneStopFlashForPlayer`, `PlayerGangZoneFlash`, `PlayerGangZoneStopFlash`, `IsGangZoneFlashingForPlayer`, `IsPlayerGangZoneFlashing` | `zone:flash(color)`, `zone:stop_flash()`; `zone:flash_color()` is nil while the zone does not flash |
+| `GangZoneGetColorForPlayer`, `GangZoneGetColourForPlayer`, `GangZoneGetFlashColorForPlayer`, `GangZoneGetFlashColourForPlayer`, `PlayerGangZoneGetColor`, `PlayerGangZoneGetColour`, `PlayerGangZoneGetFlashColor`, `PlayerGangZoneGetFlashColour` | `zone:color()` and `zone:flash_color()`: one color for every player, set with `zone:set_color(color, alpha)` and `zone:flash(color)` |
+| `GangZoneGetPos`, `PlayerGangZoneGetPos` | `zone:area()`; `zone:set_area(min_x, min_y, max_x, max_y)` sets it |
 | `IsPlayerInGangZone`, `IsPlayerInPlayerGangZone`, `UseGangZoneCheck`, `UsePlayerGangZoneCheck` | a box colshape over the zone: `dlmp.create_colshape`, `colshape:players()`, `colshape_enter` |
 | `CreateActor`, `DestroyActor` | `dlmp.create_actor(spec)`, `dlmp.destroy_actor(actor)` |
 | `SetActorPos`, `GetActorPos`, `SetActorFacingAngle`, `GetActorFacingAngle` | `actor:set_position(x, y, z)`, `actor:position()`, `actor:set_heading(degrees)`, `actor:heading()` |
@@ -376,8 +383,10 @@ The HUD widgets take the theme of the server ([Dialogs and the HUD](../guides/di
 
 | SA:MP / open.mp | DarqlineMP |
 |---|---|
-| `SetPVarInt`, `SetPVarFloat`, `SetPVarString`, `GetPVarInt`, `GetPVarFloat`, `GetPVarString`, `DeletePVar`, `GetPVarType`, `GetPVarsUpperIndex`, `GetPVarNameAtIndex` | A Lua table keyed by `player:id()`; another resource reads it through an export |
+| `SetPVarInt`, `SetPVarFloat`, `SetPVarString`, `GetPVarInt`, `GetPVarFloat`, `GetPVarString`, `DeletePVar`, `GetPVarType`, `GetPVarsUpperIndex`, `GetPVarNameAtIndex` | A Lua table keyed by `player:id()` in the resource that owns the value; other resources read it through an export: [Data on players and entities](../scripting/resources.md#data-on-players-and-entities) |
 | `SetSVarInt`, `SetSVarFloat`, `SetSVarString`, `GetSVarInt`, `GetSVarFloat`, `GetSVarString`, `DeleteSVar`, `GetSVarType`, `GetSVarsUpperIndex`, `GetSVarNameAtIndex` | A Lua table of the resource |
+| `fopen`, `fread`, `fblockread`, `fgetchar`, `fseek`, `flength`, `fexist`, `fclose` | [`dlmp.read_file`](../../resources/.types/dlmp.lua#dlmp.read_file)`(path)` returns a whole file of the resource's own folder, the place of `scriptfiles/`, as a string, or `nil, err` for a missing file, a file over 4 MiB or a path outside the folder ([Data files](../scripting/resources.md#data-files)); split lines with `string.gmatch` or decode JSON with `dlmp.json.decode` |
+| `fwrite`, `fblockwrite`, `fputchar`, `fremove`, `ftemp`, `fmatch` | none: a resource writes no files; keep data in [`dlmp.db`](../guides/storage.md) |
 | `db_open`, `db_query`, `db_close`, the other `db_*` natives and `DB_*` natives | [`dlmp.db`](../guides/storage.md): each resource has its own database with a schema and migrations; `dlmp.db.query(sql, params, callback)` |
 | `AddSimpleModel`, `AddSimpleModelTimed`, `AddCharModel`, `IsValidCustomModel`, `GetCustomModelPath`, `FindModelFileNameFromCRC`, `FindTextureFileNameFromCRC`, `RedirectDownload` | object, vehicle and ped models of a resource from glTF files ([Models](../scripting/resources.md#models), [`dlmp.get_model`](../../resources/.types/dlmp.lua#dlmp.get_model)); `AddSimpleModelTimed`'s hours are the model's `hours`; the DFF and TXD files become such models with [`import-model`](model-import.md) |
 | `NPC_...` natives of the open.mp NPC component | none yet: NPCs that move are [planned](features.md#world); [actors](#pickups-labels-checkpoints-zones-and-actors) stand and play animations |
@@ -387,12 +396,13 @@ The HUD widgets take the theme of the server ([Dialogs and the HUD](../guides/di
 | Plugin | DarqlineMP |
 |---|---|
 | MySQL, SQLite | `dlmp.db`, the resource's own storage in SQLite, PostgreSQL, MySQL or MariaDB: [Storing data](../guides/storage.md) |
-| bcrypt, whirlpool | `dlmp.hash_password`, `dlmp.verify_password` |
-| sscanf | Command arguments arrive split; `tonumber` and `string.match` for the rest |
+| bcrypt, whirlpool | `dlmp.hash_password`, `dlmp.verify_password` for new passwords; [`dlmp.verify_legacy_password`](../../resources/.types/dlmp.lua#dlmp.verify_legacy_password) checks the hashes they stored, so accounts move without a password reset: [Move accounts from another server](../guides/storage.md#move-accounts-from-another-server) |
+| sscanf | Command arguments arrive split; `tonumber` and `string.match` for the rest. For the `u` specifier, [`dlmp.find_player(text)`](../../resources/.types/dlmp.lua#dlmp.find_player) takes an id or a name, whole or the part of exactly one name |
 | Commands (zcmd, Pawn.CMD, y_commands) | `dlmp.add_command_handler` |
 | Dialogs (easyDialog, y_dialog) | `dlmp.show_dialog` with a callback |
 | Streamer | Built in: the server streams objects, pickups, labels, map icons, checkpoints and areas; `CreateDynamicObject` and the like are the ordinary calls, and `CreateDynamicArea` is a [colshape](../../resources/.types/dlmp.lua#dlmp.create_colshape) |
-| Timers (y_timers, timerfix) | `dlmp.set_timer` |
+| Timers (y_timers, timerfix) | `dlmp.set_timer`; `timer:pause()`, `timer:resume()` and `timer:reset()` |
+| PawnPlus tasks (`wait_ms`) | [`dlmp.sleep(ms)`](../../resources/.types/dlmp.lua#dlmp.sleep) inside a [`dlmp.async`](../../resources/.types/dlmp.lua#dlmp.async) task |
 | Iterators (foreach, y_iterate) | `ipairs(dlmp.players())`, `ipairs(dlmp.vehicles())` |
 | Requests (requests, pawn-requests) | `dlmp.http.request`, with `dlmp.async` and `request_await` |
 | ColAndreas, MapAndreas | none: the server has no collision of the world yet |

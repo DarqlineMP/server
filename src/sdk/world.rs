@@ -1,5 +1,5 @@
-//! The world: per-player time and weather, garages, model draw distances, hours and physics, surface properties,
-//! pickups, objects and actors.
+//! The world: its weather and each player's own time and weather, garages, model draw distances, hours and physics,
+//! surface properties, pickups, objects and actors.
 
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use crate::ids::{ActorId, ObjectId, PickupId, PlayerId, VehicleId};
 use crate::object_models::{
     is_object_model, is_physical_model, is_pickup_model, is_placeable_model, is_time_model, model_scalable, scale_fits,
 };
-use crate::objects::{ObjectEditError, ObjectParent, ObjectSpec, PedBone};
+use crate::objects::{ObjectEditError, ObjectMovement, ObjectParent, ObjectSpec, PedBone};
 use crate::pickups::PickupSpec;
 use crate::protocol::{
     ANIM_NAME_LEN, GARAGE_COUNT, MAX_AREA, MAX_MODEL_DRAW_DISTANCES, MAX_OBJECT_MATERIAL_SLOT, MAX_OBJECT_MOVE_MS,
@@ -60,6 +60,23 @@ impl ObjectParentId {
             ObjectParentId::Object(id) => ObjectParent::Object(id.0),
         }
     }
+
+    fn of(parent: ObjectParent) -> Self {
+        match parent {
+            ObjectParent::Player(id) => ObjectParentId::Player(PlayerId(id)),
+            ObjectParent::PlayerBone(id, bone) => ObjectParentId::PlayerBone(PlayerId(id), bone),
+            ObjectParent::Vehicle(id) => ObjectParentId::Vehicle(VehicleId(id)),
+            ObjectParent::Object(id) => ObjectParentId::Object(ObjectId(id)),
+        }
+    }
+}
+
+/// What an object hangs on, with its offset and rotation (degrees) relative to the parent, or to the bone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjectAttachment {
+    pub parent: ObjectParentId,
+    pub offset: [f32; 3],
+    pub rotation: [f32; 3],
 }
 
 /// An object to create. `pos` is the offset and `rot` relative when `parent` is set; `viewer` shows it to that player
@@ -130,8 +147,8 @@ pub const MAX_OBJECT_STREAM_DISTANCE: f32 = 1500.0;
 const MAX_OBJECT_SPEED: f32 = 100.0;
 
 impl ServerApi<'_> {
-    /// Freezes one player's clock at HH:MM (validated). No value is stored. Holds only while the global clock is frozen: a
-    /// running global clock reasserts itself at the next resync, by design.
+    /// Freezes one player's clock at HH:MM (validated) until `reset_time`: changes and resyncs of the world clock pass
+    /// the player by.
     pub fn set_time(&mut self, id: PlayerId, hours: u8, minutes: u8) -> Result<Send, ApiError> {
         if hours > MAX_TIME_HOURS || minutes > MAX_TIME_MINUTES {
             return Err(ApiError::InvalidTime(hours, minutes));
@@ -141,7 +158,21 @@ impl ServerApi<'_> {
             .map_err(ApiError::reliable(id))
     }
 
-    /// Per-player weather, validated 0..=MAX_WEATHER (an out-of-range id would read out of bounds on the client).
+    /// Returns a player with its own time (`set_time`) to the world clock; nothing goes out for one already on it.
+    pub fn reset_time(&mut self, id: PlayerId) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .reset_time(id.0, &*self.clock)
+            .map(|out| out.into_iter().collect())
+            .map_err(ApiError::reliable(id))
+    }
+
+    /// The time of day (hours, minutes) the player sees: its own, else the world clock's. None for no such player.
+    pub fn player_time(&self, id: PlayerId) -> Option<(u8, u8)> {
+        self.roster.player_time(id.0, &*self.clock)
+    }
+
+    /// One player's own weather until `reset_weather`, validated 0..=MAX_WEATHER (an out-of-range id would read out of
+    /// bounds on the client). A change of the world weather passes the player by.
     pub fn set_weather(&mut self, id: PlayerId, weather: u8) -> Result<Send, ApiError> {
         if weather > MAX_WEATHER {
             return Err(ApiError::InvalidWeather(weather));
@@ -149,9 +180,35 @@ impl ServerApi<'_> {
         self.roster.set_weather(id.0, weather).map_err(ApiError::reliable(id))
     }
 
+    /// Returns a player with its own weather (`set_weather`) to the world weather; nothing goes out for one already on
+    /// it.
+    pub fn reset_weather(&mut self, id: PlayerId) -> Result<Vec<Send>, ApiError> {
+        self.store_send(id, |roster| roster.reset_weather(id.0))
+    }
+
+    /// The weather the player sees: its own, else the world's. None for no such player.
+    pub fn player_weather(&self, id: PlayerId) -> Option<u8> {
+        self.roster.player_weather(id.0)
+    }
+
+    /// Sets the weather of every player without its own, players who join later included (validated like
+    /// `set_weather`). Server-wide: it stays after the resource that set it stops. Nothing goes out when it is already
+    /// so.
+    pub fn set_world_weather(&mut self, weather: u8) -> Result<Vec<Send>, ApiError> {
+        if weather > MAX_WEATHER {
+            return Err(ApiError::InvalidWeather(weather));
+        }
+        Ok(self.roster.set_world_weather(weather))
+    }
+
+    /// The weather of every player without its own (clear until a resource sets one).
+    pub fn world_weather(&self) -> u8 {
+        self.roster.world_weather()
+    }
+
     /// Creates a pickup: existence, visual and touch policy only; the effect is the gamemode's (ADR 0019). Refused for a
-    /// model no pickup shows, a position off the pickups' world or a scale out of `PICKUP_SCALES`. Returns the id and
-    /// stream sends.
+    /// model no pickup shows, a position off the pickups' world, a scale out of `PICKUP_SCALES` or a `viewer` that is not
+    /// connected. Returns the id and stream sends.
     pub fn add_pickup(&mut self, spec: PickupSpec) -> Result<(PickupId, Vec<Send>), ApiError> {
         self.add_pickup_scoped(spec, WorldScope::default())
     }
@@ -171,6 +228,7 @@ impl ServerApi<'_> {
         if !PICKUP_SCALES.contains(&spec.scale) {
             return Err(ApiError::InvalidPrimitive("a pickup's scale must be within 0.1..10"));
         }
+        self.viewer_exists(spec.viewer)?;
         if self.roster.pickup_room() == 0 {
             return Err(ApiError::TooManyPickups);
         }
@@ -186,6 +244,48 @@ impl ServerApi<'_> {
         self.roster
             .set_pickup_position(id.0, pos)
             .ok_or(ApiError::PickupNotFound(id))
+    }
+
+    /// Shows or hides the pickup for one player, or for everyone, which drops the per-player choices. A per-player choice
+    /// is dropped when that player leaves. Only a player who is shown the pickup can touch it. A pickup created for one
+    /// player refuses a choice for another one.
+    pub fn set_pickup_visible(
+        &mut self,
+        id: PickupId,
+        player: Option<PlayerId>,
+        visible: bool,
+    ) -> Result<Vec<Send>, ApiError> {
+        self.viewer_exists(player)?;
+        let viewer = self.roster.pickup_viewer(id.0).ok_or(ApiError::PickupNotFound(id))?;
+        if let (Some(viewer), Some(player)) = (viewer, player)
+            && viewer != player.0
+        {
+            return Err(ApiError::InvalidPrimitive("this pickup is shown only to its player"));
+        }
+        self.roster
+            .set_pickup_visible(id.0, player.map(|p| p.0), visible)
+            .ok_or(ApiError::PickupNotFound(id))
+    }
+
+    /// The pickup as it is now, or `None` if it is gone; a collectible waiting to respawn is still there.
+    pub fn pickup(&self, id: PickupId) -> Option<PickupSpec> {
+        self.roster.pickup(id.0).map(|p| PickupSpec {
+            model: p.model,
+            pos: p.pos,
+            scale: p.scale,
+            highlight: p.highlight,
+            behavior: p.behavior,
+            respawn: p.respawn,
+            viewer: p.viewer.map(PlayerId),
+        })
+    }
+
+    /// Whether the pickup's player and its show and hide choices show it to `player`; it is shown only while the player
+    /// is in its scope and it is not waiting to respawn too.
+    pub fn pickup_shown(&self, id: PickupId, player: PlayerId) -> Result<bool, ApiError> {
+        self.viewer_exists(Some(player))?;
+        let p = self.roster.pickup(id.0).ok_or(ApiError::PickupNotFound(id))?;
+        Ok(p.viewer.is_none_or(|v| v == player.0) && p.visibility.shows(player.0))
     }
 
     /// Consumes an active COLLECTIBLE (despawn + respawn schedule, or remove) on the gamemode's decision; the effect is
@@ -636,6 +736,22 @@ impl ServerApi<'_> {
 
     pub fn object_moving(&self, id: ObjectId) -> Option<bool> {
         self.roster.object_moving(id.0)
+    }
+
+    /// Where the object's movement ends and how fast it goes; Some(None) while it stands, None if it is gone.
+    pub fn object_movement(&self, id: ObjectId) -> Option<Option<ObjectMovement>> {
+        self.roster.object_movement(id.0)
+    }
+
+    /// What the object hangs on; Some(None) for a free object, None if it is gone.
+    pub fn object_attachment(&self, id: ObjectId) -> Option<Option<ObjectAttachment>> {
+        self.roster.object_spec(id.0).map(|s| {
+            s.parent.map(|parent| ObjectAttachment {
+                parent: ObjectParentId::of(parent),
+                offset: s.pos,
+                rotation: s.rot,
+            })
+        })
     }
 
     pub fn object_broken(&self, id: ObjectId) -> Option<bool> {

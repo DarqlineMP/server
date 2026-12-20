@@ -309,6 +309,59 @@ fn server_owns_life_state_no_self_respawn() {
 }
 
 #[test]
+fn a_teleport_waits_out_the_death_until_the_respawn_is_confirmed() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    let to = [1960.0, -2470.0, 13.6];
+    assert!(s.api().teleport(PlayerId(0), to, 0.0, 0).is_ok());
+    s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(1));
+
+    // Its client would end the death to move the corpse: neither form reaches a dead player.
+    kill(&mut s, addr(1));
+    let dead = Err(ApiError::PlayerNotAlive(PlayerId(0)));
+    assert_eq!(s.api().teleport(PlayerId(0), to, 0.0, 0), dead);
+    assert_eq!(s.api().teleport_to_ground(PlayerId(0), to, 0.0, 0), dead);
+
+    // Granted but unconfirmed, the client may not have the grant yet.
+    s.advance(MIN_RESPAWN_TIME);
+    assert!(
+        s.handle(Inbound::RespawnRequest, addr(1))
+            .iter()
+            .any(|sd| matches!(sd.packet, Outbound::RespawnPlayer { .. }))
+    );
+    assert_eq!(s.api().teleport(PlayerId(0), to, 0.0, 0), dead);
+
+    s.handle(
+        Inbound::PlayerSync {
+            seq: 2,
+            frame: test_frame(),
+        },
+        addr(1),
+    );
+    assert!(s.api().teleport(PlayerId(0), to, 0.0, 0).is_ok());
+}
+
+#[test]
+fn a_respawn_waits_for_the_ack_of_a_teleport_that_left_before_the_death() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    s.api()
+        .teleport(PlayerId(0), [1960.0, -2470.0, 13.6], 0.0, 0)
+        .expect("alive");
+    kill(&mut s, addr(1));
+    s.advance(MIN_RESPAWN_TIME);
+    let granted = |sends: &[Send]| {
+        sends
+            .iter()
+            .any(|sd| matches!(sd.packet, Outbound::RespawnPlayer { .. }))
+    };
+    // The dead client drops the teleport once it has it; on its way at the grant, it would move the respawned player.
+    assert!(!granted(&s.handle(Inbound::RespawnRequest, addr(1))));
+    s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(1));
+    assert!(granted(&s.handle(Inbound::RespawnRequest, addr(1))));
+}
+
+#[test]
 fn respawning_window_holds_dead_generation_until_confirmed() {
     let mut s = session();
     join(&mut s, addr(1)); // id 0
@@ -365,6 +418,48 @@ fn respawning_window_holds_dead_generation_until_confirmed() {
         }
         _ => panic!("expected one RemotePlayerSync"),
     }
+}
+
+#[test]
+fn a_death_reported_before_the_first_frame_of_the_respawn_ends_that_life() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    join(&mut s, addr(2)); // sees the deaths
+    let wasted = |sends: &[Send]| {
+        sends
+            .iter()
+            .any(|sd| matches!(sd.packet, Outbound::PlayerWasted { .. }) && sd.to == vec![addr(2)])
+    };
+    let life_of = |sends: &[Send]| {
+        sends.iter().find_map(|sd| match sd.packet {
+            Outbound::RespawnPlayer { life, .. } => Some(life),
+            _ => None,
+        })
+    };
+    kill(&mut s, addr(1));
+    s.advance(MIN_RESPAWN_TIME);
+    let first = life_of(&s.handle(Inbound::RespawnRequest, addr(1))).expect("granted");
+    // A repeated grant names the same life: a client that already started it drops the repeat.
+    assert_eq!(life_of(&s.handle(Inbound::RespawnRequest, addr(1))), Some(first));
+
+    // Killed on the spawn point before any frame of the new life arrived: its client applied the grant.
+    let report = Inbound::DeathReport {
+        event_id: 2,
+        weapon: 51,
+        anim_group: 0,
+        anim: 24,
+    };
+    assert!(wasted(&s.handle(report, addr(1))));
+    // A request now asks for the respawn from this death, not for the grant again.
+    assert_eq!(life_of(&s.handle(Inbound::RespawnRequest, addr(1))), None);
+    s.advance(MIN_RESPAWN_TIME);
+    let grant = s.handle(Inbound::RespawnRequest, addr(1));
+    assert_eq!(life_of(&grant), Some(first.wrapping_add(1)));
+    assert!(
+        grant
+            .iter()
+            .any(|sd| matches!(sd.packet, Outbound::PlayerSpawned { .. }) && sd.to == vec![addr(2)])
+    );
 }
 
 // The weapon-skill array sent to `a` for subject `subject_id` (None if none), from a batch of Sends.
@@ -983,6 +1078,7 @@ fn streaming_cost_at_full_server() {
                 clockwise: true,
                 variant: None,
                 dirt: None,
+                damage_proof: false,
             })
             .expect("vehicle");
             api.add_pickup(PickupSpec {

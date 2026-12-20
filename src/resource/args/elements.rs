@@ -1,6 +1,6 @@
 //! Arguments of labels, blips, objective markers, world markers, gang zones, checkpoints and colshapes.
 
-use mlua::{AnyUserData, Lua, Table};
+use mlua::{AnyUserData, Lua, Table, Value};
 
 use crate::protocol::{
     CHECKPOINT_AIR, CHECKPOINT_AIR_FINISH, CHECKPOINT_NORMAL, CHECKPOINT_RACE, CHECKPOINT_RACE_FINISH,
@@ -9,8 +9,8 @@ use crate::protocol::{
 use crate::resource::handles::vehicle_arg;
 use crate::sdk::{
     Attach, BlipParams, BuildingRemovalParams, CheckpointParams, ColshapeForm, DEFAULT_GANG_ZONE_ALPHA,
-    DEFAULT_LABEL_DRAW_DISTANCE, GangZoneParams, LabelParams, MarkerParams, SeaLevelParams, WorldGravityParams,
-    WorldMarkerParams, WorldScope,
+    DEFAULT_LABEL_DRAW_DISTANCE, GangZoneParams, LabelParams, MAX_POLYGON_POINTS, MarkerParams, SeaLevelParams,
+    WorldGravityParams, WorldMarkerParams, WorldScope,
 };
 
 use super::{icon_by_name, opt, opt_player, parse_pos, parse_scope, req};
@@ -54,7 +54,8 @@ pub(crate) fn parse_world_gravity(t: &Table) -> mlua::Result<WorldGravityParams>
 }
 
 /// `{kind = "sphere", x, y, z, radius}`, `{kind = "cylinder", x, y, z, radius, height}` with `x, y, z` the center of its
-/// base, or `{kind = "box", min_x, min_y, min_z, max_x, max_y, max_z}`; each also `virtual_world?, interior?`.
+/// base, `{kind = "box", min_x, min_y, min_z, max_x, max_y, max_z}` or `{kind = "polygon", points = {{x, y}, ...}, min_z,
+/// max_z}` with named `x` and `y`; each also `virtual_world?, interior?`.
 pub(crate) fn parse_colshape(t: &Table) -> mlua::Result<(ColshapeForm, WorldScope)> {
     Ok((parse_colshape_form(t)?, parse_scope(t)?))
 }
@@ -76,17 +77,38 @@ pub(crate) fn parse_colshape_form(t: &Table) -> mlua::Result<ColshapeForm> {
             min: point("min_x", "min_y", "min_z")?,
             max: point("max_x", "max_y", "max_z")?,
         },
+        "polygon" => ColshapeForm::Polygon {
+            points: parse_polygon_points(&req(t, "points")?)?,
+            min_z: req(t, "min_z")?,
+            max_z: req(t, "max_z")?,
+        },
         other => {
             return Err(mlua::Error::RuntimeError(format!(
-                "unknown colshape kind '{other}' (sphere/cylinder/box)"
+                "unknown colshape kind '{other}' (sphere/cylinder/box/polygon)"
             )));
         }
     };
     Ok(form)
 }
 
+// Stops one past the limit: `ColshapeForm::is_valid` refuses that many without the rest being read. A hole or another
+// key fails: reading up to the first nil would quietly drop the points after it.
+fn parse_polygon_points(points: &Table) -> mlua::Result<Vec<[f32; 2]>> {
+    let mut out = Vec::new();
+    for point in points.sequence_values::<Table>().take(MAX_POLYGON_POINTS + 1) {
+        let point = point?;
+        out.push([req(&point, "x")?, req(&point, "y")?]);
+    }
+    if out.len() <= MAX_POLYGON_POINTS && points.pairs::<Value, Value>().take(out.len() + 1).count() > out.len() {
+        return Err(mlua::Error::RuntimeError(
+            "colshape points must be a list without holes or other keys".into(),
+        ));
+    }
+    Ok(out)
+}
+
 /// A form as `parse_colshape_form` reads it.
-pub(crate) fn colshape_form_table(lua: &Lua, form: ColshapeForm) -> mlua::Result<Table> {
+pub(crate) fn colshape_form_table(lua: &Lua, form: &ColshapeForm) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     let point = |t: &Table, keys: [&str; 3], v: [f32; 3]| -> mlua::Result<()> {
         for (key, v) in keys.into_iter().zip(v) {
@@ -94,7 +116,7 @@ pub(crate) fn colshape_form_table(lua: &Lua, form: ColshapeForm) -> mlua::Result
         }
         Ok(())
     };
-    match form {
+    match *form {
         ColshapeForm::Sphere { center, radius } => {
             t.set("kind", "sphere")?;
             point(&t, ["x", "y", "z"], center)?;
@@ -110,6 +132,23 @@ pub(crate) fn colshape_form_table(lua: &Lua, form: ColshapeForm) -> mlua::Result
             t.set("kind", "box")?;
             point(&t, ["min_x", "min_y", "min_z"], min)?;
             point(&t, ["max_x", "max_y", "max_z"], max)?;
+        }
+        ColshapeForm::Polygon {
+            ref points,
+            min_z,
+            max_z,
+        } => {
+            t.set("kind", "polygon")?;
+            let list = lua.create_table_with_capacity(points.len(), 0)?;
+            for p in points {
+                let entry = lua.create_table_with_capacity(0, 2)?;
+                entry.set("x", p[0])?;
+                entry.set("y", p[1])?;
+                list.raw_push(entry)?;
+            }
+            t.set("points", list)?;
+            t.set("min_z", min_z)?;
+            t.set("max_z", max_z)?;
         }
     }
     Ok(t)

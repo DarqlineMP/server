@@ -28,10 +28,11 @@ use crate::event_dispatch;
 use crate::identity::Rotation;
 use crate::log_limit::SuppressedCounter;
 use crate::perf::{PerfCounters, StepKind};
-use crate::protocol::Inbound;
+use crate::protocol::{Inbound, QueryFields};
 use crate::query::{self, QueryInfo};
 use crate::resource::ResourceHost;
 use crate::roster::TickPart;
+use crate::sdk::Issuer;
 use crate::session::{CloseCode, Hello, Send, Session, datagrams};
 use crate::transport::{Hub as GameHub, Input as GameInput};
 use crate::transport::{SendStats, VoiceStats};
@@ -92,6 +93,9 @@ pub struct ServerLoop {
     resources: ResourceHost,
     config: ServerConfig,
     resources_dir: PathBuf,
+    /// The absolute forms of the server's folder and working directory; an answer to a player names paths relative to
+    /// them (`console::path_roots`).
+    path_roots: Vec<String>,
     rotations: Vec<Rotation>,
     control: ControlHub,
     suppressed_warnings: SuppressedCounter,
@@ -100,8 +104,9 @@ pub struct ServerLoop {
     tick_part: u32,
     /// Set by a step that asks the server to stop, with the reason.
     shutdown: Option<String>,
-    /// Resources whose folders are being read for a `resource start` or `reload`, by name.
-    loading: Vec<String>,
+    /// Resources whose folders are being read, by name, with whoever asked for each: the loop answers them when the read
+    /// comes back, or when it stops first.
+    loading: Vec<(String, console::Asker)>,
     loaded_tx: UnboundedSender<console::Loaded>,
     loaded_rx: UnboundedReceiver<console::Loaded>,
 }
@@ -128,6 +133,7 @@ impl ServerLoop {
             session: parts.session,
             resources: parts.resources,
             config: parts.config,
+            path_roots: console::path_roots(&parts.resources_dir),
             resources_dir: parts.resources_dir,
             rotations: parts.rotations,
             control: parts.control,
@@ -339,7 +345,7 @@ impl ServerLoop {
     fn query(&mut self, nonce: &[u8; crate::protocol::NONCE_LEN], len: usize, from: SocketAddr) {
         self.perf.received(1, len);
         let started = Instant::now();
-        let answer = self.query_answer(nonce);
+        let answer = self.query_answer(nonce, len);
         if self.game.answer_query(from, &answer) {
             self.perf.answered_query(answer.len());
         }
@@ -459,7 +465,7 @@ impl ServerLoop {
 
     /// A line of the local console: its answer goes to the log.
     fn console_line(&mut self, line: &str) {
-        self.step_as(|s| match s.run_console_line(line) {
+        self.step_as(|s| match s.run_console_line(line, &Issuer::Console) {
             Some(mut answer) => {
                 // Answered when the folder is read (`loaded`).
                 if let Some(load) = answer.load.take() {
@@ -479,7 +485,7 @@ impl ServerLoop {
     /// A console line of a tool in the process: its answer goes back to the tool, not to the log.
     fn console_request(&mut self, request: ConsoleRequest) {
         let ConsoleRequest { line, reply } = request;
-        self.step_as(|s| match s.run_console_line(&line) {
+        self.step_as(|s| match s.run_console_line(&line, &Issuer::Console) {
             Some(mut answer) => {
                 if let Some(load) = answer.load.take() {
                     s.begin_load(load, console::Asker::Tool(reply));
@@ -501,17 +507,25 @@ impl ServerLoop {
         });
     }
 
-    // The voice routes and what the control channel decided in the step. A console line an operator sent runs here, each
-    // as a step of its own, and may ask for the shutdown too.
+    // The voice routes and what the control channel decided in the step. A console line an operator or a player sent
+    // runs here, each as a step of its own, and may ask for the shutdown too.
     fn after_step(&mut self) {
         // Connections whose session ended, after the packets that told them why.
         for (to, code) in self.session.take_closing() {
             self.game.close(to, code);
         }
         loop {
+            let players = self.session.take_player_console();
             let pending = self.control.deliver(self.session.take_control_output());
-            if pending.is_empty() {
+            if players.is_empty() && pending.is_empty() {
                 break;
+            }
+            for request in players {
+                let started = Instant::now();
+                self.session.set_now(started);
+                let sends = self.run_player_console(request);
+                self.deliver(&sends);
+                self.perf.step(StepKind::Console, started.elapsed());
             }
             for output in pending {
                 let started = Instant::now();
@@ -533,6 +547,8 @@ impl ServerLoop {
     // Each resource gets its `resource_stop` and queues its last writes; dropping the host waits for every storage queue.
     async fn stop(mut self) {
         self.session.set_now(Instant::now());
+        // Before the resources stop and the control channel closes: a load's asker may be a resource or an operator.
+        self.end_loads();
         let sends = event_dispatch::shutdown(&mut self.session, &mut self.resources);
         self.deliver(&sends);
         self.game.flush_frames();
@@ -567,8 +583,9 @@ impl ServerLoop {
         self.load.busy(started.elapsed());
     }
 
-    fn query_answer(&mut self, nonce: &[u8; crate::protocol::NONCE_LEN]) -> Vec<u8> {
+    fn query_answer(&mut self, nonce: &[u8; crate::protocol::NONCE_LEN], request_len: usize) -> Vec<u8> {
         let mode = self.resources.mode_text();
+        let map = self.resources.map_text();
         let info = QueryInfo {
             server_version: env!("CARGO_PKG_VERSION"),
             minimum_client_version: "",
@@ -578,8 +595,14 @@ impl ServerLoop {
             max_players: u16::try_from(self.session.max_players()).unwrap_or(u16::MAX),
             password: self.session.password_required(),
             rotations: &self.rotations,
+            fields: QueryFields {
+                map: &map,
+                language: &self.config.language,
+                website: &self.config.website,
+                discord: &self.config.discord,
+            },
         };
-        query::answer(self.session.identity(), nonce, &info)
+        query::answer(self.session.identity(), nonce, request_len, &info)
     }
 
     // Closes the performance window and returns the report, one line per section.

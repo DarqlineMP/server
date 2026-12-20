@@ -1,19 +1,53 @@
 //! Weapons and damage: inventory, skills, drive-by, damage rules, explosions and fire.
 
-use crate::ids::PlayerId;
+use crate::ids::{PlayerId, VehicleId};
 use crate::protocol::pos_in_world;
 use crate::protocol::{
-    DRIVEBY_ON_FOOT, GAME_DAMAGE_MULTIPLIER, MAX_AREA, MAX_DRIVEBY_INTERVAL_MS, MAX_EXPLOSION_TYPE, MAX_WEAPON_AMMO,
-    MAX_WEAPON_SKILL, MIN_DRIVEBY_INTERVAL_MS, WEAPON_PROPERTIES, WEAPON_SKILL_COUNT, damage_multiplier_index,
-    damage_multiplier_ok, extinguish_radius_ok, fire_size_ok, is_valid_weapon_type, weapon_has_properties,
+    DRIVEBY_ON_FOOT, GAME_DAMAGE_MULTIPLIER, MAX_AREA, MAX_DRIVEBY_INTERVAL_MS, MAX_EXPLOSION_TYPE,
+    MAX_PROJECTILE_SPEED, MAX_WEAPON_AMMO, MAX_WEAPON_SKILL, MAX_WEAPON_TYPE, MIN_DRIVEBY_INTERVAL_MS,
+    WEAPON_PROPERTIES, WEAPON_ROCKET, WEAPON_ROCKET_HS, WEAPON_SKILL_COUNT, damage_multiplier_index,
+    damage_multiplier_ok, extinguish_radius_ok, fire_size_ok, is_server_projectile_weapon, is_valid_weapon_type,
+    weapon_has_properties,
 };
-use crate::roster::{DetonateError, EffectError, Grant, WeaponAction};
+use crate::roster::{DetonateError, EffectError, Grant, ProjectileLaunch, STEPS_PER_SECOND, WeaponAction};
 use crate::send::Send;
 use crate::weapons::{self, WeaponPropertyError};
 use crate::world_scope::WorldScope;
 
 use super::ServerApi;
 use super::error::ApiError;
+use super::lookup::{FindError, FindTarget, find_named};
+
+/// A weapon type as `weapon_info` describes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeaponInfo {
+    pub name: &'static str,
+    /// The inventory slot `give_weapon` puts it in; None for a type no player is given: the fist, a projectile, a
+    /// cause of damage.
+    pub slot: Option<usize>,
+}
+
+/// The name and slot of weapon type `weapon`: a weapon, the fist (0), a projectile of a weapon (19 ..= 21) or a cause
+/// of damage that `player_damage` and `player_death` report (49 ..= 54); None for any other type.
+pub fn weapon_info(weapon: u32) -> Option<WeaponInfo> {
+    Some(WeaponInfo {
+        name: weapons::name(weapon)?,
+        slot: weapons::slot_for(weapon),
+    })
+}
+
+/// The weapon a player can be given that a command argument names: digits alone are its type, other text a name
+/// compared by its letters and digits without case, the whole name first, then, for text with a letter, the part of
+/// exactly one name.
+pub fn find_weapon(text: &str) -> Result<u32, FindError> {
+    let givable = (0..=MAX_WEAPON_TYPE).filter(|&w| is_valid_weapon_type(w));
+    find_named(
+        FindTarget::Weapon,
+        text,
+        is_valid_weapon_type,
+        givable.filter_map(|w| Some((w, weapons::name(w)?.to_string()))),
+    )
+}
 
 /// Every weapon property a gamemode sets (`set_weapon_property`), in wire order.
 pub fn weapon_property_names() -> &'static [&'static str] {
@@ -31,6 +65,33 @@ pub struct EffectScope {
     pub virtual_world: Option<u32>,
     pub interior: Option<i32>,
 }
+
+/// A projectile the gamemode launches (`create_projectile`): `direction` of any length, `speed` in m/s, a heat-seeking
+/// rocket's `target`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProjectileSpec {
+    pub weapon: u32,
+    pub pos: [f32; 3],
+    pub direction: Option<[f32; 3]>,
+    pub speed: Option<f32>,
+    pub target: Option<VehicleId>,
+}
+
+/// The fastest a projectile of `create_projectile` starts, m/s.
+pub const MAX_PROJECTILE_START_SPEED: f32 = MAX_PROJECTILE_SPEED * STEPS_PER_SECOND;
+
+/// The speed a projectile starts at when none is given, m/s: a rocket's and a heat-seeking rocket's launch speed in the
+/// game; anything else is dropped.
+pub const fn default_projectile_speed(weapon: u32) -> f32 {
+    match weapon {
+        WEAPON_ROCKET => 20.0,
+        WEAPON_ROCKET_HS => 10.0,
+        _ => 0.0,
+    }
+}
+
+/// The direction a projectile without one takes: straight down, as a dropped one falls.
+const DROP_DIRECTION: [f32; 3] = [0.0, 0.0, -1.0];
 
 /// Fire size `create_fire` takes when none is given.
 pub const DEFAULT_FIRE_SIZE: f32 = 1.8;
@@ -171,6 +232,72 @@ impl ServerApi<'_> {
         }
         let scope = self.effect_scope(scope, creator)?;
         let result = self.roster.create_explosion(pos, kind, scope, creator.map(|id| id.0));
+        effect_sends(result, creator)
+    }
+
+    /// A projectile of the game's type `spec.weapon` (`is_server_projectile_weapon`) launched from `spec.pos` along
+    /// `spec.direction` at `spec.speed`: every spawned player in its scope creates it natively, so it flies, homes on a
+    /// heat-seeking rocket's `target` and blows up as the game's own. `creator`, a spawned player in that scope, is
+    /// credited with what it hurts. A rocket needs a direction; anything else without one drops straight down. A `scope`
+    /// field left out is the creator's, else the main world's.
+    pub fn create_projectile(
+        &mut self,
+        spec: ProjectileSpec,
+        scope: EffectScope,
+        creator: Option<PlayerId>,
+    ) -> Result<Vec<Send>, ApiError> {
+        let ProjectileSpec {
+            weapon,
+            pos,
+            direction,
+            speed,
+            target,
+        } = spec;
+        if !is_server_projectile_weapon(weapon) {
+            return Err(ApiError::InvalidProjectileType(weapon));
+        }
+        if !pos.iter().all(|v| v.is_finite()) || !pos_in_world(pos) {
+            return Err(ApiError::InvalidProjectilePosition);
+        }
+        let rocket = matches!(weapon, WEAPON_ROCKET | WEAPON_ROCKET_HS);
+        let direction = match direction {
+            Some(d) => {
+                let len = d.iter().map(|v| v * v).sum::<f32>().sqrt();
+                if !len.is_finite() || len <= f32::EPSILON {
+                    return Err(ApiError::InvalidProjectileDirection);
+                }
+                d.map(|v| v / len)
+            }
+            None if rocket => return Err(ApiError::InvalidProjectileDirection),
+            None => DROP_DIRECTION,
+        };
+        let speed = speed.unwrap_or(default_projectile_speed(weapon));
+        if !(0.0..=MAX_PROJECTILE_START_SPEED).contains(&speed) {
+            return Err(ApiError::InvalidProjectileSpeed(speed));
+        }
+        let scope = self.effect_scope(scope, creator)?;
+        let target = match target {
+            None => None,
+            Some(_) if weapon != WEAPON_ROCKET_HS => return Err(ApiError::ProjectileTargetNotHoming(weapon)),
+            Some(id) => {
+                let v = self.roster.vehicle(id.0).ok_or(ApiError::VehicleNotFound(id))?;
+                if v.scope != scope {
+                    return Err(ApiError::TargetInOtherWorld(id));
+                }
+                if v.wrecked {
+                    return Err(ApiError::VehicleWrecked(id));
+                }
+                Some((id.0, v.epoch))
+            }
+        };
+        let launch = ProjectileLaunch {
+            weapon: weapon as u8,
+            origin: pos,
+            velocity: direction.map(|v| v * speed / STEPS_PER_SECOND),
+            forward: if rocket { direction } else { [0.0; 3] },
+            target,
+        };
+        let result = self.roster.create_projectile(launch, scope, creator.map(|id| id.0));
         effect_sends(result, creator)
     }
 

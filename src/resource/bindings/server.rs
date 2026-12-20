@@ -1,7 +1,8 @@
-//! `dlmp` bindings: mode text, password, the world clock, the calendar, the player list scope and bans.
+//! `dlmp` bindings: mode and map text, password, the world clock, the calendar, the player list scope and bans.
 
 use super::*;
 use crate::resource::calendar;
+use crate::resource::registry::Registries;
 
 pub(super) fn install(
     lua: &Lua,
@@ -51,37 +52,27 @@ pub(super) fn install(
         })?,
     )?;
 
-    // dlmp.set_mode_text(text) -> true | nil, err / dlmp.mode_text() -> string. What the server list shows as the mode;
-    // the last setter holds it until it sets "" or stops. Not a session action, so a script may set it at load.
-    let reg = registries.clone();
-    dlmp.set(
-        "set_mode_text",
-        lua.create_function(move |lua, text: String| {
-            if !crate::query::valid_mode_text(&text) {
-                return actions::fail(
-                    lua,
-                    &format!(
-                        "mode text must be printable, without surrounding spaces and at most {} bytes",
-                        crate::protocol::MODE_TEXT_LEN
-                    ),
-                );
-            }
-            reg.borrow_mut().mode_text = (!text.is_empty()).then_some((id, text));
-            Ok((Value::Boolean(true), Value::Nil))
-        })?,
-    )?;
+    // dlmp.set_mode_text(text) / dlmp.set_map_text(text) -> true | nil, err, and dlmp.mode_text() / dlmp.map_text() ->
+    // string: what the server list shows as the mode and the map; the last setter holds each until it sets "" or stops.
+    // Not session actions, so a script may set them at load.
+    install_query_text(lua, dlmp, id, registries, "mode", crate::protocol::MODE_TEXT_LEN, |r| {
+        &mut r.mode_text
+    })?;
+    install_query_text(lua, dlmp, id, registries, "map", crate::protocol::MAP_TEXT_LEN, |r| {
+        &mut r.map_text
+    })?;
 
+    // dlmp.server_name() -> string and dlmp.max_players() -> integer: the name and the slots from the server config, as
+    // the server list shows them. Not session reads, so a script may read them at load.
     let reg = registries.clone();
     dlmp.set(
-        "mode_text",
-        lua.create_function(move |_, ()| {
-            Ok(reg
-                .borrow()
-                .mode_text
-                .as_ref()
-                .map(|(_, text)| text.clone())
-                .unwrap_or_default())
-        })?,
+        "server_name",
+        lua.create_function(move |_, ()| Ok(reg.borrow().server.name.clone()))?,
+    )?;
+    let reg = registries.clone();
+    dlmp.set(
+        "max_players",
+        lua.create_function(move |_, ()| Ok(reg.borrow().server.max_players))?,
     )?;
 
     // dlmp.set_server_password(text | nil) -> true | nil, err: what a new connection must prove it knows; nil or "" lets
@@ -121,6 +112,30 @@ pub(super) fn install(
         lua.create_function(move |lua, utc_offset_min: i32| {
             actions::act_deferred(lua, &ctx, |api| api.realtime_clock(utc_offset_min))
         })?,
+    )?;
+
+    // dlmp.clock_time() -> hour, minute: the world clock now, running or frozen
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "clock_time",
+        lua.create_function(move |_, ()| dispatch::read(&ctx, |api| api.clock_time()))?,
+    )?;
+
+    // The world weather: every player's unless it has its own (ADR 0010).
+    // dlmp.set_world_weather(weather) -> true | nil, err
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "set_world_weather",
+        lua.create_function(move |lua, weather: u8| {
+            actions::act_deferred(lua, &ctx, |api| api.set_world_weather(weather))
+        })?,
+    )?;
+
+    // dlmp.world_weather() -> integer
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "world_weather",
+        lua.create_function(move |_, ()| dispatch::read(&ctx, |api| api.world_weather()))?,
     )?;
 
     // dlmp.unix_time() -> integer: the calendar of the current step in unix seconds (ADR 0046)
@@ -227,4 +242,40 @@ fn calendar_fields(t: &Table) -> Result<calendar::Fields, String> {
         minute: field("minute", false)?,
         second: field("second", false)?,
     })
+}
+
+// `dlmp.set_<what>_text` and `dlmp.<what>_text` over one text slot of the registries.
+fn install_query_text(
+    lua: &Lua,
+    dlmp: &Table,
+    id: ResourceId,
+    registries: &SharedRegistries,
+    what: &'static str,
+    limit: usize,
+    slot: fn(&mut Registries) -> &mut Option<(ResourceId, String)>,
+) -> mlua::Result<()> {
+    let reg = registries.clone();
+    dlmp.set(
+        format!("set_{what}_text"),
+        lua.create_function(move |lua, text: String| {
+            if !crate::query::valid_text(&text, limit) {
+                return actions::fail(
+                    lua,
+                    &format!("{what} text must be printable, without surrounding spaces and at most {limit} bytes"),
+                );
+            }
+            *slot(&mut reg.borrow_mut()) = (!text.is_empty()).then_some((id, text));
+            Ok((Value::Boolean(true), Value::Nil))
+        })?,
+    )?;
+    let reg = registries.clone();
+    dlmp.set(
+        format!("{what}_text"),
+        lua.create_function(move |_, ()| {
+            Ok(slot(&mut reg.borrow_mut())
+                .as_ref()
+                .map(|(_, text)| text.clone())
+                .unwrap_or_default())
+        })?,
+    )
 }

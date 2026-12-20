@@ -92,6 +92,7 @@ impl Roster {
                         player: PlayerId(c.player.id),
                         name: name.to_owned(),
                         pressed: false,
+                        from_client: false,
                     }),
                 );
             }
@@ -172,6 +173,7 @@ impl Roster {
                 player: PlayerId(c.player.id),
                 name: action.name.clone(),
                 pressed,
+                from_client: true,
             }),
         );
         Ok(())

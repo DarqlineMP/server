@@ -89,7 +89,7 @@ fn hello_assigns_id_token_and_replies_to_sender() {
             assert_eq!(player_token, 1); // the first generation
             assert_eq!(time_hours, 12); // default clock is frozen noon; ServerHello carries current()
             assert_eq!(time_minutes, 0);
-            assert_eq!(weather, WORLD.weather);
+            assert_eq!(weather, crate::roster::DEFAULT_WEATHER);
             assert_eq!(
                 driveby_intervals,
                 [crate::protocol::DRIVEBY_ON_FOOT; crate::protocol::DRIVEBY_WEAPON_COUNT]
@@ -668,6 +668,7 @@ fn the_world_streams_around_the_camera_and_back_around_the_body() {
         clockwise: true,
         variant: None,
         dirt: None,
+        damage_proof: false,
     };
     let (VehicleId(near_body), _) = s
         .api()
@@ -715,6 +716,7 @@ fn sedan_at(s: &mut Session, x: f32) -> u32 {
         clockwise: true,
         variant: None,
         dirt: None,
+        damage_proof: false,
     };
     let (VehicleId(id), _) = s
         .api()
@@ -788,6 +790,7 @@ fn a_vehicle_spectate_needs_the_vehicle_in_the_spectators_world() {
         clockwise: true,
         variant: None,
         dirt: None,
+        damage_proof: false,
     };
     let (elsewhere, _) = s
         .api()
@@ -865,6 +868,7 @@ fn camera_way_vehicles(s: &mut Session) -> (u32, u32) {
         clockwise: true,
         variant: None,
         dirt: None,
+        damage_proof: false,
     };
     let (VehicleId(near_body), _) = s
         .api()
@@ -1143,6 +1147,181 @@ fn a_frozen_player_cannot_throw_or_detonate() {
 }
 
 #[test]
+fn a_cuffed_player_cannot_shoot_drive_throw_detonate_or_stealth_kill() {
+    let cuff = |s: &mut Session| {
+        s.api()
+            .set_special_action(PlayerId(0), SpecialAction::Cuffed)
+            .expect("cuffed");
+    };
+    let mut s = session();
+    let (_, _vic) = combat_pair(&mut s);
+    assert!(!s.handle(shot(1, 24), addr(1)).is_empty(), "armed and accepted");
+    cuff(&mut s);
+    assert!(s.handle(shot(2, 24), addr(1)).is_empty(), "the shot is dropped");
+
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    let vid = infernus_at_spawn(&mut s);
+    cuff(&mut s);
+    let denied = |sends: &[Send]| {
+        sends.iter().any(|sd| {
+            matches!(
+                sd.packet,
+                Outbound::VehicleOccupancy {
+                    kind: crate::protocol::OCCUPANCY_DENY,
+                    ..
+                }
+            )
+        })
+    };
+    assert!(denied(&request_enter(&mut s, addr(1), 1, vid, 0)), "not as the driver");
+    assert!(drain!(s, VehicleEnter).is_empty());
+    assert!(
+        !denied(&request_enter(&mut s, addr(1), 2, vid, 1)),
+        "as a passenger it asks"
+    );
+    assert_eq!(drain!(s, VehicleEnter).len(), 1);
+
+    let mut s = session();
+    thrower_pair(&mut s);
+    cuff(&mut s);
+    let sends = s.handle(throw(1, 0.5), addr(1));
+    assert_eq!(sends.len(), 1, "acked, not relayed");
+
+    let mut s = session();
+    satchel_thrower_pair(&mut s);
+    s.handle(throw_satchel(1), addr(1));
+    cuff(&mut s);
+    let sends = detonate(&mut s, 2, addr(1), true);
+    assert_eq!(sends.len(), 1, "acked only");
+
+    let mut s = session();
+    let (_, vic) = stealth_pair(&mut s);
+    cuff(&mut s);
+    let sends = handle_stealth(&mut s, stealth_request(1, 1, gen_of(vic)), addr(1));
+    assert!(
+        !sends
+            .iter()
+            .any(|sd| matches!(sd.packet, Outbound::RemoteStealthKill { .. })),
+        "the request is refused"
+    );
+}
+
+#[test]
+fn a_cuffed_passenger_keeps_the_cuffs_and_a_driver_cannot_take_them() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    let vid = infernus_at_spawn(&mut s);
+    s.api()
+        .put_player_in_vehicle(PlayerId(0), VehicleId(vid), 1)
+        .expect("passenger");
+    s.api()
+        .set_special_action(PlayerId(0), SpecialAction::Cuffed)
+        .expect("a passenger takes the cuffs");
+    assert!(matches!(
+        s.api().set_special_action(PlayerId(0), SpecialAction::Beer),
+        Err(ApiError::PlayerInVehicle(_))
+    ));
+    assert!(
+        matches!(
+            s.api().put_player_in_vehicle(PlayerId(0), VehicleId(vid), 0),
+            Err(ApiError::PlayerCuffed(_))
+        ),
+        "nor does the gamemode seat it as the driver"
+    );
+    s.api()
+        .set_special_action(PlayerId(0), SpecialAction::None)
+        .expect("uncuffed");
+    s.api()
+        .put_player_in_vehicle(PlayerId(0), VehicleId(vid), 0)
+        .expect("driver");
+    assert!(matches!(
+        s.api().set_special_action(PlayerId(0), SpecialAction::Cuffed),
+        Err(ApiError::PlayerInVehicle(_))
+    ));
+}
+
+#[test]
+fn busy_hands_neither_fire_nor_aim_and_relay_the_fists() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    join(&mut s, addr(2)); // id 1
+    s.place_for_test(&addr(2), test_frame().pos);
+    s.api().give_weapon(PlayerId(0), 24, 100, true).expect("armed");
+    let mut seq = 0;
+    let mut relayed = |s: &mut Session| {
+        seq += 1;
+        let frame = Frame {
+            keys: KEY_FIRE | KEY_AIM | 1,
+            weapon: 24,
+            ..test_frame()
+        };
+        s.handle(Inbound::PlayerSync { seq, frame }, addr(1))
+            .iter()
+            .find_map(|sd| match sd.packet {
+                Outbound::RemotePlayerSync { frame, .. } => Some((frame.keys, frame.weapon)),
+                _ => None,
+            })
+    };
+    assert_eq!(relayed(&mut s), Some((KEY_FIRE | KEY_AIM | 1, 24)), "free hands fire");
+    for action in [SpecialAction::Beer, SpecialAction::Cuffed, SpecialAction::Urinate] {
+        s.api().set_special_action(PlayerId(0), action).expect("special action");
+        assert_eq!(relayed(&mut s), Some((1, 0)), "{action:?}");
+    }
+}
+
+#[test]
+fn a_seat_ends_the_special_action_but_a_passenger_s_cuffs() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    let vid = infernus_at_spawn(&mut s);
+    let action = |s: &mut Session| s.api().player(PlayerId(0)).unwrap().special_action;
+    s.api()
+        .set_special_action(PlayerId(0), SpecialAction::Beer)
+        .expect("beer");
+    s.api()
+        .put_player_in_vehicle(PlayerId(0), VehicleId(vid), 1)
+        .expect("passenger");
+    assert_eq!(
+        action(&mut s),
+        SpecialAction::None,
+        "its client drops the bottle in the seat"
+    );
+    s.api().remove_player_from_vehicle(PlayerId(0)).expect("out");
+    s.api()
+        .set_special_action(PlayerId(0), SpecialAction::Cuffed)
+        .expect("cuffed");
+    s.api()
+        .put_player_in_vehicle(PlayerId(0), VehicleId(vid), 1)
+        .expect("passenger");
+    assert_eq!(action(&mut s), SpecialAction::Cuffed);
+}
+
+#[test]
+fn the_owner_cannot_take_its_cuffs_off() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    join(&mut s, addr(2)); // id 1
+    s.place_for_test(&addr(2), test_frame().pos);
+    s.api()
+        .set_special_action(PlayerId(0), SpecialAction::Cuffed)
+        .expect("cuffed");
+    let gone = Frame {
+        special_action: SPECIAL_ACTION_NONE,
+        special_rev: 1,
+        ..test_frame()
+    };
+    assert_eq!(
+        relayed_special(&mut s, 1, gone).map(|r| r.0),
+        Some(crate::protocol::SPECIAL_ACTION_CUFFED)
+    );
+    assert_eq!(
+        s.api().player(PlayerId(0)).unwrap().special_action,
+        SpecialAction::Cuffed
+    );
+}
+
+#[test]
 fn a_frozen_driver_cannot_fire_the_vehicle_or_work_its_controls() {
     let mut s = session();
     let (_, _vic) = combat_pair(&mut s);
@@ -1390,6 +1569,7 @@ fn a_frozen_train_driver_does_not_move_the_train() {
                 clockwise: true,
                 variant: None,
                 dirt: None,
+                damage_proof: false,
             },
             WorldScope::default(),
         )
@@ -1662,6 +1842,116 @@ fn only_the_owner_at_the_current_rev_ends_the_special_action() {
         ..test_frame()
     };
     assert_eq!(relayed_special(&mut s, 7, bad_thrust), None);
+}
+
+#[test]
+fn item_uses_count_once_a_second_and_beer_and_wine_make_the_player_drunk() {
+    use crate::protocol::{SPECIAL_ACTION_BEER, SPECIAL_ACTION_SPRUNK, SPECIAL_ACTION_WINE};
+    use crate::roster::{BEER_DRUNK_PER_SIP, SPECIAL_USE_INTERVAL, WINE_DRUNK_PER_SIP};
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    join(&mut s, addr(2)); // id 1
+    s.place_for_test(&addr(2), test_frame().pos);
+    let mut seq = 0;
+    // The relayed uses and the drunk level the owner was sent, for one frame of player 0.
+    let mut sync = |s: &mut Session, rev: u16, action: u8, uses: u8| {
+        seq += 1;
+        let out = s.handle(
+            Inbound::PlayerSync {
+                seq,
+                frame: Frame {
+                    special_action: action,
+                    special_rev: rev,
+                    special_uses: uses,
+                    ..test_frame()
+                },
+            },
+            addr(1),
+        );
+        let relayed = out.iter().find_map(|sd| match sd.packet {
+            Outbound::RemotePlayerSync { frame, .. } => Some(frame.special_uses),
+            _ => None,
+        });
+        let drunk = out.iter().find_map(|sd| match sd.packet {
+            Outbound::SetDrunkLevel { level, .. } if sd.to.contains(&addr(1)) => Some(level),
+            _ => None,
+        });
+        (relayed, drunk)
+    };
+    let drunk = |s: &mut Session| s.api().player(PlayerId(0)).unwrap().drunk_level;
+
+    assert_eq!(
+        sync(&mut s, 0, SPECIAL_ACTION_NONE, 3),
+        (Some(0), None),
+        "no item, no uses"
+    );
+    s.api()
+        .set_special_action(PlayerId(0), SpecialAction::Beer)
+        .expect("beer");
+    assert_eq!(
+        sync(&mut s, 0, SPECIAL_ACTION_BEER, 1),
+        (Some(0), None),
+        "a frame from before the set"
+    );
+    assert_eq!(
+        sync(&mut s, 1, SPECIAL_ACTION_BEER, 1),
+        (Some(1), Some(BEER_DRUNK_PER_SIP))
+    );
+    assert_eq!(
+        sync(&mut s, 1, SPECIAL_ACTION_BEER, 2),
+        (Some(1), None),
+        "a second sip within the interval waits"
+    );
+    s.advance(SPECIAL_USE_INTERVAL);
+    assert_eq!(
+        sync(&mut s, 1, SPECIAL_ACTION_BEER, 4),
+        (Some(4), Some(2 * BEER_DRUNK_PER_SIP)),
+        "the waiting uses count as one"
+    );
+    assert_eq!(drunk(&mut s), 2 * BEER_DRUNK_PER_SIP);
+
+    s.api()
+        .set_special_action(PlayerId(0), SpecialAction::Wine)
+        .expect("wine");
+    assert_eq!(
+        sync(&mut s, 2, SPECIAL_ACTION_WINE, 1),
+        (Some(1), Some(2 * BEER_DRUNK_PER_SIP + WINE_DRUNK_PER_SIP)),
+        "the count restarts with the action"
+    );
+    s.advance(SPECIAL_USE_INTERVAL);
+    s.api()
+        .set_special_action(PlayerId(0), SpecialAction::Sprunk)
+        .expect("sprunk");
+    assert_eq!(
+        sync(&mut s, 3, SPECIAL_ACTION_SPRUNK, 1),
+        (Some(1), None),
+        "Sprunk does not make one drunk"
+    );
+    s.advance(SPECIAL_USE_INTERVAL);
+    assert_eq!(
+        sync(&mut s, 3, SPECIAL_ACTION_BEER, 2),
+        (Some(1), None),
+        "a frame showing another item does not count"
+    );
+    s.api().set_drunk_level(PlayerId(0), 250).expect("drunk");
+    s.api()
+        .set_special_action(PlayerId(0), SpecialAction::Beer)
+        .expect("beer");
+    assert_eq!(
+        sync(&mut s, 4, SPECIAL_ACTION_BEER, 1),
+        (Some(1), Some(255)),
+        "up to 255"
+    );
+    s.advance(SPECIAL_USE_INTERVAL);
+    s.api().set_drunk_level(PlayerId(0), 0).expect("sober");
+    s.api()
+        .set_special_action(PlayerId(0), SpecialAction::Beer)
+        .expect("beer again");
+    assert_eq!(
+        sync(&mut s, 5, SPECIAL_ACTION_BEER, 1),
+        (Some(1), None),
+        "the same action again keeps the count: no sip is counted twice"
+    );
 }
 
 #[test]
@@ -2309,6 +2599,7 @@ fn death_surfaces_to_gamemode_once_per_accepted_death() {
             player: PlayerId(0),
             killer: None,
             actor: None,
+            world_weapon: None,
             weapon: 24,
             body_part: 0,
         }],

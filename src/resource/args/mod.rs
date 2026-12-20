@@ -25,7 +25,9 @@ pub(crate) use body::{
     parse_stream_source, player_stat, special_action_name, world_bounds,
 };
 pub(crate) use camera::{parse_screen_camera, spectate_actions};
-pub(crate) use dialogs::{DialogSpec, form_values_table, parse_dialog_spec, parse_menu, parse_offer, parse_table};
+pub(crate) use dialogs::{
+    DialogSpec, form_values_table, parse_dialog_spec, parse_menu, parse_offer, parse_redirect, parse_table,
+};
 pub(crate) use editing::{parse_edit, parse_studio_form, parse_studio_rows, parse_studio_state};
 pub(crate) use elements::{
     colshape_form_table, parse_blip, parse_building_removal, parse_checkpoint, parse_colshape, parse_colshape_form,
@@ -36,15 +38,19 @@ pub(crate) use hud::{
     game_hud_component, hud_target, parse_announcement, parse_gauge, parse_kill_feed, parse_notification,
     parse_progress, parse_speedometer, parse_status_line, parse_ui_theme, ui_theme_table,
 };
-pub(crate) use players::{life_state_name, message_runs, parse_message, parse_spawn, parse_teleport, player_name};
+pub(crate) use players::{
+    damage_proof_class, life_state_name, message_runs, parse_message, parse_spawn, parse_teleport, player_controls,
+    player_name,
+};
 pub(crate) use server::ip_arg;
 pub(crate) use vehicles::{
     parse_variant, parse_vehicle, parse_vehicle_damage, parse_vehicle_door, parse_winch, vehicle_damage_table,
     winch_name,
 };
-pub(crate) use weapons::{parse_explosion, parse_extinguish, parse_fire};
+pub(crate) use weapons::{parse_explosion, parse_extinguish, parse_fire, parse_projectile, parse_world_weapon};
 pub(crate) use world::{
-    bone_by_name, parse_actor, parse_effect, parse_effect_patch, parse_material_look, parse_object, parse_pickup,
+    bone_by_name, parse_actor, parse_effect, parse_effect_patch, parse_material_look, parse_near_scope, parse_object,
+    parse_pickup,
 };
 
 /// Lossy view of a NUL-padded fixed-width string field (animation lib/name readback).

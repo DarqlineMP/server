@@ -1,6 +1,7 @@
 //! `dlmp` bindings: vehicles, trains, trailers, remote control and jacking.
 
 use super::*;
+use crate::sdk::check_respawn_delay;
 
 pub(super) fn install(
     lua: &Lua,
@@ -40,23 +41,24 @@ pub(super) fn install(
         lua.create_function(move |_, ()| dispatch::read(&ctx, |api| api.vehicle_jacking()))?,
     )?;
 
-    // dlmp.create_vehicle({model, x, y, z, heading?, color1?, color2?, ...}) -> vehicle | nil, err
+    // dlmp.create_vehicle({model, x, y, z, heading?, color1?, color2?, respawn_delay?, ...}) -> vehicle | nil, err
     // The creating resource becomes the vehicle's cleanup owner: stop removes it.
     let ctx = dispatch.clone();
     let reg = registries.clone();
     dlmp.set(
         "create_vehicle",
         lua.create_function(move |lua, t: Table| {
-            let (spec, scope) = args::parse_vehicle(&t)?;
+            let (spec, scope, respawn_delay) = args::parse_vehicle(&t)?;
             let result = dispatch::access_deferred(&ctx, |api, sends| {
+                check_respawn_delay(respawn_delay).map_err(|e| e.to_string())?;
                 let created = match scope {
                     Some(s) => api.add_vehicle_scoped(spec, s),
                     None => api.add_vehicle(spec),
                 };
                 created
-                    .map(|(vid, v)| {
+                    .and_then(|(vid, v)| {
                         sends.extend(v);
-                        vid
+                        api.set_vehicle_respawn_delay(vid, respawn_delay).map(|()| vid)
                     })
                     .map_err(|e| e.to_string())
             })?;
@@ -127,6 +129,30 @@ pub(super) fn install(
             let vid = handles::vehicle_arg(&v)?;
             actions::act(lua, &ctx, |api| api.set_vehicle_rotation(vid, pitch, roll, heading))
         })?,
+    )?;
+
+    // dlmp.set_vehicle_respawn_delay(vehicle, seconds) -> true | nil, err  (0 = never)
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "set_vehicle_respawn_delay",
+        lua.create_function(move |lua, (v, seconds): (AnyUserData, u32)| {
+            let vid = handles::vehicle_arg(&v)?;
+            actions::act(lua, &ctx, |api| api.set_vehicle_respawn_delay(vid, seconds))
+        })?,
+    )?;
+
+    // dlmp.set_vehicle_respawn_point(vehicle, x, y, z, heading = 0) -> true | nil, err  (degrees)
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "set_vehicle_respawn_point",
+        lua.create_function(
+            move |lua, (v, x, y, z, heading): (AnyUserData, f32, f32, f32, Option<f32>)| {
+                let vid = handles::vehicle_arg(&v)?;
+                actions::act(lua, &ctx, |api| {
+                    api.set_vehicle_respawn_point(vid, [x, y, z], heading.unwrap_or(0.0))
+                })
+            },
+        )?,
     )?;
 
     // dlmp.set_vehicle_frozen(vehicle, frozen) -> true | nil, err
@@ -236,6 +262,36 @@ pub(super) fn install(
         })?,
     )?;
 
+    // dlmp.set_vehicle_landing_gear_down(vehicle, down) -> true | nil, err
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "set_vehicle_landing_gear_down",
+        lua.create_function(move |lua, (v, down): (AnyUserData, bool)| {
+            let vid = handles::vehicle_arg(&v)?;
+            actions::act(lua, &ctx, |api| api.set_vehicle_landing_gear_down(vid, down))
+        })?,
+    )?;
+
+    // dlmp.set_vehicle_turret(vehicle, yaw, pitch) -> true | nil, err  (degrees)
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "set_vehicle_turret",
+        lua.create_function(move |lua, (v, yaw, pitch): (AnyUserData, f32, f32)| {
+            let vid = handles::vehicle_arg(&v)?;
+            actions::act(lua, &ctx, |api| api.set_vehicle_turret(vid, yaw, pitch))
+        })?,
+    )?;
+
+    // dlmp.set_vehicle_moving_part(vehicle, position) -> true | nil, err  (0 at rest ..= 1)
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "set_vehicle_moving_part",
+        lua.create_function(move |lua, (v, position): (AnyUserData, f32)| {
+            let vid = handles::vehicle_arg(&v)?;
+            actions::act(lua, &ctx, |api| api.set_vehicle_moving_part(vid, position))
+        })?,
+    )?;
+
     // dlmp.set_vehicle_has_siren(vehicle, has) -> true | nil, err
     let ctx = dispatch.clone();
     dlmp.set(
@@ -243,6 +299,16 @@ pub(super) fn install(
         lua.create_function(move |lua, (v, has): (AnyUserData, bool)| {
             let vid = handles::vehicle_arg(&v)?;
             actions::act(lua, &ctx, |api| api.set_vehicle_has_siren(vid, has))
+        })?,
+    )?;
+
+    // dlmp.set_vehicle_damage_proof(vehicle, proof) -> true | nil, err
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "set_vehicle_damage_proof",
+        lua.create_function(move |lua, (v, proof): (AnyUserData, bool)| {
+            let vid = handles::vehicle_arg(&v)?;
+            actions::act(lua, &ctx, |api| api.set_vehicle_damage_proof(vid, proof))
         })?,
     )?;
 
@@ -482,6 +548,49 @@ pub(super) fn install(
         lua.create_function(move |_, model: u16| dispatch::read(&ctx, |api| api.vehicle_model_extras(model)))?,
     )?;
 
+    // dlmp.vehicle_model_info(model) -> { name, type, seats } | nil  (the models create_vehicle accepts). A resource
+    // model exists only while its resource runs, so it is known inside a dispatch; while the scripts load only the game's
+    // models are.
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "vehicle_model_info",
+        lua.create_function(move |lua, model: i64| {
+            let Ok(model) = u16::try_from(model) else {
+                return Ok(None);
+            };
+            let info = if dispatch::in_dispatch(&ctx) {
+                dispatch::read(&ctx, |api| api.vehicle_model_info(model))?
+            } else {
+                crate::sdk::game_vehicle_model_info(model)
+            };
+            let Some(info) = info else {
+                return Ok(None);
+            };
+            let t = lua.create_table()?;
+            t.set("name", info.name)?;
+            t.set("type", vehicle_kind_name(info.kind))?;
+            t.set("seats", info.seats)?;
+            Ok(Some(t))
+        })?,
+    )?;
+
+    // dlmp.find_vehicle_model(text?) -> model | nil, err  (a command argument: a model number or a name; the resource
+    // models as for vehicle_model_info)
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "find_vehicle_model",
+        lua.create_function(move |lua, text: Value| {
+            find_by_name(lua, text, crate::sdk::FindTarget::VehicleModel, |text| {
+                let found = if dispatch::in_dispatch(&ctx) {
+                    dispatch::read(&ctx, |api| api.find_vehicle_model(text))?
+                } else {
+                    crate::sdk::find_game_vehicle_model(text)
+                };
+                Ok(found.map(u32::from))
+            })
+        })?,
+    )?;
+
     // dlmp.repair_vehicle(vehicle) -> true | nil, err  (full health, no damage)
     let ctx = dispatch.clone();
     dlmp.set(
@@ -534,23 +643,35 @@ pub(super) fn install(
         })?,
     )?;
 
-    // dlmp.set_train_direction(train, clockwise) / dlmp.set_train_derailed(train, derailed) -> true | nil, err
-    for (name, derail) in [("set_train_direction", false), ("set_train_derailed", true)] {
+    // dlmp.set_train_direction(train, clockwise) / dlmp.set_train_derailed(train, derailed) /
+    // dlmp.set_train_derailable(train, derailable) -> true | nil, err
+    type TrainSwitch = fn(&mut crate::sdk::ServerApi<'_>, crate::sdk::VehicleId, bool) -> Result<Vec<Send>, ApiError>;
+    let switches: [(&str, TrainSwitch); 3] = [
+        ("set_train_direction", |api, vid, on| api.set_train_direction(vid, on)),
+        ("set_train_derailed", |api, vid, on| api.set_train_derailed(vid, on)),
+        ("set_train_derailable", |api, vid, on| api.set_train_derailable(vid, on)),
+    ];
+    for (name, switch) in switches {
         let ctx = dispatch.clone();
         dlmp.set(
             name,
             lua.create_function(move |lua, (v, on): (AnyUserData, bool)| {
                 let vid = handles::vehicle_arg(&v)?;
-                actions::act(lua, &ctx, |api| {
-                    if derail {
-                        api.set_train_derailed(vid, on)
-                    } else {
-                        api.set_train_direction(vid, on)
-                    }
-                })
+                actions::act(lua, &ctx, |api| switch(api, vid, on))
             })?,
         )?;
     }
+
+    // dlmp.set_train_position(train, meters, track?) -> true | nil, err  (at rest; without a track, on the one it is
+    // on)
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "set_train_position",
+        lua.create_function(move |lua, (v, meters, track): (AnyUserData, f32, Option<u8>)| {
+            let vid = handles::vehicle_arg(&v)?;
+            actions::act(lua, &ctx, |api| api.set_train_position(vid, meters, track))
+        })?,
+    )?;
 
     // dlmp.detach_trailer(trailer) -> true | nil, err
     let ctx = dispatch.clone();
@@ -592,6 +713,23 @@ pub(super) fn install(
         })?,
     )?;
     Ok(())
+}
+
+// The `type` of `dlmp.vehicle_model_info`.
+fn vehicle_kind_name(kind: crate::sdk::VehicleKind) -> &'static str {
+    use crate::sdk::VehicleKind;
+    match kind {
+        VehicleKind::Car => "car",
+        VehicleKind::MonsterTruck => "monster_truck",
+        VehicleKind::Quad => "quad",
+        VehicleKind::Helicopter => "helicopter",
+        VehicleKind::Plane => "plane",
+        VehicleKind::Boat => "boat",
+        VehicleKind::Train => "train",
+        VehicleKind::Bike => "bike",
+        VehicleKind::Bicycle => "bicycle",
+        VehicleKind::Trailer => "trailer",
+    }
 }
 
 // The value of handling property `index` from Lua: nil for the model's; abs and the steering flags take a boolean,

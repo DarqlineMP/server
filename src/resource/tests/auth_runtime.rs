@@ -191,6 +191,38 @@ fn a_waiting_connection_is_invisible_and_its_gameplay_input_is_dropped_until_acc
 }
 
 #[test]
+fn an_accepted_connection_gets_the_world_time_and_weather_set_while_it_waited() {
+    let mut h = gated();
+    start_with_probe(
+        &mut h,
+        AUTH,
+        r#"
+        dlmp.add_event_handler("player_auth", dlmp.root, function(p)
+            dlmp.set_timer(1000, 1, function() p:accept() end)
+        end)
+        "#,
+    );
+    let a = addr(1);
+    secret_of(&hello(&mut h, a, "neo"));
+    assert!(h.session.api().freeze_clock(21, 40).expect("freeze").is_empty());
+    assert!(h.session.api().set_world_weather(8).expect("weather").is_empty());
+
+    h.session.advance(Duration::from_millis(1100));
+    let sends = event_dispatch::after_timers(&mut h.session, &mut h.host);
+    let world: Vec<_> = sends
+        .iter()
+        .filter(|s| s.to == [a])
+        .filter_map(|s| match s.packet {
+            Outbound::AuthAccepted { .. } => Some("accepted".to_string()),
+            Outbound::SetTime { hours, minutes, .. } => Some(format!("time {hours}:{minutes}")),
+            Outbound::SetWeather { weather, .. } => Some(format!("weather {weather}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(world, ["accepted", "time 21:40", "weather 8"]);
+}
+
+#[test]
 fn a_rejected_connection_is_told_and_frees_its_slot_without_a_disconnect() {
     let mut h = gated();
     let (_, mode_log) = mode(&mut h);

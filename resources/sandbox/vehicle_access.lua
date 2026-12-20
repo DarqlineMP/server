@@ -1,21 +1,21 @@
 -- Who gets into a vehicle: a lock for one player, an objective marker for one player, a reservation.
 
 local own_vehicle = require("own_vehicles").own_vehicle
+local find_player = require("util").find_player
 local report = require("util").report
 
--- The player named by id in a command, or a message why there is none.
-local function target_player(player, id, usage)
-    local n = tonumber(id)
-    local target = n and dlmp.get_player(n)
-    if not target then
+-- The player a command argument names, or a message why there is none.
+local function target_player(player, who, usage)
+    if not who then
         player:send_message(usage)
+        return nil
     end
-    return target
+    return find_player(player, who)
 end
 
--- /lockfor <player id>: locks your vehicle for that player alone, or gives it the vehicle's own lock again.
-dlmp.add_command_handler("lockfor", function(player, id)
-    local target = target_player(player, id, "usage: /lockfor <player id>")
+-- /lockfor <player>: locks your vehicle for that player alone, or gives it the vehicle's own lock again.
+dlmp.add_command_handler("lockfor", function(player, who)
+    local target = target_player(player, who, "usage: /lockfor <player>")
     local vehicle = target and own_vehicle(player)
     if target and vehicle then
         local locked = not vehicle:is_locked_for(target)
@@ -27,9 +27,9 @@ dlmp.add_command_handler("lockfor", function(player, id)
     return true
 end)
 
--- /objective <player id>: shows or hides the objective marker over your vehicle to that player alone.
-dlmp.add_command_handler("objective", function(player, id)
-    local target = target_player(player, id, "usage: /objective <player id>")
+-- /objective <player>: shows or hides the objective marker over your vehicle to that player alone.
+dlmp.add_command_handler("objective", function(player, who)
+    local target = target_player(player, who, "usage: /objective <player>")
     local vehicle = target and own_vehicle(player)
     if target and vehicle then
         report(player, dlmp.set_vehicle_objective(vehicle, target, not vehicle:objective(target)))

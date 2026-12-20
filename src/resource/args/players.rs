@@ -2,6 +2,11 @@
 
 use mlua::{Table, Value};
 
+use crate::protocol::{
+    CONTROL_AIM, CONTROL_CROUCH, CONTROL_ENTER_EXIT, CONTROL_FIRE, CONTROL_JUMP, CONTROL_SPRINT, CONTROL_VEHICLE_FIRE,
+    CONTROL_WEAPON_SWITCH, CONTROLS_ALL,
+};
+use crate::protocol::{DAMAGE_PROOF_ALL, DAMAGE_PROOF_ENVIRONMENT, DAMAGE_PROOF_PLAYERS};
 use crate::sdk::{PlayerLifeState, PlayerView};
 use crate::spawn::SpawnPoint;
 
@@ -28,6 +33,34 @@ pub(crate) fn parse_message(message: &Value) -> mlua::Result<Vec<(String, Option
 /// Borrows parsed runs for `ServerApi::send_message_segments`.
 pub(crate) fn message_runs(runs: &[(String, Option<u32>)]) -> Vec<(&str, Option<u32>)> {
     runs.iter().map(|(text, color)| (text.as_str(), *color)).collect()
+}
+
+/// The damage protection classes a `DamageProofClass` name stands for; an unknown name raises a Lua error.
+pub(crate) fn damage_proof_class(name: &str) -> mlua::Result<u8> {
+    match name {
+        "players" => Ok(DAMAGE_PROOF_PLAYERS),
+        "environment" => Ok(DAMAGE_PROOF_ENVIRONMENT),
+        "all" => Ok(DAMAGE_PROOF_ALL),
+        _ => Err(mlua::Error::runtime(format!(
+            "unknown damage protection class '{name}'"
+        ))),
+    }
+}
+
+/// The controls a `PlayerControl` name stands for; an unknown name raises a Lua error.
+pub(crate) fn player_controls(name: &str) -> mlua::Result<u16> {
+    match name {
+        "fire" => Ok(CONTROL_FIRE),
+        "aim" => Ok(CONTROL_AIM),
+        "weapon_switch" => Ok(CONTROL_WEAPON_SWITCH),
+        "enter_exit" => Ok(CONTROL_ENTER_EXIT),
+        "sprint" => Ok(CONTROL_SPRINT),
+        "jump" => Ok(CONTROL_JUMP),
+        "crouch" => Ok(CONTROL_CROUCH),
+        "vehicle_fire" => Ok(CONTROL_VEHICLE_FIRE),
+        "all" => Ok(CONTROLS_ALL),
+        _ => Err(mlua::Error::runtime(format!("unknown player control '{name}'"))),
+    }
 }
 
 pub(crate) fn player_name(view: &PlayerView) -> String {

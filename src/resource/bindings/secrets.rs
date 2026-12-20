@@ -1,14 +1,17 @@
-//! `dlmp.hash_password`, `dlmp.verify_password`, `dlmp.totp_secret`, `dlmp.totp_verify`, `dlmp.seal`, `dlmp.unseal` and
-//! `dlmp.random_token`: what a resource that keeps logins needs, so no cryptography is written in Lua. A password job
-//! runs on the server's password worker and answers through a callback.
+//! `dlmp.hash_password`, `dlmp.verify_password`, `dlmp.verify_legacy_password`, `dlmp.totp_secret`, `dlmp.totp_verify`,
+//! `dlmp.seal`, `dlmp.unseal` and `dlmp.random_token`: what a resource that keeps logins needs, so no cryptography is
+//! written in Lua. A password job runs on the server's password worker and answers through a callback.
 
 use mlua::{Function, IntoLua, Lua, Table, Value};
 
 use crate::resource::ResourceId;
 use crate::resource::actions::{self, fail, ok_true};
+use crate::resource::args::req;
 use crate::resource::dispatch::{self, SharedDispatch};
 use crate::resource::registry::{SecretCall, SharedRegistries};
-use crate::secrets::{self, MAX_PASSWORD_LEN, MAX_SEALED_TEXT_LEN, MAX_TOKEN_BYTES};
+use crate::secrets::{
+    self, LegacyDigest, LegacyHash, MAX_LEGACY_SALT_LEN, MAX_PASSWORD_LEN, MAX_SEALED_TEXT_LEN, MAX_TOKEN_BYTES,
+};
 
 /// Password jobs one resource may have waiting.
 const MAX_PENDING: usize = 64;
@@ -56,6 +59,35 @@ fn password_ok(password: &mlua::LuaString) -> Option<String> {
     (1..=MAX_PASSWORD_LEN).contains(&text.len()).then(|| text.to_string())
 }
 
+// The stored hash `t` describes. A scheme it does not name, or a salt for a hash that holds its own, is a Lua error.
+fn legacy_hash(t: &Table) -> mlua::Result<LegacyHash> {
+    let scheme: String = req(t, "scheme")?;
+    // Bytes that are not UTF-8 are not of any scheme's form either: they never match, like any other malformed hash.
+    let hash: mlua::LuaString = req(t, "hash")?;
+    let hash = String::from_utf8_lossy(&hash.as_bytes()).into_owned();
+    let salt: Option<mlua::LuaString> = t.get("salt")?;
+    let salt_first: Option<bool> = t.get("salt_first")?;
+    let algorithm = match scheme.as_str() {
+        "bcrypt" if salt.is_some() || salt_first.is_some() => {
+            return Err(mlua::Error::runtime("a bcrypt hash holds its own salt"));
+        }
+        "bcrypt" => return Ok(LegacyHash::Bcrypt(hash)),
+        "whirlpool" => LegacyDigest::Whirlpool,
+        "sha256" => LegacyDigest::Sha256,
+        "md5" => LegacyDigest::Md5,
+        other => return Err(mlua::Error::runtime(format!("unknown password scheme {other:?}"))),
+    };
+    if salt_first.is_some() && salt.is_none() {
+        return Err(mlua::Error::runtime("salt_first needs a salt"));
+    }
+    Ok(LegacyHash::Digest {
+        algorithm,
+        hex: hash,
+        salt: salt.map(|salt| salt.as_bytes().to_vec()).unwrap_or_default(),
+        salt_first: salt_first.unwrap_or(false),
+    })
+}
+
 pub(crate) fn install(
     lua: &Lua,
     dlmp: &Table,
@@ -89,6 +121,30 @@ pub(crate) fn install(
                 };
                 submit(lua, &reg, resource, callback, |s, ticket| {
                     s.verify(ticket, password, hash)
+                })
+            },
+        )?,
+    )?;
+
+    // dlmp.verify_legacy_password(password, legacy, fn(matches)): whether `password` is the one another server's stored
+    // hash was made of. The password is bytes, not text: an old server hashed the bytes of its own code page.
+    let reg = registries.clone();
+    dlmp.set(
+        "verify_legacy_password",
+        lua.create_function(
+            move |lua, (password, legacy, callback): (mlua::LuaString, Table, Function)| {
+                let hash = legacy_hash(&legacy)?;
+                let password = password.as_bytes().to_vec();
+                if !(1..=MAX_PASSWORD_LEN).contains(&password.len()) {
+                    return fail(lua, "a password is 1..256 bytes");
+                }
+                if let LegacyHash::Digest { salt, .. } = &hash
+                    && salt.len() > MAX_LEGACY_SALT_LEN
+                {
+                    return fail(lua, "a salt is at most 256 bytes");
+                }
+                submit(lua, &reg, resource, callback, |s, ticket| {
+                    s.verify_legacy(ticket, password, hash)
                 })
             },
         )?,

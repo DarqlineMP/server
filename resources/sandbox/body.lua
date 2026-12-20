@@ -116,3 +116,27 @@ dlmp.add_command_handler("freeze", function(player, seconds)
     end)
     return true
 end)
+
+local CONTROLS = {
+    fire = true,
+    aim = true,
+    weapon_switch = true,
+    enter_exit = true,
+    sprint = true,
+    jump = true,
+    crouch = true,
+    vehicle_fire = true,
+    all = true,
+}
+
+-- /control <name> <0|1> disables one of the caller's controls or enables it again.
+dlmp.add_command_handler("control", function(player, name, on)
+    if CONTROLS[name] and (on == "0" or on == "1") then
+        report(player, player:set_control_enabled(name, on == "1"))
+    else
+        player:send_message(
+            "usage: /control <fire|aim|weapon_switch|enter_exit|sprint|jump|crouch|vehicle_fire|all> <0|1>"
+        )
+    end
+    return true
+end)

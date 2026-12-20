@@ -52,14 +52,25 @@ impl Inbound {
         match id {
             PKT_ENTITY_EDIT => {
                 let mut r = Reader::new(payload);
+                let (event_id, action, kind, id, rev) = (r.u32()?, r.u8()?, r.u8()?, r.u32()?, r.u32()?);
+                let (pos, rot) = (r.vec3()?, r.vec3()?);
+                let (total, first, count) = (r.u16()?, r.u16()?, r.u8()?);
+                let part = (0..count)
+                    .map(|_| Some([r.f32()?, r.f32()?]))
+                    .collect::<Option<Vec<[f32; 2]>>>()?;
+                // Only a colshape's commit carries points.
+                if total != 0 && (action != EDIT_COMMIT || kind != EDIT_KIND_COLSHAPE) {
+                    return None;
+                }
                 let packet = Inbound::EntityEdit {
-                    event_id: r.u32()?,
-                    action: r.u8()?,
-                    kind: r.u8()?,
-                    id: r.u32()?,
-                    rev: r.u32()?,
-                    pos: r.vec3()?,
-                    rot: r.vec3()?,
+                    event_id,
+                    action,
+                    kind,
+                    id,
+                    rev,
+                    pos,
+                    rot,
+                    points: EditPoints::new(total, first, &part)?,
                 };
                 r.finish(packet)
             }
@@ -86,6 +97,7 @@ impl Inbound {
                 rev,
                 pos,
                 rot,
+                ref points,
             } => {
                 let mut b = Writer::new(PKT_ENTITY_EDIT);
                 b.put(event_id);
@@ -95,6 +107,13 @@ impl Inbound {
                 b.put(rev);
                 for v in pos.iter().chain(rot.iter()) {
                     b.put(v);
+                }
+                b.put(points.points);
+                b.put(points.first);
+                b.u8(points.count);
+                for point in points.part() {
+                    b.put(point[0]);
+                    b.put(point[1]);
                 }
                 b.finish()
             }
@@ -1278,6 +1297,57 @@ pub enum StudioValue {
     Number(f64),
     Toggle(bool),
     Text(StudioText<STUDIO_TEXT_LEN>),
+}
+
+/// The points of a polygon colshape an `EntityEdit` commit carries, held in place: a part of `count` from index `first`
+/// of `points` in all, as `colshape_points_ok` takes them; none on every other `EntityEdit`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EditPoints {
+    points: u16,
+    first: u16,
+    count: u8,
+    part: [[f32; 2]; COLSHAPE_PART_POINTS],
+}
+
+impl Default for EditPoints {
+    fn default() -> Self {
+        Self {
+            points: 0,
+            first: 0,
+            count: 0,
+            part: [[0.0; 2]; COLSHAPE_PART_POINTS],
+        }
+    }
+}
+
+impl EditPoints {
+    /// None when `colshape_points_ok` refuses them.
+    pub fn new(points: u16, first: u16, part: &[[f32; 2]]) -> Option<Self> {
+        if !colshape_points_ok(points, first, part.len()) {
+            return None;
+        }
+        let mut out = Self {
+            points,
+            first,
+            count: part.len() as u8,
+            ..Self::default()
+        };
+        out.part[..part.len()].copy_from_slice(part);
+        Some(out)
+    }
+
+    /// The points of the polygon in all; 0 without any.
+    pub fn points(&self) -> u16 {
+        self.points
+    }
+
+    pub fn first(&self) -> u16 {
+        self.first
+    }
+
+    pub fn part(&self) -> &[[f32; 2]] {
+        &self.part[..usize::from(self.count)]
+    }
 }
 
 /// The models of a `search` action, held in place.

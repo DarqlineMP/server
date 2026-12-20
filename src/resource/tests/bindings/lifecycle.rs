@@ -509,3 +509,98 @@ fn every_destroy_drops_the_owner_record_also_for_an_entity_already_gone() {
     assert!(eval(&mut h, "return destroy_all(true)"));
     assert!(h.host.registries.borrow().owned.of(id).is_empty());
 }
+
+#[test]
+fn a_resource_lists_its_own_live_entities_and_nothing_after_a_stop() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    let script = r#"
+            local kinds = { "objects", "actors", "pickups", "labels", "blips", "objective_markers", "world_markers",
+                "gang_zones", "checkpoints", "colshapes", "weapons", "sounds", "effects", "teams", "voice_channels",
+                "building_removals" }
+            function make()
+                local p = dlmp.get_player(0)
+                local base = assert(dlmp.create_object({ model = 3095, x = 0, y = 0, z = 3 }))
+                made = {
+                    objects = { base, assert(dlmp.create_object({ model = 1225, x = 4, y = 0, z = 3 })) },
+                    actors = { assert(dlmp.create_actor({ model = 28, x = 0, y = 0, z = 3 })) },
+                    pickups = { assert(dlmp.create_pickup({ model = 1240, x = 0, y = 0, z = 3 })) },
+                    labels = { assert(dlmp.create_label({ text = "shop", x = 0, y = 0, z = 0 })) },
+                    blips = { assert(dlmp.create_blip({ x = 1, y = 2, z = 3, icon = 7 })) },
+                    objective_markers = { assert(dlmp.create_objective_marker({ x = 1, y = 2, z = 3 })) },
+                    world_markers = { assert(dlmp.create_world_marker({ x = 1, y = 2, z = 3 })) },
+                    gang_zones = { assert(dlmp.create_gang_zone({ min_x = 1, min_y = 2, max_x = 3, max_y = 4 })) },
+                    checkpoints = { assert(dlmp.create_checkpoint({ player = p, x = 1, y = 2, z = 3 })) },
+                    colshapes = { assert(dlmp.create_colshape({ kind = "cylinder", x = 0, y = 0, z = 0, radius = 4,
+                        height = 6 })) },
+                    weapons = { assert(dlmp.create_weapon({ weapon = 31, x = 0, y = 0, z = 3 })) },
+                    sounds = { assert(dlmp.create_sound({ url = "https://radio.example.com/a.mp3", x = 0, y = 0, z = 3 })) },
+                    effects = { assert(dlmp.create_effect({ effect = "smoke", x = 0, y = 0, z = 3 })) },
+                    teams = { assert(dlmp.create_team({ name = "Red" })) },
+                    voice_channels = { assert(dlmp.create_voice_channel({ name = "Radio" })) },
+                    building_removals = { assert(dlmp.remove_buildings({ model = 3095, x = 0, y = 0, z = 0,
+                        radius = 10 })) },
+                }
+                -- Goes with its parent; its owner record stays until the stop.
+                child = assert(dlmp.create_object({ model = 1225, attach_to = base, z = 1 }))
+                table.insert(made.objects, child)
+                return true
+            end
+            function counts()
+                local out = {}
+                for _, kind in ipairs(kinds) do
+                    out[#out + 1] = #dlmp[kind]()
+                end
+                return table.concat(out, " ")
+            end
+            function listed_as_made()
+                for _, kind in ipairs(kinds) do
+                    local list = dlmp[kind]()
+                    assert(#list == #made[kind], kind .. ": " .. #list)
+                    for i, e in ipairs(list) do
+                        assert(e == made[kind][i], kind .. " " .. i)
+                    end
+                end
+                return true
+            end
+            function destroy_some()
+                assert(dlmp.destroy_object(made.objects[1]) and dlmp.destroy_label(made.labels[1]))
+                local objects = dlmp.objects()
+                return #objects == 1 and objects[1] == made.objects[2] and #dlmp.labels() == 0
+            end
+        "#;
+    let counts = |h: &mut Harness, id| {
+        h.run_in_dispatch(|h| {
+            h.vm_of(id)
+                .expect("vm")
+                .load("return counts()")
+                .eval::<String>()
+                .expect("counts")
+        })
+        .0
+    };
+    let none = "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0";
+    let (a, _) = start_with_probe(&mut h, "a", script);
+    let (b, _) = start_with_probe(&mut h, "b", script);
+    assert_eq!(counts(&mut h, a), none);
+
+    assert!(eval(&mut h, a, "return make()"));
+    assert_eq!(counts(&mut h, a), "3 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1");
+    assert_eq!(counts(&mut h, b), none, "another resource's entities are not listed");
+    assert!(eval(&mut h, b, "return make()"));
+    assert!(eval(&mut h, a, "return listed_as_made()"));
+    assert!(eval(&mut h, b, "return listed_as_made()"));
+    assert!(
+        eval(&mut h, a, "return destroy_some()"),
+        "the child went with its parent"
+    );
+
+    h.run_in_dispatch(|h| h.stop_resource(a)).0.expect("stopped");
+    assert!(
+        !h.host.registries.borrow().owned.holds_any(a),
+        "a stop drops the owner records"
+    );
+    let (a, _) = start_with_probe(&mut h, "a", script);
+    assert_eq!(counts(&mut h, a), none, "a stop takes the entities along");
+    assert!(eval(&mut h, b, "return listed_as_made()"));
+}

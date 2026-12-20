@@ -1,6 +1,7 @@
 # The server holds movement to plausible limits; the game mode decides on suspicion
 
-Status: Accepted (2026-11-02)
+Status: Accepted (2026-11-02); revised 2026-12-16: a carrier is the one the player names in its frames
+([ADR 0128](0128-standing-on-moving-vehicles-and-objects.md)).
 
 ## Context
 
@@ -16,8 +17,10 @@ punishes an honest player on a lagging connection.
   budget is clamped to the limit; every check and the relay to other players see the clamped position, and the body
   catches up with the claim at the limit's speed. A false positive is brief and clears itself. Falling is free.
 - **Movement the server caused or expects is credited.** Server teleports, spawns and seating move the body without
-  counting against the limit; a vehicle exit, an explosion, a moving carrier (a vehicle roof, a moving object, a towing
-  vehicle) and a network stall each lend speed or time for a bounded while.
+  counting against the limit; a vehicle exit, an explosion, a towing vehicle and a network stall each lend speed or time
+  for a bounded while. A carrier (a vehicle roof, a train, a moving object) lends its speed while the player stands on
+  it, as the player names it in its frames and the server checks it, and for a while after the player leaves it
+  ([ADR 0128](0128-standing-on-moving-vehicles-and-objects.md)).
 - **No correction goes to the client.** A cheating client only fools itself; the protocol and the client stay as they
   are.
 - **What cannot be decided deterministically becomes the `player_suspicion` event.** It carries a class (`teleport`,

@@ -73,8 +73,10 @@ fn frame() -> Frame {
         jet_stop: true,
         jet_strafe: -0.5,
         jet_angle: 1.25,
+        special_uses: 0,
         aim_target: 3,
         physics_rev: 9,
+        carrier: None,
         vital_rev: 7,
         damage_seq: 11,
     }

@@ -149,7 +149,6 @@ fn checkpoint_to_lua(lua: &Lua, c: &MapCheckpoint) -> mlua::Result<Table> {
 struct MapVehicleEntry {
     id: String,
     vehicle: VehicleId,
-    respawn_delay: u32,
     attrs: toml::Table,
 }
 
@@ -350,7 +349,6 @@ impl UserData for LuaMap {
                         ctx: this.ctx.clone(),
                     },
                 )?;
-                entry.raw_set("respawn_delay", loaded.respawn_delay)?;
                 entry.raw_set("attrs", table_to_lua(lua, &loaded.attrs)?)?;
                 list.raw_set(list.raw_len() + 1, entry)?;
             }
@@ -444,7 +442,6 @@ impl UserData for LuaMap {
                     this.vehicles.borrow_mut().push(MapVehicleEntry {
                         id,
                         vehicle,
-                        respawn_delay: v.respawn_delay,
                         attrs: v.attrs.clone(),
                     });
                     lua.create_userdata(LuaVehicle { id: vehicle, ctx })?
@@ -754,7 +751,6 @@ pub(super) fn install(
                     .map(|(v, vehicle)| MapVehicleEntry {
                         id: v.id.clone(),
                         vehicle,
-                        respawn_delay: v.respawn_delay,
                         attrs: v.attrs.clone(),
                     })
                     .collect();

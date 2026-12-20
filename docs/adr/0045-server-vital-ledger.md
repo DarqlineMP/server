@@ -1,6 +1,6 @@
 # The server keeps each life's health; the victim confirms the hit
 
-Status: Accepted (2026-11-04)
+Status: Accepted (2026-11-04); revised 2026-12-19: the server credits no damage of a class the player is protected from.
 
 ## Context
 
@@ -136,8 +136,9 @@ melee, fire, spray, extinguisher, explosion and the Predator's guns.
 ### Death by the ledger
 
 The server commits the death itself when the ledger's health reaches 0 (by a report, a frame or `set_health(0)`), on an
-accepted vehicle explosion for its occupants (except the killer's teammates while friendly fire is off: their clients
-refuse its damage), and on an accepted stealth kill. It waits for the victim's `DeathReport` for 2 × RTT + 1 s (RTT
+accepted vehicle explosion for its occupants (except the killer's teammates while friendly fire is off and the occupants
+protected from the explosion's class ([ADR 0133](0133-damage-protection-of-players.md)): their clients refuse its
+damage), and on an accepted stealth kill. It waits for the victim's `DeathReport` for 2 × RTT + 1 s (RTT
 counted up to 1 s) from the moment the server counted the death; a stealth kill adds 10 s, because its paired animation
 can take that long to start. Without a `DeathReport` in time the server commits the death itself: `player_death` with
 the killer from the last damage, [`PlayerWasted`](../protocol/player.md#playerwasted-0x1c) with a default pose to
@@ -176,6 +177,7 @@ checked without a collision world.
 | Gamemode commands (`set_*`, `add_*`, `create_explosion`, `create_fire`) | value and revision; creator of the cause | — | — | canonical |
 | Healing by the game itself, without the server (if any) | — | — | — | the raise is cut and flagged |
 | Friendly fire | the damage group | — | — | refused on both clients and on the server |
+| Damage protection ([ADR 0133](0133-damage-protection-of-players.md)) | the protected classes | — | — | refused on both clients and on the server |
 
 ### Trust in fields
 

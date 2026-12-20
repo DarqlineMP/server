@@ -18,7 +18,7 @@ use crate::protocol::{
     DEFAULT_DEATH_POSE, FRAME_KEYS, Frame, MAX_WEAPON_STATE, NO_AIM_TARGET, Outbound, REPLAYED_KEYS, is_death_pose,
 };
 use crate::roster::PICKUP_TOUCH_RADIUS;
-use crate::roster::{Flood, FrameSubject, TouchOutcome, frame_plausible};
+use crate::roster::{Flood, FrameSubject, TouchOutcome, drunk_per_use, frame_plausible};
 use crate::session::{Send, Session};
 use crate::vitals::RAISE_MARGIN;
 
@@ -57,7 +57,8 @@ impl Session {
         }
         let now = self.roster.now();
         let seat_pos = self.roster.frozen_seat_pos(from);
-        let (seat, carrier) = self.roster.movement_context(from, seq, &frame, now);
+        let (seat, carried) = self.roster.movement_context(from, seq, &frame, now);
+        let seat_of = self.roster.vehicle_seat_at(from);
         // validate() finds the session and refreshes its liveness; the relay is stamped with the server's own
         // (alive, death_epoch). A frame alone neither kills nor revives the player: it only confirms a respawn the
         // server granted.
@@ -74,6 +75,7 @@ impl Session {
             aim_claim,
             suspicion,
             relayed_count,
+            drunk_raise,
             mut frame,
         ) = {
             let Some(client) = self.roster.validate(from) else {
@@ -91,15 +93,44 @@ impl Session {
             }
             sanitize_relayed_fields(&mut frame);
             client.player.hold_frozen(&mut frame, seat_pos);
+            client.player.hold_busy_hands(&mut frame);
+            client.player.hold_disabled_controls(&mut frame);
+            // A body on a carrier the server took stands where the server's carrier puts it (ADR 0128).
+            frame.carrier = carried.map(|c| c.carrier);
+            if let Some(c) = carried {
+                frame.pos = c.pos;
+            }
             // A seated body goes where its vehicle does: the driver's bounds hold that.
             if seat.is_none() {
+                let carried_to = frame.pos;
                 client.player.hold_world_bounds(&mut frame);
+                if frame.pos != carried_to {
+                    frame.carrier = None;
+                }
             }
             let pause_edge = client.player.hold_paused(&mut frame, now);
             client.player.settle_physics(frame.physics_rev, now);
-            let moved = client.check_movement(&mut frame, seat, carrier, now);
+            let warp_held = client.player.held_by_warp();
+            let carrier_speed = carried.filter(|_| frame.carrier.is_some()).map_or(0.0, |c| c.speed);
+            let taken = frame.carrier;
+            let checked_from = frame.pos;
+            let moved = client.check_movement(&mut frame, seat, carrier_speed, now);
+            // A body the check held back is not where its carrier puts it, but rides on toward it; a warp takes it away.
+            let warped = client.player.held_by_warp();
+            if frame.pos != checked_from || warped {
+                frame.carrier = None;
+            }
+            let boarded = taken.filter(|_| !warped);
+            client.player.settle_carrier(boarded, frame.carrier, carrier_speed, now);
             let raised = client.player.observe_vitals(&frame, client.death_wait(), now);
             let suspicion = [moved, raised.map(|by| (SuspicionClass::GodMode, by, RAISE_MARGIN))];
+            let lane = (client.reliable.sent(), |event| client.reliable.acked(event));
+            let seated = seat_of
+                .zip(seat)
+                .map(|((_, index), (vehicle_pos, _))| (index, vehicle_pos));
+            client
+                .player
+                .observe_input(&frame, seated, warp_held || warped, lane, now);
             let outcome = client.player.observe_sync(&frame, pause_edge, now);
             // Mirror the client movement auto-cancel onto the stored animation state —
             // every client clears an interruptable non-freeze anim on these same keys (subject from
@@ -115,11 +146,13 @@ impl Session {
             relayed.vel = capped_velocity(relayed.vel);
             if !outcome.alive {
                 relayed.pos = client.player.reach_pos();
+                relayed.carrier = None;
             }
             client.player.relay_weapon_state(&mut relayed);
             relayed.paused = client.player.paused();
             relayed.on_fire = client.player.on_fire();
             client.player.relay_special_action(&mut relayed);
+            let drunk_raise = outcome.item_used.and_then(drunk_per_use);
             (relayed.hp, relayed.armor) = client.player.vital();
             client.player.relayed_frames = client.player.relayed_frames.wrapping_add(1);
             (
@@ -135,6 +168,7 @@ impl Session {
                 aim_claim,
                 suspicion,
                 client.player.relayed_frames,
+                drunk_raise,
                 relayed,
             )
         };
@@ -183,6 +217,9 @@ impl Session {
         self.roster.update_crossings_from_frame(sender_id);
         // A paused driver hands its vehicle to a syncer, a paused player stops syncing; resuming takes it back.
         let mut sends: Vec<Send> = Vec::new();
+        if let Some(step) = drunk_raise {
+            sends.extend(self.roster.raise_drunk_level(sender_id, step));
+        }
         if let Some((rc, (driver, out))) = lost_rc {
             info!("[RC] player {driver} lost RC {rc}: out of range");
             self.roster.push_event(GameEvent::RemoteExit(PlayerRemoteExit {
@@ -307,10 +344,10 @@ impl Session {
                     // A pickup the player was never shown (or has since been streamed out) is rejected even
                     // though it is active and the player is nominally in range — a stale/hidden touch.
                     warn!(%from, pickup_id, "PickupTouch rejected: pickup not streamed to this player");
-                } else if !self.roster.pickup_scope_matches(delivery.player_id, pickup_id) {
-                    // A hide that hit a full queue leaves a stale `streamed` entry after a scope change; re-derive the scope from live
-                    // state so a foreign touch is rejected.
-                    warn!(%from, pickup_id, "PickupTouch rejected: pickup not in player's current scope");
+                } else if !self.roster.pickup_shown_live(delivery.player_id, pickup_id) {
+                    // A hide that hit a full queue leaves a stale `streamed` entry after a scope change or a hide;
+                    // re-derive both from live state so a foreign or hidden pickup is not collected.
+                    warn!(%from, pickup_id, "PickupTouch rejected: pickup not shown to this player in its scope");
                 } else {
                     // The core classifies the touch and surfaces it; consuming a collectible is the gamemode's decision via
                     // `collect_pickup` (ADR 0019).

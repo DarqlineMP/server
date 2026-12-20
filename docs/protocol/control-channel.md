@@ -262,6 +262,6 @@ Reply body (status `done`):
 ```
 
 The line runs on the server's [console](../server/README.md#console) exactly as a line typed there, and `text` is what
-the console answers. The first word must be in the operator's `allow` list; otherwise the reply is `forbidden` and
-nothing runs. Every line, run or refused, leaves a line in the server log
+the console answers. The rights of the operator's roles must allow the line's command and subcommand
+([Roles and rights](../server/roles.md#rights)); otherwise the reply is `forbidden` and nothing runs. Every line, run or refused, leaves a line in the server log
 ([Remote console](../server/remote-console.md#audit)).

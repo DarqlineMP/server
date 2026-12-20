@@ -1,6 +1,6 @@
 # A destroyed vehicle's killer is the attacker the server can corroborate
 
-Status: Accepted (2026-10-25)
+Status: Accepted (2026-10-25); revised 2026-12-19: occupants protected from the explosion's class are spared too.
 
 ## Context
 
@@ -30,7 +30,8 @@ attribution of [ADR 0029](0029-damage-event-and-death-attribution.md).
   explosion (on another reliable lane) would inherit the vehicle's killer for any later death. The server counts the
   death of the occupants itself and commits it if their clients do not
   ([ADR 0045](0045-server-vital-ledger.md)); with friendly fire off, the killer's teammates inside are spared and get
-  no killer ([ADR 0039](0039-friendly-fire-damage-group.md)).
+  no killer ([ADR 0039](0039-friendly-fire-damage-group.md)), and so are the occupants protected from the explosion's
+  class ([ADR 0133](0133-damage-protection-of-players.md)).
 - The weapon of the occupants' `player_death` and of the cause is 51, the explosion.
 - Explosion damage exists only after the accepted explosion: every copy, the controlling player's included, blows up
   only on `VehicleDeath`, so the cause always precedes the damage it explains. Each client blows up its copy with the

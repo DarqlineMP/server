@@ -109,7 +109,7 @@ pub(crate) fn parse_animation(t: &Table) -> mlua::Result<(String, String, Animat
 }
 
 /// The Lua names of the special actions.
-const SPECIAL_ACTIONS: [(&str, SpecialAction); 9] = [
+const SPECIAL_ACTIONS: [(&str, SpecialAction); 15] = [
     ("none", SpecialAction::None),
     ("jetpack", SpecialAction::Jetpack),
     ("hands_up", SpecialAction::HandsUp),
@@ -119,6 +119,12 @@ const SPECIAL_ACTIONS: [(&str, SpecialAction); 9] = [
     ("dance3", SpecialAction::Dance3),
     ("dance4", SpecialAction::Dance4),
     ("carry", SpecialAction::Carry),
+    ("beer", SpecialAction::Beer),
+    ("smoke", SpecialAction::Smoke),
+    ("wine", SpecialAction::Wine),
+    ("sprunk", SpecialAction::Sprunk),
+    ("cuffed", SpecialAction::Cuffed),
+    ("urinate", SpecialAction::Urinate),
 ];
 
 /// A special action name of `SPECIAL_ACTIONS`; anything else is a Lua error.
@@ -129,7 +135,8 @@ pub(crate) fn parse_special_action(name: &str) -> mlua::Result<SpecialAction> {
         .map(|(_, a)| *a)
         .ok_or_else(|| {
             mlua::Error::RuntimeError(format!(
-                "unknown special action '{name}' (none/jetpack/hands_up/phone/dance1..dance4/carry)"
+                "unknown special action '{name}' (none/jetpack/hands_up/phone/dance1..dance4/carry/beer/smoke/wine/sprunk/\
+                 cuffed/urinate)"
             ))
         })
 }

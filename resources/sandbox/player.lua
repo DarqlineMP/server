@@ -1,5 +1,6 @@
--- The caller's vitals, position, virtual world, wanted level and money.
+-- The caller's vitals, damage protection, position, virtual world, wanted level and money.
 
+local find_player = require("util").find_player
 local report = require("util").report
 
 dlmp.add_command_handler("sethp", function(player, value)
@@ -8,6 +9,15 @@ dlmp.add_command_handler("sethp", function(player, value)
         report(player, player:set_health(v))
     else
         player:send_message("usage: /sethp <0..200>")
+    end
+    return true
+end)
+
+dlmp.add_command_handler("proof", function(player, class, on)
+    if (class == "players" or class == "environment" or class == "all") and (on == "0" or on == "1") then
+        report(player, player:set_damage_proof(class, on == "1"))
+    else
+        player:send_message("usage: /proof <players|environment|all> <0|1>")
     end
     return true
 end)
@@ -92,7 +102,7 @@ dlmp.add_command_handler("voicedist", function(player, meters)
     return true
 end)
 
--- Voice channels by name: /vchan create <name> [nearby] [anyone], join|leave <name> [player id], destroy <name>.
+-- Voice channels by name: /vchan create <name> [nearby] [anyone], join|leave <name> [player], destroy <name>.
 local channels = {}
 
 dlmp.add_event_handler("voice_channel_join", dlmp.root, function(channel, player)
@@ -105,7 +115,7 @@ end)
 
 dlmp.add_command_handler("vchan", function(player, action, name, a, b, c)
     local usage =
-        "usage: /vchan create <name> [nearby] [anyone] [radio|phone] | join|leave <name> [player id] | destroy <name>"
+        "usage: /vchan create <name> [nearby] [anyone] [radio|phone] | join|leave <name> [player] | destroy <name>"
     if not name then
         player:send_message(usage)
         return true
@@ -137,15 +147,10 @@ dlmp.add_command_handler("vchan", function(player, action, name, a, b, c)
         channels[name] = nil
         report(player, dlmp.destroy_voice_channel(channel))
     elseif action == "join" or action == "leave" then
-        local target = player ---@type Player|nil
-        if a then
-            target = dlmp.get_player(tonumber(a) or -1)
-        end
-        if not target then
-            player:send_message("no player " .. a)
-        elseif action == "join" then
+        local target = find_player(player, a, player)
+        if target and action == "join" then
             report(player, channel:add_player(target))
-        else
+        elseif target then
             report(player, channel:remove_player(target))
         end
     else

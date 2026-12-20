@@ -164,6 +164,7 @@ fn an_rc_is_taken_by_its_key_on_foot_within_reach_unless_refused() {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0
@@ -236,6 +237,7 @@ fn far_rc_driver(room: usize) -> (Session, u32) {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0
@@ -384,4 +386,99 @@ fn an_rc_detonation_is_its_drivers_kill_at_once() {
         addr(2),
     );
     assert!(vehicle_deaths(&sends).is_empty());
+}
+
+#[test]
+fn a_damage_proof_rc_does_not_detonate_and_a_refused_detonation_hands_it_back() {
+    let (mut s, toks, rc) = rc_setup(441);
+    s.api()
+        .set_remote_vehicle(PlayerId(0), VehicleId(rc))
+        .expect("give the RC");
+    // Its driver's game stops detonating it with the flag; a detonation made before the flag arrived is refused, and
+    // the same packet gives the RC back.
+    let sends = s
+        .api()
+        .set_vehicle_damage_proof(VehicleId(rc), true)
+        .expect("damage-proof");
+    assert_eq!(remotes(&sends), vec![(addr(1), Some(rc), false)]);
+    let sends = s.handle(
+        Inbound::VehicleExplode {
+            event_id: 1,
+            vehicle_id: rc,
+            epoch: 0,
+            cause: crate::protocol::VEHICLE_DEATH_EXPLODED,
+            attacker: Some((0, gen_of(toks[0]))),
+        },
+        addr(1),
+    );
+    assert!(vehicle_deaths(&sends).is_empty());
+    assert_eq!(s.api().remote_vehicle(PlayerId(0)), Some(VehicleId(rc)));
+
+    // The gamemode's setting shows nothing while the flag holds, and comes back with its removal.
+    for on in [false, true] {
+        let sends = s
+            .api()
+            .set_vehicle_rc_detonation(VehicleId(rc), on)
+            .expect("detonation");
+        assert!(remotes(&sends).is_empty());
+    }
+    let sends = s
+        .api()
+        .set_vehicle_damage_proof(VehicleId(rc), false)
+        .expect("not damage-proof");
+    assert_eq!(remotes(&sends), vec![(addr(1), Some(rc), true)]);
+
+    // Given while damage-proof, it comes without detonation; with detonation off, the flag sends nothing more.
+    s.api().remove_remote_vehicle(PlayerId(0)).expect("release");
+    s.api()
+        .set_vehicle_damage_proof(VehicleId(rc), true)
+        .expect("damage-proof");
+    let sends = s
+        .api()
+        .set_remote_vehicle(PlayerId(0), VehicleId(rc))
+        .expect("give it again");
+    assert_eq!(remotes(&sends), vec![(addr(1), Some(rc), false)]);
+    s.api()
+        .set_vehicle_rc_detonation(VehicleId(rc), false)
+        .expect("detonation off");
+    let sends = s
+        .api()
+        .set_vehicle_damage_proof(VehicleId(rc), false)
+        .expect("not damage-proof");
+    assert!(remotes(&sends).is_empty());
+}
+
+#[test]
+fn a_cuffed_player_drives_no_rc() {
+    let (mut s, _, rc) = rc_setup(441);
+    let cuffs = |s: &mut Session, action| {
+        s.api().set_special_action(PlayerId(0), action).expect("special action");
+    };
+    cuffs(&mut s, SpecialAction::Cuffed);
+    assert_eq!(
+        s.api().set_remote_vehicle(PlayerId(0), VehicleId(rc)).map(|_| ()),
+        Err(ApiError::PlayerCuffed(PlayerId(0)))
+    );
+    remote_enter(&mut s, addr(1), 1, rc);
+    assert!(drain!(s, RemoteEnter).is_empty(), "nor by its key");
+
+    // A request that held is refused once the player got cuffed meanwhile.
+    cuffs(&mut s, SpecialAction::None);
+    remote_enter(&mut s, addr(1), 2, rc);
+    let asked = drain!(s, RemoteEnter)[0];
+    cuffs(&mut s, SpecialAction::Cuffed);
+    assert!(s.api().resolve_remote_enter(asked, true).is_empty());
+    assert_eq!(s.api().remote_vehicle(PlayerId(0)), None);
+
+    // An RC driver is not cuffed until the gamemode takes the RC back.
+    cuffs(&mut s, SpecialAction::None);
+    s.api()
+        .set_remote_vehicle(PlayerId(0), VehicleId(rc))
+        .expect("give the RC");
+    assert_eq!(
+        s.api()
+            .set_special_action(PlayerId(0), SpecialAction::Cuffed)
+            .map(|_| ()),
+        Err(ApiError::PlayerDrivesRemote(PlayerId(0)))
+    );
 }

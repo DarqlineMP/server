@@ -1,4 +1,5 @@
-//! Server-wide actions: the clock, the password, the player list, kicks, bans and the pre-auth stage.
+//! Server-wide actions: the clock, the password, the player list, kicks, bans, moves to another server and the pre-auth
+//! stage.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -7,14 +8,27 @@ use tracing::{info, warn};
 
 use crate::bans::Ban;
 use crate::clock::{MAX_UTC_OFFSET_MIN, MIN_UTC_OFFSET_MIN};
-use crate::ids::PlayerId;
+use crate::ids::{PlayerId, RedirectId};
 use crate::players::PlayerListScope;
-use crate::protocol::{KICK_REASON_LEN, MAX_MINUTE_MS, MAX_TIME_HOURS, MAX_TIME_MINUTES, MIN_MINUTE_MS, Outbound};
+use crate::protocol::{
+    KICK_REASON_LEN, MAX_MINUTE_MS, MAX_PASSWORD_BYTES, MAX_TIME_HOURS, MAX_TIME_MINUTES, MIN_MINUTE_MS, Outbound,
+    REDIRECT_HOST_LEN, redirect_host_ok,
+};
+use crate::roster::RedirectError;
 use crate::send::Send;
 use crate::text::reject_text;
 
 use super::ServerApi;
 use super::error::ApiError;
+
+/// A move to another server (ADR 0125). An empty `host` is the address the player joined this server by; an empty
+/// `password` is none.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RedirectParams {
+    pub host: String,
+    pub port: u16,
+    pub password: String,
+}
 
 /// What the auth resource sees of a connection waiting for its decision (ADR 0052).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,9 +64,9 @@ fn ban_notice(reason: &str, seconds: Option<u64>) -> String {
 }
 
 impl ServerApi<'_> {
-    /// Switches the GLOBAL clock to running from HH:MM at `minute_ms` per game-minute and tells every client (`RunClock`);
-    /// the session resyncs periodically. Validated. Returns one `Send` per client (empty with nobody connected; the policy
-    /// still applies to later joiners).
+    /// Switches the GLOBAL clock to running from HH:MM at `minute_ms` per game-minute and tells every client on it
+    /// (`RunClock`); the session resyncs periodically. Validated. Returns one `Send` per client without its own time (empty
+    /// with nobody connected; the policy still applies to later joiners).
     pub fn run_clock(&mut self, hours: u8, minutes: u8, minute_ms: u32) -> Result<Vec<Send>, ApiError> {
         if hours > MAX_TIME_HOURS || minutes > MAX_TIME_MINUTES {
             return Err(ApiError::InvalidTime(hours, minutes));
@@ -68,7 +82,7 @@ impl ServerApi<'_> {
             .collect())
     }
 
-    /// Freezes the GLOBAL clock at HH:MM and tells every client (`SetTime`). Validated.
+    /// Freezes the GLOBAL clock at HH:MM and tells every client without its own time (`SetTime`). Validated.
     pub fn freeze_clock(&mut self, hours: u8, minutes: u8) -> Result<Vec<Send>, ApiError> {
         if hours > MAX_TIME_HOURS || minutes > MAX_TIME_MINUTES {
             return Err(ApiError::InvalidTime(hours, minutes));
@@ -90,6 +104,11 @@ impl ServerApi<'_> {
             .run_clock_all(h, m, self.clock.minute_ms(), /* critical */ true)
             .into_iter()
             .collect())
+    }
+
+    /// The GLOBAL clock's time of day now (hours, minutes), running or frozen.
+    pub fn clock_time(&self) -> (u8, u8) {
+        self.clock.current(self.roster.now(), self.roster.unix_now())
     }
 
     /// Sets whom every client's player list names (everyone by default). Server-wide like `set_vehicle_jacking`.
@@ -142,6 +161,37 @@ impl ServerApi<'_> {
             });
         }
         Ok(sends)
+    }
+
+    /// Offers the player a move to another server; the player's client asks the player. One at a time: the open one is
+    /// replaced and gets no answer. See docs/protocol/connection.md §RedirectOffer.
+    pub fn redirect_player(&mut self, id: PlayerId, params: &RedirectParams) -> Result<(RedirectId, Send), ApiError> {
+        let host = params.host.to_ascii_lowercase();
+        if !redirect_host_ok(&host) {
+            return Err(ApiError::InvalidRedirect(
+                "the host must be a DNS name or an IPv4 address",
+            ));
+        }
+        if params.port == 0 {
+            return Err(ApiError::InvalidRedirect("the port must be 1..65535"));
+        }
+        if !params.password.is_empty() && !crate::text::password_ok(&params.password) {
+            return Err(ApiError::InvalidPassword);
+        }
+        let mut host_field = Box::new([0u8; REDIRECT_HOST_LEN]);
+        host_field[..host.len()].copy_from_slice(host.as_bytes());
+        let mut password = [0u8; MAX_PASSWORD_BYTES];
+        password[..params.password.len()].copy_from_slice(params.password.as_bytes());
+        match self.roster.redirect(id.0, host_field, params.port, password) {
+            Ok((redirect, send)) => Ok((RedirectId(redirect), send)),
+            Err(RedirectError::NoPlayer) => Err(ApiError::PlayerNotFound(id)),
+            Err(RedirectError::QueueFull) => Err(ApiError::ReliableQueueFull),
+        }
+    }
+
+    /// Whether `redirect` is open or answered with its resource yet to hear of it.
+    pub fn redirect_is_pending(&self, id: PlayerId, redirect: RedirectId) -> bool {
+        self.roster.redirect_is_pending(id.0, redirect.0)
     }
 
     /// Bans `ip` for `duration` (None: for good), replacing a ban it had, writes the ban file and kicks every player
@@ -264,17 +314,21 @@ impl ServerApi<'_> {
         if done { Ok(()) } else { Err(ApiError::AuthRequestGone) }
     }
 
-    /// Lets the waiting connection in: it becomes a player on the same id and session, its client hears `AuthAccepted`
-    /// first, and its join runs as a guest's does on Hello (`player_connect` for every resource, then everything its client
-    /// needs).
-    pub fn accept_pending(&mut self, id: PlayerId, token: u32) -> Result<Vec<Send>, ApiError> {
+    /// Lets the waiting connection in as a player of `account` (ADR 0132; None: a guest): it becomes a player on the same
+    /// id and session, its client hears `AuthAccepted` first and then the world's time and weather now, and its join runs
+    /// as a guest's does on Hello (`player_connect` for every resource, then everything its client needs).
+    pub fn accept_pending(&mut self, id: PlayerId, token: u32, account: Option<&str>) -> Result<Vec<Send>, ApiError> {
+        if account.is_some_and(|key| !crate::roles::account_key_ok(key)) {
+            return Err(ApiError::InvalidAccount);
+        }
         let (addr, name) = self
             .roster
-            .admit_pending(id.0, token)
+            .admit_pending(id.0, token, account.map(str::to_string))
             .ok_or(ApiError::PendingNotFound(id))?;
         let skin = self.roster.player_summary(id.0).map_or(0, |p| p.skin);
         info!(%addr, id = id.0, "PreAuth accepted by the auth resource");
         let mut sends: Vec<Send> = self.roster.send_auth_accepted(id.0).into_iter().collect();
+        sends.extend(self.roster.send_world_baseline(id.0, self.clock));
         sends.extend(self.roster.join(self.spawn, self.clock, id.0, addr, name, skin));
         Ok(sends)
     }

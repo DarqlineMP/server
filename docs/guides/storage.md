@@ -80,6 +80,73 @@ goes on meanwhile, and so do the other players' sign-ins:
   is dropped if the player leaves first. Errors, time limits and the other rules of tasks are in
   [ADR 0068](../adr/0068-lua-tasks.md).
 - `account_id` is an export: a resource that lists `accounts` in its dependencies calls it as
-  `dlmp.import("accounts").account_id(player:id())`.
+  `dlmp.import("accounts").account_id(player:id())`. The same resource can handle the
+  [events](../scripting/events.md#events-between-resources) `accounts:login` and `accounts:logout`, which carry the
+  player's id and account id.
 
 The request queue, limits and storage lifecycle are described in [Resources](../scripting/resources.md#storage).
+
+## Move accounts from another server
+
+Players keep their passwords when a server moves from SA:MP or MTA. Copy the old accounts into the resource's storage
+with each password hash, and its salt if there is one, in columns of their own. At a player's first sign-in,
+[`dlmp.verify_legacy_password`](../../resources/.types/dlmp.lua#dlmp.verify_legacy_password) checks the password
+against the old hash. Once it matches, the resource stores a new hash from
+[`dlmp.hash_password`](../../resources/.types/dlmp.lua#dlmp.hash_password) and deletes the old one. The server never
+makes old-style hashes, so each account moves to Argon2id at its first sign-in.
+
+The sign-in itself is a [secure request](../scripting/events.md#secure-requests) of the auth resource. Its handler
+calls a function like this one with the account's row:
+
+```lua
+-- `account.hash` is set once the player has signed in here; `old_hash` and `old_salt` came from the old server.
+-- `old_password` is the password in the encoding the old server hashed, the same string for plain ASCII (see below).
+local function check_password(account, password, old_password, callback)
+    if account.hash then
+        return dlmp.verify_password(password, account.hash, callback)
+    end
+    return dlmp.verify_legacy_password(old_password, {
+        scheme = "sha256", -- SA:MP's SHA256_PassHash(password, salt)
+        hash = account.old_hash,
+        salt = account.old_salt,
+    }, function(matches)
+        if matches then
+            dlmp.hash_password(password, function(hash)
+                if hash then
+                    -- The row is left alone if its password or old hash changed meanwhile.
+                    dlmp.db.exec(
+                        "UPDATE accounts SET hash = ?, old_hash = NULL, old_salt = NULL"
+                            .. " WHERE id = ? AND hash IS NULL AND old_hash = ?",
+                        { hash, account.id, account.old_hash }
+                    )
+                end
+            end)
+        end
+        callback(matches)
+    end)
+end
+```
+
+The `scheme` and `salt` describe how the old server made its hashes:
+
+| The old server stored | `legacy` |
+|---|---|
+| SA:MP `SHA256_PassHash(password, salt)` | `{ scheme = "sha256", hash = hash, salt = salt }` |
+| The SA:MP Whirlpool plugin's `WP_Hash` of the password | `{ scheme = "whirlpool", hash = hash }` |
+| MTA `passwordHash(password, "bcrypt")`, a SA:MP bcrypt plugin | `{ scheme = "bcrypt", hash = hash }` |
+| MTA `md5(password)` | `{ scheme = "md5", hash = hash }` |
+| MTA `sha256(password)` or `hash("sha256", password)` | `{ scheme = "sha256", hash = hash }` |
+| A hash of the salt followed by the password, such as `md5(salt .. password)` | `{ scheme = "md5", hash = hash, salt = salt, salt_first = true }` |
+
+- The hex of a digest matches in either case. A hash that is not of its scheme's form never matches.
+- The password is hashed as the bytes given. The sign-in page sends UTF-8, and an old server hashed the bytes of its
+  own code page, such as Windows-1251, so a password with letters outside ASCII matches only after the resource
+  converts it. The example takes the converted copy as `old_password`, because `dlmp.hash_password` takes the UTF-8
+  text the page sent.
+- bcrypt counts only the first 72 bytes of a password, as everywhere. A bcrypt hash with a cost above 14 never
+  matches.
+- Every bcrypt version is checked as crypt_blowfish (PHP's `crypt`) checks it, including `$2x$`, which reproduces that
+  library's old flaw with bytes above 127, and its countermeasure in `$2a$`. A `$2a$` hash from another library, which
+  has no countermeasure, matches too.
+- The check runs on the server's password worker and counts against the same limits as `dlmp.verify_password`. If
+  `dlmp.hash_password` cannot queue the new hash, the old one stays and the next sign-in tries again.

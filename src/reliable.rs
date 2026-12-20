@@ -381,6 +381,12 @@ impl<P: LanePayload> ReliableEndpoint<P> {
         self.tx_unacked.front().is_none_or(|p| p.event_id > event_id)
     }
 
+    /// tx: every event that waits for its ack, oldest first.
+    #[cfg(test)]
+    pub(crate) fn unacked(&self) -> impl Iterator<Item = &P> {
+        self.tx_unacked.iter().flat_map(|p| p.payloads.iter())
+    }
+
     /// tx: the `event_id` of the newest unacked event that matches, if any.
     pub(crate) fn newest_unacked(&self, matches: impl Fn(&P) -> bool) -> Option<u32> {
         self.tx_unacked

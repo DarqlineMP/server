@@ -6,8 +6,9 @@ use std::rc::Rc;
 
 use super::*;
 use crate::protocol::{
-    CAMERA_FREE, CAMERA_OWN, COLSHAPE_CYLINDER, COLSHAPE_MAX_SIZE, EDIT_COMMIT, EDIT_DESELECT, EDIT_KIND_COLSHAPE,
-    EDIT_KIND_GANG_ZONE, EDIT_KIND_OBJECT, EDIT_KIND_PICKUP, EDIT_KIND_VEHICLE, EDIT_PICK, EDIT_SELECT,
+    CAMERA_FREE, CAMERA_OWN, COLSHAPE_CYLINDER, COLSHAPE_MAX_SIZE, COLSHAPE_PART_POINTS, COLSHAPE_POLYGON, EDIT_COMMIT,
+    EDIT_DESELECT, EDIT_KIND_COLSHAPE, EDIT_KIND_GANG_ZONE, EDIT_KIND_OBJECT, EDIT_KIND_PICKUP, EDIT_KIND_VEHICLE,
+    EDIT_PICK, EDIT_SELECT, EditPoints,
 };
 use crate::resource::ResourceId;
 use crate::sdk::{CameraView, ColshapeId, EditEntity, EditParams, GangZoneId, ObjectId, PickupId, VehicleId};
@@ -35,8 +36,8 @@ const EDITOR: &str = r#"
         end)
         dlmp.add_event_handler("entity_edit", dlmp.root, function(player, entity, x, y, z, rx, ry, rz)
             if name(entity) == "shape" then
-                -- A colshape's edit is its form, as create_colshape takes it.
-                probe("shape " .. x.kind .. " " .. math.floor(x.x or x.min_x))
+                -- A colshape's edit is its form, as create_colshape takes it; a polygon's names its points.
+                probe("shape " .. x.kind .. " " .. (x.points and #x.points or math.floor(x.x or x.min_x)))
                 if y ~= nil then probe("shape args") end
                 if apply then entity:set_form(x) end
                 return
@@ -80,6 +81,15 @@ const EDITOR: &str = r#"
         function place_shape(x, y, z, shown)
             shape = dlmp.create_colshape({ kind = "cylinder", x = x, y = y, z = z, radius = 4, height = 6 })
             return shape ~= nil and (not shown or shape:show(dlmp.get_player(0)) == true)
+        end
+        function place_polygon(x, y, z)
+            shape = dlmp.create_colshape({
+                kind = "polygon",
+                points = { { x = x, y = y }, { x = x + 8, y = y }, { x = x + 8, y = y + 8 }, { x = x, y = y + 8 } },
+                min_z = z - 2,
+                max_z = z + 4,
+            })
+            return shape ~= nil and shape:show(dlmp.get_player(0)) == true
         end
         function select_shape() return (dlmp.update_edit(dlmp.get_player(0), { selected = shape })) end
         function hide_shape() return (shape:hide(dlmp.get_player(0))) end
@@ -226,6 +236,18 @@ impl Fixture {
             id,
             &format!("return place_shape({}, {}, {}, {shown})", at[0], at[1], at[2])
         ));
+        self.last_shape(id)
+    }
+
+    // A square polygon of the resource by the player, its outline shown to it; its id and revision.
+    fn polygon(&mut self, id: ResourceId, offset: f32) -> (u32, u32) {
+        let at = self.spawn_at(offset);
+        assert!(self.call(id, &format!("return place_polygon({}, {}, {})", at[0], at[1], at[2])));
+        self.last_shape(id)
+    }
+
+    // The colshape the resource made last: its id and revision.
+    fn last_shape(&mut self, id: ResourceId) -> (u32, u32) {
         let shape = self
             .h
             .host
@@ -340,6 +362,68 @@ impl Fixture {
     }
 
     fn edit_entity(&mut self, action: u8, kind: u8, id: u32, rev: u32, pos: [f32; 3], rot: [f32; 3]) {
+        self.edit_points(action, kind, id, rev, pos, rot, EditPoints::default());
+    }
+
+    // A commit's part of the points of polygon `id` at `rev` from its floor up to its roof.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_part(
+        &mut self,
+        id: u32,
+        rev: u32,
+        floor: f32,
+        roof: f32,
+        points: usize,
+        first: usize,
+        part: &[[f32; 2]],
+    ) {
+        let part = EditPoints::new(points as u16, first as u16, part).expect("a part the wire carries");
+        let (pos, rot) = ([0.0, 0.0, floor], [0.0, 0.0, roof]);
+        self.edit_points(EDIT_COMMIT, EDIT_KIND_COLSHAPE, id, rev, pos, rot, part);
+    }
+
+    // A polygon commit: its points in as many parts as the wire takes.
+    fn commit_polygon(&mut self, id: u32, rev: u32, floor: f32, roof: f32, points: &[[f32; 2]]) {
+        for (i, part) in points.chunks(COLSHAPE_PART_POINTS).enumerate() {
+            self.commit_part(id, rev, floor, roof, points.len(), i * COLSHAPE_PART_POINTS, part);
+        }
+    }
+
+    // The parts of the last polygon shown: its revision, floor, roof and points.
+    fn polygon_shown(&self) -> Option<(u32, f32, f32, Vec<[f32; 2]>)> {
+        let mut out: Option<(u32, f32, f32, Vec<[f32; 2]>)> = None;
+        for send in &self.sends {
+            if let Outbound::ColshapeShape {
+                active: true,
+                form: COLSHAPE_POLYGON,
+                a,
+                b,
+                rev,
+                first,
+                ref part,
+                ..
+            } = send.packet
+            {
+                match out.as_mut() {
+                    Some(shown) if first > 0 && shown.0 == rev => shown.3.extend_from_slice(part),
+                    _ => out = Some((rev, a[2], b[2], part.clone())),
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn edit_points(
+        &mut self,
+        action: u8,
+        kind: u8,
+        id: u32,
+        rev: u32,
+        pos: [f32; 3],
+        rot: [f32; 3],
+        points: EditPoints,
+    ) {
         let event_id = self.next_event;
         self.next_event += 1;
         self.sends = self.h.session.handle(
@@ -351,6 +435,7 @@ impl Fixture {
                 rev,
                 pos,
                 rot,
+                points,
             },
             host_addr(1),
         );
@@ -628,6 +713,45 @@ fn only_the_resources_own_pickups_in_reach_can_be_picked() {
     assert!(f.log().is_empty(), "not streamed to the player");
     f.edit_entity(EDIT_SELECT, EDIT_KIND_PICKUP, 999_999, 0, [0.0; 3], [0.0; 3]);
     assert!(f.log().is_empty(), "no such pickup");
+
+    let (hidden, _) = f.pickup(editor, 5.0);
+    f.h.session.saturate_reliable_tx(0);
+    let hide = f.h.session.api().set_pickup_visible(PickupId(hidden), None, false);
+    assert!(hide.is_ok());
+    assert!(
+        f.h.session.api().is_pickup_streamed(PlayerId(0), PickupId(hidden)),
+        "the hide found no room"
+    );
+    f.edit_entity(EDIT_SELECT, EDIT_KIND_PICKUP, hidden, 0, [0.0; 3], [0.0; 3]);
+    assert!(f.log().is_empty(), "hidden from the player");
+}
+
+#[test]
+fn a_pose_refused_while_the_pickup_is_hidden_goes_away_when_it_is_shown_again() {
+    let mut f = Fixture::new();
+    let editor = f.editor;
+    let (pickup, rev) = f.pickup(editor, 5.0);
+    let start = f.spawn_at(5.0);
+    assert!(f.call(editor, "return begin()"));
+    f.edit_entity(EDIT_SELECT, EDIT_KIND_PICKUP, pickup, 0, [0.0; 3], [0.0; 3]);
+    assert_eq!(f.log(), ["select pickup select"]);
+
+    f.h.session.saturate_reliable_tx(0);
+    let hide = f.h.session.api().set_pickup_visible(PickupId(pickup), None, false);
+    assert!(hide.is_ok());
+    let proposed = f.spawn_at(8.0);
+    f.edit_entity(EDIT_COMMIT, EDIT_KIND_PICKUP, pickup, rev, proposed, [0.0; 3]);
+    assert!(f.log().is_empty(), "refused: hidden from the player");
+    assert_eq!(f.pickup_shown(), None, "nothing is sent while it is hidden");
+
+    f.h.session.handle(Inbound::ClientAck { ack: 10_000 }, host_addr(1));
+    let shown = f.h.session.api().set_pickup_visible(PickupId(pickup), None, true);
+    f.sends = shown.expect("shown");
+    assert_eq!(
+        f.pickup_shown(),
+        Some((pickup, rev, start)),
+        "the copy that kept the proposed pose is shown again where the pickup is"
+    );
 }
 
 #[test]
@@ -824,6 +948,15 @@ fn a_colshape_commit_goes_through_only_on_the_selected_shape_of_its_kind_and_rev
             "{name}: taken back"
         );
     }
+    let points = vec![[base[0], base[1]]; COLSHAPE_PART_POINTS];
+    f.commit_part(shape, rev, base[2], base[2] + 3.0, 200, 0, &points);
+    assert!(f.log().is_empty(), "points on a cylinder");
+    f.tick();
+    assert_eq!(
+        f.shape_shown(),
+        Some((shape, rev, COLSHAPE_CYLINDER, start_a, start_b)),
+        "points on a cylinder: taken back with their first part"
+    );
     f.edit_entity(EDIT_COMMIT, EDIT_KIND_COLSHAPE, shape, rev + 1, base, size);
     assert!(f.log().is_empty(), "a revision not given yet");
     f.edit_entity(EDIT_COMMIT, EDIT_KIND_GANG_ZONE, shape, rev, base, size);
@@ -849,6 +982,135 @@ fn a_colshape_commit_goes_through_only_on_the_selected_shape_of_its_kind_and_rev
         f.call(editor, "return select_shape()"),
         "the resource selects a colshape"
     );
+}
+
+#[test]
+fn a_polygon_commit_comes_in_parts_and_may_add_or_remove_points() {
+    let mut f = Fixture::new();
+    let editor = f.editor;
+    let (shape, rev) = f.polygon(editor, 5.0);
+    let (_, floor, roof, square) = f.polygon_shown().expect("shown to the player");
+    assert_eq!(square.len(), 4);
+    assert!(f.call(editor, "return begin()"));
+    f.edit_entity(EDIT_SELECT, EDIT_KIND_COLSHAPE, shape, 0, [0.0; 3], [0.0; 3]);
+    assert_eq!(f.log(), ["select shape select"]);
+    let at = f.spawn_at(5.0);
+    let ring = |n: usize, r: f32| -> Vec<[f32; 2]> {
+        (0..n)
+            .map(|i| {
+                let angle = i as f32 / n as f32 * std::f32::consts::TAU;
+                [at[0] + r * angle.cos(), at[1] + r * angle.sin()]
+            })
+            .collect()
+    };
+    let round = ring(200, 20.0);
+
+    // A part that does not go on from the one before it.
+    f.commit_part(shape, rev, floor, roof, 200, 128, &round[128..]);
+    assert!(f.log().is_empty(), "no first part");
+    f.tick();
+    assert_eq!(
+        f.polygon_shown(),
+        Some((rev, floor, roof, square.clone())),
+        "taken back"
+    );
+    f.commit_part(shape, rev, floor, roof, 200, 0, &round[..128]);
+    f.commit_part(shape, rev, floor - 1.0, roof, 200, 128, &round[128..]);
+    assert!(f.log().is_empty(), "a part with another floor");
+    f.tick();
+    assert_eq!(
+        f.polygon_shown(),
+        Some((rev, floor, roof, square.clone())),
+        "taken back"
+    );
+
+    f.commit_part(shape, rev, floor, roof, 200, 0, &round[..128]);
+    assert!(
+        f.log().is_empty() && f.polygon_shown().is_none(),
+        "the first of two parts waits"
+    );
+    f.commit_part(shape, rev, floor, roof, 200, 128, &round[128..]);
+    assert_eq!(f.log(), ["shape polygon 200"], "a corner added");
+    assert_eq!(
+        f.polygon_shown(),
+        Some((rev + 1, floor, roof, round.clone())),
+        "in two parts"
+    );
+
+    let notch = vec![round[0], round[50], round[100], [at[0], at[1]], round[150]];
+    f.commit_polygon(shape, rev + 1, floor, roof + 2.0, &notch);
+    assert_eq!(f.log(), ["shape polygon 5"], "corners removed, a roof raised");
+    assert_eq!(f.polygon_shown(), Some((rev + 2, floor, roof + 2.0, notch.clone())));
+
+    let refused: [(&str, f32, f32, Vec<[f32; 2]>); 4] = [
+        (
+            "edges that cross",
+            floor,
+            roof,
+            vec![round[0], round[100], round[50], round[150]],
+        ),
+        ("a roof under the floor", roof, floor, notch.clone()),
+        (
+            "a point outside the world",
+            floor,
+            roof,
+            vec![round[0], round[50], [7000.0, at[1]]],
+        ),
+        ("NaN", floor, roof, vec![round[0], round[50], [f32::NAN, at[1]]]),
+    ];
+    for (name, low, high, points) in refused {
+        f.commit_polygon(shape, rev + 2, low, high, &points);
+        assert!(f.log().is_empty(), "{name}");
+        f.tick();
+        assert_eq!(
+            f.polygon_shown(),
+            Some((rev + 2, floor, roof + 2.0, notch.clone())),
+            "{name}: taken back"
+        );
+    }
+    f.edit_entity(
+        EDIT_COMMIT,
+        EDIT_KIND_COLSHAPE,
+        shape,
+        rev + 2,
+        [0.0, 0.0, floor],
+        [0.0, 0.0, roof],
+    );
+    assert!(f.log().is_empty(), "a polygon without points");
+}
+
+#[test]
+fn a_part_the_limit_drops_breaks_its_polygon_commit() {
+    let mut f = Fixture::new();
+    let editor = f.editor;
+    let (shape, rev) = f.polygon(editor, 5.0);
+    let (_, floor, roof, _) = f.polygon_shown().expect("shown to the player");
+    assert!(f.call(editor, "return begin()"));
+    let at = f.spawn_at(5.0);
+    let ring = |r: f32| -> Vec<[f32; 2]> {
+        (0..200)
+            .map(|i| {
+                let angle = i as f32 / 200.0 * std::f32::consts::TAU;
+                [at[0] + r * angle.cos(), at[1] + r * angle.sin()]
+            })
+            .collect()
+    };
+    let (first, second) = (ring(20.0), ring(19.0));
+    // 19 of the 20 at once; the first part takes the last one.
+    for _ in 0..19 {
+        f.edit_entity(EDIT_SELECT, EDIT_KIND_COLSHAPE, shape, 0, [0.0; 3], [0.0; 3]);
+    }
+    assert_eq!(f.log().len(), 19, "every selection within the limit");
+    f.commit_part(shape, rev, floor, roof, 200, 0, &first[..128]);
+    // The first commit's last part and the second's first one both go over the limit.
+    f.commit_part(shape, rev, floor, roof, 200, 128, &first[128..]);
+    f.commit_part(shape, rev, floor, roof, 200, 0, &second[..128]);
+    assert!(f.log().is_empty(), "over the limit");
+    f.h.session.advance(std::time::Duration::from_secs(3));
+    f.commit_part(shape, rev, floor, roof, 200, 128, &second[128..]);
+    assert!(f.log().is_empty(), "the halves of two commits do not join");
+    f.commit_polygon(shape, rev, floor, roof, &second);
+    assert_eq!(f.log(), ["shape polygon 200"], "a whole commit after it");
 }
 
 #[test]
@@ -1367,7 +1629,7 @@ const MAP_SCRIPT: &str = r#"
             local vehicles = map:vehicles()
             return #spawns == 1 and spawns[1].attrs.team == 1 and #map:points() == 2 and base ~= nil and child ~= nil
                 and map:object("none") == nil and map:vehicle("car") == vehicles[1].vehicle and #vehicles == 1
-                and vehicles[1].id == "car" and vehicles[1].respawn_delay == 60 and vehicles[1].attrs.team == 2
+                and vehicles[1].id == "car" and vehicles[1].respawn_delay == nil and vehicles[1].vehicle:respawn_delay() == 60 and vehicles[1].attrs.team == 2
                 and map:vehicle("none") == nil and map:pickup("hp") == map:pickups()[1].pickup
                 and map:pickups()[1].id == "hp" and map:pickups()[1].attrs.effect == "health" and map:pickup("car") == nil
                 and map:label("sign") == map:labels()[1].label and map:labels()[1].attrs.shop == 1

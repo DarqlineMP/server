@@ -9,8 +9,16 @@ pub const COLSHAPE_CYLINDER: u8 = 1;
 
 pub const COLSHAPE_BOX: u8 = 2;
 
+pub const COLSHAPE_POLYGON: u8 = 3;
+
 /// The largest radius and height of a colshape, m: twice the world's half extent.
 pub const COLSHAPE_MAX_SIZE: f32 = 12_000.0;
+
+/// The most points a polygon colshape has.
+pub const COLSHAPE_MAX_POINTS: usize = 256;
+
+/// The most points of a polygon one `ColshapeShape` or `EntityEdit` carries: a longer list goes in parts.
+pub const COLSHAPE_PART_POINTS: usize = 128;
 
 /// `BuildingRemoval.model` of a removal that matches every model in its sphere.
 pub const BUILDING_ANY_MODEL: i32 = -1;
@@ -376,6 +384,8 @@ const PKT_ACTOR_STATE: u8 = 0xA8;
 
 const PKT_EFFECT_STATE: u8 = 0xAE;
 
+const PKT_WORLD_WEAPON_STATE: u8 = 0xD5;
+
 const PKT_LABEL_3D: u8 = 0x66;
 
 const PKT_CHECKPOINT: u8 = 0x67;
@@ -593,7 +603,8 @@ pub fn gang_zone_ok(min: [f32; 2], max: [f32; 2], color: u32, flash_color: u32) 
 }
 
 /// A colshape's form in `ColshapeShape` terms: finite, a known form, its sizes above 0 and up to `COLSHAPE_MAX_SIZE`, a
-/// box's min below its max, the fields a form does not use 0. Where it may stand is the server's own check.
+/// box's min below its max, a polygon's floor (`a`) below its roof (`b`), the fields a form does not use 0. A polygon's
+/// points are `colshape_points_ok`'s. Where it may stand is the server's own check.
 pub fn colshape_shape_ok(form: u8, a: [f32; 3], b: [f32; 3]) -> bool {
     let size_ok = |v: f32| v > 0.0 && v <= COLSHAPE_MAX_SIZE;
     a.iter().chain(b.iter()).all(|v| v.is_finite())
@@ -601,8 +612,21 @@ pub fn colshape_shape_ok(form: u8, a: [f32; 3], b: [f32; 3]) -> bool {
             COLSHAPE_SPHERE => size_ok(b[0]) && b[1] == 0.0 && b[2] == 0.0,
             COLSHAPE_CYLINDER => size_ok(b[0]) && size_ok(b[1]) && b[2] == 0.0,
             COLSHAPE_BOX => (0..3).all(|i| a[i] < b[i]),
+            COLSHAPE_POLYGON => a[0] == 0.0 && a[1] == 0.0 && b[0] == 0.0 && b[1] == 0.0 && a[2] < b[2],
             _ => false,
         }
+}
+
+/// Whether a part of `count` points from `first` fits a list of `points`: none of the three without points, else 3 to
+/// `COLSHAPE_MAX_POINTS` in all and 1 to `COLSHAPE_PART_POINTS` in the part, within the list.
+pub fn colshape_points_ok(points: u16, first: u16, count: usize) -> bool {
+    let (points, first) = (usize::from(points), usize::from(first));
+    if points == 0 {
+        return first == 0 && count == 0;
+    }
+    (3..=COLSHAPE_MAX_POINTS).contains(&points)
+        && (1..=COLSHAPE_PART_POINTS).contains(&count)
+        && first + count <= points
 }
 
 /// Whether a building removal is applicable: a model id of the game or `BUILDING_ANY_MODEL`, a finite center within
@@ -879,6 +903,79 @@ pub const fn is_actor_weapon(weapon: u8) -> bool {
     matches!(weapon, 1..=15 | 22..=33)
 }
 
+/// `WorldWeaponState.aim`: what a world weapon aims at.
+pub const WORLD_WEAPON_AIM_NONE: u8 = 0;
+
+pub const WORLD_WEAPON_AIM_POINT: u8 = 1;
+
+pub const WORLD_WEAPON_AIM_PLAYER: u8 = 2;
+
+pub const WORLD_WEAPON_AIM_VEHICLE: u8 = 3;
+
+/// `WorldWeaponState.interval_ms` bounds: the time between two shots while it fires; the minigun's is 18 ms.
+pub const MIN_WORLD_WEAPON_INTERVAL_MS: u16 = 15;
+
+pub const MAX_WORLD_WEAPON_INTERVAL_MS: u16 = 60_000;
+
+/// What a world weapon aims at: along its own rotation, at a point, at player `id` of connection generation `token`, or
+/// at vehicle `id` of life `epoch`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WorldWeaponAim {
+    None,
+    Point([f32; 3]),
+    Player { id: u32, token: u32 },
+    Vehicle { id: u32, epoch: u8 },
+}
+
+impl WorldWeaponAim {
+    // `[u8 aim][f32 x, y, z][u32 id][u32 token]`; the fields an aim does not use are zero.
+    fn put(self, b: &mut Writer) {
+        let (kind, pos, id, token) = match self {
+            WorldWeaponAim::None => (WORLD_WEAPON_AIM_NONE, [0.0; 3], 0, 0),
+            WorldWeaponAim::Point(p) => (WORLD_WEAPON_AIM_POINT, p, 0, 0),
+            WorldWeaponAim::Player { id, token } => (WORLD_WEAPON_AIM_PLAYER, [0.0; 3], id, token),
+            WorldWeaponAim::Vehicle { id, epoch } => (WORLD_WEAPON_AIM_VEHICLE, [0.0; 3], id, u32::from(epoch)),
+        };
+        b.u8(kind);
+        b.vec3(&pos);
+        b.put(id);
+        b.put(token);
+    }
+
+    // `None` for an unknown aim, a point outside the world, a vehicle life above 255 or a field the aim does not use
+    // that is not zero.
+    fn read(r: &mut Reader) -> Option<Self> {
+        let kind = r.u8()?;
+        let pos = r.vec3()?;
+        let (id, token) = (r.u32()?, r.u32()?);
+        let no_pos = pos == [0.0; 3];
+        match kind {
+            WORLD_WEAPON_AIM_NONE if no_pos && id == 0 && token == 0 => Some(WorldWeaponAim::None),
+            WORLD_WEAPON_AIM_POINT
+                if pos.iter().all(|v| v.is_finite()) && pos_in_world(pos) && id == 0 && token == 0 =>
+            {
+                Some(WorldWeaponAim::Point(pos))
+            }
+            WORLD_WEAPON_AIM_PLAYER if no_pos => Some(WorldWeaponAim::Player { id, token }),
+            WORLD_WEAPON_AIM_VEHICLE if no_pos => Some(WorldWeaponAim::Vehicle {
+                id,
+                epoch: u8::try_from(token).ok()?,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a world weapon's fields are playable: a hitscan weapon, a position within the world, a rotation in range and a
+/// fire interval in range.
+pub fn world_weapon_ok(weapon: u8, pos: [f32; 3], rot: [f32; 3], interval_ms: u16) -> bool {
+    is_hitscan_weapon(u32::from(weapon))
+        && pos.iter().all(|v| v.is_finite())
+        && pos_in_world(pos)
+        && object_rotation_ok(rot)
+        && (MIN_WORLD_WEAPON_INTERVAL_MS..=MAX_WORLD_WEAPON_INTERVAL_MS).contains(&interval_ms)
+}
+
 /// `EffectState.effect`: the highest preset id; presets run 1..=`MAX_EFFECT`.
 pub const MAX_EFFECT: u8 = 6;
 
@@ -1153,6 +1250,9 @@ impl Outbound {
                 a,
                 b: far,
                 rev,
+                points,
+                first,
+                ref part,
             } => {
                 let mut b = Writer::new(PKT_COLSHAPE_SHAPE);
                 b.put(event_id);
@@ -1162,6 +1262,14 @@ impl Outbound {
                 b.vec3(&a);
                 b.vec3(&far);
                 b.put(rev);
+                b.put(points);
+                b.put(first);
+                let count = u8::try_from(part.len()).unwrap_or(u8::MAX);
+                b.u8(count);
+                for point in &part[..usize::from(count)] {
+                    b.put(point[0]);
+                    b.put(point[1]);
+                }
                 b.finish()
             }
             Outbound::BuildingRemoval {
@@ -1426,6 +1534,35 @@ impl Outbound {
                 b.u8(attach_kind);
                 b.put(attach_id);
                 b.put(remaining_ms);
+                b.finish()
+            }
+            Outbound::WorldWeaponState {
+                event_id,
+                weapon_id,
+                active,
+                weapon,
+                pos,
+                rot,
+                interior,
+                rev,
+                aim,
+                firing,
+                shots,
+                interval_ms,
+            } => {
+                let mut b = Writer::new(PKT_WORLD_WEAPON_STATE);
+                b.put(event_id);
+                b.put(weapon_id);
+                b.u8(u8::from(active));
+                b.u8(weapon);
+                b.vec3(&pos);
+                b.vec3(&rot);
+                b.u8(interior);
+                b.put(rev);
+                aim.put(&mut b);
+                b.u8(u8::from(firing));
+                b.put(shots);
+                b.put(interval_ms);
                 b.finish()
             }
             Outbound::SetTime {
@@ -1775,6 +1912,37 @@ impl Outbound {
                     remaining_ms,
                 })
             }
+            PKT_WORLD_WEAPON_STATE => {
+                let mut r = Reader::new(payload);
+                let (event_id, weapon_id) = (r.u32()?, r.u32()?);
+                let active = r.flag()?;
+                let weapon = r.u8()?;
+                let pos = r.vec3()?;
+                let rot = r.vec3()?;
+                let interior = r.u8()?;
+                let rev = r.u32()?;
+                let aim = WorldWeaponAim::read(&mut r)?;
+                let firing = r.flag()?;
+                let shots = r.u32()?;
+                let interval_ms = r.u16()?;
+                if active && !world_weapon_ok(weapon, pos, rot, interval_ms) {
+                    return None;
+                }
+                r.finish(Outbound::WorldWeaponState {
+                    event_id,
+                    weapon_id,
+                    active,
+                    weapon,
+                    pos,
+                    rot,
+                    interior,
+                    rev,
+                    aim,
+                    firing,
+                    shots,
+                    interval_ms,
+                })
+            }
             PKT_GANG_ZONE => {
                 let mut r = Reader::new(payload);
                 let event_id = r.u32()?;
@@ -1813,7 +1981,21 @@ impl Outbound {
                 let a = [r.f32()?, r.f32()?, r.f32()?];
                 let b = [r.f32()?, r.f32()?, r.f32()?];
                 let rev = r.u32()?;
-                if active && !colshape_shape_ok(form, a, b) {
+                let points = r.u16()?;
+                let first = r.u16()?;
+                let count = r.u8()?;
+                let part = (0..count)
+                    .map(|_| Some([r.f32()?, r.f32()?]))
+                    .collect::<Option<Vec<[f32; 2]>>>()?;
+                let polygon = active && form == COLSHAPE_POLYGON;
+                let in_world = |p: &[f32; 2]| pos_in_world([p[0], p[1], a[2]]) && pos_in_world([p[0], p[1], b[2]]);
+                let shape_ok = !active || colshape_shape_ok(form, a, b);
+                let points_ok = if polygon {
+                    points > 0 && colshape_points_ok(points, first, part.len()) && part.iter().all(in_world)
+                } else {
+                    points == 0 && first == 0 && part.is_empty()
+                };
+                if !shape_ok || !points_ok {
                     return None;
                 }
                 let packet = Outbound::ColshapeShape {
@@ -1824,6 +2006,9 @@ impl Outbound {
                     a,
                     b,
                     rev,
+                    points,
+                    first,
+                    part,
                 };
                 r.finish(packet)
             }

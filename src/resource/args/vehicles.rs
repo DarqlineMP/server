@@ -7,8 +7,9 @@ use crate::sdk::{VehicleDamage, VehicleDoor, VehicleSpec, VehicleVariant, Winch,
 use super::{opt, req};
 
 /// create_vehicle options: `{model, x, y, z, heading = 0, color1 = 0, color2 = 0, clockwise = true, variant?, dirt?,
-/// virtual_world?, interior?}`. `heading` is in degrees; a scope field makes it a scoped vehicle.
-pub(crate) fn parse_vehicle(t: &Table) -> mlua::Result<(VehicleSpec, Option<WorldScope>)> {
+/// damage_proof = false, respawn_delay = 0, virtual_world?, interior?}`. `heading` is in degrees, `respawn_delay` in seconds; a scope field
+/// makes it a scoped vehicle.
+pub(crate) fn parse_vehicle(t: &Table) -> mlua::Result<(VehicleSpec, Option<WorldScope>, u32)> {
     let spec = VehicleSpec {
         model: req::<u16>(t, "model")?,
         pos: [req::<f32>(t, "x")?, req::<f32>(t, "y")?, req::<f32>(t, "z")?],
@@ -20,6 +21,7 @@ pub(crate) fn parse_vehicle(t: &Table) -> mlua::Result<(VehicleSpec, Option<Worl
             .map(|extras| parse_variant(&extras))
             .transpose()?,
         dirt: t.get::<Option<u8>>("dirt")?,
+        damage_proof: opt::<bool>(t, "damage_proof", false)?,
     };
     let scoped = t.contains_key("virtual_world")? || t.contains_key("interior")?;
     let scope = if scoped {
@@ -30,7 +32,7 @@ pub(crate) fn parse_vehicle(t: &Table) -> mlua::Result<(VehicleSpec, Option<Worl
     } else {
         None
     };
-    Ok((spec, scope))
+    Ok((spec, scope, opt::<u32>(t, "respawn_delay", 0)?))
 }
 
 /// A variant as Lua gives it: the numbers of at most two extras, 1 for `extra1`; an empty list shows none. Whether the

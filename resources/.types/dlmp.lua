@@ -39,9 +39,18 @@ function Pending:ip() end
 ---@return string|nil credential, string|nil err
 function Pending:credential() end
 
----Admits the connection; `player_connect` then fires for every resource.
+---Admits the connection as a player of `account`; `player_connect` then fires for every resource. The account key
+---(1..64 printable ASCII characters without spaces) names one player for good: never give it to anybody else, even
+---after the account is deleted, so make it a random token stored with the account rather than a row number. The roles
+---of the account act in the player's session; without a key the player is a guest and holds no role.
+---@param account? string
 ---@return boolean|nil ok, string|nil err
-function Pending:accept() end
+function Pending:accept(account) end
+
+---Confirms the session, for example after a second factor: the roles with `confirm` of the account the connection is
+---accepted with act from the accept on. Confirming again changes nothing.
+---@return boolean|nil ok, string|nil err
+function Pending:confirm_roles() end
 
 ---Rejects the connection with `reason` (up to 64 bytes, shown to the player). No resource is notified of a player.
 ---@param reason? string
@@ -124,6 +133,23 @@ function Player:is_spawned() end
 ---@return boolean|nil paused, string|nil err
 function Player:is_paused() end
 
+---Milliseconds since the player's input last changed, as the server judges it from the player's frames. A change is:
+---
+---- a key going down or up; a frozen player's keys do not count;
+---- on foot, a turn of the player's own camera by more than 5°;
+---- a move by more than 2 m horizontally of the body on foot, or of the vehicle at its wheel, unless the body rides on
+---  something that carries it or the player is frozen.
+---
+---Turns and moves are measured from where the last change left the camera and the body, so a slow turn counts once it
+---passes 5°. A passenger counts only by its keys. A paused game and a dead player show no input. When the server moves,
+---seats, respawns or throws the player, or changes what its camera shows, the camera and the position do not count
+---until 2 seconds after the player's client confirms the command, after the player arrives from a move or after its
+---frames start the new life; after a freeze or its end, the keys do not count for as long. In an edit session, each
+---move or turn of the free camera counts. The server takes no frames before the first spawn, so until then the count
+---runs from the connection.
+---@return integer|nil ms, string|nil err
+function Player:idle_ms() end
+
 ---The player's health as tracked by the server. Commands can raise or lower it; the player's own frames and accepted
 ---damage can only lower it. Other players see the same value.
 ---@return number|nil health, string|nil err
@@ -177,6 +203,40 @@ function Player:ping() end
 ---`Pending:ip`. A rejoin of the same device is a new connection with a new handle, which returns the new address.
 ---@return string|nil ip, string|nil err
 function Player:ip() end
+
+---Whether the roles that act in the player's session grant `right`: one of the server's rights or
+---`"<resource>:<right>"`. Ask at every action and keep no copy of the answer: roles change while the player plays. A
+---malformed name, an unknown right of the server and a right that a running resource does not declare raise an error;
+---for a resource that is not running only the form is checked.
+---@param right string
+---@return boolean|nil holds, string|nil err
+function Player:has_right(right) end
+
+---Whether the rank that acts in the player's session is higher than the rank of `target`'s account (a player or an
+---account key). The account's rank protects it whether or not its role acts in a session. Which actions need a higher
+---rank than the target's is the resource's decision.
+---@param target Player|string
+---@return boolean|nil outranks, string|nil err
+function Player:outranks(target) end
+
+---The rank that acts in the player's session: 0 without a role with a rank, and until the auth resource confirms the
+---session if that role has `confirm`.
+---@return integer|nil rank, string|nil err
+function Player:rank() end
+
+---The roles the player's account holds, the one with a rank first; empty for a guest.
+---@return string[]|nil roles, string|nil err
+function Player:roles() end
+
+---The key the auth resource accepted the player with; `nil` without `err` for a guest.
+---@return string|nil account, string|nil err
+function Player:account() end
+
+---Confirms the player's session, for example after a second factor: each role with `confirm` of the account starts to
+---act, and `player_role_change` with `"confirmed"` fires for it. Only the auth resource may call it (an error
+---otherwise); confirming a confirmed session changes nothing.
+---@return boolean|nil ok, string|nil err
+function Player:confirm_roles() end
 
 ---What the player is doing in the world: "pre_spawn" (until its first spawn is confirmed), "on_foot", "driver",
 ---"passenger", "dead" (until the next spawn is confirmed), "spectating" (its camera follows a player wherever its body
@@ -233,6 +293,16 @@ function Player:is_headless() end
 ---@return boolean|nil frozen, string|nil err
 function Player:is_frozen() end
 
+---True while the player is protected from the class of damage (`set_damage_proof`); for `"all"`, from both classes.
+---@param class DamageProofClass An unknown name raises a Lua error.
+---@return boolean|nil proof, string|nil err
+function Player:is_damage_proof(class) end
+
+---True while the player may use the control (`set_control_enabled`); for `"all"`, while no control is disabled.
+---@param control PlayerControl An unknown name raises a Lua error.
+---@return boolean|nil enabled, string|nil err
+function Player:is_control_enabled(control) end
+
 ---True while the player's voice is muted by `set_voice_muted`.
 ---@return boolean|nil muted, string|nil err
 function Player:is_voice_muted() end
@@ -281,7 +351,7 @@ function Player:spectate_target() end
 function Player:is_on_fire() end
 
 ---The player's special action (`set_special_action`). It ends on death, on respawn, or when the player's game ends it
----(dropping the jetpack with the enter key, entering a vehicle).
+---(dropping the jetpack with the enter key) or a seat; the cuffs end in neither, and stay on a passenger.
 ---@return SpecialAction|nil action, string|nil err
 function Player:special_action() end
 
@@ -308,6 +378,13 @@ function Player:world_bounds() end
 ---The vehicle this player occupies and its seat (0 = driver); nil when on foot.
 ---@return Vehicle|nil vehicle, integer|string|nil seat
 function Player:vehicle() end
+
+---What the player stands on, as its latest sync named it and the server accepted it: a vehicle roof, a train or a
+---moving object, with the body's position in the carrier's axes (`x` to its right, `y` forward, `z` up, meters) and,
+---on a train, the carriage (0 the locomotive, 1 the first carriage behind it). `nil` without `err` while the player
+---stands on nothing of the server's, is in the air, sits in a vehicle, is frozen or is on its way to a teleport.
+---@return Vehicle|Object|nil carrier, number|string|nil x, number|nil y, number|nil z, integer|nil carriage
+function Player:carrier() end
 
 ---The RC vehicle this player drives remotely (`dlmp.set_remote_vehicle`); nil when there is none.
 ---@return Vehicle|nil rc, string|nil err
@@ -336,11 +413,21 @@ function Player:animation() end
 ---@return number x, number y, number z
 function Player:position() end
 
+---The distance in meters from the player to a point, or to a player or vehicle in the same virtual world and interior.
+---A point belongs to no world, so the distance to it is measured from any. Returns `nil, err` when this or the other
+---player has left or has not spawned yet, when the vehicle is gone, and when the player and the entity are in
+---different virtual worlds or interiors. Raises unless given three numbers or a player or vehicle.
+---@overload fun(self: Player, x: number, y: number, z: number): number|nil, string|nil
+---@param entity Player|Vehicle
+---@return number|nil distance, string|nil err
+function Player:distance_to(entity) end
+
 ---The last reported position and facing of the player's edit-session camera. Client-reported, never authoritative.
 ---@return number|nil x, number|nil y, number|nil z, number|nil front_x, number|nil front_y, number|nil front_z
 function Player:edit_camera() end
 
----Sends a server message to the player's chat: a string in the theme's text color, or colored runs.
+---Sends a server message to the player's chat: a string in the theme's text color, or colored runs. Control and format
+---characters (a newline, a NUL, a bidi override) are removed, as from a chat line: send one message per line.
 ---@param message string|DlmpMessageRun[]
 ---@return boolean|nil ok, string|nil err
 function Player:send_message(message) end
@@ -439,7 +526,8 @@ function Player:set_armed_weapon(weapon) end
 function Player:set_weapon_skill(skill, value) end
 
 ---Moves the player; `args.interior` also becomes its interior. Moving to another interior first removes the player from
----its vehicle.
+---its vehicle. Fails from the player's death until its respawn is confirmed (`player_spawn`); choose where a dead player
+---respawns with `set_respawn`.
 ---@param args TeleportArgs
 ---@return boolean|nil ok, string|nil err
 function Player:teleport(args) end
@@ -467,16 +555,34 @@ function Player:clear_waypoint() end
 ---@return boolean|nil ok, string|nil err
 function Player:set_virtual_world(vw) end
 
----Sets this player's time of day once, over the world clock. It lasts while the world clock is frozen; a running clock
----resets it at the next resync.
----@param hour integer
----@param minute integer
+---Stops this player's clock at its own time of day until `Player:reset_time`. Changes of the world clock skip the
+---player in the meantime. A player who reconnects starts on the world clock.
+---@param hour integer 0..23
+---@param minute integer 0..59
 ---@return boolean|nil ok, string|nil err
 function Player:set_time(hour, minute) end
 
----@param weather integer
+---Returns this player to the world clock. Does nothing for a player already on it.
+---@return boolean|nil ok, string|nil err
+function Player:reset_time() end
+
+---The time of day this player sees: its own from `Player:set_time`, otherwise the world clock's.
+---@return integer|nil hour, integer|string|nil minute
+function Player:time() end
+
+---Gives this player its own weather until `Player:reset_weather`. Changes of the world weather skip the player in the
+---meantime. A player who reconnects starts with the world weather.
+---@param weather integer 0..22
 ---@return boolean|nil ok, string|nil err
 function Player:set_weather(weather) end
+
+---Returns this player to the world weather. Does nothing for a player who already has it.
+---@return boolean|nil ok, string|nil err
+function Player:reset_weather() end
+
+---The weather this player sees: its own from `Player:set_weather`, otherwise the world weather.
+---@return integer|nil weather, string|nil err
+function Player:weather() end
 
 ---@param amount integer
 ---@return boolean|nil ok, string|nil err
@@ -624,6 +730,30 @@ function Player:set_visible(visible) end
 ---@return boolean|nil ok, string|nil err
 function Player:set_headless(headless) end
 
+---A class of damage a player can be protected from. `"players"`: damage another player deals, with any weapon or
+---vehicle: bullets, blows, ramming, running over, rotor blades, stealth kills, and the projectiles, explosions and fire
+---credited to that player, including the explosion of a vehicle it destroyed and `dlmp.create_explosion`,
+---`dlmp.create_fire` and `dlmp.create_projectile` with that player as the creator. Such an effect has its creator only
+---for players who are shown the creator; for anyone else its damage is `"environment"`. `"environment"`: everything
+---else: falls, drowning, fire and explosions with no player behind them, the player's own weapons, static actors and
+---world weapons. `"all"`: both.
+---@alias DamageProofClass "players"|"environment"|"all"
+
+---Protects the player from a class of damage, or makes it vulnerable to it again; the other class stays as it is. The
+---player's own game refuses such damage before it applies: no health or armor loss, no hit reaction, no choking, and no
+---`player_damage`; a stealth kill on it is refused, and it survives the explosion of a vehicle it sits in when that
+---explosion is of the class. A player protected from `"all"` does not catch fire (`set_on_fire` included); otherwise a
+---fire whose damage it refuses goes out at once. Players who hit it still see the blood of their bullets.
+---Damage the player's game applied before it received the protection (one network delay) is not credited either: its
+---health drops with no `player_damage`. Protection does not limit `set_health` and `set_armor`: `set_health(0)` still
+---kills. It does not protect the player's vehicle, and does not stop the player from hurting others.
+---Kept through death and respawn; ends on disconnect. If set before the first spawn, it applies from that spawn on.
+---Everyone the player is shown to can learn which classes it is protected from.
+---@param class DamageProofClass An unknown name raises a Lua error.
+---@param proof boolean
+---@return boolean|nil ok, string|nil err
+function Player:set_damage_proof(class, proof) end
+
 ---Disables or restores the player's controls. A frozen player does nothing on its own, on foot or driving; the vehicle
 ---it drives is held still (except a train), and the gamemode can still teleport the player and seat it. Kept through
 ---death; respawn clears it, so freeze a new life from `player_spawn`. If set before the first spawn, it applies from
@@ -631,6 +761,35 @@ function Player:set_headless(headless) end
 ---@param frozen boolean
 ---@return boolean|nil ok, string|nil err
 function Player:set_frozen(frozen) end
+
+---A player control a gamemode can disable. `"fire"`: attacking with the player's own weapons: shooting, including a
+---drive-by, throwing, punching, melee weapons, stealth kills and detonating satchels. `"aim"`: aiming a weapon, and a
+---passenger leaning out of a vehicle for a drive-by. `"weapon_switch"`: changing the weapon in hand with the next and
+---previous weapon keys, the quick slot keys and the weapon wheel. `"enter_exit"`: getting into any seat of a vehicle,
+---taking an RC vehicle, and getting out of a vehicle or dropping the jetpack with the player's own key. `"sprint"`,
+---`"jump"`, `"crouch"`: those actions. `"vehicle_fire"`: firing the weapons of the vehicle the player drives: guns,
+---cannons, rockets and water cannons. `"all"`: every control above. Opening a parachute is none of them.
+---@alias PlayerControl "fire"|"aim"|"weapon_switch"|"enter_exit"|"sprint"|"jump"|"crouch"|"vehicle_fire"|"all"
+
+---Disables a control of the player, or all of them, or enables it again; the other controls stay as they are. The
+---player's own game ignores a disabled control on the keyboard, the mouse and a gamepad, and the server refuses what
+---only that control does: a shot, a blow, a throw, a stealth kill or a satchel detonation without `"fire"`; a stealth
+---kill, a passenger's shot, a sniper rifle shot or a rocket launch without `"aim"`, which the game of a burning player
+---then does not fire either; a shot of a vehicle's weapons, an aircraft's rocket, a water cannon spray or an RC
+---detonation (except an RC Bandit's, which a crash also sets off) without `"vehicle_fire"`; and a request to get into a
+---vehicle or to take an RC vehicle without
+---`"enter_exit"`, a request still waiting for its event's handlers included. Other players see no sprint without
+---`"sprint"`, no new crouch without `"crouch"`, no firing without `"fire"`, and `player:target()` returns nil without
+---`"aim"`; `player:is_ducked()` follows the crouch they see. Disabling a control releases its keys at once
+---(`player_key_change` reports them going up) and drops a tap of them that has not arrived yet; after that
+---`player_key_change` and `player:keys()` do not report them. The server does not check the weapon in hand: take a
+---weapon away when the player must not use it. Getting out of a vehicle is always accepted, since a fall off a bike or a
+---burning vehicle throws the player out anyway. Walking stays; `set_frozen` takes every control away. Kept through death
+---and respawn; ends on disconnect. If set before the first spawn, it applies from that spawn on.
+---@param control PlayerControl An unknown name raises a Lua error.
+---@param enabled boolean
+---@return boolean|nil ok, string|nil err
+function Player:set_control_enabled(control, enabled) end
 
 ---Mutes or unmutes the player's voice chat for everyone. A muted player still hears the others, and its client shows
 ---that it cannot transmit. The mute lasts for the connection, through death and respawn. It has no effect on a server
@@ -738,13 +897,20 @@ function Player:set_on_fire(on_fire) end
 
 ---"jetpack": flies; "hands_up": stands still with raised hands; "phone": walks with a phone to the ear; "dance1" to
 ---"dance4": dances in place in one of four styles, with the direction keys playing moves; "carry": walks with the arms
----held as if carrying something, without sprinting or jumping.
----@alias SpecialAction "none"|"jetpack"|"hands_up"|"phone"|"dance1"|"dance2"|"dance3"|"dance4"|"carry"
+---held as if carrying something, without sprinting or jumping; "beer", "smoke", "wine", "sprunk": holds a beer bottle, a
+---cigarette, a wine bottle or a Sprunk can, and the attack key takes a sip or a puff instead of a blow (each sip of beer
+---raises the drunk level by 10, of wine by 15, at most once a second); "cuffed": hands cuffed behind the back, no
+---weapons, blows or climbing, and a vehicle only as a passenger; "urinate": urinates in place.
+---@alias SpecialAction "none"|"jetpack"|"hands_up"|"phone"|"dance1"|"dance2"|"dance3"|"dance4"|"carry"|"beer"|"smoke"|"wine"|"sprunk"|"cuffed"|"urinate"
 
----Sets a living player's special action, or ends it with "none". An action can start only on foot and replaces a
----playing animation; the player can drop a jetpack, and death and respawn end any action. An unknown name raises a Lua
----error. Presentation only: the server does not prevent a player with raised hands, a phone, a dance or the carry pose
----from moving, sprinting, shooting or ending it.
+---Sets a living player's special action, or ends it with "none". An action can start only on foot ("cuffed" also in a
+---passenger seat) and replaces a playing animation; the player can drop a jetpack, and death and respawn end any action.
+---An unknown name raises a Lua error; "cuffed" fails while the player drives an RC vehicle (take it back with
+---`dlmp.remove_remote_vehicle` first). The server refuses the shots, throws, blows, stealth kills, satchel detonation,
+---driver's seat and RC vehicles of a cuffed player. While a player holds an item, is cuffed or urinates, the server
+---drops the attack and aim keys and the weapon from its frames, so other players see neither. Every other action is
+---presentation only: the server does not prevent a player with raised hands, a phone, a dance or the carry pose from
+---moving, sprinting, shooting or ending it.
 ---@param action SpecialAction
 ---@return boolean|nil ok, string|nil err
 function Player:set_special_action(action) end
@@ -820,12 +986,22 @@ function Player:play_audio_stream(source, opts) end
 ---@return boolean|nil ok, string|nil err
 function Player:stop_audio_stream() end
 
----A world pickup owned by the resource that created it (removed when that resource stops).
+---A world pickup owned by the resource that created it. It is removed when that resource stops, and with the player
+---it is shown to. Only a player who is shown the pickup can touch it.
 ---@class Pickup
 local Pickup = {}
 
 ---@return integer id
 function Pickup:id() end
+
+---@return number|nil x_or_nil, number|string|nil y_or_err, number|nil z
+function Pickup:position() end
+
+---Returns whether the pickup is shown to the player, as `show`, `hide` and `player` of `dlmp.create_pickup` decide. The
+---player sees it only while in its virtual world and interior, and a collected pickup not before it respawns.
+---@param player Player
+---@return boolean|nil shown, string|nil err
+function Pickup:is_shown_to(player) end
 
 ---Moves the pickup; its touch policy and respawn are unchanged. x and y must be within 4095 of the origin, and z
 ---within -200..4000.
@@ -835,6 +1011,19 @@ function Pickup:id() end
 ---@return boolean|nil ok, string|nil err
 function Pickup:set_position(x, y, z) end
 
+---Shows the pickup to one player, or to everyone, which clears the per-player settings. A per-player setting is cleared
+---when that player leaves. A pickup created with `player` accepts only that player here.
+---@param player? Player
+---@return boolean|nil ok, string|nil err
+function Pickup:show(player) end
+
+---Hides the pickup from one player, or from everyone, which clears the per-player settings. A hidden pickup is removed
+---from the player's view and cannot be touched by that player. When it is shown again, a static pickup fires on the
+---next touch even if the player never left it.
+---@param player? Player
+---@return boolean|nil ok, string|nil err
+function Pickup:hide(player) end
+
 ---A 3D text label owned by the resource that created it. It is removed when that resource stops, and with the player
 ---or vehicle it is attached to or the player it is shown to. Actions on a removed label return `nil, err`.
 ---@class Label
@@ -842,6 +1031,21 @@ local Label = {}
 
 ---@return integer id
 function Label:id() end
+
+---@return string|nil text, string|nil err
+function Label:text() end
+
+---Returns the color, 0xRRGGBB.
+---@return integer|nil color, string|nil err
+function Label:color() end
+
+---Returns the label's position; for an attached label, its offset from the entity.
+---@return number|nil x_or_nil, number|string|nil y_or_err, number|nil z
+function Label:position() end
+
+---Returns the player or vehicle the label is attached to, or nil for a label at a point.
+---@return Player|Vehicle|nil entity, string|nil err
+function Label:attached_to() end
 
 ---@param text string Up to 255 bytes; `\n` breaks lines.
 ---@return boolean|nil ok, string|nil err
@@ -865,6 +1069,31 @@ local Blip = {}
 
 ---@return integer id
 function Blip:id() end
+
+---Returns the color, 0xRRGGBB.
+---@return integer|nil color, string|nil err
+function Blip:color() end
+
+---Returns the blip's coordinate. Fails with `nil, err` for an attached blip, which follows its entity.
+---@return number|nil x_or_nil, number|string|nil y_or_err, number|nil z
+function Blip:position() end
+
+---@return number|nil size, string|nil err
+function Blip:size() end
+
+---@return boolean|nil pulse, string|nil err
+function Blip:is_pulsing() end
+
+---@return boolean|nil short_range, string|nil err
+function Blip:is_short_range() end
+
+---Returns the draw distance in meters, or nil for a blip shown at any distance.
+---@return number|nil draw_distance, string|nil err
+function Blip:draw_distance() end
+
+---Returns the player or vehicle the blip is attached to, or nil for a blip at a coordinate.
+---@return Player|Vehicle|nil entity, string|nil err
+function Blip:attached_to() end
 
 ---@param color integer 0xRRGGBB
 ---@return boolean|nil ok, string|nil err
@@ -900,6 +1129,24 @@ local GangZone = {}
 
 ---@return integer id
 function GangZone:id() end
+
+---Returns the zone's rectangle of the world.
+---@return number|nil min_x_or_nil, number|string|nil min_y_or_err, number|nil max_x, number|nil max_y
+function GangZone:area() end
+
+---Returns the color, 0xRRGGBB, and the alpha, 0..255.
+---@return integer|nil color_or_nil, integer|string|nil alpha_or_err
+function GangZone:color() end
+
+---Returns the color the zone pulses to, or nil while it does not flash.
+---@return integer|nil color, string|nil err
+function GangZone:flash_color() end
+
+---Returns whether `show` and `hide` show the zone to the player. The player sees it only while in its virtual world and
+---interior.
+---@param player Player
+---@return boolean|nil shown, string|nil err
+function GangZone:is_shown_to(player) end
 
 ---Moves the zone to this rectangle of the world.
 ---@param min_x number Below `max_x`.
@@ -987,6 +1234,20 @@ function WorldMarker:kind() end
 ---The players inside, as its events have told.
 ---@return Player[]|nil players, string|nil err
 function WorldMarker:players() end
+
+---@return number|nil x_or_nil, number|string|nil y_or_err, number|nil z
+function WorldMarker:position() end
+
+---@return number|nil size, string|nil err
+function WorldMarker:size() end
+
+---Returns the color, 0xRRGGBB, and the alpha, 0..255.
+---@return integer|nil color_or_nil, integer|string|nil alpha_or_err
+function WorldMarker:color() end
+
+---Returns the point a ring faces.
+---@return number|nil x_or_nil, number|string|nil y_or_err, number|nil z
+function WorldMarker:target() end
 
 ---Players already inside or now inside get their events at once.
 ---@param x number
@@ -1158,8 +1419,9 @@ function Colshape:vehicles() end
 ---@return ColshapeForm|nil form, string|nil err
 function Colshape:form() end
 
----Replaces the form with one of any kind. Occupancy is re-evaluated immediately and raises the colshape's events;
----setting the same form again does nothing.
+---Replaces the form with one of any kind; this is also how a polygon gets new points. Occupancy is re-evaluated
+---immediately and raises the colshape's events; setting the same form again does nothing. Players shown the outline
+---see the new form.
 ---@param form ColshapeForm
 ---@return boolean|nil ok, string|nil err
 function Colshape:set_form(form) end
@@ -1206,6 +1468,35 @@ function Object:rotation() end
 
 ---@return boolean|nil moving, string|nil err
 function Object:is_moving() end
+
+---Where an object's movement ends and how fast it goes.
+---@class ObjectMovement
+---@field x number
+---@field y number
+---@field z number
+---@field rx number The rotation it ends at, in degrees: its own when `Object:move` was given none.
+---@field ry number
+---@field rz number
+---@field speed number Meters per second.
+
+---Returns the movement `Object:move` started, or nil while the object stands.
+---@return ObjectMovement|nil movement, string|nil err
+function Object:movement() end
+
+---What an object is attached to, and where.
+---@class ObjectAttachment
+---@field parent Player|Vehicle|Object
+---@field bone? PedBone The bone of `Object:attach_bone`.
+---@field x number Offset from the parent, or from the bone.
+---@field y number
+---@field z number
+---@field rx number Rotation relative to the parent, or to the bone, in degrees.
+---@field ry number
+---@field rz number
+
+---Returns what the object is attached to, or nil for a free object.
+---@return ObjectAttachment|nil attachment, string|nil err
+function Object:attachment() end
 
 ---@return boolean|nil broken, string|nil err
 function Object:is_broken() end
@@ -1440,10 +1731,18 @@ function Vehicle:effects() end
 function Vehicle:model() end
 
 ---Current position, as reported by the driver or, for a driverless vehicle that is pushed or rolling, as nearby players
----see it. Once the vehicle has moved, this is its origin; until then, and after a respawn, it is the spawn point given to
----`dlmp.create_vehicle`.
+---see it. Once the vehicle has moved, this is its origin; until then it is the point given to `dlmp.create_vehicle`, and
+---after a respawn its respawn point (`Vehicle:respawn_point`).
 ---@return number|nil x, number|string|nil y, number|nil z
 function Vehicle:position() end
+
+---The distance in meters from the vehicle to a point, or to a player or vehicle in the same virtual world and
+---interior, as `Player:distance_to` measures it. Returns `nil, err` when the vehicle is gone, and as
+---`Player:distance_to` does for the other entity. Raises unless given three numbers or a player or vehicle.
+---@overload fun(self: Vehicle, x: number, y: number, z: number): number|nil, string|nil
+---@param entity Player|Vehicle
+---@return number|nil distance, string|nil err
+function Vehicle:distance_to(entity) end
 
 ---Heading in degrees, updated like the position.
 ---@return number|nil heading, string|nil err
@@ -1491,9 +1790,22 @@ function Vehicle:occupant(seat) end
 ---@return number|nil health, string|nil err
 function Vehicle:health() end
 
----True once the vehicle has exploded, until `dlmp.respawn_vehicle`.
+---True once the vehicle has exploded, until it respawns (`dlmp.respawn_vehicle` or its respawn delay).
 ---@return boolean|nil wrecked, string|nil err
 function Vehicle:is_wrecked() end
+
+---Seconds the vehicle may stand idle before the server respawns it; 0 means never (`dlmp.set_vehicle_respawn_delay`).
+---@return integer|nil seconds, string|nil err
+function Vehicle:respawn_delay() end
+
+---Seconds until the server respawns the vehicle if nobody uses it before then, or nil while it is not counting: it is in
+---use, nobody has used it since its spawn and it is no wreck, or it has no respawn delay.
+---@return number|nil seconds, string|nil err
+function Vehicle:respawn_in() end
+
+---Where a respawn puts the vehicle: its creation point until `dlmp.set_vehicle_respawn_point` sets another.
+---@return number|nil x, number|string|nil y_or_err, number|nil z, number|nil heading
+function Vehicle:respawn_point() end
 
 ---Whether the engine is on (server state; the core never starts it on its own).
 ---@return boolean|nil on, string|nil err
@@ -1521,9 +1833,31 @@ function Vehicle:alarm() end
 ---@return boolean|nil has, string|nil err
 function Vehicle:has_siren() end
 
+---Whether it is damage-proof (`dlmp.set_vehicle_damage_proof`).
+---@return boolean|nil proof, string|nil err
+function Vehicle:is_damage_proof() end
+
 ---Whether its siren is on (toggled by the driver or by `dlmp.set_vehicle_siren`).
 ---@return boolean|nil on, string|nil err
 function Vehicle:siren() end
+
+---Whether its landing gear is down or on its way down, as its pilot last moved it or
+---`dlmp.set_vehicle_landing_gear_down` set it. Fails for a vehicle whose landing gear does not retract (only the
+---Rustler, Shamal, Hydra, Nevada, AT-400 and Andromada have one that does).
+---@return boolean|nil down, string|nil err
+function Vehicle:is_landing_gear_down() end
+
+---Its turret's aim relative to the vehicle, in degrees: `yaw` from straight ahead (-180 .. 180, counterclockwise seen
+---from above) and `pitch` (up is positive), as its driver last aimed it or `dlmp.set_vehicle_turret` set it. Fails for a model without a turret (only the Rhino, Firetruck and SWAT van have one).
+---@return number|nil yaw, number|string|nil pitch
+function Vehicle:turret() end
+
+---How far its moving part is moved, from 0 (at rest) to 1 (fully moved): the Hydra's thrust nozzles (0 pointing back,
+---1 pointing down), the boom of the tow truck and the farm tractor (1 fully lowered), the Dumper's bed, the Packer's
+---ramp, the Dozer's blade, the Forklift's forks and the Andromada's cargo door. Updated from its driver (the boom also
+---from the player syncing it, as the game moves it on a hitch) and by `dlmp.set_vehicle_moving_part`. Fails for a model without a moving part.
+---@return number|nil position, string|nil err
+function Vehicle:moving_part() end
 
 ---The installed components, one per kind (see `dlmp.vehicle_component_slot`).
 ---@return integer[]|nil components, string|nil err
@@ -1619,6 +1953,21 @@ function Vehicle:train_clockwise() end
 ---@return boolean|nil derailed, string|nil err
 function Vehicle:is_derailed() end
 
+---Whether the game may derail a train when its driver takes a curve too fast (see `dlmp.set_train_derailable`).
+---@return boolean|nil derailable, string|nil err
+function Vehicle:is_derailable() end
+
+---A train's distance along its track in meters from the track start, as last reported by its driver (or the player
+---syncing it without a driver) or as set by `dlmp.set_train_position`; nil while the train is off its rails and until a
+---player has reported where a new or respawned train stands.
+---@return number|nil meters, string|nil err
+function Vehicle:train_position() end
+
+---The track a train is on (0..3; Unity Station in Los Santos lies on track 3, the main line), known as
+---`Vehicle:train_position` is; nil when that is.
+---@return integer|nil track, string|nil err
+function Vehicle:train_track() end
+
 ---Visible damage as reported by the player driving it (or syncing it without a driver). Bikes, boats and aircraft are
 ---always intact.
 ---@return VehicleDamageStatus|nil status, string|nil err
@@ -1655,8 +2004,8 @@ function Map:object(id) end
 ---@return Vehicle|nil vehicle
 function Map:vehicle(id) end
 
----The map's vehicles as `{ id, vehicle, respawn_delay, attrs }`. The core does not respawn them: acting on
----`respawn_delay` (seconds, 0 = none) and `attrs` is up to the gamemode.
+---The map's vehicles as `{ id, vehicle, attrs }`. Each vehicle has the map's `respawn_delay` (`Vehicle:respawn_delay`);
+---acting on `attrs` is up to the gamemode.
 ---@return table[] vehicles
 function Map:vehicles() end
 
@@ -1838,12 +2187,37 @@ local Timer = {}
 ---Cancels the timer; it will not fire again.
 function Timer:cancel() end
 
+---`false` after the last run, `cancel()` and the stop of the resource; a paused timer is active.
 ---@return boolean active
 function Timer:is_active() end
 
----Milliseconds until the timer fires next, counted from the current server step; 0 once it is cancelled or done.
+---Milliseconds until the timer fires next, counted from the current server step; while it is paused, the time it has
+---left; 0 once it is cancelled or done.
 ---@return integer ms
 function Timer:remaining_ms() end
+
+---Starts the countdown to the next run again from the full delay, counted from the current server step; the runs left
+---stay. A paused timer stays paused with the full delay left. Returns `nil, err` once the timer has ended.
+---@return true|nil ok
+---@return string|nil err
+function Timer:reset() end
+
+---Pauses the timer: it does not run, and the time it had left waits for `resume()`. A timer that is due in the current
+---server step and is paused before it runs does not run in that step unless it is resumed in the same step. Pausing a
+---paused timer changes nothing. Returns `nil, err` once the timer has ended.
+---@return true|nil ok
+---@return string|nil err
+function Timer:pause() end
+
+---Resumes a paused timer: it runs once the time it had left has passed, counted from the current server step. Resuming
+---a running timer changes nothing. Returns `nil, err` once the timer has ended.
+---@return true|nil ok
+---@return string|nil err
+function Timer:resume() end
+
+---`true` from `pause()` until `resume()`; `false` once the timer has ended.
+---@return boolean paused
+function Timer:is_paused() end
 
 ---A preset visual effect: smoke, a flare, dust or water, at a point or on a player or vehicle. Each client plays it
 ---only for show: it causes no damage or fire, has no collision and stops nothing. It is removed when its duration ends,
@@ -2094,12 +2468,100 @@ function Actor:remove_from_vehicle() end
 ---@return Vehicle|nil vehicle, integer|string|nil seat_or_err
 function Actor:vehicle() end
 
+---A hitscan weapon that stands in the world on its own, with nobody holding it: a turret or a trap. It aims at a player,
+---a vehicle or a point, or along its own rotation, and fires at its pace while `Weapon:set_firing` holds, and once for
+---each `Weapon:fire`, with unlimited rounds. Every player it is shown to fires its own copy at the std skill tier, and
+---the player a shot hits takes the damage: `player_damage` and `player_death` then have no attacker and give the
+---weapon as their last argument, to the resource that created it only. It is removed when its creating resource
+---stops. Reads and actions return `nil, err` once it is gone.
+---@class Weapon
+local Weapon = {}
+
+---@return integer id
+function Weapon:id() end
+
+---The weapon type: 22..34 or 38.
+---@return integer|nil weapon, string|nil err
+function Weapon:weapon() end
+
+---@return number|nil x_or_nil, number|string|nil y_or_err, number|nil z
+function Weapon:position() end
+
+---Its rotation in degrees, as an object's: with no aim it fires along its forward axis, which `rz` turns as a heading (0
+---faces north) and `rx` tilts up.
+---@return number|nil rx_or_nil, number|string|nil ry_or_err, number|nil rz
+function Weapon:rotation() end
+
+---@param x number
+---@param y number
+---@param z number
+---@return boolean|nil ok, string|nil err
+function Weapon:set_position(x, y, z) end
+
+---@param rx number
+---@param ry number
+---@param rz number
+---@return boolean|nil ok, string|nil err
+function Weapon:set_rotation(rx, ry, rz) end
+
+---Aims the weapon at a player or a vehicle, which it follows as they move, or at a point. Aiming at a player ends when
+---that player leaves, at a vehicle when it is destroyed.
+---@overload fun(self: Weapon, x: number, y: number, z: number): boolean|nil, string|nil
+---@param target Player|Vehicle
+---@return boolean|nil ok, string|nil err
+function Weapon:aim_at(target) end
+
+---Makes the weapon fire along its rotation again.
+---@return boolean|nil ok, string|nil err
+function Weapon:stop_aiming() end
+
+---What the weapon aims at: a player or vehicle, or `x, y, z` for a point; nil when it fires along its rotation.
+---@return Player|Vehicle|number|nil target_or_x, number|string|nil y_or_err, number|nil z
+function Weapon:aim_target() end
+
+---Makes the weapon fire at its pace, or stop.
+---@param firing boolean
+---@return boolean|nil ok, string|nil err
+function Weapon:set_firing(firing) end
+
+---@return boolean|nil firing, string|nil err
+function Weapon:is_firing() end
+
+---Fires one shot, whether or not it fires at its pace.
+---@return boolean|nil ok, string|nil err
+function Weapon:fire() end
+
+---The time between two shots while it fires, in milliseconds.
+---@return integer|nil ms, string|nil err
+function Weapon:fire_interval() end
+
+---Sets the time between two shots while it fires: 15..60000 ms, or `nil` for the game's own pace of the weapon.
+---@param ms integer|nil
+---@return boolean|nil ok, string|nil err
+function Weapon:set_fire_interval(ms) end
+
 ---An on-screen marker made by `dlmp.create_objective_marker`.
 ---@class ObjectiveMarker
 local ObjectiveMarker = {}
 
 ---@return integer
 function ObjectiveMarker:id() end
+
+---Returns the text as the server shows it: control characters are removed.
+---@return string|nil text, string|nil err
+function ObjectiveMarker:text() end
+
+---Returns the color, 0xRRGGBB, or nil for the theme's accent color.
+---@return integer|nil color, string|nil err
+function ObjectiveMarker:color() end
+
+---Returns the marker's coordinate. Fails with `nil, err` for an attached marker, which follows its entity.
+---@return number|nil x_or_nil, number|string|nil y_or_err, number|nil z
+function ObjectiveMarker:position() end
+
+---Returns the player or vehicle the marker is attached to, or nil for a marker at a coordinate.
+---@return Player|Vehicle|nil entity, string|nil err
+function ObjectiveMarker:attached_to() end
 
 ---@param text string
 ---@return boolean|nil ok, string|nil err
@@ -2156,6 +2618,24 @@ function require(name) end
 ---@param resource string
 ---@return table<string, fun(...):...> exports
 function dlmp.import(resource) end
+
+---The value of setting `name`, one of the settings this resource declares under `[settings]` in `resource.toml`; any
+---other name raises an error. The value is the operator's from `[resources.settings.<resource>]` in `server.toml`, or
+---the declared default, and stays the same while the resource runs: a change applies at the next start or
+---`resource reload`. A `number` setting reads as a float, an `integer` one as an integer. Load-time code may call it.
+---@param name string
+---@return boolean|integer|number|string value
+function dlmp.setting(name) end
+
+---Reads a whole file of this resource's folder and returns its bytes as a string, such as JSON for `dlmp.json.decode`.
+---The path is relative to the folder: segments of letters, digits, `_`, `-` and `.` separated by `/`, none of them `.`
+---or `..`. Fails with `nil, err` for any other path, a missing file, a directory, a file over 4 MiB and a file whose
+---links lead out of the folder; the error names the path, never what the file holds. The read is synchronous and
+---counts against the callback's time limit. Load-time code may call it. A resource cannot write files: keep data it
+---writes in `dlmp.db`.
+---@param path string
+---@return string|nil text, string|nil err
+function dlmp.read_file(path) end
 
 ---The model number that model `model` of this resource, or of the running resource `resource`, holds: the models a
 ---resource declares under `[models]` in `resource.toml`, objects for `dlmp.create_object`, vehicles for
@@ -2385,7 +2865,7 @@ function DlmpDb.transaction_await(statements) end
 -- --- Tasks ---
 
 ---Starts a task: runs `fn(...)` at once, until it first waits in an `_await` call (`dlmp.db.query_await`,
----`dlmp.http.request_await`) or ends.
+---`dlmp.http.request_await`) or in `dlmp.sleep`, or ends.
 ---The server resumes the task with each answer in a later step, as a callback of its own: a fresh 1 s time limit, no
 ---`dlmp.event_name` or `dlmp.source`. The world may change while the task waits, so check again what it relies on;
 ---a handle of an element that is gone answers `nil, err`.
@@ -2400,8 +2880,16 @@ function DlmpDb.transaction_await(statements) end
 ---@param fn fun(...)
 ---@param ... any Passed to `fn`.
 ---@return true|nil ok
----@return string|nil err When 256 tasks of the resource are already waiting.
+---@return string|nil err When 256 tasks of the resource are already waiting, a task that runs now counted.
 function dlmp.async(fn, ...) end
+
+---Suspends the task for `ms` milliseconds and returns nothing; a wait below 50 ms is raised to 50 ms, like a timer's
+---delay. The time counts from the current server step, and the server resumes the task, as a callback of its own,
+---when that time comes, together with the timers due then. A stop or reload of the resource drops the task, so the code
+---after the wait never runs. Outside a `dlmp.async` task, or where Lua cannot suspend (a function the server calls
+---back, an export, the comparator of `table.sort`), it raises.
+---@param ms integer
+function dlmp.sleep(ms) end
 
 -- --- HTTP ---
 
@@ -2547,14 +3035,17 @@ function DlmpJson.decode(text) end
 ---@field case_sensitive? boolean Match the command name case-sensitively (default false).
 ---@field priority? "high"|"normal"|"low" Dispatch order (default "normal").
 
----Registers an event handler. `event` must be a built-in event name; most
----handlers' return value is ignored (use explicit SDK calls for side effects).
+---Registers an event handler. `event` is a built-in event name, or `"<resource>:<event>"` for an event a resource
+---raises with `dlmp.trigger_event`: one of this resource's own `[server] events`, or of a resource in its
+---`[server] dependencies` (while that resource runs, the event must be one it declares). Any other name returns
+---`nil, err`. Most handlers' return value is ignored (use explicit SDK calls for side effects).
 ---Events reach handlers one at a time, in the order the server raised them, regardless of kind; the effects of a
 ---handler (a kick, a respawn, a seat change) are dispatched after the current event, in the same server step.
 ---Built-in events and their arguments:
 --- `resource_start`, `resource_stop`, `player_connecting(name, ip)`, `player_auth(pending)`,
 --- `player_auth_disconnect(pending, reason)`, `auth_request(request)`, `player_connect(player)`,
---- `player_disconnect(player, reason)`, `player_spawn(player)`,
+--- `player_disconnect(player, reason)`, `player_spawn(player)` (the first living frame of a life; a life that dies before
+--- one arrives raises none),
 --- `player_pause(player, paused)`, `player_voice(player, speaking)` (the player started or stopped speaking in voice
 --- chat; it stops about 0.3 s after the last voice frame, and a player who disconnects while speaking raises no stop),
 --- `voice_channel_join(channel, player)`, `voice_channel_leave(channel, player)` (a resource added the player to a voice
@@ -2564,11 +3055,11 @@ function DlmpJson.decode(text) end
 --- `player_weapon_reload(player, weapon)`, `player_suspicion(player, class, value, limit, witnesses)`,
 --- `player_key_change(player, key, pressed)`,
 --- `player_state_change(player, state, previous)`, `player_interior_change(player, interior, previous)`,
---- `player_stealth_kill(player, victim)`,
---- `player_death(player, killer, weapon, body_part, actor)`,
+--- `player_role_change(player, role, held, reason)`, `audit(entry)` (at the root; see `AuditEntry`),
+--- `player_stealth_kill(player, victim)`, `player_death(player, killer, weapon, body_part, shooter)`,
 --- `player_weapon_fire(player, weapon, x, y, z, hit_player, hit_vehicle, hit_object)`,
 --- `player_projectile_create(player, weapon)`,
---- `player_damage(victim, attacker, weapon, body_part, amount, actor)`,
+--- `player_damage(victim, attacker, weapon, body_part, amount, shooter)`,
 --- `actor_damage(actor, attacker, weapon, body_part, amount)`, `actor_death(actor, killer, weapon, body_part)`,
 --- `pickup_interact(player, pickup, info)`, `checkpoint_enter(player, checkpoint)`, `checkpoint_leave(player, checkpoint)`,
 --- `world_marker_enter(player, marker)`, `world_marker_leave(player, marker)`,
@@ -2591,7 +3082,8 @@ function DlmpJson.decode(text) end
 ---within its model's size of the ray's end, and an object on a vehicle within 40 m of the vehicle: use it to score
 ---small, free-standing targets.
 ---`player_key_change` fires for each key that goes down or up (names as in `Player:keys`), up to 20 keys per second per
----player: a quick tap may arrive late but is never lost. A death, a freeze or a pause releases all keys. Observe-only.
+---player: a quick tap may arrive late but is never lost while its key counts. A death, a freeze or a pause releases all
+---keys, and disabling a control releases its keys (`Player:set_control_enabled`). Observe-only.
 ---`player_weapon_reload` fires when the held weapon starts reloading. Observe-only.
 ---
 ---`player_suspicion` fires when a player's client reports something implausible, at most once per class every 5 s:
@@ -2603,6 +3095,13 @@ function DlmpJson.decode(text) end
 ---whose shots the report is based on, 0 if none. Observe-only.
 ---`player_state_change` (states as in `Player:state`) and `player_interior_change` fire up to 50 ms after the change:
 ---a change reverted within that time raises nothing. A disconnect raises only `player_disconnect`. Observe-only.
+---`player_role_change` fires for every connected player of the account whose role changed, in order with the player's
+---actions: `reason` is `"granted"`, `"revoked"`, `"expired"` or `"confirmed"` (the auth resource confirmed the session
+---and the role with `confirm` acts now); `held` is false only after `"revoked"` and `"expired"`. A resource that granted
+---something lasting on a right, such as an editing session, ends it here or checks the right at every action.
+---Observe-only.
+---`audit` fires in every resource, at the root, for every role change, including the end of a time-limited role, and
+---for every `dlmp.audit` entry, after that change's `player_role_change`. Observe-only.
 ---`player_stealth_kill` fires when a player's stealth kill passes the server's checks, before any client plays it;
 ---return `false` to refuse it, and neither ped plays anything (the attacker's next attempt waits the usual interval).
 ---The vehicle events fire for a player's own enter/exit (and for the seat freed by its
@@ -2629,7 +3128,8 @@ function DlmpJson.decode(text) end
 ---`vehicle_syncer` fires when the player syncing a driverless vehicle changes (`syncer` `nil` = nobody syncs it, e.g.
 ---it got a driver; `previous` `nil` = nobody did, or that player left), at most once per vehicle per server step: a
 ---syncer that changes and changes back within one step raises nothing. Observe-only.
----`vehicle_respawn` fires after `dlmp.respawn_vehicle` brings a vehicle back, whichever resource called it.
+---`vehicle_respawn` fires after a vehicle comes back: by `dlmp.respawn_vehicle`, whichever resource called it, or by
+---its respawn delay.
 ---Observe-only.
 ---`trailer_attach` fires when a player's tractor hitches a trailer (`player` drives the tractor, or syncs it without a
 ---driver); return `false` to refuse it, and the trailer is unhitched again. `trailer_detach` fires when a player's
@@ -2639,8 +3139,8 @@ function DlmpJson.decode(text) end
 ---syncs it without a pilot); return `false` to refuse it, and the vehicle drops again. `winch_detach` fires when the
 ---pilot releases it. Neither fires when the core releases a vehicle that gets a driver, explodes, respawns or is
 ---destroyed (or whose helicopter does), nor for `dlmp.set_vehicle_winch`.
----`player_remote_enter` fires when a player on foot who drives no RC vehicle takes control of one within a few meters
----with its key (F; not a locked one, nor one someone else drives); return `false` to refuse it.
+---`player_remote_enter` fires when an uncuffed player on foot who drives no RC vehicle takes control of one within a
+---few meters with its key (F; not a locked one, nor one someone else drives); return `false` to refuse it.
 ---`dlmp.set_remote_vehicle` does not raise it.
 ---`player_remote_exit` fires when a player stops driving its RC vehicle on its own (`reason` "exit": its exit key) or
 ---the RC vehicle gets farther from the player's body than `dlmp.rc_range()` (`reason` "range"); the RC vehicle is
@@ -2670,7 +3170,8 @@ function DlmpJson.decode(text) end
 ---keeps its appearance and last health); its source is the vehicle, which is parented to the creating resource's
 ---`resource_root`. `killer` is the `Player` credited with the explosion (`nil` for none, a drowning, or a departed
 ---player); everyone who died inside gets the same killer and weapon 51 in `player_death`. The vehicle stays a wreck
----until the resource calls `dlmp.respawn_vehicle`. `vehicle_damage` fires when the player driving (or syncing) a
+---until `dlmp.respawn_vehicle`, or until the server respawns it once it has stood unused for its respawn delay
+---(`dlmp.set_vehicle_respawn_delay`). `vehicle_damage` fires when the player driving (or syncing) a
 ---vehicle reports new visible damage; a status set through `dlmp.set_vehicle_damage_status` / `dlmp.repair_vehicle`
 ---does not raise it.
 ---`player_weapon_switch` fires when the weapon a player holds changes (its own switch, a pickup or a weapon call;
@@ -2680,14 +3181,15 @@ function DlmpJson.decode(text) end
 ---`false` to refuse it, otherwise it is applied like `dlmp.set_vehicle_*`.
 ---For `player_death`/`player_damage`, `killer`/`attacker` is a `Player`
 ---or `nil` (environmental damage / unattributed death / departed attacker);
----`weapon`/`body_part` are integers and `amount` is the total hp+armor loss. A static actor's shot gives `nil` as the
----`attacker` or `killer` and the `Actor` as the last argument, only to the resource that created the actor (`nil` for
----the others).
+---`weapon`/`body_part` are integers and `amount` is the total hp+armor loss. A static actor's or a world weapon's shot
+---gives `nil` as the `attacker` or `killer` and the `Actor` or the `Weapon` as the last argument, only to the resource
+---that created it (`nil` for the others).
 ---`actor_damage` and `actor_death` reach only the resource that created the actor, on its `resource_root`: `amount` is
 ---the health and armor a player's hit took, `killer` the player of the actor's last damage (`nil` for a death by
 ---`Actor:set_health(0)` with no damage, or when that player left). Both are observe-only.
----For an explosion or fire, `weapon` is what started it: 16 grenade, 19 rocket,
----39 satchel, 18 molotov, 37 flamethrower or `dlmp.create_fire`, 51 a vehicle explosion or `dlmp.create_explosion`.
+---For an explosion or fire, `weapon` is what started it: 16 grenade, 19 rocket, 20 heat-seeking rocket, 21 freefall
+---bomb, 39 satchel, 18 molotov, 37 flamethrower or `dlmp.create_fire`, 51 a vehicle explosion or
+---`dlmp.create_explosion`.
 ---Environmental damage (no attacker) carries its cause: 53 drowning, 54 fall,
 ---37 fire, 51 explosion, 49/50 a vehicle nobody drives; a death whose last
 ---damage was environmental has no killer and has that cause, unless the player was
@@ -2718,9 +3220,23 @@ function dlmp.add_event_handler(event, element, fn, opts) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.remove_event_handler(event, element, fn) end
 
+---Raises `event`, one of the names this resource lists in `[server] events`; any other name raises an error. Handlers
+---registered for `"<this resource>:<event>"` run before the call returns, by priority and then in the order they were
+---registered across all resources; the source is this resource's `dlmp.resource_root`, so `dlmp.root` handlers hear
+---it. The arguments are copied to each handler as plain data, as for exports: no functions or handles, so pass a
+---player's `id()`. A handler's return value is ignored, and its error or timeout is logged without reaching the
+---caller. Handlers count against this callback's time limit, and nested export calls and raised events together stop
+---at a depth of 16 with an error. While the handlers of this resource's `resource_stop` run (its own, and other
+---resources' handlers on `dlmp.root`, which may call its exports), the call only queues the event: its handlers run once
+---the last of them returns, each on its own time limit (at most 4096 events per stop).
+---@param event string
+---@param ... any
+function dlmp.trigger_event(event, ...) end
+
 ---Registers a command handler. The callback receives the sender followed by
 ---whitespace-split command arguments. Return true to mark the command as consumed;
----returning nothing leaves it unconsumed.
+---returning nothing leaves it unconsumed. The server holds `rcon`, which runs a console
+---line in the player's name, so registering that name in any case returns `nil, err`.
 ---@param name string
 ---@param fn fun(player: Player, ...):boolean?
 ---@param opts? CommandHandlerOpts
@@ -2744,6 +3260,28 @@ function dlmp.hash_password(password, callback) end
 ---@param callback fun(matches: boolean)
 ---@return boolean|nil ok, string|nil err
 function dlmp.verify_password(password, hash, callback) end
+
+---A password hash that another server stored, for `dlmp.verify_legacy_password`.
+---@class LegacyPasswordHash
+---@field scheme "bcrypt"|"whirlpool"|"sha256"|"md5"
+---@field hash string For `bcrypt`, the 60-character `$2a$`, `$2b$`, `$2x$` or `$2y$` string, which holds its own cost and salt; for the others, the digest as hex in either case: 128, 64 or 32 characters.
+---@field salt? string Up to 256 bytes hashed together with the password. Not for `bcrypt`.
+---@field salt_first? boolean The salt goes before the password; by default it goes after it.
+
+---Checks `password` against a hash another server stored, on the server's password worker, then calls
+---`callback(matches)`: an account database moves over without a password reset. The server checks such hashes and
+---never makes them, so once a password matches, store `dlmp.hash_password` of it in place of the old hash. The
+---password is hashed as the bytes given; an old server hashed the bytes of its own code page, so convert a password
+---that is not plain ASCII for this check and give `dlmp.hash_password` the original. A hash that is not of its
+---scheme's form never matches, and neither does a bcrypt hash of a cost above 14. bcrypt counts only the first 72 bytes
+---of a password and checks every version as crypt_blowfish does, the old flawed `$2x$` included. An unknown scheme, a
+---`salt` for `bcrypt` or `salt_first` without a `salt` raises an error. Returns `nil, err` when the password or the salt does not
+---fit, or when too many requests are waiting, as `dlmp.hash_password` does.
+---@param password string 1..256 bytes.
+---@param legacy LegacyPasswordHash
+---@param callback fun(matches: boolean)
+---@return boolean|nil ok, string|nil err
+function dlmp.verify_legacy_password(password, legacy, callback) end
 
 ---Returns a new secret for an authenticator app: 160 random bits in Base32, for six-digit codes that change every 30
 ---seconds (TOTP, RFC 6238, SHA-1). Show it to the player once and store it sealed (`dlmp.seal`).
@@ -2778,13 +3316,151 @@ function dlmp.unseal(sealed) end
 ---@return string|nil token, string|nil err
 function dlmp.random_token(bytes) end
 
----Registers a server console command, for actions only the operator may take: `fn` receives the whitespace-split
----arguments, and `print` writes the reply. Only one resource can hold a name, and the server's own console commands
----(`help`, `players`, `password` and the rest) cannot be registered. Removed when the resource stops.
+---Registers a server console command: `fn` receives the whitespace-split arguments, and `print` writes the reply. `fn`
+---returns `false` when it refuses or fails, so the remote console and the audit record the command as failed; any other
+---return is a success.
+---`opts.right`, one of the resource's `[server] rights`, lets an operator or a player (with `/rcon`) whose roles grant
+---it run the command; without one only the local console and holders of `"*"` run it. A command whose arguments choose
+---actions of different weight checks the finer rights in `fn` with `dlmp.issuer():has_right(...)`, and a command that
+---must not run from the game refuses an issuer of kind `"player"`. Only one resource can hold a name, and the server's
+---own console commands (`help`, `players`, `password`, `role` and the rest) cannot be registered. Removed when the
+---resource stops.
 ---@param name string
----@param fn fun(...)
+---@param fn fun(...): boolean?
+---@param opts? {right?: string}
 ---@return boolean|nil ok, string|nil err
-function dlmp.add_console_command(name, fn) end
+function dlmp.add_console_command(name, fn, opts) end
+
+---The person behind a request: the local console, an operator or a player. It works only in the resource that received
+---the request, in the handler and in the tasks the handler starts, for at most 60 seconds after the request; kept
+---anywhere else, such as in a table a timer reads later, every method raises an error. A player's issuer also raises
+---once the player leaves, even when a new player gets the id. The rights, grants and rank it acts with are read at
+---every call.
+---@class Issuer
+local Issuer = {}
+
+---`"console"`, `"operator"` or `"player"`.
+---@return string kind
+function Issuer:kind() end
+
+---`"console"`, the operator's name or the player's name.
+---@return string name
+function Issuer:name() end
+
+---The player behind the request; `nil` for the console and operators.
+---@return Player|nil player
+function Issuer:player() end
+
+---The account key behind the request; `nil` for a guest, and for the console and operators, which are not accounts.
+---@return string|nil account
+function Issuer:account() end
+
+---Whether the issuer holds `right` (checked as `Player:has_right`). The local console holds every right.
+---@param right string
+---@return boolean holds
+function Issuer:has_right(right) end
+
+---Whether the issuer outranks the account of `target` (a player or an account key). The local console outranks
+---everybody.
+---@param target Player|string
+---@return boolean|nil outranks, string|nil err
+function Issuer:outranks(target) end
+
+---The roles the issuer may hand out and take away now: those its roles grant, and of them a role with a rank only when
+---the issuer's rank is higher. Empty on a server without an auth resource.
+---@return string[] roles
+function Issuer:grantable_roles() end
+
+---@class RoleChangeOpts
+---@field seconds? integer how long the role lasts, more than 0; leave it out to give the role for good (`add_role` only)
+---@field reason? string printable text of up to 256 bytes
+
+---Gives `role` to the account of `target` (a player or an account key) in the issuer's name, as the console's
+---`role add` does: the role must be among the issuer's grants, the issuer must outrank the account, and a role with a
+---rank needs a higher rank and replaces the account's role with a rank, which the issuer must be allowed to take away
+---too. Nobody changes their own roles. Giving a role the account holds replaces its end. Returns `nil, err` for a
+---refused change, and when the role list cannot be written; `player_role_change` and `audit` follow a change.
+---@param target Player|string
+---@param role string
+---@param opts? RoleChangeOpts
+---@return boolean|nil ok, string|nil err
+function Issuer:add_role(target, role, opts) end
+
+---Takes `role` away from the account of `target` in the issuer's name, by the checks of `add_role`.
+---@param target Player|string
+---@param role string
+---@param opts? RoleChangeOpts
+---@return boolean|nil ok, string|nil err
+function Issuer:remove_role(target, role, opts) end
+
+---The issuer of the request this resource handles now, in the handler and in the tasks the handler started, for 60
+---seconds after the request; `nil` anywhere else and once its player left. Requests are a console line in a console
+---command's handler (the local console or the operator) and a player's command, answer to a dialog, pick or close of a
+---menu, action of a view or a HUD page and key action (`player_action`), in the handlers that receive them (the
+---player). The release that the server raises when it takes a held action back is not a request.
+---@return Issuer|nil issuer
+function dlmp.issuer() end
+
+---@class AuditOpts
+---@field issuer? Issuer who acted; it must still work. Leave it out to name this resource as the issuer.
+---@field target? Player|string whom the action was about: a connected player or an account key
+---@field reason? string printable text of up to 256 bytes
+---@field data? any plain data that encodes as JSON (`dlmp.json`) in up to 4096 bytes
+
+---Adds an entry for an action of this resource to the trail of staff actions: the server logs it as `[AUDIT]` and
+---raises `audit` with it in every resource. `action` is named `[a-z0-9_]`, 1..32 bytes (otherwise an error is raised),
+---and the entry names it `"<resource>:<action>"`. An issuer that no longer works raises an error; a target that is not
+---connected, an invalid reason and data that does not encode return `nil, err`.
+---@param action string
+---@param opts? AuditOpts
+---@return boolean|nil ok, string|nil err
+function dlmp.audit(action, opts) end
+
+---@class AuditParty
+---@field kind? string the issuer's: `"console"`, `"operator"`, `"player"`, `"server"` (the end of a time-limited role)
+---or `"resource"` (an entry without an issuer)
+---@field name string|nil the console's, the operator's, the player's, `server` or the resource's name; for a target, the
+---player's name when the action named a connected player
+---@field account string|nil the account key
+---@field id integer|nil the player's id
+
+---One entry of the trail of staff actions.
+---@class AuditEntry
+---@field time integer unix seconds
+---@field action string `role_add`, `role_remove`, `role_expire` or `"<resource>:<action>"`
+---@field issuer AuditParty
+---@field target AuditParty|nil
+---@field reason string empty when none was given
+---@field role string|nil the role of a role change
+---@field ends_at integer|nil unix seconds the role ends at, nil for good; for `role_remove`, the end it had
+---@field before string[]|nil the account's roles before a role change, the one with a rank first
+---@field after string[]|nil and after it
+---@field data any the data of a resource's entry
+
+---@class DlmpRole
+---@field name string
+---@field rank integer|nil the staff level, 1..100; nil for a role that only adds rights
+---@field rights string[] its rights and those its `includes` add, `"*"` for every right
+---@field grants string[] the roles it may hand out and take away, with those its `includes` add, `"*"` for every role
+---@field confirm boolean it acts only in a session the auth resource confirmed
+
+---The roles `[roles]` in server.toml defines, with what `includes` adds.
+---@return DlmpRole[]
+function dlmp.roles() end
+
+---@class DlmpRoleAssignment
+---@field account string
+---@field role string
+---@field ends_at integer|nil unix seconds the role ends at, nil for good
+---@field given_by string `console`, `operator:<name>` or `account:<key>`
+---@field given_at integer unix seconds it was given at
+---@field reason string
+
+---Who holds which role, offline accounts included; of `account` only when given. An invalid account key raises an
+---error.
+---@param account? string
+---@return DlmpRoleAssignment[]
+function dlmp.role_assignments(account) end
 
 ---@param name string
 ---@param fn fun(player: Player, ...):boolean?
@@ -2813,6 +3489,27 @@ function dlmp.set_mode_text(text) end
 ---@return string text
 function dlmp.mode_text() end
 
+---Sets the map the launcher's server list shows for this server, such as `"Las Venturas"` or the arena of the round:
+---printable UTF-8 of at most 32 bytes without leading or trailing spaces; otherwise returns `nil, err`. The last caller
+---owns it until it sets `""` or stops. May be called while the script loads. The server's language, website and Discord
+---link are the operator's, in `server.toml`.
+---@param text string
+---@return boolean|nil ok, string|nil err
+function dlmp.set_map_text(text) end
+
+---The map text the server reports; `""` when no resource has set one.
+---@return string text
+function dlmp.map_text() end
+
+---The server's name, `name` in `server.toml`, as the server list shows it. May be called while the script loads.
+---@return string name
+function dlmp.server_name() end
+
+---The number of player slots, `max_players` in `server.toml`; a connection past it is turned away. May be called while
+---the script loads.
+---@return integer slots
+function dlmp.max_players() end
+
 ---Sets the password a new connection must prove it knows, like `password` in `server.toml`: up to 64 bytes of text
 ---without control characters; otherwise returns `nil, err`. `nil` or `""` lets everyone in. Connected players stay.
 ---The launcher shows a lock from the next query; the password itself cannot be read back. Each new password costs the
@@ -2821,17 +3518,18 @@ function dlmp.mode_text() end
 ---@return boolean|nil ok, string|nil err
 function dlmp.set_server_password(password) end
 
----Runs the world clock, one time of day for every player, from `hour:minute` at `minute_ms` real milliseconds per game
----minute (10..3600000, default 1000, the game's own pace). Players who join later get the running time. Returns
----`nil, err` for a time or rate out of range. Server-wide: the clock keeps its mode after the resource stops.
+---Runs the world clock, one time of day for every player without its own (`Player:set_time`), from `hour:minute` at
+---`minute_ms` real milliseconds per game minute (10..3600000, default 1000, the game's own pace). Players who join later
+---get the running time. Returns `nil, err` for a time or rate out of range. Server-wide: the clock keeps its mode after
+---the resource stops.
 ---@param hour integer 0..23
 ---@param minute integer 0..59
 ---@param minute_ms? integer
 ---@return boolean|nil ok, string|nil err
 function dlmp.run_clock(hour, minute, minute_ms) end
 
----Stops the world clock at `hour:minute` for every player. The world clock starts frozen at 12:00. Returns `nil, err`
----for a time out of range.
+---Stops the world clock at `hour:minute` for every player without its own time. The world clock starts frozen at 12:00.
+---Returns `nil, err` for a time out of range.
 ---@param hour integer 0..23
 ---@param minute integer 0..59
 ---@return boolean|nil ok, string|nil err
@@ -2843,6 +3541,21 @@ function dlmp.freeze_clock(hour, minute) end
 ---@param utc_offset_min integer
 ---@return boolean|nil ok, string|nil err
 function dlmp.realtime_clock(utc_offset_min) end
+
+---The world clock's time of day now, whether it runs or stands still.
+---@return integer hour, integer minute
+function dlmp.clock_time() end
+
+---Sets the world weather: the weather of every player without its own (`Player:set_weather`), players who join later
+---included. The world weather is 1 (clear) until a resource sets it. Returns `nil, err` for a weather out of range.
+---Server-wide: the weather stays after the resource stops.
+---@param weather integer 0..22
+---@return boolean|nil ok, string|nil err
+function dlmp.set_world_weather(weather) end
+
+---The world weather, which every player without its own sees.
+---@return integer weather
+function dlmp.world_weather() end
 
 ---The server's calendar in whole unix seconds (UTC), for dating things on the calendar: a season's end, a cooldown that
 ---outlives a restart. Every call within one server step returns the same value, so the calendar does not measure how
@@ -2948,16 +3661,28 @@ function dlmp.players() end
 ---@return Player|nil
 function dlmp.get_player(id) end
 
+---The connected player a command argument names. An integer, or text made only of digits, is an id, so a player whose
+---name is all digits is found by id. Any other text is a name, compared without case and with `_` matching a space: a
+---player whose whole name it is comes first, then the one player whose name contains it. Spaces around the text are
+---ignored. Returns `nil, err` when the text is `nil` or empty, when no player matches and when several names contain
+---the text; the error then names the first five of them with their ids. Raises on any other argument type.
+---@param text? string|integer
+---@return Player|nil player, string|nil err
+function dlmp.find_player(text) end
+
 ---One colored run of a `send_message` line (at most 16 per line).
 ---@class DlmpMessageRun
 ---@field text string
 ---@field color integer|nil 0xRRGGBB; `nil` = the theme's text color
 
----Same as `Player:send_message`.
----@param player Player
+---Sends a server message to `target`: one player, the same as `Player:send_message`; a list of players, where players
+---who left are skipped and a player listed twice receives one line; or `dlmp.root` for everyone. With a list or
+---`dlmp.root`, a player whose message queue is full is skipped as well, and the call fails with `nil, err` only when the
+---message itself is invalid.
+---@param target Player|Player[]|Element
 ---@param message string|DlmpMessageRun[]
 ---@return boolean|nil ok, string|nil err
-function dlmp.send_message(player, message) end
+function dlmp.send_message(target, message) end
 
 ---Same as `Player:send_chat`.
 ---@param sender Player
@@ -3145,6 +3870,10 @@ function dlmp.create_team(spec) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_team(team) end
 
+---Returns the teams this resource created that still exist, as `dlmp.objects` lists objects.
+---@return Team[]
+function dlmp.teams() end
+
 ---@class VoiceChannelSpec
 ---@field name string 1..32 bytes, no control characters; players see it when they choose a channel to talk into
 ---@field nearby? boolean players near a member who talks into the channel hear that member too; false by default
@@ -3166,6 +3895,10 @@ function dlmp.create_voice_channel(spec) end
 ---@param channel VoiceChannel
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_voice_channel(channel) end
+
+---Returns the voice channels this resource created that still exist, as `dlmp.objects` lists objects.
+---@return VoiceChannel[]
+function dlmp.voice_channels() end
 
 ---Sets how far the player's voice carries to the players nearby, in meters, 1..300: a whisper, a shout, a megaphone
 ---or a stage. `nil` puts the server's `[voice] distance` back. Listeners hear the voice fade to silence at this
@@ -3235,6 +3968,20 @@ function dlmp.set_fighting_style(player, style) end
 ---@param headless boolean
 ---@return boolean|nil ok, string|nil err
 function dlmp.set_headless(player, headless) end
+
+---Same as `Player:set_damage_proof`.
+---@param player Player
+---@param class DamageProofClass
+---@param proof boolean
+---@return boolean|nil ok, string|nil err
+function dlmp.set_damage_proof(player, class, proof) end
+
+---Same as `Player:set_control_enabled`.
+---@param player Player
+---@param control PlayerControl
+---@param enabled boolean
+---@return boolean|nil ok, string|nil err
+function dlmp.set_control_enabled(player, control, enabled) end
 
 ---Same as `Player:set_frozen`.
 ---@param player Player
@@ -3358,6 +4105,26 @@ function dlmp.spectate(player, target, opts) end
 function dlmp.reset_camera(player) end
 
 -- --- Weapons and damage ---
+
+---A weapon type as `dlmp.weapon_info` describes it.
+---@class DlmpWeaponInfo
+---@field name string The name players know it by, as the weapon catalog lists it.
+---@field slot integer|nil The inventory slot (0..12) `Player:give_weapon` puts it in, as `Player:weapon` reports it; `nil` for a type no player is given.
+
+---Returns the name and slot of a weapon type: a weapon (1..46 but 19..21), the fist (0), a projectile (19 rocket,
+---20 heat-seeking rocket, 21 freefall bomb) or a cause of damage that `player_damage` and `player_death` report (49 a
+---vehicle ramming, 50 a vehicle running over or rotor blades, 51 an explosion, 53 drowning, 54 a fall). Returns `nil`
+---for any other number.
+---@param weapon integer
+---@return DlmpWeaponInfo|nil
+function dlmp.weapon_info(weapon) end
+
+---The weapon `Player:give_weapon` accepts that a command argument names, as in `/weapon m4` or `/weapon 31`: digits are
+---its type, other text a name matched as `dlmp.find_vehicle_model` matches the names of models. The fist, projectiles
+---and causes of damage are never found. Returns `nil, err` and raises as `dlmp.find_vehicle_model` does.
+---@param text? string|integer
+---@return integer|nil weapon, string|nil err
+function dlmp.find_weapon(text) end
 
 ---Same as `Player:give_weapon`.
 ---@param player Player
@@ -3500,6 +4267,29 @@ function dlmp.create_explosion(spec) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.detonate_satchels(player) end
 
+---A projectile of one of the game's types: 16 grenade, 17 teargas, 18 molotov, 19 rocket, 20 heat-seeking rocket, 21
+---freefall bomb, 58 flare.
+---@class ProjectileSpec The point must lie within the world: |x|, |y| <= 6650, -200 <= z <= 4000.
+---@field type integer
+---@field x number
+---@field y number
+---@field z number
+---@field dx? number The direction it starts in, any length, with `dy` and `dz`: all three or none. A rocket needs one; anything else defaults to straight down.
+---@field dy? number
+---@field dz? number
+---@field speed? number m/s, 0..250. Defaults to the game's launch speed of a rocket (20) and of a heat-seeking rocket (10), else 0.
+---@field target? Vehicle The vehicle a heat-seeking rocket homes on; must be in the projectile's world. Only for type 20.
+---@field creator? Player Player credited with the damage it deals; must be a spawned player in the projectile's world.
+---@field virtual_world? integer Defaults to the creator's world, or 0 without a creator.
+---@field interior? integer Defaults to the creator's interior, or 0 without a creator.
+
+---Launches a projectile for every spawned player in its world. Each client's game creates it natively, so it flies,
+---homes, bounces and blows up there as the game's own does; damage, fire and destroyed vehicles are credited to
+---`creator` if set, else they have no attacker. A heat-seeking rocket blows up at full strength.
+---@param spec ProjectileSpec
+---@return boolean|nil ok, string|nil err
+function dlmp.create_projectile(spec) end
+
 ---@class FireSpec The point must lie within the world: |x|, |y| <= 6650, -200 <= z <= 4000.
 ---@field x number
 ---@field y number
@@ -3533,6 +4323,52 @@ function dlmp.extinguish_fire(spec) end
 
 -- --- World ---
 
+---The distance in meters between two points.
+---@param x1 number
+---@param y1 number
+---@param z1 number
+---@param x2 number
+---@param y2 number
+---@param z2 number
+---@return number
+function dlmp.distance(x1, y1, z1, x2, y2, z2) end
+
+---The distance in meters between two points on the ground plane, heights aside.
+---@param x1 number
+---@param y1 number
+---@param x2 number
+---@param y2 number
+---@return number
+function dlmp.distance_2d(x1, y1, x2, y2) end
+
+---A virtual world and an interior, both required.
+---@class WorldScope
+---@field virtual_world integer
+---@field interior integer
+
+---The spawned players within `radius` meters of the point, the radius included, in the virtual world and interior that
+---`scope` names: a table with both fields, or a player or vehicle whose world and interior they are now. Nearest first,
+---then by id. A player counts from the position of its latest frame, whether alive or dead. Returns `nil, err` when
+---the scope's player has left or has not spawned yet, or its vehicle is gone. Raises without a scope: a query never
+---mixes the players of different worlds by default.
+---@param x number
+---@param y number
+---@param z number
+---@param radius number
+---@param scope WorldScope|Player|Vehicle
+---@return Player[]|nil players, string|nil err
+function dlmp.players_near(x, y, z, radius, scope) end
+
+---The vehicles within `radius` meters of the point in the virtual world and interior that `scope` names, from every
+---resource, as `dlmp.players_near` finds players. A vehicle counts from `Vehicle:position`.
+---@param x number
+---@param y number
+---@param z number
+---@param radius number
+---@param scope WorldScope|Player|Vehicle
+---@return Vehicle[]|nil vehicles, string|nil err
+function dlmp.vehicles_near(x, y, z, radius, scope) end
+
 ---Same as `Player:set_time`.
 ---@param player Player
 ---@param hour integer
@@ -3545,6 +4381,16 @@ function dlmp.set_time(player, hour, minute) end
 ---@param weather integer
 ---@return boolean|nil ok, string|nil err
 function dlmp.set_weather(player, weather) end
+
+---Same as `Player:reset_time`.
+---@param player Player
+---@return boolean|nil ok, string|nil err
+function dlmp.reset_time(player) end
+
+---Same as `Player:reset_weather`.
+---@param player Player
+---@return boolean|nil ok, string|nil err
+function dlmp.reset_weather(player) end
 
 ---Opens or closes the door of a native garage (id 0..49) for every client; all doors are closed by default. Only the
 ---door moves: a garage never repairs, repaints, tunes, arms or stores a vehicle. The setting is server-wide and
@@ -3570,6 +4416,7 @@ function dlmp.is_garage_open(id) end
 ---@field highlight? boolean
 ---@field behavior? "collectible"|"static"
 ---@field respawn_ms? integer
+---@field player? Player The only player who sees and can touch it; the pickup is removed when that player leaves.
 ---@field virtual_world? integer
 ---@field interior? integer
 
@@ -3586,6 +4433,10 @@ function dlmp.collect_pickup(pickup) end
 ---@param pickup Pickup
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_pickup(pickup) end
+
+---Returns the pickups this resource created that still exist, as `dlmp.objects` lists objects.
+---@return Pickup[]
+function dlmp.pickups() end
 
 ---@class LabelSpec
 ---@field text string Up to 255 bytes; `\n` breaks lines.
@@ -3611,6 +4462,10 @@ function dlmp.create_label(spec) end
 ---@param label Label
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_label(label) end
+
+---Returns the labels this resource created that still exist, as `dlmp.objects` lists objects.
+---@return Label[]
+function dlmp.labels() end
 
 ---@class BlipSpec
 ---@field x? number Required unless attached.
@@ -3639,6 +4494,10 @@ function dlmp.create_blip(spec) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_blip(blip) end
 
+---Returns the blips this resource created that still exist, as `dlmp.objects` lists objects.
+---@return Blip[]
+function dlmp.blips() end
+
 ---@class GangZoneSpec
 ---@field min_x number World rectangle; min must be below max on both axes.
 ---@field min_y number
@@ -3658,6 +4517,10 @@ function dlmp.create_gang_zone(spec) end
 ---@param zone GangZone
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_gang_zone(zone) end
+
+---Returns the gang zones this resource created that still exist, as `dlmp.objects` lists objects.
+---@return GangZone[]
+function dlmp.gang_zones() end
 
 ---@class BuildingRemovalSpec
 ---@field model? integer A model of the game's map, as `create_object` accepts; without one every building in the
@@ -3680,6 +4543,22 @@ function dlmp.remove_buildings(spec) end
 ---@param removal BuildingRemoval
 ---@return boolean|nil ok, string|nil err
 function dlmp.restore_buildings(removal) end
+
+---Returns the building removals this resource created that still exist, as `dlmp.objects` lists objects.
+---@return BuildingRemoval[]
+function dlmp.building_removals() end
+
+---The game's English names for the place at a position: the district, as the game's HUD shows it there, and the city
+---or county that holds it, such as `"Ganton", "Los Santos"`. Where no district covers a position, both are the city's
+---name. Returns nil outside every zone: beyond the map, out at sea past its edge, and above or below the zones, where
+---most of the game's interiors stand. The position alone decides: interiors and virtual worlds are not taken into
+---account, and a resource translates the names for its players itself.
+---@param x number
+---@param y number
+---@param z number
+---@return string|nil district
+---@return string|nil city
+function dlmp.zone_name(x, y, z) end
 
 ---@class SeaLevelSpec
 ---@field level number The sea's height, -100 to 900 m; the game's sea is at about 0.
@@ -3746,6 +4625,10 @@ function dlmp.create_checkpoint(spec) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_checkpoint(checkpoint) end
 
+---Returns the checkpoints this resource created that still exist, as `dlmp.objects` lists objects.
+---@return Checkpoint[]
+function dlmp.checkpoints() end
+
 ---@alias WorldMarkerKind "cylinder"|"arrow"|"ring"|"corona"
 
 ---A cylinder stands on the ground or the water below its position; an arrow is a cone pointing down that sits on a
@@ -3779,10 +4662,14 @@ function dlmp.create_world_marker(spec) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_world_marker(marker) end
 
----Every size must be above 0 and at most 12000; the position, or both corners of a box, must lie within the world.
----Points on the surface count as inside.
+---Returns the world markers this resource created that still exist, as `dlmp.objects` lists objects.
+---@return WorldMarker[]
+function dlmp.world_markers() end
+
+---Every size must be above 0 and at most 12000; the position, both corners of a box, or every point of a polygon at
+---both its heights, must lie within the world. Points on the surface count as inside.
 ---@class ColshapeForm
----@field kind "sphere"|"cylinder"|"box"
+---@field kind "sphere"|"cylinder"|"box"|"polygon"
 ---@field x? number Center of a sphere or of a cylinder's base; required for both.
 ---@field y? number
 ---@field z? number
@@ -3790,10 +4677,16 @@ function dlmp.destroy_world_marker(marker) end
 ---@field height? number Height of a cylinder above its base; required for a cylinder.
 ---@field min_x? number Lower corner of a box; required for a box.
 ---@field min_y? number
----@field min_z? number
+---@field min_z? number Also the floor of a polygon; required for a box and a polygon.
 ---@field max_x? number Upper corner of a box, above the lower corner on every axis; required for a box.
 ---@field max_y? number
----@field max_z? number
+---@field max_z? number Also the roof of a polygon, above its floor; required for a box and a polygon.
+---@field points? ColshapePoint[] Corners of a polygon in order, in either direction, as a list without holes (a hole raises an error): 3 to 256, with edges that neither cross nor touch except where neighbors meet, so no point repeats. Required for a polygon, which is a prism from `min_z` to `max_z` over them.
+
+---A corner of a polygon colshape on the ground plane.
+---@class ColshapePoint
+---@field x number
+---@field y number
 
 ---@class ColshapeSpec: ColshapeForm
 ---@field virtual_world? integer
@@ -3813,6 +4706,10 @@ function dlmp.create_colshape(spec) end
 ---@param colshape Colshape
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_colshape(colshape) end
+
+---Returns the colshapes this resource created that still exist, as `dlmp.objects` lists objects.
+---@return Colshape[]
+function dlmp.colshapes() end
 
 ---@class ObjectSpec
 ---@field model integer A game object model, a weapon model (321..373), or a resource model from `dlmp.get_model`.
@@ -3847,6 +4744,12 @@ function dlmp.create_object(spec) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_object(object) end
 
+---Returns the objects this resource created that still exist, those of its loaded maps included, oldest first. Objects
+---of other resources are not listed. An object removed with what it was attached to is gone from the list, and a stop leaves
+---nothing in it.
+---@return Object[]
+function dlmp.objects() end
+
 ---@class ActorSpec
 ---@field model integer A player skin or a resource ped model, as `Player:set_skin` takes.
 ---@field variant? integer Skin variant (default 1).
@@ -3867,6 +4770,36 @@ function dlmp.create_actor(spec) end
 ---@param actor Actor
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_actor(actor) end
+
+---Returns the actors this resource created that still exist, as `dlmp.objects` lists objects.
+---@return Actor[]
+function dlmp.actors() end
+
+---@class WeaponSpec
+---@field weapon integer A hitscan weapon: 22..34 or 38.
+---@field x number
+---@field y number
+---@field z number
+---@field rx? number Degrees, default 0.
+---@field ry? number Degrees, default 0.
+---@field rz? number Degrees, default 0.
+---@field virtual_world? integer
+---@field interior? integer
+
+---Stands a weapon in the world. It aims along its rotation and does not fire until told. Players in its virtual world and
+---interior get it within 350 units; each player gets the nearest 64. The server holds up to 1000 weapons.
+---@param spec WeaponSpec
+---@return Weapon|nil weapon, string|nil err
+function dlmp.create_weapon(spec) end
+
+---@param weapon Weapon
+---@return boolean|nil ok, string|nil err
+function dlmp.destroy_weapon(weapon) end
+
+---Returns the weapons this resource stood in the world with `dlmp.create_weapon` that still exist, as `dlmp.objects`
+---lists objects.
+---@return Weapon[]
+function dlmp.weapons() end
 
 ---@alias EffectName "smoke"|"smoke_small"|"flare"|"dust"|"fountain"|"hydrant"
 
@@ -3893,6 +4826,10 @@ function dlmp.create_effect(spec) end
 ---@param effect Effect
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_effect(effect) end
+
+---Returns the effects this resource created that still play, as `dlmp.objects` lists objects.
+---@return Effect[]
+function dlmp.effects() end
 
 ---@class SoundSpec
 ---@field url? string `http://` or `https://` with a DNS name or a public IPv4 address, at most 255 characters; the client
@@ -3924,6 +4861,10 @@ function dlmp.create_sound(spec) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_sound(sound) end
 
+---Returns the sounds this resource created that still exist, as `dlmp.objects` lists objects.
+---@return Sound[]
+function dlmp.sounds() end
+
 ---@alias UiIcon "pin"|"target"|"flag"|"star"|"skull"|"person"|"car"|"house"|"money"|"heart"|"shield"|"food"|"water"|"energy"|"fuel"|"warning"|"lock"|"unlock"
 
 ---An on-screen marker: an icon, a text and the distance, drawn over the world at any distance; when it is off screen,
@@ -3950,6 +4891,10 @@ function dlmp.create_objective_marker(spec) end
 ---@param marker ObjectiveMarker
 ---@return boolean|nil ok, string|nil err
 function dlmp.destroy_objective_marker(marker) end
+
+---Returns the objective markers this resource created that still exist, as `dlmp.objects` lists objects.
+---@return ObjectiveMarker[]
+function dlmp.objective_markers() end
 
 -- --- Maps and editing ---
 
@@ -4000,7 +4945,7 @@ function dlmp.load_map(name, opts) end
 ---vehicle `rx, ry, rz` are pitch, roll and heading, and for a pickup they are 0. For a gang zone the event is
 ---`entity_edit(player, zone, min_x, min_y, max_x, max_y)`, raised only for a zone shown to the player. For a colshape
 ---it is `entity_edit(player, colshape, form)`, with a `ColshapeForm` of the colshape's kind, raised only for a colshape
----whose outline is shown to the player (`Colshape:show`). Apply a proposal with `set_position` / `set_rotation`,
+---whose outline is shown to the player (`Colshape:show`); a polygon's form may have points added or removed. Apply a proposal with `set_position` / `set_rotation`,
 ---`Pickup:set_position`, `GangZone:set_area`, `Colshape:set_form`, or `dlmp.set_vehicle_position` /
 ---`dlmp.set_vehicle_rotation`; a proposal left unapplied is discarded. Vehicles: only one nobody is using, and not a
 ---train or a wreck; freeze it, or its physics moves it away from the pose the player sees. Pickups: only one shown to
@@ -4310,6 +5255,26 @@ function dlmp.show_offer(player, spec, on_answer) end
 ---@param player Player
 ---@return boolean|nil ok, string|nil err
 function dlmp.hide_offer(player) end
+
+---A move to another server. `port` is required.
+---@class RedirectSpec
+---@field host string|nil A DNS name or an IPv4 address, up to 253 bytes; empty or nil is the address the player joined this server by.
+---@field port integer 1..65535
+---@field password string|nil The other server's password, up to 64 bytes without control characters; nil or empty for none.
+
+---Offers the player a move to another server. The player's client asks the player on its own card, which shows the
+---address; the player accepts or declines with the offer keys, and a question that runs out of time counts as declined.
+---On an accepted move the launcher joins the other server with the same identity checks as a join from its server list:
+---a server the player has never joined is confirmed in the launcher's window first, and the password is used for this
+---join only. A player has at most one open move: a new call replaces it, and the replaced one calls back no more.
+---`on_answer(player, "accept"|"decline")` is called once; the player leaving or this resource stopping ends the move
+---without a call. "accept" is the player's answer, not the departure: the player leaves this server with a normal
+---disconnect once the launcher starts the join, and the launcher or the player may still stop it.
+---@param player Player
+---@param spec RedirectSpec
+---@param on_answer? fun(player: Player, answer: "accept"|"decline")
+---@return boolean|nil ok, string|nil err
+function dlmp.redirect_player(player, spec, on_answer) end
 
 ---An action field: a type name or a rule.
 ---@alias ViewFieldRule "boolean"|"number"|"integer"|"string"|ViewFieldSpec
@@ -4752,6 +5717,8 @@ function dlmp.hide_action_prompt(player, action) end
 ---@field color2? integer Secondary color index, 0 .. 127 (default 0).
 ---@field variant? integer[] The extras it shows, as `dlmp.set_vehicle_variant` takes them. Without it the server picks them at random by the model's rules, as the game does.
 ---@field dirt? integer Its dirt level, 0 (clean) .. 15. Without it the server picks one at random from 0 .. 14, as the game does.
+---@field damage_proof? boolean Whether it is created damage-proof (default false); see `dlmp.set_vehicle_damage_proof`.
+---@field respawn_delay? integer Seconds it may stand idle before the server respawns it at its creation point, 0 .. 86400 (default 0 = never); see `dlmp.set_vehicle_respawn_delay`.
 ---@field virtual_world? integer
 ---@field interior? integer
 
@@ -4783,7 +5750,7 @@ function dlmp.create_vehicle(spec) end
 function dlmp.destroy_vehicle(vehicle) end
 
 ---Seats a player instantly (seat 0 = driver), removing them from their current vehicle first. Fails when the vehicle is
----in a different virtual world or interior from the player. A train numbers its carriages' seats after the engine's: 0
+---in a different virtual world or interior from the player, and for seat 0 when the player is cuffed. A train numbers its carriages' seats after the engine's: 0
 ---is the driver, 1..5 are the engine's passengers, then five per carriage in train order (21 seats for 537 and 538).
 ---@param player Player
 ---@param vehicle Vehicle
@@ -4835,9 +5802,28 @@ function dlmp.set_train_direction(train, clockwise) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.set_train_derailed(train, derailed) end
 
+---Lets the game derail a train when its driver takes a curve too fast (`true`, the default), or keeps it on its rails
+---at any speed. `dlmp.set_train_derailed` derails it either way. A respawn keeps the setting.
+---@param train Vehicle
+---@param derailable boolean
+---@return boolean|nil ok, string|nil err
+function dlmp.set_train_derailable(train, derailable) end
+
+---Puts a train at rest `meters` along a track (0..3), every carriage behind it, on every copy; a distance past the end
+---of the track wraps around it. The train, with anyone inside, is at once where the track runs there, for streaming
+---and `Vehicle:position` too. Without `track` the train stays on the track it is on, which fails until a player has
+---reported it for a new or respawned train (see `Vehicle:train_track`). Fails for a train that is off its rails. Frames
+---its driver sent before the move are dropped, as after `dlmp.set_vehicle_position`.
+---@param train Vehicle
+---@param meters number 0..100000
+---@param track? integer
+---@return boolean|nil ok, string|nil err
+function dlmp.set_train_position(train, meters, track) end
+
 ---Gives `player` remote control of the RC vehicle `rc` (models 441, 464, 465, 501, 564, 594, which no one sits in): the
 ---player's camera and keys drive the RC while their body stays in place, and everyone sees the RC move. The player must
----be alive, on foot, in the RC's world and within `dlmp.rc_range()` of it, and no one else may be driving the RC. Any
+---be alive, on foot, not cuffed, in the RC's world and within `dlmp.rc_range()` of it, and no one else may be driving
+---the RC. Any
 ---RC the player was driving before is released. The gamemode controls the engine (`dlmp.set_vehicle_engine`): an RC
 ---with the engine off does not move, and no one can sit in it to start it.
 ---@param player Player
@@ -4852,7 +5838,8 @@ function dlmp.remove_remote_vehicle(player) end
 
 ---Sets whether the fire key blows up `rc`, and whether an RC Bandit also blows up when it crashes into something (on by
 ---default, as in the game). Kills from the explosion are credited to the driver. When off, the RC Tiger fires its
----minigun on the fire key instead.
+---minigun on the fire key instead. A damage-proof RC does not detonate, whatever this setting
+---(`dlmp.set_vehicle_damage_proof`).
 ---@param rc Vehicle
 ---@param on boolean
 ---@return boolean|nil ok, string|nil err
@@ -4876,11 +5863,31 @@ function dlmp.set_vehicle_jacking(on) end
 ---@return boolean
 function dlmp.vehicle_jacking() end
 
----Respawns a vehicle, wrecked or intact, at its spawn point with full health and removes all occupants. The respawned
----vehicle starts with default parameters: engine and lights off, doors closed, unlocked.
+---Respawns a vehicle, wrecked or intact, at its respawn point (`Vehicle:respawn_point`) with full health and removes all
+---occupants. The respawned vehicle starts with default parameters: engine and lights off, doors closed, unlocked.
 ---@param vehicle Vehicle
 ---@return boolean|nil ok, string|nil err
 function dlmp.respawn_vehicle(vehicle) end
+
+---Makes the server respawn the vehicle once it has stood idle for `seconds`, 0 .. 86400 (0 = never, the default). A
+---vehicle is idle with no player or actor in its seats, nobody driving it remotely and no tow or winch link holding
+---it. The count starts when its last user leaves or it becomes a wreck, and stops when someone uses it; a vehicle
+---nobody has used since its spawn and no wreck never counts. A new delay keeps the start of a count already running. The respawn raises
+---`vehicle_respawn` like `dlmp.respawn_vehicle` does.
+---@param vehicle Vehicle
+---@param seconds integer
+---@return boolean|nil ok, string|nil err
+function dlmp.set_vehicle_respawn_delay(vehicle, seconds) end
+
+---Sets where a respawn puts the vehicle, by the server or `dlmp.respawn_vehicle`; the vehicle stays where it is. The
+---point must be within the world, as for `dlmp.set_vehicle_position`.
+---@param vehicle Vehicle
+---@param x number
+---@param y number
+---@param z number
+---@param heading? number Degrees (default 0).
+---@return boolean|nil ok, string|nil err
+function dlmp.set_vehicle_respawn_point(vehicle, x, y, z, heading) end
 
 ---Moves a vehicle's origin and its occupants to x, y, z for everyone and stops it there (a frozen vehicle is held there).
 ---A vehicle on a tow link or a winch is released first. The position must be within the world (|x|, |y| <= 6650, -200 <= z <= 4000).
@@ -4970,6 +5977,20 @@ function dlmp.set_vehicle_variant(vehicle, extras) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.set_vehicle_health(vehicle, health) end
 
+---Makes a vehicle damage-proof (`true`) or not. A damage-proof vehicle loses no health and shows no new damage from
+---bullets, blows, crashes, falls, lying on its roof, fire or explosions; its tyres do not burst, and it neither catches
+---fire nor explodes (an RC does not detonate either, and the RC Tiger fires its minigun on the fire key instead). It
+---still sinks and drowns in deep water, a ram or a blast still pushes it, and its occupants are hurt as usual (see
+---`Player:set_damage_proof`). The rider of a damage-proof motorbike, bicycle or quad bike is not thrown off in a crash.
+---Turning it on also puts every client's copy at the health and damage the server holds (a health below 0 becomes 0); a
+---vehicle that is already burning (health below 250) burns on without exploding until you raise its health.
+---`dlmp.set_vehicle_health` and `dlmp.set_vehicle_damage_status` still apply. A respawn and a model change keep the
+---setting. Not for wrecks.
+---@param vehicle Vehicle
+---@param proof boolean
+---@return boolean|nil ok, string|nil err
+function dlmp.set_vehicle_damage_proof(vehicle, proof) end
+
 ---Sets a vehicle's visible damage for everyone; parts that become detached fly off. An omitted list means those parts
 ---are intact. Not for wrecks.
 ---@param vehicle Vehicle
@@ -5044,6 +6065,35 @@ function dlmp.set_vehicle_siren(vehicle, on) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.set_vehicle_has_siren(vehicle, has) end
 
+---Lowers (`true`) or raises the landing gear of a plane whose gear retracts (the Rustler, Shamal, Hydra, Nevada, AT-400
+---and Andromada), with or without a pilot. Every client moves it from where it stands, as the landing gear key does, so
+---it takes about a second to get there; the pilot can move it again afterward. A plane whose gear is up has no wheels to
+---stand on. Fails for any other vehicle and for wrecks; a respawn lowers it.
+---@param vehicle Vehicle
+---@param down boolean
+---@return boolean|nil ok, string|nil err
+function dlmp.set_vehicle_landing_gear_down(vehicle, down) end
+
+---Aims the turret of a Rhino, Firetruck or SWAT van that has no driver: `yaw` in degrees from straight ahead,
+---counterclockwise seen from above (any value, wrapped to -180 .. 180), and `pitch` in degrees, up is positive
+---(-90 .. 90). The game does not limit an empty turret, so a pitch outside the one a driver can reach (about -7 .. 35 on
+---the Rhino) shows as set. Fails while a player (whose aim turns the turret) or an actor sits in the driver's seat, for
+---any other model and for wrecks; a respawn turns it straight ahead.
+---@param vehicle Vehicle
+---@param yaw number
+---@param pitch number
+---@return boolean|nil ok, string|nil err
+function dlmp.set_vehicle_turret(vehicle, yaw, pitch) end
+
+---Moves the moving part of a vehicle that has no driver (see `Vehicle:moving_part`) to `position`, from 0 (at rest) to 1
+---(fully moved), at once on every client; the ramp, blade, forks, bed and cargo door carry their collision with them.
+---Fails while a player (whose controls move the part) or an actor sits in the driver's seat, for a model without a
+---moving part and for wrecks; a respawn puts it at rest.
+---@param vehicle Vehicle
+---@param position number
+---@return boolean|nil ok, string|nil err
+function dlmp.set_vehicle_moving_part(vehicle, position) end
+
 ---Installs a part on the vehicle, replacing the installed part of the same type (a new spoiler replaces the old one);
 ---paired parts (side skirts, some bumpers) include their other side. Only parts the model accepts according to the
 ---game's own data (`dlmp.vehicle_compatible_components`): cars, monster trucks and quads accept the parts on their own
@@ -5084,6 +6134,31 @@ function dlmp.vehicle_extras(model) end
 ---@param model integer
 ---@return integer count
 function dlmp.vehicle_paintjobs(model) end
+
+---A vehicle model as `dlmp.vehicle_model_info` describes it.
+---@class DlmpVehicleModelInfo
+---@field name string The name players know the model by, as the vehicle catalog lists it; a resource vehicle model's name in `resource.toml`.
+---@field type "car"|"monster_truck"|"quad"|"helicopter"|"plane"|"boat"|"train"|"bike"|"bicycle"|"trailer" How the game moves it. A resource vehicle model has its base's type, and a remote-controlled model the type of the full-size vehicle it copies: the RC Baron is a plane.
+---@field seats integer The seats players sit in, the driver's included, as `dlmp.put_player_in_vehicle` numbers them: 0 for a trailer and for a remote-controlled model, which is driven from outside. A train counts the seats of its carriages too.
+
+---Returns the name, type and seats of a vehicle model `dlmp.create_vehicle` accepts: a game model (400..611, but not a
+---train carriage) or a running resource vehicle model, which has the type and seats of its base. Returns `nil` for any
+---other number. Resource models are known inside handlers and timers; while the scripts load, only the game's models
+---are.
+---@param model integer
+---@return DlmpVehicleModelInfo|nil
+function dlmp.vehicle_model_info(model) end
+
+---The vehicle model `dlmp.create_vehicle` accepts that a command argument names, as in `/veh infernus` or `/veh 411`.
+---An integer, or text made only of digits, is a model number. Any other text is a name, compared by its letters and
+---digits without case, so `fire_truck` and `firetruck` both name the "Fire Truck": a model whose whole name it is comes
+---first, then the one model whose name contains it. Text without a letter, such as `+500`, matches whole names only.
+---The names are those `dlmp.vehicle_model_info` gives, resource models included as there. Returns `nil, err` when the
+---text is `nil` or empty, when it names no model and when several models match; the error then names the first five of
+---them with their numbers. Raises on any other argument type.
+---@param text? string|integer
+---@return integer|nil model, string|nil err
+function dlmp.find_vehicle_model(text) end
 
 ---Applies one of the model's paintjobs (0 .. `dlmp.vehicle_paintjobs(model)` - 1) to the vehicle, or restores its plain
 ---colors (`nil`). A respawn keeps the paintjob. Not for wrecks.

@@ -53,14 +53,20 @@ pub fn operator_token(args: &[String]) -> i32 {
         eprintln!("no OS randomness for a token");
         return 1;
     }
-    println!("Token of the operator '{name}' (shown once; whoever has it can run the allowed commands):");
+    println!("Token of the operator '{name}' (shown once; whoever has it acts with the operator's roles):");
     println!("  {}", to_hex(&token));
     println!();
-    println!("Add to server.toml and restart the server:");
+    println!("Add to server.toml and restart the server; the role 'owner' holds every right, so narrow it or name");
+    println!("another role from [roles] for an operator who needs less:");
+    println!("[roles.owner]");
+    println!("rank = 100");
+    println!("rights = [\"*\"]");
+    println!("grants = [\"*\"]");
+    println!();
     println!("[[operators]]");
     println!("name = \"{name}\"");
     println!("token_sha256 = \"{}\"", to_hex(&Sha256::digest(token)));
-    println!("allow = [\"*\"]");
+    println!("roles = [\"owner\"]");
     0
 }
 

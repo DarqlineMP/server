@@ -409,6 +409,7 @@ fn a_hidden_player_takes_no_seat_and_a_seated_one_cannot_hide() {
         clockwise: true,
         variant: None,
         dirt: None,
+        damage_proof: false,
     };
     let (VehicleId(vehicle), _) = s
         .api()

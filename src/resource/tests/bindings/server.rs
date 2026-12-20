@@ -62,6 +62,79 @@ fn the_world_clock_modes_are_switched_from_lua() {
 }
 
 #[test]
+fn the_world_weather_and_the_clock_are_read_with_each_players_own_from_lua() {
+    use crate::protocol::Outbound;
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    connect(&mut h.session, host_addr(2));
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            dlmp.set_timer(50, 1, function()
+                local own = dlmp.find_player(0)
+                local other = dlmp.find_player(1)
+                probe("world " .. dlmp.world_weather() .. " " .. own:weather())
+                probe(tostring(own:set_weather(8)))
+                probe(tostring(dlmp.set_world_weather(5)))
+                probe("weather " .. dlmp.world_weather() .. " " .. own:weather() .. " " .. other:weather())
+                local ok, err = dlmp.set_world_weather(23)
+                probe("bad weather " .. tostring(ok) .. " " .. tostring(err ~= nil))
+                probe(tostring(dlmp.reset_weather(own)) .. " " .. own:weather())
+
+                probe(tostring(dlmp.freeze_clock(9, 15)))
+                probe(tostring(own:set_time(23, 30)))
+                probe(string.format("clock %02d:%02d", dlmp.clock_time()))
+                local own_h, own_m = own:time()
+                local other_h, other_m = other:time()
+                probe(string.format("own %02d:%02d other %02d:%02d", own_h, own_m, other_h, other_m))
+                probe(tostring(own:reset_time()))
+                probe(string.format("reset %02d:%02d", own:time()))
+                assert(other:kick("bye") == true)
+                local h, time_err = other:time()
+                local w, weather_err = other:weather()
+                probe("gone " .. tostring(h) .. " " .. time_err .. ", " .. tostring(w) .. " " .. weather_err)
+            end)
+            "#,
+    );
+    let sends = h.tick_timers(h.session.now() + Duration::from_millis(60));
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            "world 1 1",
+            "true",
+            "true",
+            "weather 5 8 5",
+            "bad weather nil true",
+            "true 5",
+            "true",
+            "true",
+            "clock 09:15",
+            "own 23:30 other 09:15",
+            "true",
+            "reset 09:15",
+            "gone nil player 1 not found, nil player 1 not found",
+        ]
+    );
+    let weather_to: Vec<_> = sends
+        .iter()
+        .filter_map(|send| match send.packet {
+            Outbound::SetWeather { weather, .. } => Some((send.to.clone(), weather)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        weather_to,
+        vec![
+            (vec![host_addr(1)], 8),
+            (vec![host_addr(2)], 5),
+            (vec![host_addr(1)], 5)
+        ],
+        "the world weather skips the player with its own"
+    );
+}
+
+#[test]
 fn the_calendar_is_the_step_time_in_unix_seconds() {
     let mut h = Harness::new();
     let (_id, log) = start_with_probe(
@@ -335,4 +408,59 @@ fn mode_text_is_held_by_its_last_setter_until_cleared_or_stopped() {
     assert_eq!(h.host.mode_text(), "Team deathmatch", "a stop clears only its own text");
     h.run_in_dispatch(|h| h.stop_resource(second)).0.expect("stop second");
     assert_eq!(h.host.mode_text(), "");
+}
+
+#[test]
+fn map_text_is_its_own_slot_with_the_same_rules() {
+    let mut h = Harness::new();
+    let (id, _) = h
+        .run_in_dispatch(|h| {
+            start_probed(
+                h,
+                "maps",
+                r#"
+                assert(dlmp.set_map_text("Las Venturas") == true)
+                assert(dlmp.map_text() == "Las Venturas")
+                assert(dlmp.mode_text() == "", "the mode is another slot")
+                local ok, err = dlmp.set_map_text(string.rep("x", 33))
+                assert(ok == nil and err:find("map text"))
+                "#,
+            )
+        })
+        .0;
+    assert_eq!(h.host.map_text(), "Las Venturas");
+    assert_eq!(h.host.mode_text(), "");
+    h.run_in_dispatch(|h| h.stop_resource(id)).0.expect("stop");
+    assert_eq!(h.host.map_text(), "", "a stop clears the text its resource set");
+}
+
+#[test]
+fn the_server_name_and_slots_are_the_configs_and_readable_at_load() {
+    let script = r#"
+        probe(dlmp.server_name() .. " " .. dlmp.max_players())
+        dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+            probe(dlmp.server_name() .. " " .. dlmp.max_players())
+        end)
+        "#;
+    let mut h = Harness::new();
+    let (_, log) = start_with_probe(&mut h, "info", script);
+    let defaults = crate::config::ServerConfig::default();
+    let expected = format!("{} {}", defaults.name, defaults.max_players);
+    assert_eq!(
+        *log.borrow(),
+        [expected.as_str(), expected.as_str()],
+        "a host told nothing reports the defaults"
+    );
+
+    let dir = crate::test_support::TempDir::new("server-details");
+    std::fs::create_dir_all(&dir.0).expect("make the folder");
+    let file = dir.0.join("server.toml");
+    std::fs::write(&file, "name = \"Night Drift | DM\"\nmax_players = 24\n").expect("write the config");
+    let cfg = crate::config::load(&file, &|_| Ok(None), crate::config::Overrides::default())
+        .expect("loads")
+        .config;
+    let mut h = Harness::new();
+    h.host.set_server_details(cfg.name.clone(), cfg.max_players);
+    let (_, log) = start_with_probe(&mut h, "info", script);
+    assert_eq!(*log.borrow(), ["Night Drift | DM 24", "Night Drift | DM 24"]);
 }

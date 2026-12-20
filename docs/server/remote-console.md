@@ -12,17 +12,23 @@ identity key you name. Nobody can use it until the configuration lists an operat
    darqlinemp-server operator-token night-shift
    ```
 
-2. Paste the entry into [`server.toml`](configuration.md) and set what the operator may run:
+2. Paste the entry into [`server.toml`](configuration.md) and name the operator's roles:
 
    ```toml
+   [roles.night-watch]
+   rank = 20
+   rights = ["players", "info", "demo:ban", "demo:unban"]
+
    [[operators]]
    name = "night-shift"
    token_sha256 = "…"
-   allow = ["players", "status", "ban", "unban"]
+   roles = ["night-watch"]
    ```
 
-   `allow` lists command names: the first word of a console line, whether the command is the server's own or one a
-   resource registered. `["*"]` allows every command, including `shutdown`, `resource` and `password`.
+   The rights of the roles decide which lines the operator may run: each of the server's commands and subcommands
+   needs a right of its own, and a resource's console command needs the right the resource named for it
+   ([Roles and rights](roles.md#rights)). A role with `rights = ["*"]` runs every command, including `shutdown`,
+   `resource` and `password`. At most one of the roles has a rank. An entry with the former `allow` key does not load.
 
 3. Restart the server and give the token to the operator over a private channel.
 
@@ -71,15 +77,15 @@ answers with what it printed with `print`.
 ## Audit
 
 Every remote line is written to the server log with the operator, the address it came from and how it ended; a line
-the operator may not run is logged as a warning:
+the operator's rights do not allow is answered `Forbidden` and logged as a warning:
 
 ```
 INFO [AUDIT] remote console operator=night-shift address=203.0.113.7 command="ban 5 60" outcome=Success
 WARN [AUDIT] remote console operator=night-shift address=203.0.113.7 command="shutdown" outcome=Forbidden
 ```
 
-The command is quoted, and a character that could pass for another line or field is escaped. The text of
-`password set` is never logged. A resource's console command is logged with its arguments, so do not pass secrets as
+The command is quoted, and a character that could pass for another line or field is escaped. Nothing typed after
+`password set`, or after `password` or `login` in another form, is logged. A resource's console command is logged with its arguments, so do not pass secrets as
 arguments to one. `resource start` takes the name of a folder in `resources/`, never a path.
 
 ## Writing a client

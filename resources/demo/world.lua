@@ -1,37 +1,23 @@
--- The demo's world is the freeroam map, `maps/freeroam.toml` in world 0: its parked vehicles and their respawn, its
--- pickups and what they do, its blips, and the spawn points `spawn.lua` picks from.
+-- The demo's world is the freeroam map, `maps/freeroam.toml` in world 0: its parked vehicles (the core respawns them
+-- after the map's `respawn_delay`), its pickups and what they do, its blips, and the spawn points `spawn.lua` picks from.
 
 local M = {}
 
--- vehicle id -> seconds a wreck of a map vehicle waits for its respawn; the core does not respawn map vehicles.
-local respawn_delays = {}
 -- pickup id -> the `attrs` of the map's pickup: `effect` names what a touch does, the other keys are its values.
 local pickup_attrs = {}
 
 dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
     M.map = assert(dlmp.load_map("freeroam"))
-    for _, entry in ipairs(M.map:vehicles()) do
-        if entry.respawn_delay > 0 then
-            respawn_delays[entry.vehicle:id()] = entry.respawn_delay
-        end
-    end
     for _, entry in ipairs(M.map:pickups()) do
         pickup_attrs[entry.pickup:id()] = entry.attrs
     end
     print("demo gamemode started")
 end)
 
--- A vehicle blew up: tell the player credited with it, and bring a map vehicle back at its spawn point after its delay. A
--- vehicle destroyed meanwhile simply stays gone.
+-- A vehicle blew up: tell the player credited with it.
 dlmp.add_event_handler("vehicle_death", dlmp.resource_root, function(vehicle, _cause, killer)
     if killer then
         killer:send_message(string.format("You blew up vehicle %d", vehicle:id()))
-    end
-    local delay = respawn_delays[vehicle:id()]
-    if delay then
-        dlmp.set_timer(delay * 1000, 1, function()
-            dlmp.respawn_vehicle(vehicle)
-        end)
     end
 end)
 

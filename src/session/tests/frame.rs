@@ -446,6 +446,7 @@ fn the_life_state_follows_spawn_seat_camera_and_death() {
         clockwise: false,
         variant: None,
         dirt: None,
+        damage_proof: false,
     };
     let (vehicle, _) = s.api().add_vehicle(spec).expect("created");
     s.api().put_player_in_vehicle(PlayerId(0), vehicle, 0).expect("seated");
@@ -541,6 +542,7 @@ fn a_shot_names_what_it_hit_when_the_server_agrees() {
         clockwise: false,
         variant: None,
         dirt: None,
+        damage_proof: false,
     };
     let (vehicle, _) = s.api().add_vehicle(spec).expect("created");
     s.tick();
@@ -590,6 +592,7 @@ fn a_false_hit_claim_keeps_the_shot_and_drops_the_claim() {
             clockwise: false,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("created");
     let (far_vehicle, _) = s
@@ -602,6 +605,7 @@ fn a_false_hit_claim_keeps_the_shot_and_drops_the_claim() {
             clockwise: false,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("created");
     s.tick();
@@ -861,6 +865,7 @@ fn an_object_on_a_vehicle_reaches_by_a_former_size_only_where_the_vehicle_was() 
             clockwise: false,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("created");
     // A pad of reach 6.4 m, 64 m at ten times its size.
@@ -910,6 +915,7 @@ fn an_object_on_a_vehicle_reaches_by_a_former_size_nowhere_after_a_teleport() {
             clockwise: false,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("created");
     // A pad of reach 6.4 m, 64 m at ten times its size.
@@ -1583,6 +1589,7 @@ fn a_dead_player_neither_moves_nor_touches_nor_syncs() {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0

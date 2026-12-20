@@ -1,4 +1,6 @@
-//! `dlmp` bindings: garages, pickups, objects, actors, effects and sounds.
+//! `dlmp` bindings: zone names, distances and nearby queries, garages, pickups, objects, actors, effects and sounds.
+
+use mlua::IntoLuaMulti;
 
 use super::*;
 
@@ -9,6 +11,68 @@ pub(super) fn install(
     registries: &SharedRegistries,
     dispatch: &SharedDispatch,
 ) -> mlua::Result<()> {
+    // dlmp.zone_name(x, y, z) -> district, city | nil: the game's names for the place at a position, from the server's
+    // own table of the game's zones.
+    dlmp.set(
+        "zone_name",
+        lua.create_function(
+            |lua, (x, y, z): (f64, f64, f64)| match crate::zones::zone_name(x, y, z) {
+                Some(names) => names.into_lua_multi(lua),
+                None => Value::Nil.into_lua_multi(lua),
+            },
+        )?,
+    )?;
+
+    // dlmp.distance(x1, y1, z1, x2, y2, z2) / dlmp.distance_2d(x1, y1, x2, y2) -> meters between two points.
+    dlmp.set(
+        "distance",
+        lua.create_function(|_, (x1, y1, z1, x2, y2, z2): (f64, f64, f64, f64, f64, f64)| {
+            Ok((x2 - x1).hypot(y2 - y1).hypot(z2 - z1))
+        })?,
+    )?;
+    dlmp.set(
+        "distance_2d",
+        lua.create_function(|_, (x1, y1, x2, y2): (f64, f64, f64, f64)| Ok((x2 - x1).hypot(y2 - y1)))?,
+    )?;
+
+    // dlmp.players_near / dlmp.vehicles_near(x, y, z, radius, scope) -> handles, nearest first | nil, err when the
+    // scope's entity is gone or has not spawned. A missing scope raises (`parse_near_scope`).
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "players_near",
+        lua.create_function(move |lua, (x, y, z, radius, scope): (f64, f64, f64, f64, Value)| {
+            let scope = args::parse_near_scope(&scope)?;
+            match dispatch::read(&ctx, |api| api.players_near([x, y, z], radius, scope))? {
+                Ok(ids) => {
+                    let t = lua.create_table()?;
+                    for (i, id) in ids.into_iter().enumerate() {
+                        t.set(i + 1, LuaPlayer::new(id, &ctx))?;
+                    }
+                    Ok((Value::Table(t), Value::Nil))
+                }
+                Err(e) => fail(lua, &e.to_string()),
+            }
+        })?,
+    )?;
+
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "vehicles_near",
+        lua.create_function(move |lua, (x, y, z, radius, scope): (f64, f64, f64, f64, Value)| {
+            let scope = args::parse_near_scope(&scope)?;
+            match dispatch::read(&ctx, |api| api.vehicles_near([x, y, z], radius, scope))? {
+                Ok(ids) => {
+                    let t = lua.create_table()?;
+                    for (i, id) in ids.into_iter().enumerate() {
+                        t.set(i + 1, LuaVehicle { id, ctx: ctx.clone() })?;
+                    }
+                    Ok((Value::Table(t), Value::Nil))
+                }
+                Err(e) => fail(lua, &e.to_string()),
+            }
+        })?,
+    )?;
+
     // dlmp.set_garage_open(id, open) -> true | nil, err / dlmp.is_garage_open(id) -> bool | nil (server-wide doors)
     let ctx = dispatch.clone();
     dlmp.set(
@@ -124,6 +188,35 @@ pub(super) fn install(
     dlmp.set(
         "destroy_actor",
         lua.create_function(move |lua, a: AnyUserData| destroy_owned(lua, &ctx, &reg, handles::actor_arg(&a)?))?,
+    )?;
+
+    // dlmp.create_weapon({weapon, x, y, z, rx?, ry?, rz?, virtual_world?, interior?}) -> weapon | nil, err
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "create_weapon",
+        lua.create_function(move |lua, t: Table| {
+            let params = args::parse_world_weapon(&t)?;
+            let result = dispatch::access_deferred(&ctx, |api, sends| {
+                api.add_world_weapon(params)
+                    .map(|(wid, v)| {
+                        sends.extend(v);
+                        wid
+                    })
+                    .map_err(|e| e.to_string())
+            })?;
+            created(lua, &reg, id, result, |wid| LuaWorldWeapon {
+                id: wid,
+                ctx: ctx.clone(),
+            })
+        })?,
+    )?;
+
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "destroy_weapon",
+        lua.create_function(move |lua, w: AnyUserData| destroy_owned(lua, &ctx, &reg, handles::world_weapon_arg(&w)?))?,
     )?;
 
     // dlmp.create_effect({effect, x, y, z, attach_to?, duration_ms?, ...}) -> effect | nil, err

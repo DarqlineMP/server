@@ -5,8 +5,9 @@ use super::*;
 
 impl Vehicle {
     /// Puts it on game model `base`, drawn as `look`: the parts `fits` keeps stay, and the rest of the tuning, the siren,
-    /// the moving part and the damage follow the new model as ADR 0105 lays out. `model_handling`: the profile `base` has
-    /// now. A copy's frames from before the change no longer count (`pose_rev`).
+    /// the moving part, landing gear and turret and the damage follow the new model as ADR 0105 lays out.
+    /// `model_handling`: the profile `base` has now. A copy's frames from before the change no longer count
+    /// (`pose_rev`).
     fn change_model(
         &mut self,
         base: u16,
@@ -16,7 +17,8 @@ impl Vehicle {
         now: Instant,
     ) {
         let before = self.top_speed();
-        let same_kind = vehicle_models::vehicle_kind(self.model) == vehicle_models::vehicle_kind(base);
+        let old = self.model;
+        let same_kind = vehicle_models::vehicle_kind(old) == vehicle_models::vehicle_kind(base);
         self.model = base;
         self.look = look;
         let t = &mut self.tuning;
@@ -41,9 +43,22 @@ impl Vehicle {
             self.siren_rev = self.siren_rev.wrapping_add(1);
         }
         self.searchlight &= base == vehicle_models::POLICE_MAVERICK;
+        // As a command to each the old model has: the old copy kept until the new one replaces it puts them back too,
+        // and its frames cannot bring the old ones back.
+        if vehicle_models::has_landing_gear(old) {
+            self.gear_rev = self.gear_rev.wrapping_add(1);
+        }
+        if vehicle_models::has_turret(old) {
+            self.turret_rev = self.turret_rev.wrapping_add(1);
+        }
+        if vehicle_max_part(old) != 0 {
+            self.part_rev = self.part_rev.wrapping_add(1);
+        }
         self.part = 0;
         self.part_target = 0;
         self.part_slew = PartSlew::of_model(base, now);
+        self.gear = 0;
+        self.turret = [0.0; 2];
         if !same_kind {
             self.damage = VehicleDamageStatus::default();
             self.damage_rev = self.damage_rev.wrapping_add(1);
@@ -116,6 +131,7 @@ impl Roster {
             }
         }
         self.actors.leave_seats_from(v.id, seats);
+        self.note_actors_aboard(v.id);
         if v.remote.is_some() && !vehicle_models::is_rc(base) {
             out.extend(self.release_remote_vehicle(v.id));
         }

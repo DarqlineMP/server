@@ -7,14 +7,16 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use super::{Dropped, Handled};
+use crate::damage_proof::DamageClass;
 use crate::event::GameEvent;
 use crate::event::{
     ActorDamage, ActorDeath, PlayerDamage, PlayerProjectileCreate, PlayerRemoteExit, PlayerWeaponFire,
     RemoteExitReason, SatchelDetonateRequest, ShotTarget, StealthKillRequest,
 };
-use crate::ids::{ActorId, ObjectId, PlayerId, VehicleId};
+use crate::ids::{ActorId, ObjectId, PlayerId, VehicleId, WorldWeaponId};
 use crate::protocol::{
-    DAMAGE_ATTACKER_ACTOR, DamageReportBody, Inbound, MAX_VEHICLE_SHOT_RAYS, MAX_VITAL_SET, NO_PLAYER, Outbound, Ray,
+    CONTROL_AIM, CONTROL_FIRE, CONTROL_VEHICLE_FIRE, DAMAGE_ATTACKER_ACTOR, DAMAGE_ATTACKER_WORLD_WEAPON,
+    DamageReportBody, Inbound, MAX_PROJECTILE_SPEED, MAX_VEHICLE_SHOT_RAYS, MAX_VITAL_SET, NO_PLAYER, Outbound, Ray,
     Relation, ShotHit, ShotRewind, WEAPON_EXPLOSION, WEAPON_ROCKET, WEAPON_ROCKET_HS, is_area_damage_weapon,
     is_continuous_damage_weapon, is_hitscan_weapon, is_melee_weapon, is_projectile_weapon, is_vehicle_damage_weapon,
 };
@@ -41,11 +43,6 @@ const UNIT_FORWARD_SLACK: f64 = 1e-3;
 // The same for aircraft ordnance against the vehicle: its pylons are off-centre and a fast aircraft outruns its last
 // frame.
 const MAX_ORDNANCE_ORIGIN_DIST: f32 = 50.0;
-
-// Upper bound for the throw velocity magnitude: the client sends the engine-resolved throw
-// move-speed (units/tick); a hard-thrown grenade is well under this, so it is a coarse anti-garbage bound
-// (reject a spoofed/NaN-free-but-absurd vector before relay), not anti-cheat.
-pub(in crate::session) const MAX_PROJECTILE_SPEED: f32 = 5.0;
 
 // The fastest a projectile leaves its thrower or launcher, on top of the speed of what fires it, per physics step: the
 // game's thrown weapons and rockets all stay under this.
@@ -134,6 +131,23 @@ impl Session {
             }
             if client.player.frozen {
                 return Err(Dropped::ignored("from a frozen player"));
+            }
+            if client.player.cuffed() {
+                return Err(Dropped::ignored("from a cuffed player"));
+            }
+            if client.player.control_disabled(CONTROL_FIRE) {
+                return Err(Dropped::ignored("from a player whose fire is disabled"));
+            }
+            // A passenger fires only leaning out for a drive-by, which takes aim.
+            if seat.is_some_and(|(_, _, seat)| seat != 0) && client.player.control_disabled(CONTROL_AIM) {
+                return Err(Dropped::ignored("from a passenger whose aim is disabled"));
+            }
+            // A burning ped fires these without aiming, but `on_fire` is the sender's own claim: disabled aim refuses
+            // them either way.
+            if weapons::fires_only_aimed(weapon) && client.player.control_disabled(CONTROL_AIM) {
+                return Err(Dropped::ignored(format!(
+                    "weapon {weapon} from a player whose aim is disabled"
+                )));
             }
             // The body of an RC's driver stands still with no hands free.
             if driving_rc {
@@ -292,7 +306,7 @@ impl Session {
         let detonates = self
             .roster
             .vehicle(vehicle_id)
-            .is_some_and(|v| v.model == vehicle_models::RC_TIGER && v.rc_detonation);
+            .is_some_and(|v| v.model == vehicle_models::RC_TIGER && v.rc_detonates());
         // A gun fires its weapon's range: the gamemode's change of that weapon, at the revision the driver had
         // applied, scales the ray bound.
         let gun = driven
@@ -333,6 +347,12 @@ impl Session {
             }
             if client.player.frozen {
                 return Err(Dropped::ignored("from a frozen player"));
+            }
+            if client.player.cuffed() {
+                return Err(Dropped::rejected("from a cuffed player"));
+            }
+            if client.player.control_disabled(CONTROL_VEHICLE_FIRE) {
+                return Err(Dropped::ignored("from a player whose vehicle fire is disabled"));
             }
             let Some((model, vehicle_pos)) = driven else {
                 return Err(Dropped::rejected(format!(
@@ -466,6 +486,20 @@ impl Session {
                 debug!(%from, id = sender_id, "ProjectileCreate from a frozen player - dropped");
                 break 'gate false;
             }
+            if client.player.cuffed() {
+                debug!(%from, id = sender_id, "ProjectileCreate from a cuffed player - dropped");
+                break 'gate false;
+            }
+            // An aircraft's ordnance is the vehicle's fire; anything else is thrown or launched by the player's own hands.
+            let control = if from_vehicle {
+                CONTROL_VEHICLE_FIRE
+            } else {
+                CONTROL_FIRE
+            };
+            if client.player.control_disabled(control) {
+                debug!(%from, id = sender_id, from_vehicle, "ProjectileCreate from a player whose fire is disabled - dropped");
+                break 'gate false;
+            }
             if seen_event > client.reliable.sent() {
                 warn!(%from, id = sender_id, seen_event, "ProjectileCreate past the events sent to it - dropped");
                 break 'gate false;
@@ -481,6 +515,11 @@ impl Session {
             let backing = client.player.projectile_backing_weapon(weapon);
             if !from_vehicle && !weapons::allowed_by(disallowed, backing) {
                 warn!(%from, id = sender_id, weapon, "ProjectileCreate with a weapon the gamemode disallowed - dropped");
+                break 'gate false;
+            }
+            // Burning or not, as for a sniper rifle shot.
+            if !from_vehicle && weapons::fires_only_aimed(backing) && client.player.control_disabled(CONTROL_AIM) {
+                debug!(%from, id = sender_id, weapon, "ProjectileCreate from a player whose aim is disabled - dropped");
                 break 'gate false;
             }
             let (pos, max_dist) = if from_vehicle {
@@ -574,7 +613,7 @@ impl Session {
                     };
                     client
                         .player
-                        .record_rocket_cause(weapon, origin, launch_speed, lock, now);
+                        .record_launch_cause(weapon, origin, launch_speed, lock, now);
                 }
                 _ => {}
             }
@@ -640,6 +679,14 @@ impl Session {
         }
         if client.player.frozen {
             debug!(%from, id = sender_id, "SatchelDetonate from a frozen player - dropped");
+            return Ok(sends);
+        }
+        if client.player.cuffed() {
+            debug!(%from, id = sender_id, "SatchelDetonate from a cuffed player - dropped");
+            return Ok(sends);
+        }
+        if client.player.control_disabled(CONTROL_FIRE) {
+            debug!(%from, id = sender_id, "SatchelDetonate from a player whose fire is disabled - dropped");
             return Ok(sends);
         }
         // A request must follow a real thrown satchel (the latch an accepted throw armed), so a client without
@@ -740,6 +787,9 @@ impl Session {
             attacker_kind,
         } = body;
         let by_actor = attacker_kind == DAMAGE_ATTACKER_ACTOR;
+        let by_world_weapon = attacker_kind == DAMAGE_ATTACKER_WORLD_WEAPON;
+        // A shooter the server placed, not a player: an actor or a world weapon.
+        let by_server = by_actor || by_world_weapon;
         // Victim-confirmed damage. Only the damaged player may report its OWN damage, so the
         // reporter `from` must be a known, token-valid client; that is the victim.
         let victim_id = {
@@ -756,7 +806,7 @@ impl Session {
         let prev_hp = hp_after - applied_hp_delta;
         let prev_armor = armor_after - applied_armor_delta;
         let loss = -(applied_hp_delta + applied_armor_delta);
-        let environment = !by_actor && attacker_id == NO_PLAYER;
+        let environment = !by_server && attacker_id == NO_PLAYER;
         let report = ReportVitals {
             seq: damage_seq,
             before: (prev_hp, prev_armor),
@@ -766,7 +816,7 @@ impl Session {
             at_once: !environment && !is_continuous_damage_weapon(weapon),
         };
         let melee =
-            !by_actor && !environment && (is_melee_weapon(weapon) || (is_hitscan_weapon(weapon) && shot_order == 0));
+            !by_server && !environment && (is_melee_weapon(weapon) || (is_hitscan_weapon(weapon) && shot_order == 0));
         let area = is_area_damage_weapon(weapon);
         let vehicle = is_vehicle_damage_weapon(weapon);
         let credited = 'credit: {
@@ -786,6 +836,16 @@ impl Session {
                 warn!(%from, victim = victim_id, body_part, "DamageReport with an unknown body part - dropped");
                 break 'credit None;
             }
+            // Not a hack on its own either: a hit the client applied before it learned of its protection (ADR 0133).
+            let class = if environment || by_server {
+                DamageClass::Environment
+            } else {
+                DamageClass::Players
+            };
+            if self.roster.damage_proof_refuses(&from, class) {
+                debug!(%from, victim = victim_id, attacker_id, weapon, "DamageReport dropped: the victim is protected");
+                break 'credit None;
+            }
             // Validate + attribute by class: hitscan correlates with the attacker's WeaponShot, melee (shot_order 0,
             // including gun-butt bashes) by proximity/inventory/cadence, explosion / fire by the attacker's accepted
             // cause; no attacker (`NO_PLAYER`) is environmental damage of a known cause. Rejects are logged loudly
@@ -801,6 +861,8 @@ impl Session {
             };
             let outcome = if by_actor {
                 self.roster.report_damage_by_actor(from, claim)
+            } else if by_world_weapon {
+                self.roster.report_damage_by_world_weapon(from, claim)
             } else {
                 self.roster.report_damage(from, claim)
             };
@@ -808,6 +870,8 @@ impl Session {
                 DamageOutcome::NoMatchingShot => {
                     let reason = if by_actor {
                         "the actor does not fire this weapon toward the victim, or is not shown to it"
+                    } else if by_world_weapon {
+                        "the world weapon is not of this weapon, does not fire toward the victim, or is not shown to it"
                     } else if environment {
                         "not an environmental cause (or a nonzero attacker token / shot order) or the victim is not alive"
                     } else if melee {
@@ -849,6 +913,8 @@ impl Session {
         }
         let kind = if by_actor {
             "actor"
+        } else if by_world_weapon {
+            "world weapon"
         } else if environment {
             "environment"
         } else if melee {
@@ -870,8 +936,9 @@ impl Session {
         // gated above).
         self.roster.push_event(GameEvent::Damage(PlayerDamage {
             victim: PlayerId(victim_id),
-            attacker: (!environment && !by_actor).then_some(PlayerId(attacker_id)),
+            attacker: (!environment && !by_server).then_some(PlayerId(attacker_id)),
             actor: by_actor.then_some(ActorId(attacker_id)),
+            world_weapon: by_world_weapon.then_some(WorldWeaponId(attacker_id)),
             weapon: credited,
             body_part,
             amount: loss,

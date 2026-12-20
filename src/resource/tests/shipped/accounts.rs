@@ -70,13 +70,24 @@ impl Server {
             .expect("account_id")
     }
 
+    // The account key player `player` was accepted with.
+    fn key(&mut self, player: u32) -> String {
+        let key = self.h.session.api().player_account(PlayerId(player)).expect("a player");
+        let key = key.expect("an account key");
+        assert!(
+            key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()),
+            "a random token: {key}"
+        );
+        key
+    }
+
     fn leave(&mut self, n: u8, sends: &[Send]) {
         secret_of(sends);
         super::super::auth_runtime::closed(&mut self.h, host_addr(n));
     }
 }
 
-// A gameplay resource keyed by account: it logs the account of each player it hears of.
+// A gameplay resource keyed by account: it logs the account of each player it hears of, and the events of `accounts`.
 fn consumer(s: &mut Server) -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
     let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let probe_log = log.clone();
@@ -84,6 +95,13 @@ fn consumer(s: &mut Server) -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
         local accounts = dlmp.import("accounts")
         dlmp.add_event_handler("player_connect", dlmp.root, function(p)
             probe(p:name() .. " " .. tostring(accounts.account_id(p:id())))
+        end)
+        dlmp.add_event_handler("player_disconnect", dlmp.root, function(p) probe("disconnect " .. p:id()) end)
+        dlmp.add_event_handler("accounts:login", dlmp.root, function(id, account)
+            probe("login " .. id .. " " .. account)
+        end)
+        dlmp.add_event_handler("accounts:logout", dlmp.root, function(id, account)
+            probe("logout " .. id .. " " .. account .. " " .. tostring(accounts.account_id(id)))
         end)
     "#;
     let spec = StartSpec {
@@ -137,24 +155,41 @@ static ONE_MYSQL_ACCOUNTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // `start(true)` starts a server on empty storage, `start(false)` restarts it on what the last one stored.
 fn devices_keep_their_accounts(start: &dyn Fn(bool) -> Server) {
-    {
+    let neo_key = {
         let mut s = start(true);
         let gangs = consumer(&mut s);
         let neo = s.sign_in(1, "neo", 1);
         assert!(accepted(&neo), "the storage answer accepts the device");
         assert!(s.h.session.api().player(PlayerId(0)).is_some());
         assert_eq!(s.account_id(0), Some(1));
+        let neo_key = s.key(0);
         let trinity = s.sign_in(2, "trinity", 2);
         assert!(accepted(&trinity));
         assert_eq!(s.account_id(1), Some(2), "another device, another account");
+        assert_ne!(s.key(1), neo_key, "and another key");
         assert_eq!(
-            *gangs.borrow(),
-            ["neo 1", "trinity 2"],
-            "player_connect already sees the account"
+            std::mem::take(&mut *gangs.borrow_mut()),
+            ["neo 1", "login 0 1", "trinity 2", "login 1 2"],
+            "player_connect already sees the account, and the login follows it"
         );
         s.leave(1, &neo);
         assert_eq!(s.account_id(0), None, "a departed player has no account");
-    }
+        assert_eq!(
+            std::mem::take(&mut *gangs.borrow_mut()),
+            ["logout 0 1 nil", "disconnect 0"],
+            "the logout comes before the disconnect, after accounts forgot the account"
+        );
+        let accounts = s.accounts;
+        s.h.run_in_dispatch(|h| h.stop_resource(accounts))
+            .0
+            .expect("accounts stops");
+        assert_eq!(
+            *gangs.borrow(),
+            ["logout 1 2 nil"],
+            "the stop logs out the players still signed in, after accounts forgot their accounts"
+        );
+        neo_key
+    };
     let mut s = start(false);
     let back = s.sign_in(3, "neo-renamed", 1);
     assert!(accepted(&back));
@@ -163,8 +198,50 @@ fn devices_keep_their_accounts(start: &dyn Fn(bool) -> Server) {
         Some(1),
         "the same device is the same account, whatever its nick"
     );
+    assert_eq!(s.key(0), neo_key, "with the same key");
     assert!(accepted(&s.sign_in(4, "morpheus", 3)));
     assert_eq!(s.account_id(1), Some(3), "a sign-in of a known device spends no id");
+}
+
+#[test]
+fn an_account_from_before_keys_gets_a_random_key_of_its_own() {
+    let dir = TempDir::new("accounts-keys");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources").join("accounts");
+    let read = |file: &str| std::fs::read_to_string(root.join(file)).expect("shipped file");
+    {
+        let (mut h, _answers) = with_storage(&dir.0);
+        let spec = StartSpec {
+            storage: Some(vec![crate::storage::Migration::new(
+                "migrations/sqlite/001_accounts.sql".into(),
+                read("migrations/sqlite/001_accounts.sql"),
+            )]),
+            ..StartSpec::default()
+        };
+        h.run_in_dispatch(|h| h.start_resource_with("accounts", vec![("s.lua".into(), String::new())], spec, |_| {}))
+            .0
+            .expect("the old schema");
+    }
+    let db = dir.0.join("accounts.sqlite3");
+    let conn = rusqlite::Connection::open(&db).expect("open");
+    conn.execute_batch("INSERT INTO accounts (credential, name) VALUES ('a', 'old'), ('b', 'older')")
+        .expect("old accounts");
+    drop(conn);
+    drop(server(&dir.0));
+    let conn = rusqlite::Connection::open(&db).expect("open");
+    let keys: Vec<String> = conn
+        .prepare("SELECT account_key FROM accounts ORDER BY id")
+        .expect("prepare")
+        .query_map([], |row| row.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("keys");
+    assert_eq!(keys.len(), 2);
+    assert!(
+        keys.iter()
+            .all(|k| k.len() == 32 && k.bytes().all(|b| b.is_ascii_hexdigit())),
+        "{keys:?}"
+    );
+    assert_ne!(keys[0], keys[1]);
 }
 
 #[test]

@@ -1,21 +1,54 @@
 //! The server's vehicles in creation order, found by id, by occupant and by remote driver without a pass over all of
-//! them.
+//! them, and the idle ones due for their respawn.
 
 use std::ops::{Deref, DerefMut};
 
+use super::deadlines::IdDeadlines;
 use super::*;
 use crate::id_hash::IdMap;
 
 /// The vehicles, oldest first, with the place of each id, the seat of each seated player and the RC each player drives.
 /// Reads go through the slice it derefs to; a vehicle comes and goes with `push` and `remove`, a seat changes with
-/// `set_occupant` and a remote driver with `set_remote`, which keep the indexes. A vehicle's id, occupants and remote
-/// driver never change through the slice.
+/// `set_occupant`, a remote driver with `set_remote`, a tow or winch link with `set_tractor` and `set_lifter` and the
+/// actors aboard with `set_actors_aboard`, which keep the indexes and the idle count. A vehicle's id, occupants, remote
+/// driver, links and actors aboard never change through the slice.
 pub(super) struct VehicleTable {
     list: Vec<Vehicle>,
     at: IdMap<u32, usize>,
     // By player id: the vehicle and seat it sits in, and the RC it drives.
     seats: Box<[Option<(u32, u8)>]>,
     remotes: Box<[Option<u32>]>,
+    // When each idle vehicle comes due for its respawn.
+    idle_due: IdDeadlines,
+}
+
+/// How far a vehicle's idle count toward its respawn has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Idle {
+    /// Nobody has used it since its spawn and it is no wreck: a respawn would change nothing, so none counts.
+    Untouched,
+    /// A player or an actor sits in it, someone drives it remotely, or it is towed or lifted.
+    InUse,
+    /// Unused since this moment: its last user left, or it became a wreck.
+    Since(Instant),
+}
+
+impl Vehicle {
+    /// When the core respawns it if nobody uses it before; None while none counts or without a respawn delay.
+    pub(crate) fn idle_respawn_at(&self) -> Option<Instant> {
+        match self.idle {
+            Idle::Since(t) if self.respawn_delay > 0 => Some(t + Duration::from_secs(u64::from(self.respawn_delay))),
+            _ => None,
+        }
+    }
+
+    fn in_use(&self) -> bool {
+        self.occupants.iter().any(Option::is_some)
+            || self.remote.is_some()
+            || self.towed_by.is_some()
+            || self.lifted_by.is_some()
+            || self.actors_aboard
+    }
 }
 
 impl Default for VehicleTable {
@@ -25,6 +58,7 @@ impl Default for VehicleTable {
             at: IdMap::default(),
             seats: vec![None; MAX_PLAYERS].into_boxed_slice(),
             remotes: vec![None; MAX_PLAYERS].into_boxed_slice(),
+            idle_due: IdDeadlines::default(),
         }
     }
 }
@@ -83,11 +117,12 @@ impl VehicleTable {
         if let Some(driver) = v.remote {
             set(&mut self.remotes, driver, None);
         }
+        self.idle_due.clear(id);
         Some(v)
     }
 
     /// Puts `occupant` in `seat` of vehicle `id`, or empties it with None. The player sits in no other seat.
-    pub(super) fn set_occupant(&mut self, id: u32, seat: u8, occupant: Option<u32>) {
+    pub(super) fn set_occupant(&mut self, id: u32, seat: u8, occupant: Option<u32>, now: Instant) {
         debug_assert!(
             occupant.is_none_or(|player| self.seat_of(player).is_none()),
             "player {occupant:?} already sits somewhere"
@@ -112,10 +147,11 @@ impl VehicleTable {
         if let Some(player) = occupant {
             set(&mut self.seats, player, Some((id, seat)));
         }
+        self.note_use(id, now);
     }
 
     /// Makes `driver` the remote driver of vehicle `id`, or leaves it without one with None. The driver drives no other.
-    pub(super) fn set_remote(&mut self, id: u32, driver: Option<u32>) {
+    pub(super) fn set_remote(&mut self, id: u32, driver: Option<u32>, now: Instant) {
         debug_assert!(
             driver.is_none_or(|player| self.remote_of(player).is_none_or(|rc| rc == id)),
             "player {driver:?} already drives another RC"
@@ -128,6 +164,82 @@ impl VehicleTable {
         }
         if let Some(player) = driver {
             set(&mut self.remotes, player, Some(id));
+        }
+        self.note_use(id, now);
+    }
+
+    /// Hitches vehicle `id` to `tractor`, or unhitches it with None; returns the tractor it had.
+    pub(super) fn set_tractor(&mut self, id: u32, tractor: Option<u32>, now: Instant) -> Option<u32> {
+        let was = std::mem::replace(&mut self.get_mut(id)?.towed_by, tractor);
+        self.note_use(id, now);
+        was
+    }
+
+    /// Hangs vehicle `id` on the winch of `heli`, or lets it go with None; returns the helicopter it hung on.
+    pub(super) fn set_lifter(&mut self, id: u32, heli: Option<u32>, now: Instant) -> Option<u32> {
+        let was = std::mem::replace(&mut self.get_mut(id)?.lifted_by, heli);
+        self.note_use(id, now);
+        was
+    }
+
+    /// Marks whether an actor sits in vehicle `id`.
+    pub(super) fn set_actors_aboard(&mut self, id: u32, aboard: bool, now: Instant) {
+        if let Some(v) = self.get_mut(id) {
+            v.actors_aboard = aboard;
+            self.note_use(id, now);
+        }
+    }
+
+    /// Vehicle `id` started a new life: untouched, unless someone it kept still uses it.
+    pub(super) fn note_respawn(&mut self, id: u32) {
+        if let Some(v) = self.get_mut(id) {
+            v.idle = if v.in_use() { Idle::InUse } else { Idle::Untouched };
+            self.schedule_idle(id);
+        }
+    }
+
+    /// Vehicle `id` became a wreck: unless someone still uses it, its idle count starts over from now.
+    pub(super) fn note_wreck(&mut self, id: u32, now: Instant) {
+        if let Some(v) = self.get_mut(id).filter(|v| !v.in_use()) {
+            v.idle = Idle::Since(now);
+            self.schedule_idle(id);
+        }
+    }
+
+    /// Gives vehicle `id` a respawn delay of `seconds` (0: none); an idle count under way keeps its start.
+    pub(super) fn set_respawn_delay(&mut self, id: u32, seconds: u32) {
+        if let Some(v) = self.get_mut(id) {
+            v.respawn_delay = seconds;
+            self.schedule_idle(id);
+        }
+    }
+
+    /// The next vehicle whose idle count reached its respawn delay at `now`, taken off the queue.
+    pub(super) fn pop_idle_due(&mut self, now: Instant) -> Option<u32> {
+        self.idle_due.pop_due(now)
+    }
+
+    // Follows a change of who uses vehicle `id`: its last user leaving starts the idle count, a user stops it.
+    fn note_use(&mut self, id: u32, now: Instant) {
+        let Some(v) = self.get_mut(id) else {
+            return;
+        };
+        let idle = match (v.in_use(), v.idle) {
+            (true, _) => Idle::InUse,
+            (false, Idle::InUse) => Idle::Since(now),
+            (false, idle) => idle,
+        };
+        if idle != v.idle {
+            v.idle = idle;
+            self.schedule_idle(id);
+        }
+    }
+
+    // Queues vehicle `id` at the moment its idle count comes due, or takes it off the queue while none runs.
+    fn schedule_idle(&mut self, id: u32) {
+        match self.get(id).and_then(Vehicle::idle_respawn_at) {
+            Some(at) => self.idle_due.set(id, at),
+            None => self.idle_due.clear(id),
         }
     }
 

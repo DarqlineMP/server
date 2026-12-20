@@ -15,7 +15,7 @@ use crate::event::{
 use crate::ids::{ColshapeId, DialogId, MenuId, PlayerId};
 use crate::protocol::{
     CHAT_LEN, DIALOG_FORM_VALUES_LEN, DIALOG_INPUT, DIALOG_INPUT_LEN, DIALOG_LIST, DIALOG_NO_ITEM, DIALOG_TABLE,
-    MENU_INPUT_HOVER, Outbound, VIEW_FIELDS_LEN, VIEW_NAME_LEN,
+    EditPoints, MENU_INPUT_HOVER, Outbound, VIEW_FIELDS_LEN, VIEW_NAME_LEN,
 };
 use crate::roster::{EditInput, Flood, MAX_PLAYERS, StudioActionIn};
 use crate::session::{Send, Session};
@@ -67,7 +67,11 @@ impl Session {
             && self.roster.allow(from, Flood::Command)
             && let Some(cmd) = sanitize_chat(&text)
         {
-            info!("[CMD] id={}: /{}", delivery.player_id, cmd);
+            info!(
+                "[CMD] id={}: /{}",
+                delivery.player_id,
+                crate::console::command_for_log(&cmd)
+            );
             self.roster.push_event(GameEvent::Command(PlayerCommand {
                 id: PlayerId(delivery.player_id),
                 text: cmd,
@@ -238,6 +242,27 @@ impl Session {
         Ok(sends)
     }
 
+    pub(super) fn redirect_response(
+        &mut self,
+        from: SocketAddr,
+        event_id: u32,
+        redirect_id: u32,
+        accept: u8,
+    ) -> Handled {
+        let Some(delivery) = self.roster.accept_command(from, event_id) else {
+            return Err(Dropped::NoSession);
+        };
+        let sends = vec![Send::one(from, Outbound::ServerAck { ack: delivery.ack })];
+        // Any state of a connected player, as an offer. The budget is spent first, so junk is limited too.
+        if !delivery.deliver || !self.roster.allow(from, Flood::Redirect) {
+            return Ok(sends);
+        }
+        if let Err(e) = self.roster.accept_redirect_response(from, redirect_id, accept) {
+            debug!(%from, redirect_id, ?e, "RedirectResponse dropped");
+        }
+        Ok(sends)
+    }
+
     pub(super) fn player_waypoint(&mut self, from: SocketAddr, event_id: u32, active: u8, pos: [f32; 2]) -> Handled {
         let Some(delivery) = self.roster.accept_command(from, event_id) else {
             return Err(Dropped::NoSession);
@@ -280,15 +305,22 @@ impl Session {
         rev: u32,
         pos: [f32; 3],
         rot: [f32; 3],
+        points: &EditPoints,
     ) -> Handled {
         let Some(delivery) = self.roster.accept_command(from, event_id) else {
             return Err(Dropped::NoSession);
         };
         let mut sends = vec![Send::one(from, Outbound::ServerAck { ack: delivery.ack })];
-        if !delivery.deliver || !self.roster.allow(from, Flood::EntityEdit) {
+        if !delivery.deliver {
             return Ok(sends);
         }
-        let (input, packets) = self.roster.accept_entity_edit(from, action, kind, id, rev, pos, rot);
+        if !self.roster.allow(from, Flood::EntityEdit) {
+            self.roster.break_polygon_commit(from);
+            return Ok(sends);
+        }
+        let (input, packets) = self
+            .roster
+            .accept_entity_edit(from, action, kind, id, rev, pos, rot, points);
         sends.extend(packets);
         match input {
             Some((player, input)) => self.roster.push_event(GameEvent::Edit(EditEvent {

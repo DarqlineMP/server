@@ -1,4 +1,4 @@
-//! Arguments of dialogs, forms, tables, menus and offers.
+//! Arguments of dialogs, forms, tables, menus, offers and moves to another server.
 
 use mlua::{Lua, Table, Value};
 
@@ -7,7 +7,7 @@ use crate::protocol::{
 };
 use crate::sdk::{
     DialogParams, FormField, FormFieldKind, FormParams, FormValue, MAX_MENU_DEPTH, MAX_MENU_TREE_ITEMS, MenuItem,
-    MenuParams, OfferParams, TableCell, TableColumn, TableParams,
+    MenuParams, OfferParams, RedirectParams, TableCell, TableColumn, TableParams,
 };
 
 use super::{opt, req};
@@ -20,6 +20,15 @@ pub(crate) fn parse_offer(t: &Table) -> mlua::Result<OfferParams> {
         accept: opt::<String>(t, "accept", String::new())?,
         decline: opt::<String>(t, "decline", String::new())?,
         duration_ms: t.get("duration_ms")?,
+    })
+}
+
+/// `{host = "", port, password = ""}`.
+pub(crate) fn parse_redirect(t: &Table) -> mlua::Result<RedirectParams> {
+    Ok(RedirectParams {
+        host: opt::<String>(t, "host", String::new())?,
+        port: req(t, "port")?,
+        password: opt::<String>(t, "password", String::new())?,
     })
 }
 

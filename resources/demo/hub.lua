@@ -191,7 +191,7 @@ dlmp.add_console_command("featured", function(id)
     local city = spawn.city(id)
     if not city then
         print("usage: featured <ls|sf|lv>")
-        return
+        return false
     end
     spawn.set_featured(city)
     for _, player in ipairs(dlmp.players()) do

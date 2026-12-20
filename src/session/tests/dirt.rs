@@ -18,6 +18,7 @@ fn mule(s: &mut Session, dirt: Option<u8>) -> Result<(VehicleId, Vec<Send>), Api
         clockwise: true,
         variant: None,
         dirt,
+        damage_proof: false,
     })
 }
 

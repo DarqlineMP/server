@@ -76,6 +76,41 @@ fn player_readers_read_the_frame_from_lua() {
 }
 
 #[test]
+fn idle_ms_reads_the_time_since_the_players_input_changed() {
+    use crate::protocol::{Frame, Inbound};
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            dlmp.set_timer(1500, 1, function()
+                local ms = dlmp.get_player(0):idle_ms()
+                probe(math.type(ms) .. " " .. ms)
+            end)
+            "#,
+    );
+    let base = h.session.now();
+    // The first frame confirms the spawn, the second is measured against, the third presses a key.
+    for (seq, keys) in [(1, 0), (2, 0), (3, 0x0001)] {
+        h.session.advance(Duration::from_millis(250));
+        h.session.handle(
+            Inbound::PlayerSync {
+                seq,
+                frame: Frame {
+                    keys,
+                    ..Default::default()
+                },
+            },
+            host_addr(1),
+        );
+    }
+    let _sends = h.tick_timers(base + Duration::from_millis(1500));
+    assert_eq!(*log.borrow(), vec!["integer 750"]);
+}
+
+#[test]
 fn a_team_belongs_to_its_resource_and_a_stop_leaves_its_members_teamless() {
     let mut h = Harness::new();
     connect(&mut h.session, host_addr(1));
@@ -220,6 +255,73 @@ fn send_message_takes_a_string_or_colored_runs() {
         }
         ref other => panic!("expected ServerMessage, got {other:?}"),
     }
+}
+
+#[test]
+fn dlmp_send_message_takes_a_player_a_list_or_root_and_skips_a_listed_player_who_left() {
+    use crate::protocol::Outbound;
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    connect(&mut h.session, host_addr(2));
+    connect(&mut h.session, host_addr(3));
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            local gone
+            dlmp.add_event_handler("player_disconnect", dlmp.root, function(p)
+                gone = p
+            end)
+            dlmp.set_timer(50, 1, function()
+                local a, b = dlmp.get_player(0), dlmp.get_player(1)
+                probe(tostring(dlmp.send_message({ b, gone, b }, "list")))
+                probe(tostring(dlmp.send_message(dlmp.root, { { text = "ro", color = 0xFF0000 }, { text = "ot" } })))
+                probe(tostring(dlmp.send_message(a, "one")))
+                probe(select(2, dlmp.send_message(gone, "x")))
+                probe(tostring((dlmp.send_message({ a }, { { text = "x", color = 0x1000000 } }))))
+                probe(tostring(pcall(dlmp.send_message, dlmp.resource_root, "x")))
+                probe(tostring(pcall(dlmp.send_message, { 1 }, "x")))
+                probe(tostring(pcall(dlmp.send_message, 1, "x")))
+                probe(tostring(pcall(dlmp.send_message, dlmp.root, 5)))
+            end)
+            "#,
+    );
+    h.session.closed(host_addr(3));
+    crate::event_dispatch::after_packet(&mut h.session, &mut h.host);
+    let sends = h.tick_timers(h.session.now() + Duration::from_millis(60));
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            "true",
+            "true",
+            "true",
+            "no such player id 4294967295",
+            "nil",
+            "false",
+            "false",
+            "false",
+            "false"
+        ]
+    );
+    let lines_to = |a: SocketAddr| {
+        sends
+            .iter()
+            .filter(|s| s.to == vec![a])
+            .filter_map(|s| match s.packet {
+                Outbound::ServerMessage { ref text, .. } => {
+                    Some(String::from_utf8_lossy(&text[..]).trim_end_matches('\0').to_string())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lines_to(host_addr(1)), vec!["root", "one"]);
+    assert_eq!(
+        lines_to(host_addr(2)),
+        vec!["list", "root"],
+        "one line for a player listed twice"
+    );
+    assert!(lines_to(host_addr(3)).is_empty());
 }
 
 #[test]
@@ -397,6 +499,83 @@ fn lookups_reads_and_send_message_flow_through_the_facade() {
 }
 
 #[test]
+fn find_player_takes_an_id_a_whole_name_or_the_part_of_one_name() {
+    use crate::test_support::{connect_as, name_field};
+    let mut h = Harness::new();
+    for (n, name) in [(1, "John_Doe"), (2, "Johnny"), (3, "Bob"), (4, "1234"), (5, "Bobby")] {
+        connect_as(&mut h.session, host_addr(n), name_field(name));
+    }
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            local function find(text)
+                local player, err = dlmp.find_player(text)
+                probe(string.format("[%s] %s", tostring(text), player and player:name() or err))
+            end
+            dlmp.set_timer(50, 1, function()
+                for _, text in ipairs({ "2", 2, "1", "1234", "3", "john doe", "john_d", "JOHNNY", "bob", "doe", "BBY",
+                    "bo", "john", "nobody", "  ", -1 }) do
+                    find(text)
+                end
+                find(nil)
+                probe("[1.5] raises " .. tostring(not pcall(dlmp.find_player, 1.5)))
+            end)
+            dlmp.set_timer(150, 1, function()
+                for _, text in ipairs({ "4", "bobby", "bo" }) do
+                    find(text)
+                end
+            end)
+            "#,
+    );
+    let base = h.session.now();
+    h.tick_timers(base + Duration::from_millis(60));
+    h.session.closed(host_addr(5));
+    crate::event_dispatch::after_packet(&mut h.session, &mut h.host);
+    h.tick_timers(base + Duration::from_millis(160));
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            "[2] Bob",
+            "[2] Bob",
+            "[1] Johnny",
+            "[1234] no such player id 1234",
+            "[3] 1234",
+            "[john doe] John_Doe",
+            "[john_d] John_Doe",
+            "[JOHNNY] Johnny",
+            "[bob] Bob",
+            "[doe] John_Doe",
+            "[BBY] Bobby",
+            "[bo] 'bo' matches 2 players: Bob (2), Bobby (4)",
+            "[john] 'john' matches 2 players: John_Doe (0), Johnny (1)",
+            "[nobody] no player name matches 'nobody'",
+            "[  ] no player id or name given",
+            "[-1] no such player id -1",
+            "[nil] no player id or name given",
+            "[1.5] raises true",
+            "[4] no such player id 4",
+            "[bobby] no player name matches 'bobby'",
+            "[bo] Bob",
+        ]
+    );
+}
+
+#[test]
+fn find_player_names_the_first_candidates_of_many_and_counts_the_rest() {
+    use crate::test_support::{connect_as, name_field};
+    let mut h = Harness::new();
+    for n in 1..=7 {
+        connect_as(&mut h.session, host_addr(n), name_field(&format!("Racer{n}")));
+    }
+    let err = h.session.api().find_player("racer").expect_err("ambiguous");
+    assert_eq!(
+        err.to_string(),
+        "'racer' matches 7 players: Racer1 (0), Racer2 (1), Racer3 (2), Racer4 (3), Racer5 (4) and 2 more"
+    );
+}
+
+#[test]
 fn player_actions_map_success_and_api_errors() {
     let mut h = Harness::new();
     connect(&mut h.session, host_addr(1));
@@ -443,6 +622,72 @@ fn player_actions_map_success_and_api_errors() {
     // Rust-side readback: the money mutations really landed on the facade store.
     assert_eq!(h.session.api().player(PlayerId(0)).expect("player").money, 4500);
     assert_eq!(h.session.api().player(PlayerId(0)).expect("player").fighting_style, 5);
+}
+
+#[test]
+fn damage_proof_is_set_per_class_and_read_back() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            dlmp.set_timer(50, 1, function()
+                local p = dlmp.get_player(0)
+                assert(p:is_damage_proof("players") == false)
+                assert(p:set_damage_proof("players", true) == true)
+                assert(p:is_damage_proof("players") and not p:is_damage_proof("all"))
+                assert(dlmp.set_damage_proof(p, "environment", true) == true)
+                assert(p:is_damage_proof("all"))
+                assert(p:set_damage_proof("all", false) == true)
+                assert(not p:is_damage_proof("players") and not p:is_damage_proof("environment"))
+                local ok = pcall(p.set_damage_proof, p, "bullets", true)
+                assert(not ok, "an unknown class raises")
+                probe("done")
+            end)
+            "#,
+    );
+    let base = h.session.now();
+    h.tick_timers(base + Duration::from_millis(60));
+    assert_eq!(*log.borrow(), vec!["done"]);
+    assert_eq!(h.session.api().player(PlayerId(0)).expect("player").damage_proof, 0);
+}
+
+#[test]
+fn controls_are_disabled_one_by_one_and_read_back() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            dlmp.set_timer(50, 1, function()
+                local p = dlmp.get_player(0)
+                assert(p:is_control_enabled("fire") and p:is_control_enabled("all"))
+                assert(p:set_control_enabled("fire", false) == true)
+                assert(not p:is_control_enabled("fire") and p:is_control_enabled("aim"))
+                assert(not p:is_control_enabled("all"))
+                assert(dlmp.set_control_enabled(p, "enter_exit", false) == true)
+                assert(not p:is_control_enabled("enter_exit"))
+                assert(p:set_control_enabled("all", false) == true)
+                assert(not p:is_control_enabled("vehicle_fire"))
+                assert(p:set_control_enabled("fire", true) == true)
+                assert(p:is_control_enabled("fire") and not p:is_control_enabled("sprint"))
+                local ok = pcall(p.set_control_enabled, p, "walk", false)
+                assert(not ok, "an unknown control raises")
+                probe("done")
+            end)
+            "#,
+    );
+    let base = h.session.now();
+    h.tick_timers(base + Duration::from_millis(60));
+    assert_eq!(*log.borrow(), vec!["done"]);
+    assert_eq!(
+        h.session.api().player(PlayerId(0)).expect("player").disabled_controls,
+        crate::protocol::CONTROLS_ALL & !crate::protocol::CONTROL_FIRE
+    );
 }
 
 #[test]
@@ -614,4 +859,92 @@ fn animation_bindings_replace_restore_and_list_a_player_s_clips() {
     let base = h.session.now();
     h.tick_timers(base + Duration::from_millis(60));
     assert_eq!(*log.borrow(), vec!["t.walks/strut", "nil"]);
+}
+
+#[test]
+fn the_carrier_reads_the_vehicle_a_player_stands_on_and_nil_off_it() {
+    use crate::protocol::{Carrier, CarrierKind, Frame, Inbound};
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let at = h.session.api().spawn_point().pos;
+    let (vehicle, _) = h
+        .session
+        .api()
+        .add_vehicle(crate::vehicles::VehicleSpec {
+            model: 411,
+            pos: at,
+            heading: 0.0,
+            colors: [1, 1],
+            clockwise: true,
+            variant: None,
+            dirt: None,
+            damage_proof: false,
+        })
+        .expect("vehicle");
+    // Another player at the wheel: a player rides no vehicle it moves itself without a driver.
+    connect(&mut h.session, host_addr(2));
+    spawn_player(&mut h.session, host_addr(2), 1);
+    h.session
+        .api()
+        .put_player_in_vehicle(PlayerId(1), vehicle, 0)
+        .expect("driver");
+    h.session.tick();
+    // At heading 0 the vehicle's axes are the world's: the roof spot is its position plus the offset.
+    let roof = [0.5, -1.0, 1.25];
+    let frame = |carrier: Option<Carrier>| Frame {
+        pos: [at[0] + roof[0], at[1] + roof[1], at[2] + roof[2]],
+        on_ground: true,
+        hp: 100.0,
+        alive: true,
+        carrier,
+        ..Default::default()
+    };
+    let on_roof = Carrier {
+        kind: CarrierKind::Vehicle { carriage: 0 },
+        id: vehicle.0,
+        offset: roof,
+    };
+    h.session.advance(Duration::from_millis(60));
+    h.session.handle(
+        Inbound::PlayerSync {
+            seq: 1,
+            frame: frame(Some(on_roof)),
+        },
+        host_addr(1),
+    );
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            local function read()
+                local carrier, x, y, z, carriage = dlmp.get_player(0):carrier()
+                if carrier == nil then
+                    probe("none " .. tostring(x))
+                else
+                    probe(string.format("vehicle %d %.2f %.2f %.2f %d", carrier:id(), x, y, z, carriage))
+                end
+            end
+            dlmp.set_timer(50, 1, read)
+            dlmp.set_timer(150, 1, read)
+            "#,
+    );
+    let base = h.session.now();
+    h.tick_timers(base + Duration::from_millis(60));
+    h.session.advance(Duration::from_millis(60));
+    h.session.handle(
+        Inbound::PlayerSync {
+            seq: 2,
+            frame: frame(None),
+        },
+        host_addr(1),
+    );
+    h.tick_timers(base + Duration::from_millis(160));
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            format!("vehicle {} 0.50 -1.00 1.25 0", vehicle.0),
+            "none nil".to_string()
+        ]
+    );
 }

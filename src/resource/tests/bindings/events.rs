@@ -489,6 +489,7 @@ fn actor_events_and_an_actors_shot_reach_only_the_resource_that_owns_the_actor()
             victim: PlayerId(0),
             attacker: None,
             actor: Some(actor),
+            world_weapon: None,
             weapon: 24,
             body_part: 3,
             amount: 10.0,

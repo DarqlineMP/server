@@ -171,6 +171,24 @@ fn manifest_is_strict_and_fail_closed() {
     let escape = "name = \"demo\"\ntype = \"gamemode\"\n\n[server]\nscripts = [\"../evil.lua\"]\n";
     assert!(parse(escape).is_err());
 
+    // Events: short names of [a-z0-9_], 1..32 bytes, each once.
+    let events = |list: &str| {
+        parse(&format!(
+            "name = \"accounts\"\ntype = \"library\"\n\n[server]\nscripts = [\"a.lua\"]\nevents = [{list}]\n"
+        ))
+    };
+    assert!(events("\"login\", \"logout_2\"").is_ok());
+    for list in [
+        "\"\"",
+        "\"Login\"",
+        "\"accounts:login\"",
+        "\"log-in\"",
+        "\"login\", \"login\"",
+        &format!("\"{}\"", "e".repeat(33)),
+    ] {
+        assert!(events(list).is_err(), "{list}");
+    }
+
     // Storage: a list per known backend, of safe distinct paths, for a name that can be a file name.
     let stored = |name: &str, storage: &str| {
         parse(&format!(
@@ -418,6 +436,139 @@ fn timer_cancel_from_inside_a_callback_purges_and_suppresses() {
     assert_eq!(*log.borrow(), vec!["self", "killer", "killer"]);
 }
 
+// Moves the step time on to `at` (firing the timers due by then) and runs `code` in the VM of `id` within that step.
+fn run_at(h: &mut Harness, at: std::time::Instant, id: ResourceId, code: &str) {
+    h.tick_timers(at);
+    h.run_in_dispatch(|host| host.vm_of(id).expect("vm").load(code).exec())
+        .0
+        .expect("runs");
+}
+
+#[test]
+fn a_paused_timer_keeps_its_remaining_time_until_it_resumes() {
+    let mut h = Harness::new();
+    let base = h.session.now();
+    let at = |ms| base + Duration::from_millis(ms);
+    let (id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"t = dlmp.set_timer(1000, 0, function() probe("fired at " .. dlmp.uptime_ms()) end)"#,
+    );
+    let state = "probe(t:remaining_ms() .. ' ' .. tostring(t:is_paused()) .. ' ' .. tostring(t:is_active()))";
+    run_at(&mut h, at(300), id, &format!("assert(t:pause() == true) {state}"));
+    assert_eq!(h.host.next_timer_deadline(), None, "a paused timer is due never");
+    run_at(
+        &mut h,
+        at(5000),
+        id,
+        &format!("{state} assert(t:pause() == true) {state}"),
+    );
+    run_at(&mut h, at(5000), id, &format!("assert(t:resume() == true) {state}"));
+    h.tick_timers(at(5699));
+    h.tick_timers(at(5700));
+    run_at(&mut h, at(5700), id, &format!("assert(t:resume() == true) {state}"));
+    assert_eq!(
+        *log.borrow(),
+        [
+            "700 true true",
+            "700 true true",
+            "700 true true",
+            "700 false true",
+            "fired at 5700",
+            "1000 false true",
+        ]
+    );
+    run_at(
+        &mut h,
+        at(5800),
+        id,
+        "t:cancel() local ok, err = t:pause() probe(tostring(ok) .. ' ' .. err .. ' ' .. tostring(t:is_paused()))",
+    );
+    assert_eq!(
+        log.borrow().last().map(String::as_str),
+        Some("nil the timer has ended false")
+    );
+    assert_eq!(h.host.timer_count(id), 0);
+}
+
+#[test]
+fn a_reset_starts_the_countdown_again_and_keeps_the_runs_left() {
+    let mut h = Harness::new();
+    let base = h.session.now();
+    let at = |ms| base + Duration::from_millis(ms);
+    let (id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"t = dlmp.set_timer(1000, 2, function() probe("fired at " .. dlmp.uptime_ms()) end)"#,
+    );
+    run_at(
+        &mut h,
+        at(600),
+        id,
+        "assert(t:reset() == true) probe('left ' .. t:remaining_ms())",
+    );
+    h.tick_timers(at(1000));
+    h.tick_timers(at(1599));
+    h.tick_timers(at(1600));
+    // Paused, a reset gives back the whole interval for the resume.
+    run_at(
+        &mut h,
+        at(2000),
+        id,
+        "t:pause() assert(t:reset() == true) probe('paused ' .. t:remaining_ms() .. ' ' .. tostring(t:is_paused()))",
+    );
+    run_at(&mut h, at(2500), id, "t:resume()");
+    h.tick_timers(at(3499));
+    h.tick_timers(at(3500));
+    run_at(
+        &mut h,
+        at(3500),
+        id,
+        "local ok, err = t:reset() probe(tostring(ok) .. ' ' .. err .. ' ' .. tostring(t:is_active()))",
+    );
+    assert_eq!(
+        *log.borrow(),
+        [
+            "left 1000",
+            "fired at 1600",
+            "paused 1000 true",
+            "fired at 3500",
+            "nil the timer has ended false",
+        ]
+    );
+}
+
+#[test]
+fn a_timer_paused_or_reset_earlier_in_its_step_does_not_run_in_it() {
+    let mut h = Harness::new();
+    let base = h.session.now();
+    let at = |ms| base + Duration::from_millis(ms);
+    let (id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+        dlmp.set_timer(100, 1, function()
+            probe("first")
+            paused:pause()
+            reset:reset()
+        end)
+        paused = dlmp.set_timer(100, 0, function() probe("paused at " .. dlmp.uptime_ms()) end)
+        reset = dlmp.set_timer(100, 1, function() probe("reset at " .. dlmp.uptime_ms()) end)
+        "#,
+    );
+    h.tick_timers(at(100));
+    assert_eq!(*log.borrow(), ["first"]);
+    assert!(eval_bool(
+        &h.host,
+        id,
+        "return paused:is_paused() and paused:remaining_ms() == 0"
+    ));
+    h.tick_timers(at(200));
+    run_at(&mut h, at(400), id, "paused:resume()");
+    h.tick_timers(at(400));
+    assert_eq!(*log.borrow(), ["first", "reset at 200", "paused at 400"]);
+}
+
 #[test]
 fn event_bus_propagation_priority_and_duplicates() {
     let mut h = Harness::new();
@@ -568,6 +719,7 @@ fn refusals_under_a_broken_handler(mode: &str) -> (Vec<bool>, Vec<String>) {
                 clockwise: true,
                 variant: None,
                 dirt: None,
+                damage_proof: false,
             })
             .expect("vehicle");
     }
@@ -995,6 +1147,7 @@ fn a_resource_owns_its_actions_and_platform_keys_until_it_stops() {
                 player: crate::sdk::PlayerId(0),
                 name: "wave".to_string(),
                 pressed: true,
+                from_client: true,
             });
         });
     }
@@ -1027,6 +1180,15 @@ mod shipped;
 /// The export/dependency mechanism in isolation: in-memory resources for
 /// the cross-VM call surface, marshalling and dependency ordering (no sockets).
 mod exports_runtime;
+
+/// Events between resources (ADR 0129): order, arguments, failures, the dependency gate, reloads and the nesting cap.
+mod resource_events_runtime;
+
+/// Resource settings (ADR 0130): declarations, the operator's values in `server.toml`, `dlmp.setting` and reloads.
+mod settings_runtime;
+
+/// `dlmp.read_file` (ADR 0131): reads, refused paths, links out of the folder, the size limit and missing files.
+mod files_runtime;
 
 /// Resource-local `require`: module load/cache, name rejection, circular
 /// detection, reload cache reset and the facade-suspended-at-load rule. Modules
@@ -1081,6 +1243,15 @@ mod web_auth_runtime;
 
 mod secure_auth_runtime;
 
+/// `dlmp.verify_legacy_password`: the stored hash a resource describes, refusals and the password worker's answer.
+mod legacy_passwords_runtime;
+
+/// Roles and rights (ADR 0132): accounts, delegation, `confirm`, the end of a role, issuers and rights checks.
+mod roles_runtime;
+
+/// The issuers of players' requests, roles changed from resources, and the audit trail (ADR 0132).
+mod roles_requests;
+
 // The API reference on the documentation site is built from the stub, so the stub must list exactly what a resource
 // can call: no binding left out, and nothing that is not bound. One resource, the auth resource with storage, holds a
 // handle of every class; each class's methods are the `__index` table of its metatable.
@@ -1088,6 +1259,9 @@ mod secure_auth_runtime;
 fn lua_stub_documents_exactly_the_bound_api() {
     const SCRIPT: &str = r#"
         H = {}
+        dlmp.add_console_command("probe_issuer", function()
+            H.Issuer = dlmp.issuer()
+        end)
         dlmp.add_event_handler("player_auth", dlmp.root, function(pending)
             H.Pending = pending
             assert(pending:accept())
@@ -1101,6 +1275,7 @@ fn lua_stub_documents_exactly_the_bound_api() {
             H.Vehicle = assert(dlmp.create_vehicle({ model = 411, x = 0, y = 0, z = 3 }))
             H.Object = assert(dlmp.create_object({ model = 3095, x = 0, y = 0, z = 3 }))
             H.Actor = assert(dlmp.create_actor({ model = 28, x = 0, y = 0, z = 3 }))
+            H.Weapon = assert(dlmp.create_weapon({ weapon = 31, x = 0, y = 0, z = 3 }))
             H.Effect = assert(dlmp.create_effect({ effect = "smoke", x = 0, y = 0, z = 3 }))
             H.Sound = assert(dlmp.create_sound({ url = "https://radio.example.com/live.mp3", x = 0, y = 0, z = 3 }))
             H.Pickup = assert(dlmp.create_pickup({ model = 1240, x = 0, y = 0, z = 3 }))
@@ -1174,6 +1349,7 @@ fn lua_stub_documents_exactly_the_bound_api() {
         });
         crate::event_dispatch::lifecycle(&mut h.session, &mut h.host);
     }
+    assert!(h.run_in_dispatch(|h| h.dispatch_console_command("probe_issuer")).0);
 
     let stub = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/resources/.types/dlmp.lua"))
         .expect("read the dlmp editor stub");

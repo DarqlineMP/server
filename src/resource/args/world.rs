@@ -1,16 +1,33 @@
-//! Arguments of pickups, objects, actors and effects.
+//! Arguments of nearby queries, pickups, objects, actors and effects.
 
 use std::time::Duration;
 
-use mlua::{AnyUserData, Table};
+use mlua::{AnyUserData, Table, Value};
 
-use crate::resource::handles::{object_parent_arg, player_arg, vehicle_arg};
+use crate::resource::handles::{object_parent_arg, player_arg, vehicle_arg, world_entity_arg};
 use crate::sdk::{
-    ActorParams, Attach, DEFAULT_OBJECT_STREAM_DISTANCE, EffectKind, EffectParams, MaterialLook, ObjectParams,
-    ObjectParentId, PedBone, PickupBehavior, PickupSpec, WorldScope,
+    ActorParams, Attach, DEFAULT_OBJECT_STREAM_DISTANCE, EffectKind, EffectParams, MaterialLook, NearScope,
+    ObjectParams, ObjectParentId, PedBone, PickupBehavior, PickupSpec, WorldScope,
 };
 
 use super::{opt, opt_player, parse_scope, req, str_value};
+
+/// The scope of a nearby query: `{virtual_world, interior}` with both fields, or a player or vehicle handle. There is no
+/// default, so a query never mixes the players of different worlds by omission.
+pub(crate) fn parse_near_scope(value: &Value) -> mlua::Result<NearScope> {
+    if let Some(entity) = world_entity_arg(value) {
+        return Ok(NearScope::Of(entity));
+    }
+    match value {
+        Value::Table(t) => Ok(NearScope::Given(WorldScope {
+            virtual_world: req(t, "virtual_world")?,
+            interior: req(t, "interior")?,
+        })),
+        _ => Err(mlua::Error::runtime(
+            "expected a scope: a table {virtual_world, interior} or a player or vehicle handle",
+        )),
+    }
+}
 
 /// A body bone by its resource name. An unknown one is a refusal (`nil, err`), not a Lua error.
 pub(crate) fn bone_by_name(name: &str) -> Result<PedBone, String> {
@@ -20,8 +37,8 @@ pub(crate) fn bone_by_name(name: &str) -> Result<PedBone, String> {
     })
 }
 
-/// `{model, x, y, z, scale = 1.0, highlight = true, behavior = "collectible"|"static", respawn_ms?, virtual_world?,
-/// interior?}`; a scope field makes it a scoped pickup.
+/// `{model, x, y, z, scale = 1.0, highlight = true, behavior = "collectible"|"static", respawn_ms?, player?,
+/// virtual_world?, interior?}`; a scope field makes it a scoped pickup, `player` its only viewer.
 pub(crate) fn parse_pickup(t: &Table) -> mlua::Result<(PickupSpec, Option<WorldScope>)> {
     let behavior = match opt::<String>(t, "behavior", "collectible".into())?.as_str() {
         "collectible" => PickupBehavior::Collectible,
@@ -39,6 +56,7 @@ pub(crate) fn parse_pickup(t: &Table) -> mlua::Result<(PickupSpec, Option<WorldS
         highlight: opt::<bool>(t, "highlight", true)?,
         behavior,
         respawn: t.get::<Option<u64>>("respawn_ms")?.map(Duration::from_millis),
+        viewer: opt_player(t, "player")?,
     };
     let scoped = t.contains_key("virtual_world")? || t.contains_key("interior")?;
     let scope = if scoped {

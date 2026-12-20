@@ -336,6 +336,72 @@ fn send_message_segments_build_validated_runs() {
         s.api().send_message_segments(PlayerId(0), &[("x", Some(0x0100_0000))]),
         Err(ApiError::InvalidUiColor(0x0100_0000))
     );
+
+    // A NUL would end the text before the runs do, which the client refuses and never acknowledges; a newline or a bidi
+    // override would fake a line. They go, as from a chat line, and the runs split what is left.
+    let send = s
+        .api()
+        .send_message_segments(
+            PlayerId(0),
+            &[("a\0b", Some(1)), ("\n\u{202E}", Some(2)), ("c\td", None)],
+        )
+        .expect("valid");
+    let (text, count, segments) = segments_of(send);
+    assert_eq!(&text[..5], b"abcd\0");
+    assert_eq!(count, 2, "the run of control characters alone is gone");
+    assert_eq!((segments[0].end, segments[1].end), (2, 4));
+    assert!(crate::protocol::chat_segments_ok(&text, &segments[..2]));
+}
+
+#[test]
+fn send_message_to_reaches_root_or_the_listed_players_who_are_still_here() {
+    let mut s = session();
+    connect(&mut s, addr(1)); // id 0
+    connect(&mut s, addr(2)); // id 1
+    connect(&mut s, addr(3)); // id 2
+    s.closed(addr(2));
+    let lines = |sends: &[Send]| {
+        let mut lines: Vec<_> = sends
+            .iter()
+            .map(|send| match send.packet {
+                Outbound::ServerMessage { ref text, .. } => (send.to.clone(), text[..3].to_vec()),
+                ref other => panic!("expected ServerMessage, got {other:?}"),
+            })
+            .collect();
+        lines.sort();
+        lines
+    };
+
+    // A player who left gets nothing, a duplicate one line.
+    let to = ChatRecipients::Players(vec![PlayerId(1), PlayerId(2), PlayerId(2)]);
+    let sends = s.api().send_message_to(&to, &[("one", None)]).expect("valid line");
+    assert_eq!(lines(&sends), vec![(vec![addr(3)], b"one".to_vec())]);
+
+    let sends = s
+        .api()
+        .send_message_to(&ChatRecipients::Everyone, &[("al", Some(0xFF0000)), ("l", None)])
+        .expect("valid line");
+    assert_eq!(
+        lines(&sends),
+        vec![(vec![addr(1)], b"all".to_vec()), (vec![addr(3)], b"all".to_vec())]
+    );
+
+    // A full queue skips only that recipient.
+    s.saturate_reliable_tx(0);
+    let sends = s
+        .api()
+        .send_message_to(&ChatRecipients::Everyone, &[("all", None)])
+        .expect("valid line");
+    assert_eq!(lines(&sends), vec![(vec![addr(3)], b"all".to_vec())]);
+
+    let nobody = ChatRecipients::Players(vec![]);
+    assert_eq!(s.api().send_message_to(&nobody, &[("x", None)]), Ok(vec![]));
+    assert_eq!(
+        s.api()
+            .send_message_to(&ChatRecipients::Everyone, &[("x", Some(0x0100_0000))]),
+        Err(ApiError::InvalidUiColor(0x0100_0000)),
+        "an invalid line fails before any recipient"
+    );
 }
 
 #[test]

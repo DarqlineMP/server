@@ -17,6 +17,7 @@ fn a_player_is_shown_the_nearest_vehicles_up_to_the_pool_and_its_own_first() {
         clockwise: false,
         variant: None,
         dirt: None,
+        damage_proof: false,
     };
     // One more than a client holds within the stream distance, the farthest last.
     let near: Vec<u32> = (0..=1000)
@@ -24,7 +25,7 @@ fn a_player_is_shown_the_nearest_vehicles_up_to_the_pool_and_its_own_first() {
         .collect();
     let (own, _) = r.add_vehicle(car(3000.0), WorldScope::default());
     let me = 7;
-    r.vehicles.set_occupant(own, 0, Some(me));
+    r.vehicles.set_occupant(own, 0, Some(me), r.now);
     let mut grid = Grid::new(250.0);
     fill_vehicle_grid(&mut grid, &r.vehicles);
     let mut candidates = Vec::new();
@@ -87,6 +88,7 @@ fn a_player_is_shown_the_nearest_pickups_up_to_the_pickup_array() {
     let shown = shown_pickups(
         &r.pickups,
         &grid,
+        0,
         WorldScope::default(),
         [0.0, 0.0, 3.0],
         &mut Vec::new(),

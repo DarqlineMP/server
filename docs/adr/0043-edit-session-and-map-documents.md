@@ -1,7 +1,7 @@
 # Map editing proposes and the owning resource applies; maps are documents the core validates
 
-Status: Accepted (2026-11-02); revised 2026-12-01: the game's buildings are picked with a ray, and a map loads its
-draft when asked and may hold entities for `Map:spawn`.
+Status: Accepted (2026-11-02); revised 2026-12-17: a polygon colshape's edit carries all its points, over as many
+packets as they take.
 
 ## Context
 
@@ -12,12 +12,13 @@ be loadable by another resource on a server where the editor is not installed. W
 
 ## Decision
 
-- **An edit is a proposal, not a write.** In an edit session the client sends one
-  [EntityEdit](../protocol/editor.md#entityedit-0x8d) when the player releases the gizmo. The core checks the session,
-  that the entity belongs to the session's resource, that it is shown to the player and in their scope, the revision and
-  the values; the resource applies the edit with the ordinary setters (`set_position`, `set_rotation` and the like). The
-  resource therefore owns undo history, the document and the right to refuse. A refused or unapplied edit is answered
-  with the entity's previous state.
+- **An edit is a proposal, not a write.** In an edit session the client sends one edit when the player releases the
+  gizmo: an [EntityEdit](../protocol/editor.md#entityedit-0x8d), or for a polygon colshape, whose points the player can
+  add and remove, as many as its points take; the core takes such an edit at its last packet. The core checks the
+  session, that the entity belongs to the session's resource, that it is shown to the player and in their scope, the
+  revision and the values; the resource applies the edit with the ordinary setters (`set_position`, `set_rotation` and
+  the like). The resource therefore owns undo history, the document and the right to refuse. A refused or unapplied edit
+  is answered with the entity's previous state.
 - **Resources grant editing.** The core has no notion of an admin: a resource opens a session with `dlmp.begin_edit`.
   The shipped `map_editor` opens one from the server console; another resource sets its own policy.
 - **The map format is in the core, the file is the resource's.** `dlmp.list_maps`, `read_map`, `save_map` and `load_map`

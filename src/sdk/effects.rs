@@ -75,6 +75,11 @@ impl ServerApi<'_> {
         })
     }
 
+    /// The live effects of `owner`, oldest first.
+    pub fn effects_of(&self, owner: EffectOwner) -> Vec<EffectId> {
+        self.roster.effects_of(owner).into_iter().map(EffectId).collect()
+    }
+
     /// Removes every effect of `owner`: its resource stopped.
     pub fn remove_effects_of(&mut self, owner: EffectOwner) -> Vec<Send> {
         self.roster.remove_effects_of(owner)

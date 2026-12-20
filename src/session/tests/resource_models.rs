@@ -298,7 +298,42 @@ fn vehicle_spec(model: u16, pos: [f32; 3]) -> crate::sdk::VehicleSpec {
         clockwise: false,
         variant: None,
         dirt: None,
+        damage_proof: false,
     }
+}
+
+#[test]
+fn a_resource_vehicle_model_has_its_manifest_name_and_the_kind_and_seats_of_its_base() {
+    use crate::sdk::{FindError, FindTarget, VehicleKind};
+    let mut s = session();
+    s.api().add_client_resource(vehicle_run("cars", 522)).unwrap();
+    let info = s.api().vehicle_model_info(FIRST).expect("a vehicle model");
+    assert_eq!(
+        (info.name.as_str(), info.kind, info.seats),
+        ("car", VehicleKind::Bike, 2)
+    );
+    assert_eq!(s.api().find_vehicle_model("CAR"), Ok(FIRST));
+    assert_eq!(s.api().find_vehicle_model(&FIRST.to_string()), Ok(FIRST));
+
+    s.api().add_client_resource(vehicle_run("more", 451)).unwrap();
+    let second = s.api().resource_model("more", "car").expect("numbered");
+    assert_eq!(
+        s.api().find_vehicle_model("car"),
+        Err(FindError::Ambiguous {
+            target: FindTarget::VehicleModel,
+            text: "car".into(),
+            matches: vec![(u32::from(FIRST), "car".into()), (u32::from(second), "car".into())],
+        }),
+        "two resources' models of the same name"
+    );
+
+    s.api().remove_client_resource("cars");
+    assert_eq!(s.api().vehicle_model_info(FIRST), None, "gone with its resource");
+    assert_eq!(s.api().find_vehicle_model("car"), Ok(second));
+    assert_eq!(
+        s.api().find_vehicle_model(&FIRST.to_string()),
+        Err(FindError::NoSuchNumber(FindTarget::VehicleModel, FIRST.to_string()))
+    );
 }
 
 #[test]

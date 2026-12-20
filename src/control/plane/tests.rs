@@ -51,7 +51,7 @@ fn plane() -> Plane {
     plane.set_operators(vec![Operator {
         name: "admin".into(),
         token_hash: Sha256::digest(TOKEN).into(),
-        allow: vec!["players".into(), "status".into()],
+        roles: vec!["admin".into()],
     }]);
     plane
 }
@@ -631,7 +631,7 @@ fn a_request_is_checked_against_its_role_schema_and_consumer() {
 }
 
 #[test]
-fn an_operator_opens_with_the_token_and_runs_only_the_allowed_commands() {
+fn an_operator_opens_with_the_token_and_its_lines_reach_the_console_with_its_roles() {
     let (mut p, w, now) = (plane(), world(), Instant::now());
     assert_eq!(
         refusal(&p.input(now, open_operator(1, "admin", [0; OPERATOR_TOKEN_LEN], 1), &w)),
@@ -650,19 +650,14 @@ fn an_operator_opens_with_the_token_and_runs_only_the_allowed_commands() {
         panic!("expected a console call");
     };
     assert_eq!(
-        (call.operator.as_str(), call.ip, call.line.as_str()),
-        ("admin", ip(2), "players")
-    );
-
-    let out = p.input(now, console(3, 2, "shutdown now"), &w);
-    assert_eq!(status_of(&out), Some(Status::Forbidden));
-    assert!(
-        out.iter().any(
-            |o| matches!(o, Output::Denied { operator, line, .. } if operator == "admin" && line == "shutdown now")
+        (
+            call.operator.as_str(),
+            call.roles.as_slice(),
+            call.ip,
+            call.line.as_str()
         ),
-        "a refused line leaves an audit note"
+        ("admin", ["admin".to_string()].as_slice(), ip(2), "players")
     );
-    assert!(!out.iter().any(|o| matches!(o, Output::Operator(_))));
 }
 
 #[test]

@@ -124,6 +124,8 @@ pub(crate) struct LastDamage {
     pub(crate) attacker: Option<(u32, u32)>,
     /// The static actor whose shot it was; `attacker` is then `None`.
     pub(crate) actor: Option<u32>,
+    /// The world weapon whose shot it was; `attacker` is then `None`.
+    pub(crate) world_weapon: Option<u32>,
     pub(crate) weapon: u32,
     pub(crate) body_part: u32,
 }
@@ -136,6 +138,8 @@ pub(crate) struct DeathContext {
     pub(crate) killer: Option<u32>,
     /// The static actor whose shot killed: `killer` is then `None`.
     pub(crate) actor: Option<u32>,
+    /// The world weapon whose shot killed: `killer` is then `None`.
+    pub(crate) world_weapon: Option<u32>,
     pub(crate) weapon: u32,
     pub(crate) body_part: u32,
 }
@@ -147,12 +151,23 @@ pub(crate) enum DetonateError {
     NoSatchels,
 }
 
-/// Why the creator of a gamemode explosion or fire was refused.
+/// Why the creator of a gamemode explosion, fire or projectile was refused.
 pub(crate) enum EffectError {
     PlayerNotFound,
     PlayerNotSpawned,
-    /// The creator is in another world scope than the explosion or fire.
+    /// The creator is in another world scope than the explosion, fire or projectile.
     OtherWorld,
+}
+
+/// A projectile the gamemode launches, as the facade checked it: its velocity per physics step, a rocket's unit
+/// orientation (zero for the rest) and a heat-seeking rocket's target vehicle (id, life).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ProjectileLaunch {
+    pub(crate) weapon: u8,
+    pub(crate) origin: [f32; 3],
+    pub(crate) velocity: [f32; 3],
+    pub(crate) forward: [f32; 3],
+    pub(crate) target: Option<(u32, u8)>,
 }
 
 /// An ACCEPTED stealth kill: both parties resolved to id + generation, ready to broadcast.
@@ -188,6 +203,8 @@ pub(crate) struct StealthPending {
 pub(crate) enum StealthKillReject {
     NoSuchAttacker,
     AttackerFrozen,
+    AttackerCuffed,
+    AttackerControlDisabled,
     NoSuchVictim,
     SelfTarget,
     AttackerNotLive,
@@ -201,6 +218,7 @@ pub(crate) enum StealthKillReject {
     TooSoon,
     VictimAlreadyDoomed,
     FriendlyFire,
+    VictimDamageProof,
 }
 
 /// Payload of an accepted projectile relay, separate from the sender identity
@@ -314,6 +332,7 @@ impl Roster {
             c.player.record_damage(LastDamage {
                 attacker: Some((attacker_id, attacker_token)),
                 actor: None,
+                world_weapon: None,
                 weapon,
                 body_part,
             });
@@ -346,6 +365,7 @@ impl Roster {
                 return DeathContext {
                     killer: Some(p.attacker_id),
                     actor: None,
+                    world_weapon: None,
                     weapon: KNIFE_WEAPON,
                     body_part: STEALTH_KILL_BODY_PART,
                 };
@@ -359,6 +379,7 @@ impl Roster {
                 return DeathContext {
                     killer: None,
                     actor: d.actor,
+                    world_weapon: d.world_weapon,
                     weapon: d.weapon,
                     body_part: d.body_part,
                 };
@@ -372,6 +393,7 @@ impl Roster {
                 return DeathContext {
                     killer: Some(attacker_id),
                     actor: None,
+                    world_weapon: None,
                     weapon: d.weapon,
                     body_part: d.body_part,
                 };
@@ -380,6 +402,7 @@ impl Roster {
         DeathContext {
             killer: None,
             actor: None,
+            world_weapon: None,
             weapon: pose_weapon,
             body_part: 0,
         }
@@ -422,6 +445,7 @@ impl Roster {
         vc.player.record_damage(LastDamage {
             attacker: Some((attacker_id, attacker_token)),
             actor: None,
+            world_weapon: None,
             weapon,
             body_part,
         });
@@ -477,6 +501,7 @@ impl Roster {
         vc.player.record_damage(LastDamage {
             attacker: Some((attacker_id, attacker_token)),
             actor: None,
+            world_weapon: None,
             weapon,
             body_part,
         });
@@ -523,6 +548,7 @@ impl Roster {
         player.last_damage = Some(LastDamage {
             attacker: None,
             actor: None,
+            world_weapon: None,
             weapon,
             body_part,
         });
@@ -605,6 +631,7 @@ impl Roster {
         vc.player.record_damage(LastDamage {
             attacker: Some((attacker_id, attacker_token)),
             actor: None,
+            world_weapon: None,
             weapon: cause_weapon,
             body_part,
         });
@@ -614,8 +641,8 @@ impl Roster {
         }
     }
 
-    // Read-only contact check: attacker live (id + token), in the victim's scope, holding the weapon (fists always), within
-    // MAX_MELEE_DIST, not inside the cadence window.
+    // Read-only contact check: attacker live (id + token), not cuffed, with its fire enabled, in the victim's scope,
+    // holding the weapon (fists always), within MAX_MELEE_DIST, not inside the cadence window.
     pub(super) fn correlate_melee(
         &self,
         attacker_id: u32,
@@ -630,7 +657,11 @@ impl Roster {
         if c.conn.token != attacker_token || c.player.scope != victim_scope {
             return false;
         }
-        if !(c.player.is_spawned() && c.player.is_alive()) || c.player.frozen {
+        if !(c.player.is_spawned() && c.player.is_alive())
+            || c.player.frozen
+            || c.player.cuffed()
+            || c.player.control_disabled(CONTROL_FIRE)
+        {
             return false;
         }
         if weapon != 0 && c.player.held_slot(weapon).is_none() {
@@ -762,8 +793,9 @@ impl Roster {
         let Some(c) = self.clients.by_id_mut(victim) else {
             return;
         };
-        // None hurts by the game's own rules: a seat shields its body, a teammate's bullet is refused, a paused game feels
-        // nothing, a client not shown its shooter never gets the shot, and one not at its position yet is not there to hit.
+        // None hurts by the game's own rules: a seat shields its body, a teammate's bullet is refused, so is one its client
+        // may still refuse as protected, a paused game feels nothing, a client not shown its shooter never gets the shot,
+        // and one not at its position yet is not there to hit.
         if seated
             || !c.player.in_world()
             || c.player.mover.warping()
@@ -771,6 +803,7 @@ impl Roster {
             || !c.player.streamed_players.contains(shooter)
             || damage <= 0.0
             || same_damage_group(shooter_group, c.player.damage_group)
+            || c.player.damage_proof.may_refuse(DamageClass::Players, self.now)
         {
             return;
         }
@@ -891,11 +924,16 @@ impl Roster {
         let Some(controller) = controller_of(v, driver_inactive) else {
             return;
         };
-        // A controller not shown the shooter never gets the shot.
+        // A controller not shown the shooter never gets the shot, and a copy that may still hold the vehicle damage-proof
+        // refuses it (ADR 0134).
         let Some(wait) = self
             .clients
             .by_id(controller)
-            .filter(|c| c.player.streamed_players.contains(shooter))
+            .filter(|c| {
+                c.player.streamed_players.contains(shooter)
+                    && !v.damage_proof
+                    && !c.player.vehicle_proof_removals.may_refuse(id, now)
+            })
             .map(hit_wait)
         else {
             return;
@@ -910,11 +948,13 @@ impl Roster {
     }
 
     /// The living player the player aims at. Its latest frame named it; checked again as either may have died or frozen,
-    /// the target left (its id may have a new occupant) or gone out of the stream since.
+    /// the player lost its aim, the target left (its id may have a new occupant) or gone out of the stream since.
     pub(crate) fn player_aim_target(&self, id: u32) -> Option<u32> {
         let client = self.clients.by_id(id)?;
         let (target, token) = client.player.aim_target?;
-        let shown = client.player.in_control() && client.player.streamed_players.contains(target);
+        let shown = client.player.in_control()
+            && !client.player.control_disabled(CONTROL_AIM)
+            && client.player.streamed_players.contains(target);
         let alive = self
             .clients
             .by_id(target)
@@ -933,8 +973,11 @@ impl Roster {
         }
         let player = &client.player;
         let target = u32::from(claim);
-        let aimable =
-            claim != NO_AIM_TARGET && target != id && player.in_control() && player.streamed_players.contains(target);
+        let aimable = claim != NO_AIM_TARGET
+            && target != id
+            && player.in_control()
+            && !player.control_disabled(CONTROL_AIM)
+            && player.streamed_players.contains(target);
         let checked = self
             .clients
             .by_id(target)
@@ -1090,6 +1133,13 @@ impl Roster {
         if attacker.player.frozen || self.vehicles.remote_of(attacker_id).is_some() {
             return Err(StealthKillReject::AttackerFrozen);
         }
+        if attacker.player.cuffed() {
+            return Err(StealthKillReject::AttackerCuffed);
+        }
+        // The kill is a knife attack at an aimed-at victim.
+        if attacker.player.control_disabled(CONTROL_FIRE | CONTROL_AIM) {
+            return Err(StealthKillReject::AttackerControlDisabled);
+        }
         let victim = self.clients.by_id(victim_id).ok_or(StealthKillReject::NoSuchVictim)?;
         // Generation check: a request that raced an id reuse must not land on the new occupant of that id.
         if victim.conn.token != victim_token {
@@ -1106,6 +1156,9 @@ impl Roster {
         }
         if same_damage_group(attacker.player.damage_group, victim.player.damage_group) {
             return Err(StealthKillReject::FriendlyFire);
+        }
+        if victim.player.damage_proof.refuses(DamageClass::Players) {
+            return Err(StealthKillReject::VictimDamageProof);
         }
         // The knife must be the weapon actually in hand, not merely owned: the native path is a knife-only melee
         // branch, and `armed_weapon` is the server's own reconciled view of what the player holds.
@@ -1289,9 +1342,20 @@ impl Roster {
         weapon: u32,
         pos: [f32; 3],
     ) -> Result<Option<(u32, u32)>, EffectError> {
+        self.credit_creator(creator, scope, |player, now| player.record_area_cause(weapon, pos, now))
+    }
+
+    // The (id, token) of `creator`, which must be a spawned player in `scope`; `record` leaves the cause it gets.
+    fn credit_creator(
+        &mut self,
+        creator: Option<u32>,
+        scope: WorldScope,
+        record: impl FnOnce(&mut PlayerState, Instant),
+    ) -> Result<Option<(u32, u32)>, EffectError> {
         let Some(id) = creator else {
             return Ok(None);
         };
+        let now = self.now;
         let c = self.clients.by_id_mut(id).ok_or(EffectError::PlayerNotFound)?;
         if !c.player.is_spawned() {
             return Err(EffectError::PlayerNotSpawned);
@@ -1299,7 +1363,7 @@ impl Roster {
         if c.player.scope != scope {
             return Err(EffectError::OtherWorld);
         }
-        c.player.record_area_cause(weapon, pos, self.now);
+        record(&mut c.player, now);
         Ok(Some((id, c.conn.token)))
     }
 
@@ -1337,6 +1401,45 @@ impl Roster {
                 pos,
                 kind,
                 creator,
+                relation: Relation {
+                    rev,
+                    teammate: same_damage_group(group, recipient),
+                },
+            }),
+        )
+    }
+
+    /// `CreateProjectile` of `launch` to every spawned player in `scope`; a `creator` must be a spawned player there, and a
+    /// projectile that hurts becomes its cause. A recipient with a full queue misses it.
+    pub(crate) fn create_projectile(
+        &mut self,
+        launch: ProjectileLaunch,
+        scope: WorldScope,
+        creator: Option<u32>,
+    ) -> Result<Vec<Send>, EffectError> {
+        let ProjectileLaunch {
+            weapon,
+            origin,
+            velocity,
+            forward,
+            target,
+        } = launch;
+        let creator = self.credit_creator(creator, scope, |player, now| {
+            if launch_hurts(u32::from(weapon)) {
+                let speed = velocity.iter().map(|v| v * v).sum::<f32>().sqrt();
+                player.record_launch_cause(u32::from(weapon), origin, speed, target, now);
+            }
+        })?;
+        let (rev, group) = (self.damage_rev, self.creator_damage_group(creator));
+        Ok(
+            self.enqueue_to_scope(scope, |event_id, recipient| Outbound::CreateProjectile {
+                event_id,
+                weapon,
+                origin,
+                velocity,
+                forward,
+                creator,
+                target,
                 relation: Relation {
                     rev,
                     teammate: same_damage_group(group, recipient),

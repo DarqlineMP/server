@@ -61,6 +61,10 @@ pub(crate) struct Connection {
     pub(super) credential: Option<[u8; crate::protocol::CREDENTIAL_KEY_LEN]>,
     // The binding of the game connection's handshake: with the address, it names the connection to the voice relay.
     pub(super) binding: [u8; crate::protocol::BINDING_LEN],
+    // The account the auth resource named at the accept; None for a guest (ADR 0132).
+    pub(super) account: Option<String>,
+    // The auth resource confirmed the session: its roles with `confirm` act.
+    pub(super) roles_confirmed: bool,
 }
 
 impl Connection {
@@ -103,6 +107,8 @@ pub(crate) struct Client {
     pub(super) menu: Option<OpenMenu>,
     // The offer on the screen: one at a time, the next is refused until this one has its answer or its time is up.
     pub(super) offer: Option<OpenOffer>,
+    // The move to another server waiting for the player's answer (ADR 0125); a newer one replaces it.
+    pub(super) redirect: Option<u32>,
     // The waypoint on its map: what its client reported last, or what a resource set after that.
     pub(super) waypoint: Option<[f32; 2]>,
     // The waypoint the resources know of: `player_waypoint` catches up with `waypoint` as the flood budget allows.
@@ -113,6 +119,8 @@ pub(crate) struct Client {
     pub(super) shown_objects: HashMap<u32, ShownObject>,
     // The actors shown to it and the copy it has of each.
     pub(super) shown_actors: HashMap<u32, HeldActor>,
+    // The world weapons shown to it and the copy it has of each.
+    pub(super) shown_world_weapons: HashMap<u32, HeldWorldWeapon>,
     // The effects played for it.
     pub(super) shown_effects: HashSet<u32>,
     // The sounds played for it.
@@ -166,6 +174,7 @@ impl Client {
             Flood::MenuHover => flood.menu_hover.allow(now),
             Flood::Menu => flood.menu.allow(now),
             Flood::Offer => flood.offer.allow(now),
+            Flood::Redirect => flood.redirect.allow(now),
             Flood::EntityEdit => flood.entity_edit.allow(now),
             Flood::Studio => flood.studio.allow(now),
             Flood::View => flood.view.allow(now),
@@ -176,9 +185,15 @@ impl Client {
         }
     }
 
-    /// Whether the `SetHealth(0)` of a death the server committed is still unacked: a respawn grant waits for it.
+    /// Whether a respawn grant waits: the `SetHealth(0)` of a death the server committed, or a `TeleportPlayer`, is still
+    /// unacked. A teleport that left before the death reaches the dead client, which drops it; one still on its way at
+    /// the grant would take the respawned player away from its spawn.
     pub(crate) fn respawn_fenced(&self) -> bool {
         self.player.death_fence.is_some_and(|e| !self.reliable.acked(e))
+            || self
+                .reliable
+                .newest_unacked(|p| matches!(p, Outbound::TeleportPlayer { .. }))
+                .is_some()
     }
 
     /// How long the server waits for this victim's `DeathReport` past the moment an honest client dies: its round trip,
@@ -249,6 +264,8 @@ pub(crate) enum Flood {
     Menu,
     /// Answers to offers, valid or not.
     Offer,
+    /// Answers to moves to another server, valid or not.
+    Redirect,
     /// Picks and commits of an edit session, valid or not.
     EntityEdit,
     /// Actions of a Studio, valid or not.
@@ -304,6 +321,7 @@ pub(super) struct FloodGuard {
     pub(super) menu_hover: RateLimit,
     pub(super) menu: RateLimit,
     pub(super) offer: RateLimit,
+    pub(super) redirect: RateLimit,
     pub(super) entity_edit: RateLimit,
     pub(super) studio: RateLimit,
     pub(super) view: RateLimit,
@@ -337,6 +355,8 @@ impl FloodGuard {
             menu: RateLimit::new(10.0, 5.0, now),
             // One answer closes an offer and the next takes a resource's show, so this only bounds junk.
             offer: RateLimit::new(5.0, 2.0, now),
+            // One answer closes a move and the next takes a resource's call, so this only bounds junk.
+            redirect: RateLimit::new(5.0, 2.0, now),
             // A pick and a commit per drag, far above hands.
             entity_edit: RateLimit::new(20.0, 10.0, now),
             // An edit on Enter or blur, a page of the list per scroll, a placement per click: far above hands.

@@ -393,39 +393,156 @@ impl Roster {
         self.set_money(id, next)
     }
 
-    /// `SetTime` onto the player's own stream; no per-player value is kept.
+    /// The player's own time of day: `SetTime` onto its own stream, kept until `reset_time`. Changes and resyncs of the
+    /// world clock skip the player until then.
     pub(crate) fn set_time(&mut self, id: u32, hours: u8, minutes: u8) -> Result<Send, ReliableSendError> {
         let now = self.now;
         let (&addr, c) = self
             .clients
             .entry_by_id_mut(id)
             .ok_or(ReliableSendError::PlayerNotFound)?;
-        match c.reliable.enqueue(now, |event_id| Outbound::SetTime {
-            event_id,
-            hours,
-            minutes,
-        }) {
-            Some(pkt) => Ok(Send::one(addr, pkt)),
-            None => Err(ReliableSendError::QueueFull),
-        }
+        let pkt = c
+            .reliable
+            .enqueue(now, |event_id| Outbound::SetTime {
+                event_id,
+                hours,
+                minutes,
+            })
+            .ok_or(ReliableSendError::QueueFull)?;
+        c.player.own_time = Some((hours, minutes));
+        Ok(Send::one(addr, pkt))
     }
 
-    /// Enqueues a `SetWeather` onto `id`'s OWN reliable tx stream (recipient-implicit) — sibling of
-    /// `set_time`. The weather id is validated one layer up (the facade rejects out-of-range). Returns the (addr,
-    /// packet), or a `ReliableSendError`.
+    /// Returns the player to the world clock: `RunClock` while it advances, else `SetTime`. No packet without an own
+    /// time.
+    pub(crate) fn reset_time(&mut self, id: u32, clock: &ClockPolicy) -> Result<Option<Send>, ReliableSendError> {
+        let (now, unix_now) = (self.now, self.unix_now());
+        let (&addr, c) = self
+            .clients
+            .entry_by_id_mut(id)
+            .ok_or(ReliableSendError::PlayerNotFound)?;
+        if c.player.own_time.is_none() {
+            return Ok(None);
+        }
+        let (hours, minutes) = clock.current(now, unix_now);
+        let minute_ms = clock.minute_ms();
+        let pkt = if clock.is_advancing() {
+            c.reliable.enqueue(now, |event_id| Outbound::RunClock {
+                event_id,
+                hours,
+                minutes,
+                minute_ms,
+            })
+        } else {
+            c.reliable.enqueue(now, |event_id| Outbound::SetTime {
+                event_id,
+                hours,
+                minutes,
+            })
+        }
+        .ok_or(ReliableSendError::QueueFull)?;
+        c.player.own_time = None;
+        Ok(Some(Send::one(addr, pkt)))
+    }
+
+    /// The time of day the player sees: its own, else the world clock's. None for no such player.
+    pub(crate) fn player_time(&self, id: u32, clock: &ClockPolicy) -> Option<(u8, u8)> {
+        let c = self.clients.by_id(id)?;
+        Some(
+            c.player
+                .own_time
+                .unwrap_or_else(|| clock.current(self.now, self.unix_now())),
+        )
+    }
+
+    /// The player's own weather: `SetWeather` onto its own stream, kept until `reset_weather`. The weather id is
+    /// validated one layer up.
     pub(crate) fn set_weather(&mut self, id: u32, weather: u8) -> Result<Send, ReliableSendError> {
         let now = self.now;
         let (&addr, c) = self
             .clients
             .entry_by_id_mut(id)
             .ok_or(ReliableSendError::PlayerNotFound)?;
-        match c
+        let pkt = c
             .reliable
             .enqueue(now, |event_id| Outbound::SetWeather { event_id, weather })
-        {
-            Some(pkt) => Ok(Send::one(addr, pkt)),
-            None => Err(ReliableSendError::QueueFull),
+            .ok_or(ReliableSendError::QueueFull)?;
+        c.player.own_weather = Some(weather);
+        Ok(Send::one(addr, pkt))
+    }
+
+    /// Returns the player to the world weather. No packet without an own weather.
+    pub(crate) fn reset_weather(&mut self, id: u32) -> Result<Option<Send>, ReliableSendError> {
+        let (now, weather) = (self.now, self.world_weather);
+        let (&addr, c) = self
+            .clients
+            .entry_by_id_mut(id)
+            .ok_or(ReliableSendError::PlayerNotFound)?;
+        if c.player.own_weather.is_none() {
+            return Ok(None);
         }
+        let pkt = c
+            .reliable
+            .enqueue(now, |event_id| Outbound::SetWeather { event_id, weather })
+            .ok_or(ReliableSendError::QueueFull)?;
+        c.player.own_weather = None;
+        Ok(Some(Send::one(addr, pkt)))
+    }
+
+    /// The weather the player sees: its own, else the world's. None for no such player.
+    pub(crate) fn player_weather(&self, id: u32) -> Option<u8> {
+        let c = self.clients.by_id(id)?;
+        Some(c.player.own_weather.unwrap_or(self.world_weather))
+    }
+
+    /// The weather of every player without its own; a joining player gets it in `ServerHello`.
+    pub(crate) fn world_weather(&self) -> u8 {
+        self.world_weather
+    }
+
+    /// Sets the world weather (validated by the caller) and sends it to every player without its own; nothing goes out
+    /// when it is already so. Critical: the weather has no resync to heal a loss.
+    pub(crate) fn set_world_weather(&mut self, weather: u8) -> Vec<Send> {
+        if weather == self.world_weather {
+            return Vec::new();
+        }
+        self.world_weather = weather;
+        let now = self.now;
+        self.clients
+            .iter_mut()
+            .filter(|(_, c)| c.player.own_weather.is_none())
+            .filter_map(|(&addr, c)| {
+                // `None` = the recipient's critical queue overflowed (hard cap): a dead link the session prunes; skip.
+                let pkt = c
+                    .reliable
+                    .enqueue_critical(now, |event_id| Outbound::SetWeather { event_id, weather })?;
+                Some(Send::one(addr, pkt))
+            })
+            .collect()
+    }
+
+    /// The world's time and weather now, to a player just admitted from PreAuth: its `ServerHello` carried them as they
+    /// were at its Hello. A running clock follows in `join`. Critical: nothing resyncs a frozen clock or the weather.
+    pub(crate) fn send_world_baseline(&mut self, id: u32, clock: &ClockPolicy) -> Vec<Send> {
+        let (now, weather) = (self.now, self.world_weather);
+        let (hours, minutes) = clock.current(now, self.unix_now());
+        let Some((&addr, c)) = self.clients.entry_by_id_mut(id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if !clock.is_advancing() {
+            let time = c.reliable.enqueue_critical(now, |event_id| Outbound::SetTime {
+                event_id,
+                hours,
+                minutes,
+            });
+            out.extend(time.map(|pkt| Send::one(addr, pkt)));
+        }
+        let weather = c
+            .reliable
+            .enqueue_critical(now, |event_id| Outbound::SetWeather { event_id, weather });
+        out.extend(weather.map(|pkt| Send::one(addr, pkt)));
+        out
     }
 
     /// `RunClock` for one player (connect into a running clock). Critical: a lost establish leaves the newcomer frozen
@@ -443,11 +560,12 @@ impl Roster {
         Some(Send::one(addr, pkt))
     }
 
-    /// `RunClock` to everyone: a mode switch is critical; the periodic resync is droppable (self-heals next time).
+    /// `RunClock` to every player on the world clock: a mode switch is critical; the periodic resync is droppable
+    /// (self-heals next time).
     pub(crate) fn run_clock_all(&mut self, hours: u8, minutes: u8, minute_ms: u32, critical: bool) -> Vec<Send> {
         let now = self.now;
         let mut out = Vec::new();
-        for (&addr, c) in self.clients.iter_mut() {
+        for (&addr, c) in self.clients.iter_mut().filter(|(_, c)| c.player.own_time.is_none()) {
             let build = |event_id| Outbound::RunClock {
                 event_id,
                 hours,
@@ -468,11 +586,12 @@ impl Roster {
         out
     }
 
-    /// Global freeze (`SetTime` to everyone). Critical: frozen time has no periodic resync to heal a loss.
+    /// World freeze (`SetTime` to every player on the world clock). Critical: frozen time has no periodic resync to heal
+    /// a loss.
     pub(crate) fn set_time_all(&mut self, hours: u8, minutes: u8) -> Vec<Send> {
         let now = self.now;
         let mut out = Vec::new();
-        for (&addr, c) in self.clients.iter_mut() {
+        for (&addr, c) in self.clients.iter_mut().filter(|(_, c)| c.player.own_time.is_none()) {
             // `None` = the recipient's critical queue overflowed (hard cap): a dead link the session prunes; skip.
             if let Some(pkt) = c.reliable.enqueue_critical(now, |event_id| Outbound::SetTime {
                 event_id,
@@ -530,6 +649,11 @@ impl Roster {
     /// Whether health and armor commands may go to player `id` (`PlayerState::takes_vital_commands`); None if absent.
     pub(crate) fn takes_vital_commands(&self, id: u32) -> Option<bool> {
         self.clients.by_id(id).map(|c| c.player.takes_vital_commands())
+    }
+
+    /// `PlayerState::takes_teleport` of player `id`; None if no such player.
+    pub(crate) fn takes_teleport(&self, id: u32) -> Option<bool> {
+        self.clients.by_id(id).map(|c| c.player.takes_teleport())
     }
 
     /// Whether a vital revision a client at `addr` echoes is one the server sent: no honest client echoes a later one.
@@ -775,6 +899,7 @@ impl Roster {
                 })
                 .ok_or(ReliableSendError::QueueFull)?;
             c.player.frozen = taken;
+            c.player.input.settle_keys();
             c.player.freeze_anchor = c.player.last_pos;
             if taken {
                 c.player.release_control();
@@ -800,6 +925,77 @@ impl Roster {
         c.player.headless = headless;
         c.player.traits_dirty = true;
         Ok(Send::one(addr, pkt))
+    }
+
+    /// `SetDamageProof` of `classes` with store-after-enqueue (others get them in `PlayerTraits`); nothing for no change.
+    pub(crate) fn set_damage_proof(&mut self, id: u32, classes: u8) -> Result<Option<Send>, ReliableSendError> {
+        let now = self.now;
+        let (&addr, c) = self
+            .clients
+            .entry_by_id_mut(id)
+            .ok_or(ReliableSendError::PlayerNotFound)?;
+        if c.player.damage_proof.classes() == classes {
+            return Ok(None);
+        }
+        let mut event = 0;
+        let pkt = c
+            .reliable
+            .enqueue(now, |event_id| {
+                event = event_id;
+                Outbound::SetDamageProof { event_id, classes }
+            })
+            .ok_or(ReliableSendError::QueueFull)?;
+        // A shot noted before its client learns of the protection may still be refused there: it no longer counts as
+        // unfelt.
+        if classes & !c.player.damage_proof.classes() & DamageClass::Players.bit() != 0 {
+            c.player.pending_hits.clear();
+        }
+        c.player.damage_proof.set(classes, event, now);
+        c.player.traits_dirty = true;
+        Ok(Some(Send::one(addr, pkt)))
+    }
+
+    /// The damage classes player `id` is protected from, None for no such player.
+    pub(crate) fn damage_proof_of(&self, id: u32) -> Option<u8> {
+        self.clients.by_id(id).map(|c| c.player.damage_proof.classes())
+    }
+
+    /// `SetDisabledControls` of `controls` with store-after-enqueue; nothing for no change.
+    pub(crate) fn set_disabled_controls(&mut self, id: u32, controls: u16) -> Result<Option<Send>, ReliableSendError> {
+        let now = self.now;
+        let (&addr, c) = self
+            .clients
+            .entry_by_id_mut(id)
+            .ok_or(ReliableSendError::PlayerNotFound)?;
+        if c.player.disabled_controls == controls {
+            return Ok(None);
+        }
+        let pkt = c
+            .reliable
+            .enqueue(now, |event_id| Outbound::SetDisabledControls { event_id, controls })
+            .ok_or(ReliableSendError::QueueFull)?;
+        c.player.disabled_controls = controls;
+        // Not left for the next frame: until then `player:keys()` would still report a disabled control's key.
+        if let Some((previous, current)) = c.player.drop_control_keys(controls) {
+            self.push_event(GameEvent::KeyChange(crate::event::PlayerKeyChange {
+                player: PlayerId(id),
+                previous,
+                current,
+            }));
+        }
+        Ok(Some(Send::one(addr, pkt)))
+    }
+
+    /// The controls player `id` may not use, None for no such player.
+    pub(crate) fn disabled_controls_of(&self, id: u32) -> Option<u16> {
+        self.clients.by_id(id).map(|c| c.player.disabled_controls)
+    }
+
+    /// Whether the player at `addr` is protected from damage of `class` now: the server credits none of it.
+    pub(crate) fn damage_proof_refuses(&self, addr: &SocketAddr, class: DamageClass) -> bool {
+        self.clients
+            .get(addr)
+            .is_some_and(|c| c.player.damage_proof.refuses(class))
     }
 
     /// Hides the player from the others or shows it again. A seated player stays as it is: its vehicle would name an
@@ -1189,7 +1385,7 @@ impl Roster {
                 .reliable
                 .enqueue_critical(now, |event_id| Camera::Own.packet(event_id, 0))
         {
-            c.player.camera = Camera::Own;
+            c.player.show_camera(Camera::Own);
             out.push(Send::one(addr, pkt));
         }
         if c.player.frozen
@@ -1199,6 +1395,7 @@ impl Roster {
             })
         {
             c.player.frozen = false;
+            c.player.input.settle_keys();
             c.player.frozen_by_mode = false;
             out.push(Send::one(addr, pkt));
         }
@@ -1266,7 +1463,12 @@ impl Roster {
             .enqueue(now, |event_id| Outbound::SetSpecialAction { event_id, action, rev })
             .ok_or(ReliableSendError::QueueFull)?;
         c.player.special_rev = rev;
-        c.player.special_action = action;
+        // The same action again keeps its uses: the owner's client keeps the item and its count.
+        if c.player.special_action != action {
+            c.player.special_action = action;
+            c.player.special_uses = 0;
+            c.player.special_use_at = None;
+        }
         c.player.special_sent |= action != SPECIAL_ACTION_NONE;
         sends.push(Send::one(addr, pkt));
         Ok(sends)
@@ -1297,6 +1499,7 @@ impl Roster {
             .ok_or(ReliableSendError::QueueFull)?;
         let speed = vel.iter().map(|v| v * v).sum::<f32>().sqrt() * STEPS_PER_SECOND;
         c.player.queue_physics(rev, event, PhysicsCommand::Throw(speed), now);
+        c.player.input.settle();
         Ok(Send::one(addr, pkt))
     }
 
@@ -1347,6 +1550,22 @@ impl Roster {
             .ok_or(ReliableSendError::QueueFull)?;
         c.player.drunk_level = level;
         Ok(Some(Send::one(addr, pkt)))
+    }
+
+    /// Raises the drunk level by `step` for a sip the server accepted, up to 255. Critical: the sip is already counted and
+    /// relayed, so the level must not be lost to a full queue.
+    pub(crate) fn raise_drunk_level(&mut self, id: u32, step: u8) -> Option<Send> {
+        let now = self.now;
+        let (&addr, c) = self.clients.entry_by_id_mut(id)?;
+        let level = c.player.drunk_level.saturating_add(step);
+        if c.player.drunk_level == level {
+            return None;
+        }
+        let pkt = c
+            .reliable
+            .enqueue_critical(now, |event_id| Outbound::SetDrunkLevel { event_id, level })?;
+        c.player.drunk_level = level;
+        Some(Send::one(addr, pkt))
     }
 
     /// `SetPlayerStats` to the owner, store-after-enqueue. No packet for no change.
@@ -1523,10 +1742,13 @@ impl Roster {
     /// Sets the virtual world (server-only, no packet, no move) and reconciles streaming. A seated player leaves its vehicle
     /// first. None if no such player.
     pub(crate) fn set_virtual_world(&mut self, id: u32, virtual_world: u32) -> Option<Vec<Send>> {
+        let now = self.now;
         let c = self.clients.by_id_mut(id)?;
         let mut sends = Vec::new();
         if c.player.scope.virtual_world != virtual_world {
             c.player.scope.virtual_world = virtual_world;
+            // Its carrier stays in the world it leaves: the body goes on at the carrier's speed, as off any carrier.
+            c.player.settle_carrier(None, None, 0.0, now);
             sends.extend(self.vacate_for_scope_change(id));
             sends.extend(self.fence_scope_change(id));
         }
@@ -1633,6 +1855,34 @@ impl Roster {
             Some(pkt) => Ok(Send::one(addr, pkt)),
             None => Err(ReliableSendError::QueueFull),
         }
+    }
+
+    /// The same `ServerMessage` to every player `to` accepts, each on its own stream; a full queue skips that recipient
+    /// (no event_id consumed).
+    pub(crate) fn send_message_to(
+        &mut self,
+        text: [u8; CHAT_LEN],
+        segment_count: u8,
+        segments: [ChatSegment; CHAT_SEGMENTS],
+        to: impl Fn(u32) -> bool,
+    ) -> Vec<Send> {
+        let now = self.now;
+        let mut out = Vec::new();
+        for (&addr, c) in self.clients.iter_mut() {
+            if !to(c.player.id) {
+                continue;
+            }
+            match c.reliable.enqueue(now, |event_id| Outbound::ServerMessage {
+                event_id,
+                text: Box::new(text),
+                segment_count,
+                segments,
+            }) {
+                Some(pkt) => out.push(Send::one(addr, pkt)),
+                None => warn!(from = %addr, "reliable tx queue full - server message dropped for this recipient"),
+            }
+        }
+        out
     }
 }
 

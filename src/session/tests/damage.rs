@@ -259,6 +259,22 @@ fn stealth_kill_rejects_a_duplicate_and_a_second_kill_on_the_same_victim() {
 }
 
 #[test]
+fn the_victim_of_a_stealth_kill_takes_no_teleport_while_it_dies() {
+    let mut s = session();
+    let (_, vic) = stealth_pair(&mut s);
+    assert_eq!(
+        handle_stealth(&mut s, stealth_request(1, 1, gen_of(vic)), addr(1)).len(),
+        3,
+        "accepted"
+    );
+    // Counted dead before its report: the teleport would cut its killing animation short.
+    assert_eq!(
+        s.api().teleport(PlayerId(1), [10.0, 10.0, 3.0], 0.0, 0),
+        Err(ApiError::PlayerNotAlive(PlayerId(1)))
+    );
+}
+
+#[test]
 fn stealth_kill_rejects_a_sender_without_a_session() {
     let mut s = session();
     let (_, vic) = stealth_pair(&mut s);
@@ -283,6 +299,7 @@ fn accepted_damage_surfaces_a_player_damage_event() {
             victim: PlayerId(1),
             attacker: Some(PlayerId(0)),
             actor: None,
+            world_weapon: None,
             weapon: 24,
             body_part: 3,
             amount: 25.0,
@@ -372,6 +389,7 @@ fn death_is_attributed_to_the_last_damager() {
             player: PlayerId(1),
             killer: Some(PlayerId(0)),
             actor: None,
+            world_weapon: None,
             weapon: 24,
             body_part: 3,
         }]
@@ -404,6 +422,7 @@ fn death_has_no_killer_when_attacker_departed() {
             player: PlayerId(1),
             killer: None,
             actor: None,
+            world_weapon: None,
             weapon: 24, // pose fallback
             body_part: 0,
         }]
@@ -421,6 +440,7 @@ fn environmental_damage_surfaces_player_damage_without_attacker() {
             victim: PlayerId(0),
             attacker: None,
             actor: None,
+            world_weapon: None,
             weapon: 54,
             body_part: 3,
             amount: 25.0,
@@ -560,6 +580,18 @@ fn a_frozen_player_is_not_credited_with_a_melee_hit() {
     s.api().set_frozen(PlayerId(0), false).expect("unfreeze");
     s.handle(report(2, 0, gen_of(atk), 0, 0), addr(2));
     assert_eq!(s.last_damage_seq(&addr(2)), 2, "let go, it can again");
+}
+
+#[test]
+fn a_cuffed_player_is_not_credited_with_a_melee_hit() {
+    let mut s = session();
+    let (atk, _) = combat_pair(&mut s);
+    sync_victim_close(&mut s);
+    s.api()
+        .set_special_action(PlayerId(0), SpecialAction::Cuffed)
+        .expect("cuffed");
+    s.handle(report(1, 0, gen_of(atk), 0, 0), addr(2));
+    assert_eq!(s.last_damage_seq(&addr(2)), 0, "cuffed hands throw no punch");
 }
 
 #[test]

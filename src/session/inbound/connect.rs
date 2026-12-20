@@ -11,7 +11,7 @@ use crate::ids::PlayerId;
 use crate::protocol::AUTH_ASSERTION_LEN;
 use crate::protocol::{CONNECT_REJECT_TEXT_LEN, ConnectRefusal, Outbound, PROTOCOL_VERSION};
 use crate::roster::{EntityKey, Flood};
-use crate::session::{CloseCode, Hello, Refusal, Send, Session, WORLD};
+use crate::session::{CloseCode, Hello, Refusal, Send, Session};
 use crate::web_auth::Rejection;
 
 impl Session {
@@ -81,9 +81,8 @@ impl Session {
         let Some(secret) = self.roster.secret(from) else {
             return vec![]; // unreachable: it was registered just above
         };
-        // Time-of-day: the global clock's CURRENT value. Frozen by default (noon), so this is the
-        // World baseline; if the clock is running it is the live time, which the RunClock below then sets
-        // free-running on the client.
+        // The world's time and weather (ADR 0010): the global clock's CURRENT value, frozen noon by default; a running
+        // clock is then set free-running on the client by the RunClock of `join`.
         let (clock_h, clock_m) = self.clock.current(now, self.roster.unix_now());
         // ADR 0022: ServerHello is session-accept + server-domain global config only. Spawn-info
         // (spawn/skin/variant) is delivered by `SpawnPlayer` on the client's `RequestSpawn`; money is runtime-only
@@ -93,9 +92,9 @@ impl Session {
             id,
             token: secret,
             player_token: token,
-            time_hours: clock_h, // world baseline time + weather id
+            time_hours: clock_h,
             time_minutes: clock_m,
-            weather: WORLD.weather,
+            weather: self.roster.world_weather(),
             driveby_intervals: self.roster.driveby_intervals(),
             garage_doors: self.roster.garage_doors(),
             client_files_port: self.client_files_port,
@@ -182,7 +181,8 @@ impl Session {
                     return Ok(vec![]);
                 }
                 let spawn = client.player.granted_spawn().unwrap_or(fallback);
-                Some((false, false, client.player.id, client.conn.token(), spawn))
+                let life = client.player.life_epoch();
+                Some((false, false, client.player.id, client.conn.token(), spawn, life))
             } else if client.player.respawn_eligible(now) && !client.respawn_fenced() {
                 // New grant: the gamemode's per-death point if set, else the core spawn policy.
                 let spawn = client.player.pending_respawn_spawn().unwrap_or(fallback);
@@ -191,12 +191,19 @@ impl Session {
                     "[NET] RespawnPlayer granted to {from} id={} life_epoch={epoch}",
                     client.player.id
                 );
-                Some((true, interior_changes, client.player.id, client.conn.token(), spawn))
+                Some((
+                    true,
+                    interior_changes,
+                    client.player.id,
+                    client.conn.token(),
+                    spawn,
+                    epoch,
+                ))
             } else {
                 None
             }
         };
-        let Some((new_grant, interior_changes, subject_id, subject_token, spawn)) = outcome else {
+        let Some((new_grant, interior_changes, subject_id, subject_token, spawn, life)) = outcome else {
             return Ok(vec![]);
         };
         // Ahead of the grant, so the client has the floor when it lands.
@@ -209,6 +216,7 @@ impl Session {
             spawn: spawn.pos,
             heading: spawn.wire_heading(),
             area: spawn.interior,
+            life,
         };
         sends.extend(
             self.roster

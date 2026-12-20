@@ -4,8 +4,9 @@
 -- commands" guide shows this file; `-- #region` markers delimit the parts it shows.
 
 -- #region distances
--- How far a chat line carries, in meters: the server's default voice distance (`[voice] distance`).
-local SAY_DISTANCE = 40
+-- How far a chat line carries, in meters: the `say_distance` setting, which the operator sets in `server.toml`. Its
+-- default, 40, is the server's default voice distance (`[voice] distance`).
+local SAY_DISTANCE = dlmp.setting("say_distance")
 local WHISPER_DISTANCE = SAY_DISTANCE / 4
 local SHOUT_DISTANCE = SAY_DISTANCE * 2
 -- #endregion distances
@@ -18,26 +19,6 @@ local BUBBLE_MAX_BYTES = 255
 -- stop takes them down. The API cannot tell whose bubble is up, so one that another resource put over the same player
 -- in that time comes down too.
 local bubbles = {}
-
--- #region nearby
--- The spawned players within `distance` meters of `speaker` in its virtual world and interior, the speaker included.
--- Before its first spawn a player has no place in the world, so it hears nobody nearby.
-local function players_near(speaker, distance)
-    local x, y, z = speaker:position()
-    local world, interior = speaker:virtual_world(), speaker:interior()
-    local near = {}
-    for _, other in ipairs(dlmp.players()) do
-        local ox, oy, oz = other:position()
-        if ox and other:is_spawned() and other:virtual_world() == world and other:interior() == interior then
-            local dx, dy, dz = ox - x, oy - y, oz - z
-            if dx * dx + dy * dy + dz * dz <= distance * distance then
-                near[#near + 1] = other
-            end
-        end
-    end
-    return near
-end
--- #endregion nearby
 
 -- `text` cut to fit a bubble, never inside a multi-byte UTF-8 character.
 local function bubble_text(text)
@@ -61,13 +42,15 @@ local function forget_bubble(id)
 end
 
 -- #region speak
--- Sends `line` to the players within `distance` and shows `text` over the speaker as far.
+-- Sends `line` to the spawned players within `distance` of the speaker in its virtual world and interior, the speaker
+-- included, and shows `text` over the speaker as far.
 local function speak(player, distance, line, text)
     if not player:is_spawned() then
         player:send_message("Nobody hears you before you spawn; /o writes to everyone.")
         return
     end
-    local ok, err = player:send_chat(players_near(player, distance), line)
+    local x, y, z = player:position()
+    local ok, err = player:send_chat(dlmp.players_near(x, y, z, distance, player), line)
     if not ok then
         player:send_message("Not sent: " .. tostring(err))
         return

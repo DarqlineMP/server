@@ -19,6 +19,7 @@ resources/
     spawn.lua                        -- require("spawn")
     util/strings.lua                 -- require("util/strings")
     maps/arena.toml                  -- dlmp.load_map("arena")
+    data/spawns.json                 -- dlmp.read_file("data/spawns.json")
     ui/index.html                    -- [client] files
     models/ramp.glb                  -- [models.ramp] mesh
     models/ramp.col                  -- [models.ramp] collision
@@ -48,6 +49,8 @@ scripts = ["server.lua"]
 | `[server] scripts` | array of strings | yes, not empty | Paths relative to the resource folder, with no absolute part, `.` or `..`. They run in this order in the resource's VM, sharing its globals. |
 | `[server] exports` | array of strings | no | Names of global functions other resources may call (see [Calling other resources](#calling-other-resources)). Not empty, no duplicates. Each must name a function once the scripts have run, or the start fails. |
 | `[server] dependencies` | array of strings | no | Resources that must be running before this one starts. Not empty, no duplicates, not the resource itself. |
+| `[server] events` | array of strings | no | Events the resource raises for others (see [Events between resources](events.md#events-between-resources)). Names of `[a-z0-9_]`, 1..32 bytes, no duplicates. |
+| `[server] rights` | array of strings | no | Rights the resource checks, which roles grant as `"<resource>:<right>"` (see [Roles and rights](../server/roles.md#rights)). Names of `[a-z0-9_]`, 1..32 bytes, no duplicates, up to 256; the resource needs a name of `[a-z0-9_-]`, 1..31 bytes. |
 | `[client] files` | array of strings | no | Files the resource's views load on clients, and folders (`"ui/"`) of such files; see [Client files and views](#client-files-and-views). |
 | `[client] hud`, `chat` | string, boolean | no | The resource's HUD page, an `.html` file of `[client] files`, and whether it draws the chat in place of the client's; see [HUD pages](#hud-pages). `chat` needs `hud`. Up to 4 running resources have a HUD page, and one of them draws the chat. |
 | `[models.<name>]` `mesh`, `collision`, `base`, `paintjobs`, `replaces`, `players`, `hours`, `surfaces` | string, string, integer, array of strings, integer, string, array of two integers, table of strings | no; `mesh` and `base` in each model | Object, vehicle and ped models the resource ships; see [Models](#models), [Vehicle models](#vehicle-models) and [Ped models](#ped-models). Up to 1024 models, each named `[a-z0-9_-]`, 1..31 bytes, with the resource's name and the model's together up to 57 bytes; paths as for scripts. `paintjobs` only for a vehicle model. `replaces` names a game model the model replaces; see [Replacing the game's models](#replacing-the-games-models). `players`, `"all"` (the default) or `"chosen"`, only with `replaces`; see [Looks for some players](#looks-for-some-players). `hours` only for an object model; see [Broken looks, hours and moving parts](#broken-looks-hours-and-moving-parts). `surfaces` only for an object model without `collision`; see [Models](#models). |
@@ -55,6 +58,7 @@ scripts = ["server.lua"]
 | `[images.<name>]` `file` | string | no; `file` in each image | Images scripts give vehicles, players, actors and objects as their textures; see [Textures of one entity](#textures-of-one-entity). Up to 1024 images, and 4096 images and screens among the running resources, each named `[a-z0-9_-]`, 1..31 bytes; `file` a path as for scripts. |
 | `[screens.<name>]` `page`, `camera`, `width`, `height` | string, boolean, integer, integer | no; `width`, `height` and either `page` or `camera = true` in each screen | Web pages of the resource and views of its cameras that surfaces show in place of a texture; see [Screens](#screens). Up to 32 screens, each named `[a-z0-9_-]`, 1..31 bytes and not as an image of the resource; `page` an `.html` file of `[client] files`; `width` and `height` 1..1024 pixels. |
 | `[animations.<name>]` `file` | string | no; `file` in each block | Blocks of character animations scripts play on players and actors as `<resource>.<block>`; see [Character animations](#character-animations). Up to 16 blocks and 512 clips among the running resources, each named `[a-z0-9_-]` so that `<resource>.<block>` takes at most 31 bytes; `file` a path as for scripts. |
+| `[settings.<name>]` `type`, `default`, `min`, `max`, `description` | string, as `type`, number, number, string | no; `type`, `default` and `description` in each setting | Values the operator sets in `server.toml`; see [Settings](#settings). Each named `[a-z0-9_]`, 1..32 bytes; `type` `"boolean"`, `"integer"`, `"number"` or `"string"`; `min` and `max` only for `integer` and `number`, with `default` within them; `description` not empty. |
 | `[storage.migrations] sqlite`, `postgres`, `mysql`, `mariadb` | array of strings | with `[storage]`, at least one | Migration files of the resource's storage for each backend it supports, applied in order. Not empty, no duplicates, relative paths as for scripts. `mysql` and `mariadb` may list the same files. A resource without a list for the server's backend does not start. |
 
 ## Dependencies and start order
@@ -69,6 +73,7 @@ A dependency is a start-order contract, not a runtime lock:
   error until it runs again.
 - `dlmp.import` works only along a declared dependency, in either direction: a resource calls the resources it depends
   on and the running resources that depend on it, so a manifest names every pair of resources that call each other.
+- A resource handles the [events](events.md#events-between-resources) of the resources it depends on, never of others.
 
 ## Modules: `require`
 
@@ -128,10 +133,14 @@ and the caller imports with `dlmp.import` ([ADR 0025](../adr/0025-resource-expor
 - A call into a resource that is not running, a name it does not export, or an error inside the callee raises an error
   at the call site; catch it with `pcall` where the caller can go on without the answer.
 - Arguments and results are copied between the VMs. Only plain data crosses: `nil`, booleans, numbers, strings and
-  tables of these, nested at most 16 levels deep. Functions, handles and cyclic tables raise an error, so pass a
-  player's `id()`, not the player.
+  tables of these, nested at most 16 levels deep and at most 64 MiB once copied, counting 16 bytes for each value and
+  key and the bytes of each string. A table that several fields share is copied once for each of them. Functions,
+  handles, cyclic tables and a copy past its size raise an error, so pass a player's `id()`, not the player.
 - The callee runs with its own time limit, and `dlmp.this_resource` names the callee while it runs. Calls nested more
-  than 16 deep raise an error, which also ends two resources calling each other without end.
+  than 16 deep raise an error, which also ends two resources calling each other without end; raised
+  [events](events.md#events-between-resources) count toward the same depth.
+- To announce news to resources it does not know, a resource raises an
+  [event](events.md#events-between-resources) instead of calling each one.
 
 ```toml
 [server]
@@ -147,6 +156,22 @@ dlmp.add_event_handler("player_connect", dlmp.root, function(player)
     print(("player %d is account %s"):format(player:id(), tostring(account)))
 end)
 ```
+
+### Data on players and entities
+
+There is no store of values on players, vehicles or other entities that any resource can read. A value that several
+resources need, such as a player's faction or job, belongs to one resource:
+
+- The owner keeps it in a table keyed by the handle's `id()` and drops the entry in its `player_disconnect` handler or
+  when it destroys the entity.
+- Readers get it through an export of the owner and list the owner in `[server] dependencies`. A reader that also
+  works without the owner wraps the call in `pcall`: a call into a stopped resource fails.
+- To let readers react to a change, the owner declares an [event](events.md#events-between-resources) and raises it
+  with the new value, as `accounts` raises `login` and `logout`. A reader that needs the value often can keep its own
+  copy from these events.
+
+No value outlives its owner, since a stopped resource takes its tables with it, and the manifests show which resource
+reads whose data.
 
 ## Client files and views
 
@@ -1181,6 +1206,92 @@ dlmp.reset_surface("tarmac")                                                    
   at a time over every surface and resource.
 - The server has no geometry of the world, and none of its own checks depends on surfaces.
 
+## Settings
+
+A resource declares the values an operator may change under `[settings]`, and the operator sets them in
+[`server.toml`](../server/configuration.md) without touching the resource's files:
+
+```toml
+# resources/local_chat/resource.toml
+[settings.say_distance]
+type = "number"
+default = 40
+min = 1
+max = 50
+description = "How far a chat line carries, in meters. A whisper carries a quarter of it and a shout twice as far."
+```
+
+```toml
+# server.toml
+[resources.settings.local_chat]
+say_distance = 30
+```
+
+The resource reads the value with [`dlmp.setting`](../../resources/.types/dlmp.lua#dlmp.setting), in load-time code
+too:
+
+```lua
+local SAY_DISTANCE = dlmp.setting("say_distance")
+```
+
+- `type` is `boolean`, `integer`, `number` or `string`. A `number` setting reads as a Lua float and also takes an
+  integer value; an `integer` setting reads as a Lua integer.
+- `min` and `max`, both optional and inclusive, bound an `integer` or `number` setting.
+- `description` tells the operator what the setting does.
+- A setting without a value in `server.toml` takes its `default`.
+- A key the resource does not declare, a value of another type or a value outside the range refuses the resource's
+  start, and the error names the setting:
+  `settings: [resources.settings.local_chat] say_distance: must be 1..50, got 80`.
+- The values stay the same while the resource runs. Every start, `resource reload` included, reads the resource's table
+  of `server.toml` again, so the operator applies a change with `resource reload <name>`. A reload whose new values do
+  not fit fails before the resource stops, and the resource keeps running with the values it had.
+- A resource reads only its own settings and cannot change them. A value that has to change while the resource runs is
+  the resource's own state, changed through its commands or exports.
+- The [developer kit](../guides/testing.md) starts resources with their defaults.
+
+[ADR 0130](../adr/0130-resource-settings.md) explains the design.
+
+## Data files
+
+A resource reads any file of its folder with [`dlmp.read_file`](../../resources/.types/dlmp.lua#dlmp.read_file), which
+returns the whole file as a string. Data the resource ships, such as spawn points or a list of words, lives in a file
+instead of a Lua table:
+
+```json
+[
+  { "name": "Ganton", "x": 2495.5, "y": -1687.4, "z": 13.5 },
+  { "name": "Ocean Docks", "x": 2770.1, "y": -2440.0, "z": 13.6 }
+]
+```
+
+```lua
+-- server.lua: read once at start, keep the table for the run.
+local text = assert(dlmp.read_file("data/spawns.json"))
+local SPAWNS = assert(dlmp.json.decode(text))
+
+dlmp.add_command_handler("random_spawn", function(player)
+    local spawn = SPAWNS[math.random(#SPAWNS)]
+    player:teleport({ x = spawn.x, y = spawn.y, z = spawn.z })
+    player:send_message("Welcome to " .. spawn.name)
+    return true
+end)
+```
+
+- The path is relative to the resource folder: segments of letters, digits, `_`, `-` and `.`, separated by `/`, none of
+  them `.` or `..`. Absolute paths, drive letters and backslashes are refused.
+- The file must be a regular file inside the folder after every link
+  ([Files and network](errors-and-sandbox.md#files-and-network)).
+- A file is at most 4 MiB, the most `dlmp.json.decode` reads.
+- A missing file, a directory, a file over the limit or a path of another shape returns `nil, err`; the error names
+  the path. A path that is not a string raises an error.
+- The read is synchronous and spends the callback's [time limit](errors-and-sandbox.md#time-limit). Read data at
+  start, in load-time code or `resource_start`, rather than in every event.
+- `resource reload` reads the files again, so a changed file applies with a reload.
+- A resource reads only its own folder and writes no files: data it writes goes to [storage](#storage), and maps to
+  `dlmp.save_map`.
+
+[ADR 0131](../adr/0131-resource-reads-its-own-files.md) explains the design.
+
 ## Storage
 
 A resource with `[storage.migrations]` gets its own SQL namespace as `dlmp.db`; without the section `dlmp.db` is
@@ -1196,8 +1307,8 @@ MariaDB's in [ADR 0070](../adr/0070-mysql-mariadb-storage.md), the tasks in [ADR
 
 ### Start
 
-1. The server reads and checks the manifest, the scripts, the client files, the models and the migration files, and
-   compiles the models.
+1. The server reads and checks the manifest, the operator's values of its [settings](#settings), the scripts, the client
+   files, the models and the migration files, and compiles the models.
 2. Every dependency must be running.
 3. With `[storage]`, the resource's namespace opens and its migrations run; the start waits until the queue of the
    resource's previous run is empty.
@@ -1227,8 +1338,8 @@ If any step fails, the start is refused and everything it made is taken back: re
 
 ### Reload
 
-A reload is a stop followed by a fresh start from disk: the manifest, the scripts and the client files are read again,
-and the new run is a new resource with a new VM. Nothing carries over except what the resource wrote to its storage. If
+A reload is a stop followed by a fresh start from disk: the manifest, the operator's values of its settings, the scripts
+and the client files are read again, and the new run is a new resource with a new VM. Nothing carries over except what the resource wrote to its storage. If
 the new start fails, the resource stays stopped. To put edited models in place without that, reload only the models
 ([Reloading models](#reloading-models)).
 

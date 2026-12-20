@@ -1,4 +1,4 @@
-//! `dlmp` bindings: dialogs, tables, menus and offers.
+//! `dlmp` bindings: dialogs, tables, menus, offers and moves to another server.
 
 use super::*;
 
@@ -228,6 +228,42 @@ pub(super) fn install(
         lua.create_function(move |lua, p: AnyUserData| {
             let player = handles::player_arg(&p)?;
             actions::act(lua, &ctx, |api| api.hide_offer(player))
+        })?,
+    )?;
+
+    // dlmp.redirect_player(player, {host?, port, password?}, on_answer?) -> true | nil, err (ADR 0125). A new move
+    // replaces the open one. on_answer(player, "accept"|"decline") comes once; a move replaced, or left behind by a
+    // departure or a stop, calls back no more.
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "redirect_player",
+        lua.create_function(move |lua, (p, t, on_answer): (AnyUserData, Table, Option<Function>)| {
+            let player = handles::player_arg(&p)?;
+            let params = args::parse_redirect(&t)?;
+            let result = dispatch::access(&ctx, |api, sends| {
+                let offered = api.redirect_player(player, &params).map(|(redirect, send)| {
+                    sends.push(send);
+                    redirect
+                });
+                // Done after the new move: the one it replaced is no longer pending.
+                reg.borrow_mut()
+                    .redirects
+                    .retain(|r| api.redirect_is_pending(r.player, r.redirect));
+                offered.map_err(|e| e.to_string())
+            })?;
+            match result {
+                Ok(redirect) => {
+                    reg.borrow_mut().redirects.push(RedirectEntry {
+                        resource: id,
+                        player,
+                        redirect,
+                        on_answer,
+                    });
+                    Ok((Value::Boolean(true), Value::Nil))
+                }
+                Err(msg) => fail(lua, &msg),
+            }
         })?,
     )?;
     Ok(())

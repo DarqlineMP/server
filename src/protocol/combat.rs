@@ -48,6 +48,8 @@ const PKT_DAMAGE_MULTIPLIERS: u8 = 0xA0;
 
 const PKT_CREATE_EXPLOSION: u8 = 0x5A;
 
+const PKT_CREATE_PROJECTILE: u8 = 0xD4;
+
 const PKT_DETONATE_SATCHELS: u8 = 0x5B;
 
 const PKT_DESTROY_SATCHELS: u8 = 0x5C;
@@ -284,6 +286,9 @@ pub const fn is_melee_weapon(weapon: u32) -> bool {
 /// `Frame.keys` bit 7: Fire held.
 pub const KEY_FIRE: u32 = 0x0080;
 
+/// `Frame.keys` bit 8: Aim held.
+pub const KEY_AIM: u32 = 0x0100;
+
 /// Damage class of fire (a burning ped, molotov or flamethrower flames) - also the flamethrower's own id.
 pub const WEAPON_FLAMETHROWER: u32 = 37;
 
@@ -355,7 +360,29 @@ pub const WEAPON_ROCKET: u32 = 19;
 
 pub const WEAPON_ROCKET_HS: u32 = 20;
 
+pub const WEAPON_FREEFALL_BOMB: u32 = 21;
+
 pub const WEAPON_FLARE: u32 = 58;
+
+/// Projectiles a gamemode launches (`CreateProjectile.weapon`): grenade 16, teargas 17, molotov 18, rocket 19,
+/// heat-seeking rocket 20, freefall bomb 21 and flare 58. A satchel is not one: only its thrower's detonator sets it off.
+pub const fn is_server_projectile_weapon(weapon: u32) -> bool {
+    matches!(weapon, 16..=21 | WEAPON_FLARE)
+}
+
+/// The fastest a projectile starts, world units per physics step: a player's throw or launch stays under it too.
+pub const MAX_PROJECTILE_SPEED: f32 = 5.0;
+
+/// Whether `v` is a projectile's starting velocity the wire carries: finite and at most `MAX_PROJECTILE_SPEED`.
+pub fn projectile_velocity_ok(v: [f32; 3]) -> bool {
+    v.iter().all(|c| c.is_finite()) && v.iter().map(|c| c * c).sum::<f32>() <= MAX_PROJECTILE_SPEED.powi(2)
+}
+
+/// Whether `v` is a projectile's orientation the wire carries: zero, or of unit length.
+pub fn projectile_forward_ok(v: [f32; 3]) -> bool {
+    let len2 = v.iter().map(|c| c * c).sum::<f32>();
+    v.iter().all(|c| c.is_finite()) && (len2 == 0.0 || (len2 - 1.0).abs() <= 1.0e-3)
+}
 
 pub const MODEL_HUNTER: u16 = 425;
 
@@ -390,10 +417,12 @@ pub const fn is_death_pose(weapon: u8, anim_group: u16, anim: u16) -> bool {
         }
 }
 
-/// `DamageReport.attacker_kind`: `attacker_id` names a player (or nobody, `NO_PLAYER`), or a static actor.
+/// `DamageReport.attacker_kind`: `attacker_id` names a player (or nobody, `NO_PLAYER`), a static actor or a world weapon.
 pub const DAMAGE_ATTACKER_PLAYER: u8 = 0;
 
 pub const DAMAGE_ATTACKER_ACTOR: u8 = 1;
+
+pub const DAMAGE_ATTACKER_WORLD_WEAPON: u8 = 2;
 
 /// A victim's damage report (`DamageReport`, `LethalDamageReport`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -411,7 +440,8 @@ pub struct DamageReportBody {
     pub armor_after: f32,
     // The client's last health / armor command revision when it took the hit (`Frame::vital_rev`).
     pub vital_rev: u16,
-    // `DAMAGE_ATTACKER_ACTOR`: `attacker_id` is an actor id, `attacker_token` and `shot_order` are 0.
+    // `DAMAGE_ATTACKER_ACTOR` / `DAMAGE_ATTACKER_WORLD_WEAPON`: `attacker_id` is an actor's or a world weapon's id,
+    // `attacker_token` and `shot_order` are 0.
     pub attacker_kind: u8,
 }
 
@@ -435,7 +465,9 @@ impl DamageReportBody {
         };
         let attacker_ok = match body.attacker_kind {
             DAMAGE_ATTACKER_PLAYER => true,
-            DAMAGE_ATTACKER_ACTOR => body.attacker_id != NO_PLAYER && body.attacker_token == 0 && body.shot_order == 0,
+            DAMAGE_ATTACKER_ACTOR | DAMAGE_ATTACKER_WORLD_WEAPON => {
+                body.attacker_id != NO_PLAYER && body.attacker_token == 0 && body.shot_order == 0
+            }
             _ => false,
         };
         if !attacker_ok {
@@ -871,6 +903,27 @@ impl Outbound {
                 wr_relation(&mut b, &relation);
                 b.finish()
             }
+            Outbound::CreateProjectile {
+                event_id,
+                weapon,
+                origin,
+                velocity,
+                forward,
+                creator,
+                target,
+                relation,
+            } => {
+                let mut b = Writer::new(PKT_CREATE_PROJECTILE);
+                b.put(event_id);
+                b.u8(weapon);
+                b.vec3(&origin);
+                b.vec3(&velocity);
+                b.vec3(&forward);
+                put_player_ref(&mut b, creator);
+                put_vehicle_ref(&mut b, target);
+                wr_relation(&mut b, &relation);
+                b.finish()
+            }
             Outbound::DetonateSatchels {
                 event_id,
                 through_event,
@@ -1141,6 +1194,39 @@ impl Outbound {
                     kind: r.u8().filter(|&k| k <= MAX_EXPLOSION_TYPE)?,
                     creator: r.player_ref()?,
                     relation: r.relation()?,
+                };
+                r.finish(packet)
+            }
+            PKT_CREATE_PROJECTILE => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let weapon = r.u8()?;
+                let origin = r.vec3()?;
+                let velocity = r.vec3()?;
+                let forward = r.vec3()?;
+                let creator = r.player_ref()?;
+                let target = r.vehicle_ref()?;
+                let relation = r.relation()?;
+                let rocket = matches!(u32::from(weapon), WEAPON_ROCKET | WEAPON_ROCKET_HS);
+                let forward_ok = projectile_forward_ok(forward) && (rocket || forward == [0.0; 3]);
+                if !is_server_projectile_weapon(u32::from(weapon))
+                    || !origin.iter().all(|v| v.is_finite())
+                    || !pos_in_world(origin)
+                    || !projectile_velocity_ok(velocity)
+                    || !forward_ok
+                    || (target.is_some() && u32::from(weapon) != WEAPON_ROCKET_HS)
+                {
+                    return None;
+                }
+                let packet = Outbound::CreateProjectile {
+                    event_id,
+                    weapon,
+                    origin,
+                    velocity,
+                    forward,
+                    creator,
+                    target,
+                    relation,
                 };
                 r.finish(packet)
             }

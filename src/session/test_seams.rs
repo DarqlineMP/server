@@ -29,11 +29,6 @@ impl Session {
         self.roster.is_registered(addr)
     }
 
-    /// The C->S secret of the connection at `addr`.
-    pub(crate) fn secret(&self, addr: SocketAddr) -> Option<u64> {
-        self.roster.secret(addr)
-    }
-
     /// The generation of player `id`'s connection that a packet naming it carries.
     pub(crate) fn player_token(&self, id: u32) -> Option<u32> {
         self.roster.player_token(id)
@@ -57,6 +52,11 @@ impl Session {
     /// The last S->C reliable event queued to the client at `addr`.
     pub(crate) fn sent_events(&self, addr: &SocketAddr) -> u32 {
         self.roster.sent_events(addr)
+    }
+
+    /// The text of every `ServerMessage` the client at `addr` has not acked yet, oldest first.
+    pub(crate) fn unacked_messages(&self, addr: &SocketAddr) -> Vec<String> {
+        self.roster.unacked_messages(addr)
     }
 
     /// How many bundles the player's droppable queue still takes.

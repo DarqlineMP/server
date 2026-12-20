@@ -26,7 +26,7 @@ root                                 dlmp.root
 - An element a resource created hangs under that resource's `dlmp.resource_root`, so a handler attached there hears the
   events of the resource's own elements and nothing else.
 - Players belong to no resource and hang directly under the root.
-- Only the elements in the tree raise events. Labels, blips, objective markers, effects, sounds and teams have handles but raise none. An actor is not in the tree: its `actor_damage` and `actor_death` reach its owner's `resource_root`.
+- Only the elements in the tree raise events. Labels, blips, objective markers, effects, sounds, world weapons and teams have handles but raise none. An actor is not in the tree: its `actor_damage` and `actor_death` reach its owner's `resource_root`.
 
 These tree nodes reach Lua as `Element` handles: `dlmp.root`, `dlmp.resource`, `dlmp.resource_root`, and `dlmp.source`
 while an event is being dispatched. An `Element` only addresses events; reading and acting go through the family
@@ -38,9 +38,10 @@ handles below.
 |---|---|---|---|
 | player | a connection joining the server (once the auth resource accepts it, when one is configured) | its departure: quit, timeout, kick or ban | `Player` |
 | vehicle | `dlmp.create_vehicle`; a train engine model creates the whole train as one vehicle | `dlmp.destroy_vehicle`; the owner's stop | `Vehicle` |
-| pickup | `dlmp.create_pickup` | `dlmp.destroy_pickup`; `dlmp.collect_pickup` of a collectible without `respawn_ms`; the owner's stop | `Pickup` |
+| pickup | `dlmp.create_pickup` | `dlmp.destroy_pickup`; `dlmp.collect_pickup` of a collectible without `respawn_ms`; the owner's stop; the departure of the only player who sees it | `Pickup` |
 | object | `dlmp.create_object` | `dlmp.destroy_object` (with everything attached to it); the owner's stop; the removal of its parent; the departure of the only player who sees it | `Object` |
 | actor | `dlmp.create_actor` | `dlmp.destroy_actor`; the owner's stop | `Actor` |
+| world weapon | `dlmp.create_weapon` | `dlmp.destroy_weapon`; the owner's stop | `Weapon` |
 | effect | `dlmp.create_effect` | `dlmp.destroy_effect`; the end of its duration; the owner's stop; the removal of the player or vehicle it is on | `Effect` |
 | sound | `dlmp.create_sound` | `dlmp.destroy_sound`; the owner's stop; the removal of the player, vehicle, object or actor it is on; the departure of the only player who hears it | `Sound` |
 | label | `dlmp.create_label` | `dlmp.destroy_label`; the owner's stop; the removal of the player or vehicle it is attached to; the departure of the only player who sees it | `Label` |
@@ -71,6 +72,7 @@ limit for one player, within the stream distance; the rest come as they get near
 | pickup | 4096 | 620 | 100 m |
 | object | 65536 | 12000 | the object's `stream_distance`, 300 m by default, up to 1500 m |
 | actor | 1000 | 100 | 150 m |
+| world weapon | 1000 | 64 | 350 m |
 | effect | 4096; 1024 a resource, 4 on one player or vehicle | 128 | 200 m |
 | sound | 1024; 4 on one entity | 4 | the sound's `distance`, 50 m by default, up to 500 m |
 | label, blip, objective marker, gang zone, colshape | 4096 each | 256 labels, 100 blips, 32 objective markers, 1024 gang zones, 256 colshapes | |
@@ -84,8 +86,8 @@ limit for one player, within the stream distance; the rest come as they get near
 A map document holds up to 65536 objects, 1024 effects, 512 points and checkpoints and 256 of each other family, in a
 file of up to 32 MiB; `dlmp.load_map` fails without placing anything when the server has no room for all of it.
 
-A respawn (`dlmp.respawn_vehicle`) keeps the vehicle, its id and its handles. A vehicle that blew up or drowned stays a
-wreck until it is respawned or destroyed. A collectible pickup collected with `respawn_ms` is not removed: until it
+A respawn (`dlmp.respawn_vehicle`, or the server's own after the vehicle's respawn delay) keeps the vehicle, its id and
+its handles. A vehicle that blew up or drowned stays a wreck until it is respawned or destroyed. A collectible pickup collected with `respawn_ms` is not removed: until it
 respawns, `dlmp.collect_pickup` returns `nil, err`, and `dlmp.destroy_pickup` still removes it.
 
 ### Other state a resource holds
@@ -99,8 +101,8 @@ Some things are not elements but still belong to the resource that made them and
   speedometer, action prompts) the resource wrote last;
 - declared actions (`dlmp.register_action`) and platform key overrides;
 - model draw distances (`dlmp.set_model_draw_distance`) and model hours (`dlmp.set_model_hours`);
-- the UI theme (`dlmp.set_ui_theme`) and the server list's mode text (`dlmp.set_mode_text`), when this resource set
-  them.
+- the UI theme (`dlmp.set_ui_theme`) and the server list's mode and map texts (`dlmp.set_mode_text`,
+  `dlmp.set_map_text`), when this resource set them.
 
 Server-wide settings are no one's: the spawn point, vehicle jacking, the RC range, the player list scope, garage doors,
 weapon properties and allowances, damage multipliers, the drive-by interval and the server password stay as they were
@@ -184,6 +186,42 @@ end)
 
 dlmp.add_event_handler("player_disconnect", dlmp.root, function(player)
     kills[player:id()] = nil
+end)
+```
+
+### A safe zone
+
+[`player:set_damage_proof(class, proof)`](../../resources/.types/dlmp.lua#Player:set_damage_proof) protects a player
+from the damage another player deals (`"players"`), from everything else (`"environment"`) or from both (`"all"`). The
+player's own game refuses such damage before it applies, so the player shows no hit reaction, loses no health and raises
+no `player_damage` ([ADR 0133](../adr/0133-damage-protection-of-players.md)). Protection stays through death and
+respawn, so a mode turns it off itself when the reason ends.
+
+Protection alone lets players inside the zone shoot those outside it.
+[`player:set_control_enabled(control, enabled)`](../../resources/.types/dlmp.lua#Player:set_control_enabled) takes
+single controls away and leaves walking: with `"fire"` and `"aim"` off, the player's game neither shoots nor punches,
+and the server refuses the shots and blows a modified client still sends. Disabled controls also stay through death and
+respawn. A safe zone around a spawn is a colshape:
+
+```lua
+local zone = dlmp.create_colshape({ kind = "sphere", x = 2495.0, y = -1670.0, z = 13.3, radius = 25.0 })
+
+local function make_safe(player, safe)
+    player:set_damage_proof("players", safe)
+    player:set_control_enabled("fire", not safe)
+    player:set_control_enabled("aim", not safe)
+end
+
+dlmp.add_event_handler("colshape_enter", zone, function(_, player)
+    if player then
+        make_safe(player, true)
+    end
+end)
+
+dlmp.add_event_handler("colshape_leave", zone, function(_, player)
+    if player then
+        make_safe(player, false)
+    end
 end)
 ```
 

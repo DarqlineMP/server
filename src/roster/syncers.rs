@@ -166,7 +166,7 @@ impl Roster {
         if self.check_remote(player_id, vehicle_id, self.rc_range)? {
             return Ok(Vec::new());
         }
-        let detonation = self.vehicle(vehicle_id).is_some_and(|v| v.rc_detonation);
+        let detonation = self.vehicle(vehicle_id).is_some_and(|v| v.rc_detonates());
         let mut out = self.release_remote(player_id).map(|(_, out)| out).unwrap_or_default();
         // A driven RC is not carried.
         if let Some((_, unlifted)) = self.unlift(vehicle_id) {
@@ -176,7 +176,7 @@ impl Roster {
         if !self.send_remote(player_id, Some(vehicle_id), detonation, now, &mut out) {
             return Err(RemoteError::QueueFull);
         }
-        self.vehicles.set_remote(vehicle_id, Some(player_id));
+        self.vehicles.set_remote(vehicle_id, Some(player_id), now);
         out.extend(self.reconcile_streaming());
         Ok(out)
     }
@@ -203,6 +203,9 @@ impl Roster {
         if !c.player.is_spawned() || !c.player.is_alive() {
             return Err(RemoteError::PlayerNotAlive);
         }
+        if c.player.cuffed() {
+            return Err(RemoteError::Cuffed);
+        }
         if v.wrecked {
             return Err(RemoteError::VehicleWrecked);
         }
@@ -228,7 +231,7 @@ impl Roster {
     /// Takes back the RC `player_id` drives remotely: its id and the sends, None when it drives none.
     pub(crate) fn release_remote(&mut self, player_id: u32) -> Option<(u32, Vec<Send>)> {
         let vehicle_id = self.remote_vehicle_of(player_id)?;
-        self.vehicles.set_remote(vehicle_id, None);
+        self.vehicles.set_remote(vehicle_id, None, self.now);
         let mut out = Vec::new();
         self.send_remote(player_id, None, false, self.now, &mut out);
         out.extend(self.reconcile_streaming());
@@ -246,23 +249,22 @@ impl Roster {
     pub(super) fn release_remote_vehicle(&mut self, vehicle_id: u32) -> Vec<Send> {
         let mut out = Vec::new();
         if let Some(driver) = self.vehicles.get(vehicle_id).and_then(|v| v.remote) {
-            self.vehicles.set_remote(vehicle_id, None);
+            self.vehicles.set_remote(vehicle_id, None, self.now);
             self.send_remote(driver, None, false, self.now, &mut out);
         }
         out
     }
 
-    /// Whether the fire key and a crash blow RC `vehicle_id` up; its driver takes the change at once. None if no such
-    /// vehicle.
+    /// Whether the fire key and a crash blow RC `vehicle_id` up; its driver takes the change at once (none while the RC
+    /// is damage-proof). None if no such vehicle.
     pub(crate) fn set_rc_detonation(&mut self, vehicle_id: u32, on: bool) -> Option<Vec<Send>> {
         let v = self.vehicles.get_mut(vehicle_id)?;
         let mut out = Vec::new();
-        if v.rc_detonation == on {
-            return Some(out);
-        }
+        let before = v.rc_detonates();
         v.rc_detonation = on;
-        if let Some(driver) = v.remote {
-            self.send_remote(driver, Some(vehicle_id), on, self.now, &mut out);
+        let detonates = v.rc_detonates();
+        if let (Some(driver), true) = (v.remote, detonates != before) {
+            self.send_remote(driver, Some(vehicle_id), detonates, self.now, &mut out);
         }
         Some(out)
     }

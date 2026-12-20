@@ -25,8 +25,8 @@ but it is a large mechanism; the question is whether the server state needs one.
     ([ADR 0020](0020-gamemode-respawn-policy-decision.md)), combat correlation.
   - Everything that lives outside it is released by one function, `release_player`, together: the departed player's
     place in other players' streamed sets and their pending shows and hides, nametags, chat bubbles and player-list
-    rows; vehicle seats and the vehicle roles it held; static pickup latches; per-player primitives, objects and
-    colshape state; waiting events that need the live player. New per-player state kept outside the client record must
+    rows; vehicle seats and the vehicle roles it held; static pickup latches; per-player primitives, objects, pickups
+    and colshape state; waiting events that need the live player. New per-player state kept outside the client record must
     be released there.
 - **The id is freed last.** The id slot is released when `player_disconnect` is taken from the event stream, so a
   newcomer never gets the id before the resources have heard that its previous owner left.

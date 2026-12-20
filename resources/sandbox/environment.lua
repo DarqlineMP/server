@@ -1,13 +1,20 @@
--- The caller's time and weather, the world clock, and the server-wide garage doors.
+-- The caller's time and weather, the world clock and weather, and the server-wide garage doors.
 
 local report = require("util").report
 
+-- The caller's own time: /time shows it, /time <h> <m> sets it, /time reset returns to the world clock.
 dlmp.add_command_handler("time", function(player, hours, minutes)
     local h, m = tonumber(hours), tonumber(minutes)
     if h and m then
         report(player, player:set_time(h, m))
+    elseif hours == "reset" then
+        report(player, player:reset_time())
+    elseif not hours then
+        local own_h, own_m = player:time()
+        local world_h, world_m = dlmp.clock_time()
+        player:send_message(string.format("time %02d:%02d, world clock %02d:%02d", own_h, own_m, world_h, world_m))
     else
-        player:send_message("usage: /time <hours 0..23> <minutes 0..59>")
+        player:send_message("usage: /time [<hours 0..23> <minutes 0..59> | reset]")
     end
     return true
 end)
@@ -27,12 +34,20 @@ dlmp.add_command_handler("clock", function(player, mode, a, b, c)
     return true
 end)
 
-dlmp.add_command_handler("weather", function(player, weather)
+-- /weather shows the caller's and the world's, /weather <id> sets the caller's own, /weather reset returns it to the
+-- world's, /weather world <id> sets the world's.
+dlmp.add_command_handler("weather", function(player, weather, world)
     local w = tonumber(weather)
     if w then
         report(player, player:set_weather(w))
+    elseif weather == "reset" then
+        report(player, player:reset_weather())
+    elseif weather == "world" and tonumber(world) then
+        report(player, dlmp.set_world_weather(tonumber(world)))
+    elseif not weather then
+        player:send_message(string.format("weather %d, world weather %d", player:weather(), dlmp.world_weather()))
     else
-        player:send_message("usage: /weather <0..22>")
+        player:send_message("usage: /weather [<0..22> | reset | world <0..22>]")
     end
     return true
 end)

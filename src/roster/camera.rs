@@ -111,6 +111,7 @@ pub(super) fn sync_camera_controls(addr: SocketAddr, c: &mut Client, taken: bool
         frozen: taken,
     })?;
     c.player.frozen = taken;
+    c.player.input.settle_keys();
     if taken {
         c.player.release_control();
     }
@@ -175,7 +176,7 @@ impl Roster {
             .reliable
             .enqueue(now, |event_id| camera.packet(event_id, transition_ms))
             .ok_or(CameraError::QueueFull)?;
-        c.player.camera = camera;
+        c.player.show_camera(camera);
         c.player.camera_move = move_from.map(|from| CameraMove {
             from,
             event_id: c.reliable.sent(),
@@ -222,7 +223,7 @@ impl Roster {
             else {
                 continue;
             };
-            c.player.camera = Camera::Own;
+            c.player.show_camera(Camera::Own);
             out.push(Send::one(addr, pkt));
             let taken = c.player.frozen_by_mode;
             out.extend(sync_camera_controls(addr, c, taken, now));

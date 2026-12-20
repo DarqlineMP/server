@@ -18,7 +18,7 @@ use crate::text::name_str;
 /// The console words the core answers. They route before any resource's console command, and `dlmp.add_console_command`
 /// refuses them; the server binary's tests check that its console planes answer exactly these.
 pub const CORE_CONSOLE_COMMANDS: &[&str] = &[
-    "resource", "perf", "help", "status", "uptime", "version", "sver", "shutdown", "players", "password",
+    "resource", "perf", "help", "status", "uptime", "version", "sver", "shutdown", "players", "password", "role",
 ];
 
 /// At most this many events reach the resources in one delivery pass; the rest wait for the next pass in the same order.
@@ -181,20 +181,22 @@ pub fn offer_deadlines(session: &mut Session, resources: &mut ResourceHost) -> V
     out
 }
 
-/// A console line for a resource, and what it sends; None when no resource holds it.
+/// A line of the local console for a resource, and what it sends; None when no resource holds it.
 pub fn console_command(session: &mut Session, resources: &mut ResourceHost, line: &str) -> Option<Vec<Send>> {
-    console_command_answer(session, resources, line).map(|(sends, _)| sends)
+    console_command_answer(session, resources, line, &crate::sdk::Issuer::Console).map(|(sends, _)| sends)
 }
 
-/// `console_command` with the command's answer: what its handler printed, or the error it failed with.
+/// A console line of `issuer` for a resource, with the command's answer: what its handler printed, or the error it
+/// failed with. The caller checked that the issuer may run it.
 pub fn console_command_answer(
     session: &mut Session,
     resources: &mut ResourceHost,
     line: &str,
+    issuer: &crate::sdk::Issuer,
 ) -> Option<(Vec<Send>, Result<String, String>)> {
     let (answer, mut out) = {
         let mut api = session.api();
-        resources.with_api(&mut api, |host| host.run_console_command(line))
+        resources.with_api(&mut api, |host| host.run_console_command(line, issuer))
     };
     let answer = answer?;
     deliver(session, resources, &mut out);
@@ -214,10 +216,10 @@ pub fn lifecycle(session: &mut Session, resources: &mut ResourceHost) -> Vec<Sen
 fn deliver(session: &mut Session, resources: &mut ResourceHost, out: &mut Vec<Send>) {
     session.observe_player_changes();
     for _ in 0..EVENTS_PER_PASS {
-        let Some(event) = session.next_event() else {
+        let Some((raised, event)) = session.next_event() else {
             break;
         };
-        route(session, resources, event, out);
+        resources.with_event_raised(raised, |resources| route(session, resources, event, out));
     }
     let backlogged = session.has_events();
     if session.note_event_backlog(backlogged) {
@@ -271,9 +273,12 @@ fn route(session: &mut Session, resources: &mut ResourceHost, event: GameEvent, 
             dispatch(session, resources, out, |host| host.dispatch_auth_disconnect(ended))
         }
         GameEvent::Connect(id) => dispatch(session, resources, out, |host| host.dispatch_player_connect(id)),
-        // An unconsumed command gets a notice back, sent outside the dispatch scope.
+        // `/rcon` belongs to the core: no handler sees it, and the server loop runs its line after the step (ADR 0132).
+        // Any other command no handler consumes gets a notice back, sent outside the dispatch scope.
         GameEvent::Command(cmd) => {
-            if !dispatch(session, resources, out, |host| host.dispatch_command(cmd.id, &cmd.text)) {
+            if let Some(line) = crate::console::player_console_line(&cmd.text) {
+                session.queue_player_console(cmd.id, line);
+            } else if !dispatch(session, resources, out, |host| host.dispatch_command(cmd.id, &cmd.text)) {
                 let name = cmd.text.split_whitespace().next().unwrap_or("");
                 match session.api().send_message(cmd.id, &format!("Unknown command: /{name}")) {
                     Ok(send) => out.push(send),
@@ -301,6 +306,7 @@ fn route(session: &mut Session, resources: &mut ResourceHost, event: GameEvent, 
         GameEvent::ViewClosed(event) => dispatch(session, resources, out, |host| host.dispatch_view_closed(&event)),
         GameEvent::ViewAction(event) => dispatch(session, resources, out, |host| host.dispatch_view_action(&event)),
         GameEvent::Offer(event) => dispatch(session, resources, out, |host| host.dispatch_offer_event(&event)),
+        GameEvent::Redirect(event) => dispatch(session, resources, out, |host| host.dispatch_redirect_event(&event)),
         GameEvent::Edit(event) => dispatch(session, resources, out, |host| host.dispatch_edit_event(&event)),
         GameEvent::Studio(event) => dispatch(session, resources, out, |host| host.dispatch_studio_event(&event)),
         GameEvent::PickupTouch(touch) => {
@@ -359,6 +365,14 @@ fn route(session: &mut Session, resources: &mut ResourceHost, event: GameEvent, 
                 });
             }
         }
+        GameEvent::RoleChange(change) => {
+            if session.api().player(change.player).is_some() {
+                dispatch(session, resources, out, |host| {
+                    host.dispatch_player_role_change(&change)
+                });
+            }
+        }
+        GameEvent::Audit(entry) => dispatch(session, resources, out, |host| host.dispatch_audit(&entry)),
         GameEvent::StealthKill(r) => {
             let refused = dispatch(session, resources, out, |host| host.dispatch_player_stealth_kill(&r));
             out.extend(session.api().resolve_stealth_kill(r, !refused));

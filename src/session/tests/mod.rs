@@ -13,8 +13,8 @@ use crate::protocol::OCCUPANCY_ENTER;
 use crate::protocol::{
     CAMERA_FIXED, CAMERA_OWN, CAMERA_SPECTATE, CAMERA_SPECTATE_VEHICLE, CHAT_LEN, DEFAULT_DEATH_POSE,
     DEFAULT_FIGHTING_STYLE, DEFAULT_GRAVITY, DIALOG_INPUT, DIALOG_LIST, DIALOG_NO_ITEM, DamageReportBody, FRAME_KEYS,
-    Frame, Inbound, JET_STRAFE_MAX, KEY_FIRE, MAX_EXTINGUISH_RADIUS, MAX_FIRE_SIZE, MAX_SPECIAL_ACTION, MAX_VITAL_SET,
-    MENU_INPUT_HOVER, MIN_FIRE_SIZE, NO_AIM_TARGET, NO_PLAYER, PLAYER_COLOR_DEFAULT, PlayerTraits, Ray,
+    Frame, Inbound, JET_STRAFE_MAX, KEY_AIM, KEY_FIRE, MAX_EXTINGUISH_RADIUS, MAX_FIRE_SIZE, MAX_SPECIAL_ACTION,
+    MAX_VITAL_SET, MENU_INPUT_HOVER, MIN_FIRE_SIZE, NO_AIM_TARGET, NO_PLAYER, PLAYER_COLOR_DEFAULT, PlayerTraits, Ray,
     SPECIAL_ACTION_DANCE1, SPECIAL_ACTION_DANCE3, SPECIAL_ACTION_HANDS_UP, SPECIAL_ACTION_JETPACK, SPECIAL_ACTION_NONE,
     SPECIAL_ACTION_PHONE, ShotHit, ShotRewind, VehicleDamageStatus, VehicleState, WEAPON_EXPLOSION,
 };
@@ -29,7 +29,7 @@ use crate::roster::{
 use crate::sdk::{
     ApiError, CameraView, EffectScope, MAX_CAMERA_COORD, MAX_CAMERA_TRANSITION_MS, PlayerStat, SpecialAction,
 };
-use crate::sdk::{RemoteEnterRequest, SatchelDetonateRequest, VehicleEnterRequest};
+use crate::sdk::{ProjectileSpec, RemoteEnterRequest, SatchelDetonateRequest, VehicleEnterRequest, VehicleId};
 use crate::test_support::{addr, deliver_departures, drain, join, name_field, nm_at, session, test_frame};
 use crate::vehicle_models;
 use crate::world_scope::WorldScope;
@@ -39,19 +39,25 @@ mod actor_combat;
 mod actors;
 mod animations;
 mod bundles;
+mod carriers;
 mod clothing;
 mod colshape_crossings;
+mod controls;
 mod damage;
+mod damage_proof;
 mod dirt;
 mod draw_distances;
 mod effects;
 mod entity_textures;
 mod frame;
 mod handshake_protection;
+mod idle;
+mod idle_respawn;
 mod lifecycle;
 mod model_changes;
 mod model_hours;
 mod model_physics;
+mod moving_parts;
 mod physics;
 mod pickups;
 mod player;
@@ -66,12 +72,14 @@ mod streaming;
 mod surface_properties;
 mod towing;
 mod variants;
+mod vehicle_damage_proof;
 mod vehicles;
 mod views;
 mod voice;
 mod waypoint;
 mod wheel_contact;
 mod world_elements;
+mod world_weapons;
 
 // Kills `a`'s player via the reliable DeathReport — the SOLE death-commit path (ADR 0017), as the connection's first
 // reliable C->S event (event_id 1); a later death is `kill_as_event`.
@@ -368,6 +376,7 @@ fn armed_vehicle(s: &mut Session, model: u16) -> u32 {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0
@@ -555,6 +564,7 @@ fn infernus_at(s: &mut Session, pos: [f32; 3]) -> u32 {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0
@@ -652,6 +662,9 @@ fn driving_state(pos: [f32; 3]) -> VehicleState {
         hydraulics: 0,
         hydraulic_axes: [0, 0],
         pose_rev: 0,
+        gear_rev: 0,
+        turret_rev: 0,
+        part_rev: 0,
         wheels: 0,
     }
 }
@@ -736,6 +749,7 @@ fn vehicle_of(s: &mut Session, model: u16, pos: [f32; 3]) -> u32 {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0
@@ -778,6 +792,7 @@ fn vehicle_kill_pair(s: &mut Session, weapon: u32) -> (u64, u64, u32) {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0
@@ -853,6 +868,7 @@ fn ram_pair(s: &mut Session, victim_pos: [f32; 3], car_pos: [f32; 3], seat: Opti
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0
@@ -881,6 +897,7 @@ fn aircraft_pair(s: &mut Session, model: u16, seat: u8) -> u64 {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0
@@ -1002,6 +1019,7 @@ fn add_rc(s: &mut Session, model: u16) -> u32 {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0

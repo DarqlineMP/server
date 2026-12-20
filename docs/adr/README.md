@@ -90,3 +90,13 @@ decisions about parts of DarqlineMP that are not in this repository, and removed
 | [0122](0122-resource-vms-collect-garbage-at-a-pause-of-150.md) | Resource VMs collect garbage at a pause of 150 |
 | [0123](0123-resource-hud-pages.md) | Resources keep a HUD page on every player's screen |
 | [0124](0124-actor-health-and-attacker-reported-hits.md) | Actor health is the server's; the attacker reports a hit on an actor |
+| [0125](0125-moving-a-player-to-another-server.md) | A server offers a player a move to another server; the player agrees and the launcher joins it |
+| [0126](0126-projectiles-and-world-weapons-of-the-server.md) | The server launches projectiles and stands weapons in the world; every client runs its own copy |
+| [0127](0127-sky-fog-and-weather-looks.md) | Resources set the sky, fog and weather looks per world scope and per player, over the weather |
+| [0128](0128-standing-on-moving-vehicles-and-objects.md) | A player who stands on a moving vehicle or object names it in its frames; the server places the body on its own carrier |
+| [0129](0129-events-between-resources.md) | A resource raises the events it declares, and the resources that depend on it handle them |
+| [0130](0130-resource-settings.md) | A resource declares its settings, and the operator sets their values in `server.toml` |
+| [0131](0131-resource-reads-its-own-files.md) | A resource reads the files of its own folder, whole and read-only |
+| [0132](0132-player-roles-and-rights.md) | Players hold roles that the operator defines, and the server answers every rights check |
+| [0133](0133-damage-protection-of-players.md) | A player protected from a class of damage refuses it on its own client, and the server credits none of it |
+| [0134](0134-damage-proof-vehicles.md) | A damage-proof vehicle takes no damage on any copy, and the server takes no loss from it |

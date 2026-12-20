@@ -17,6 +17,7 @@ fn vehicle_of_model(s: &mut Session, model: u16) -> VehicleId {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle");
     s.tick();

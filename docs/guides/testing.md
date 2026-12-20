@@ -126,6 +126,8 @@ more than 60 seconds fails with a time limit error.
   live server. A virtual player's packets go through the same checks as a game's.
 - **A fresh world for each test.** Every test starts with nobody connected, the resource just started and empty
   storage. Tests do not see each other's state.
+- **Settings take their defaults.** The test world reads no `server.toml`, so `dlmp.setting` returns the default each
+  setting declares in `resource.toml`.
 - **Storage works.** `dlmp.db` and password hashing run as they do on a server, and each step waits for their answers.
   Outbound HTTPS is not available: `dlmp.http` answers `nil, err`.
 - **A virtual player is a simple game.** It joins as a guest, walks in straight lines and fights with its fists. Its

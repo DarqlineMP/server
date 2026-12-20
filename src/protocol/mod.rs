@@ -24,7 +24,7 @@
 
 /// Wire protocol revision, bumped on any layout change and checked only at handshake: a strict match, unrelated to the
 /// component versions. Older revisions are not supported. The current layout is docs/protocol/README.md.
-pub const PROTOCOL_VERSION: u16 = 250;
+pub const PROTOCOL_VERSION: u16 = 261;
 
 mod combat;
 mod connection;
@@ -55,48 +55,51 @@ pub(crate) use world::{
 };
 
 pub use combat::{
-    DAMAGE_ATTACKER_ACTOR, DAMAGE_ATTACKER_PLAYER, DAMAGE_MULTIPLIER_COUNT, DAMAGE_MULTIPLIER_WEAPONS,
-    DEFAULT_DEATH_POSE, DRIVEBY_FIRST_WEAPON, DRIVEBY_ON_FOOT, DamageReportBody, GAME_DAMAGE_MULTIPLIER, KEY_FIRE,
-    MAX_DAMAGE_MULTIPLIER, MAX_DRIVEBY_INTERVAL_MS, MAX_EXPLOSION_TYPE, MAX_EXTINGUISH_RADIUS, MAX_FIRE_SIZE,
-    MAX_MONEY, MAX_VITAL_REWARD, MAX_VITAL_SET, MAX_WEAPON_AMMO, MAX_WEAPON_SKILL, MAX_WEAPON_TYPE,
-    MIN_DRIVEBY_INTERVAL_MS, MIN_FIRE_SIZE, MIN_MONEY, MODEL_HUNTER, MODEL_HYDRA, NO_PLAYER, ShotHit, WEAPON_DROWNING,
-    WEAPON_EXPLOSION, WEAPON_EXTINGUISHER, WEAPON_FALL, WEAPON_FLAMETHROWER, WEAPON_FLARE, WEAPON_MOVE_SPEED_MAX,
-    WEAPON_PROPERTIES, WEAPON_PROPERTY_CLIP, WEAPON_PROPERTY_DAMAGE, WEAPON_PROPERTY_ENTRIES,
-    WEAPON_PROPERTY_FIRST_FLAG, WEAPON_PROPERTY_HEAVY, WEAPON_PROPERTY_LOOPS, WEAPON_PROPERTY_RANGE,
-    WEAPON_PROPERTY_RANGES, WEAPON_RAMMED_BY_VEHICLE, WEAPON_ROCKET, WEAPON_ROCKET_HS, WEAPON_RUN_OVER_BY_VEHICLE,
-    WEAPON_SKILL_COUNT, WEAPON_SKILL_POOR, WEAPON_SKILL_PRO, WEAPON_SKILL_STD, WEAPON_SPRAYCAN,
-    damage_multiplier_index, damage_multiplier_ok, extinguish_radius_ok, fire_size_ok, is_area_damage_weapon,
-    is_continuous_damage_weapon, is_death_pose, is_environment_damage_weapon, is_hitscan_weapon, is_melee_weapon,
-    is_projectile_weapon, is_valid_weapon_type, is_vehicle_damage_weapon, is_vehicle_ordnance, weapon_has_properties,
-    weapon_property_tier_ok, weapon_property_value_ok,
+    DAMAGE_ATTACKER_ACTOR, DAMAGE_ATTACKER_PLAYER, DAMAGE_ATTACKER_WORLD_WEAPON, DAMAGE_MULTIPLIER_COUNT,
+    DAMAGE_MULTIPLIER_WEAPONS, DEFAULT_DEATH_POSE, DRIVEBY_FIRST_WEAPON, DRIVEBY_ON_FOOT, DamageReportBody,
+    GAME_DAMAGE_MULTIPLIER, KEY_AIM, KEY_FIRE, MAX_DAMAGE_MULTIPLIER, MAX_DRIVEBY_INTERVAL_MS, MAX_EXPLOSION_TYPE,
+    MAX_EXTINGUISH_RADIUS, MAX_FIRE_SIZE, MAX_MONEY, MAX_PROJECTILE_SPEED, MAX_VITAL_REWARD, MAX_VITAL_SET,
+    MAX_WEAPON_AMMO, MAX_WEAPON_SKILL, MAX_WEAPON_TYPE, MIN_DRIVEBY_INTERVAL_MS, MIN_FIRE_SIZE, MIN_MONEY,
+    MODEL_HUNTER, MODEL_HYDRA, NO_PLAYER, ShotHit, WEAPON_DROWNING, WEAPON_EXPLOSION, WEAPON_EXTINGUISHER, WEAPON_FALL,
+    WEAPON_FLAMETHROWER, WEAPON_FLARE, WEAPON_FREEFALL_BOMB, WEAPON_MOVE_SPEED_MAX, WEAPON_PROPERTIES,
+    WEAPON_PROPERTY_CLIP, WEAPON_PROPERTY_DAMAGE, WEAPON_PROPERTY_ENTRIES, WEAPON_PROPERTY_FIRST_FLAG,
+    WEAPON_PROPERTY_HEAVY, WEAPON_PROPERTY_LOOPS, WEAPON_PROPERTY_RANGE, WEAPON_PROPERTY_RANGES,
+    WEAPON_RAMMED_BY_VEHICLE, WEAPON_ROCKET, WEAPON_ROCKET_HS, WEAPON_RUN_OVER_BY_VEHICLE, WEAPON_SKILL_COUNT,
+    WEAPON_SKILL_POOR, WEAPON_SKILL_PRO, WEAPON_SKILL_STD, WEAPON_SPRAYCAN, damage_multiplier_index,
+    damage_multiplier_ok, extinguish_radius_ok, fire_size_ok, is_area_damage_weapon, is_continuous_damage_weapon,
+    is_death_pose, is_environment_damage_weapon, is_hitscan_weapon, is_melee_weapon, is_projectile_weapon,
+    is_server_projectile_weapon, is_valid_weapon_type, is_vehicle_damage_weapon, is_vehicle_ordnance,
+    projectile_forward_ok, projectile_velocity_ok, weapon_has_properties, weapon_property_tier_ok,
+    weapon_property_value_ok,
 };
 pub use connection::{
     AUTH_ASSERTION_LEN, BINDING_LEN, CONNECT_REJECT_TEXT_LEN, CREDENTIAL_CONTEXT, CREDENTIAL_KEY_LEN, ConnectRefusal,
-    HelloCredential, KEEPALIVE_NO_RTT, MAX_NAME_CHARS, MAX_PASSWORD_BYTES, MIN_NAME_CHARS, MODE_TEXT_LEN, NONCE_LEN,
-    PASSWORD_KEY_ROUNDS, PASSWORD_PROOF_CONTEXT, PASSWORD_PROOF_LEN, QUERY_MAGIC, QUERY_MAX_ROTATIONS, QUERY_PACKET_ID,
-    QUERY_REQUEST_LEN, QUERY_SIGNATURE_CONTEXT, QUERY_VERSION, QueryAnswer, RELIABLE_BUNDLE_MAX_LEN, SERVER_KEY_LEN,
-    SIGNATURE_LEN, UnsignedQueryAnswer, auth_assertion_str_ok, credential_message, password_key, password_proof,
-    password_proof_ok, read_query_request,
+    DISCORD_LEN, HelloCredential, KEEPALIVE_NO_RTT, LANGUAGE_LEN, MAP_TEXT_LEN, MAX_NAME_CHARS, MAX_PASSWORD_BYTES,
+    MIN_NAME_CHARS, MODE_TEXT_LEN, NONCE_LEN, PASSWORD_KEY_ROUNDS, PASSWORD_PROOF_CONTEXT, PASSWORD_PROOF_LEN,
+    QUERY_FIELDS_REQUEST_LEN, QUERY_MAGIC, QUERY_MAX_ROTATIONS, QUERY_PACKET_ID, QUERY_REQUEST_LEN,
+    QUERY_SIGNATURE_CONTEXT, QUERY_VERSION, QueryAnswer, QueryFields, REDIRECT_HOST_LEN, RELIABLE_BUNDLE_MAX_LEN,
+    SERVER_KEY_LEN, SIGNATURE_LEN, UnsignedQueryAnswer, WEBSITE_LEN, auth_assertion_str_ok, credential_message,
+    password_key, password_proof, password_proof_ok, read_query_request, redirect_host_ok, redirect_offer_ok,
 };
 pub use editor::{
     EDIT_COMMIT, EDIT_DESELECT, EDIT_KIND_COLSHAPE, EDIT_KIND_GANG_ZONE, EDIT_KIND_OBJECT, EDIT_KIND_PICKUP,
-    EDIT_KIND_VEHICLE, EDIT_PICK, EDIT_SELECT, MAX_STUDIO_ATTRS, MAX_STUDIO_GROUP, MAX_STUDIO_GROUPS, MAX_STUDIO_ITEMS,
-    MAX_STUDIO_OPTIONS, MAX_STUDIO_ROW_DEPTH, MAX_STUDIO_ROWS, MAX_STUDIO_SEARCH_MODELS, STUDIO_ACTION_KEY_LEN,
-    STUDIO_ACTIONS, STUDIO_ANSWER_KEY_LEN, STUDIO_ANSWER_TEXT_LEN, STUDIO_ATTACH_BEGIN, STUDIO_ATTR_KEY_LEN,
-    STUDIO_ATTR_VALUE_LEN, STUDIO_BLOCK, STUDIO_BLOCK_DOWN, STUDIO_BLOCK_OPS, STUDIO_BLOCK_REMOVE, STUDIO_BLOCK_UP,
-    STUDIO_CATALOG_GAME, STUDIO_CATALOG_MODEL, STUDIO_CATALOG_NONE, STUDIO_CATALOG_PICKUP, STUDIO_CATALOG_VEHICLE,
-    STUDIO_DELETE, STUDIO_DETACH, STUDIO_DUPLICATE, STUDIO_FORM_ATTACH, STUDIO_FORM_ATTRS, STUDIO_FORM_DELETE,
-    STUDIO_FORM_DETACH, STUDIO_FORM_DUPLICATE, STUDIO_FORM_REPLACE, STUDIO_FORM_TITLE_LEN, STUDIO_HINT_LEN,
-    STUDIO_ID_LEN, STUDIO_KEY_LEN, STUDIO_KINDS, STUDIO_LABEL_LEN, STUDIO_LINK_FROM, STUDIO_LINK_ON_DEMAND,
-    STUDIO_NOTE_LEN, STUDIO_OPEN, STUDIO_PICK, STUDIO_PICK_BEGIN, STUDIO_PICK_CANCEL, STUDIO_PICKING, STUDIO_PLACE,
-    STUDIO_PLACE_AREA, STUDIO_PLAY_SPAWN, STUDIO_REF_GO, STUDIO_REF_LOGIC, STUDIO_RELOAD_MODELS, STUDIO_REMOVE_ATTR,
-    STUDIO_REPLACE, STUDIO_ROW_NAME_LEN, STUDIO_ROWS, STUDIO_SEARCH, STUDIO_SEARCH_LEN, STUDIO_SELECT,
-    STUDIO_SELECT_GROUP, STUDIO_SET_ATTR, STUDIO_SET_FIELD, STUDIO_SETTING, STUDIO_SOURCE_BUILDING,
-    STUDIO_SOURCE_EFFECT, STUDIO_SOURCE_GAME, STUDIO_SOURCE_LOGIC, STUDIO_SOURCE_MODEL, STUDIO_SOURCE_PICKUP,
-    STUDIO_SOURCE_VEHICLE, STUDIO_TEXT_LEN, STUDIO_TITLE_LEN, STUDIO_UNSAVED, StudioEntities, StudioFieldValue,
-    StudioFormHead, StudioFormPart, StudioGroup, StudioItem, StudioModels, StudioRow, StudioRowsHead, StudioRowsPart,
-    StudioState, StudioText, StudioValue, edit_camera_ok, edit_kind_ok, edit_snap_ok, studio_attr_key_ok,
-    studio_catalog_source, studio_id_ok, studio_items_ok, studio_key_ok, studio_text_ok,
+    EDIT_KIND_VEHICLE, EDIT_PICK, EDIT_SELECT, EditPoints, MAX_STUDIO_ATTRS, MAX_STUDIO_GROUP, MAX_STUDIO_GROUPS,
+    MAX_STUDIO_ITEMS, MAX_STUDIO_OPTIONS, MAX_STUDIO_ROW_DEPTH, MAX_STUDIO_ROWS, MAX_STUDIO_SEARCH_MODELS,
+    STUDIO_ACTION_KEY_LEN, STUDIO_ACTIONS, STUDIO_ANSWER_KEY_LEN, STUDIO_ANSWER_TEXT_LEN, STUDIO_ATTACH_BEGIN,
+    STUDIO_ATTR_KEY_LEN, STUDIO_ATTR_VALUE_LEN, STUDIO_BLOCK, STUDIO_BLOCK_DOWN, STUDIO_BLOCK_OPS, STUDIO_BLOCK_REMOVE,
+    STUDIO_BLOCK_UP, STUDIO_CATALOG_GAME, STUDIO_CATALOG_MODEL, STUDIO_CATALOG_NONE, STUDIO_CATALOG_PICKUP,
+    STUDIO_CATALOG_VEHICLE, STUDIO_DELETE, STUDIO_DETACH, STUDIO_DUPLICATE, STUDIO_FORM_ATTACH, STUDIO_FORM_ATTRS,
+    STUDIO_FORM_DELETE, STUDIO_FORM_DETACH, STUDIO_FORM_DUPLICATE, STUDIO_FORM_REPLACE, STUDIO_FORM_TITLE_LEN,
+    STUDIO_HINT_LEN, STUDIO_ID_LEN, STUDIO_KEY_LEN, STUDIO_KINDS, STUDIO_LABEL_LEN, STUDIO_LINK_FROM,
+    STUDIO_LINK_ON_DEMAND, STUDIO_NOTE_LEN, STUDIO_OPEN, STUDIO_PICK, STUDIO_PICK_BEGIN, STUDIO_PICK_CANCEL,
+    STUDIO_PICKING, STUDIO_PLACE, STUDIO_PLACE_AREA, STUDIO_PLAY_SPAWN, STUDIO_REF_GO, STUDIO_REF_LOGIC,
+    STUDIO_RELOAD_MODELS, STUDIO_REMOVE_ATTR, STUDIO_REPLACE, STUDIO_ROW_NAME_LEN, STUDIO_ROWS, STUDIO_SEARCH,
+    STUDIO_SEARCH_LEN, STUDIO_SELECT, STUDIO_SELECT_GROUP, STUDIO_SET_ATTR, STUDIO_SET_FIELD, STUDIO_SETTING,
+    STUDIO_SOURCE_BUILDING, STUDIO_SOURCE_EFFECT, STUDIO_SOURCE_GAME, STUDIO_SOURCE_LOGIC, STUDIO_SOURCE_MODEL,
+    STUDIO_SOURCE_PICKUP, STUDIO_SOURCE_VEHICLE, STUDIO_TEXT_LEN, STUDIO_TITLE_LEN, STUDIO_UNSAVED, StudioEntities,
+    StudioFieldValue, StudioFormHead, StudioFormPart, StudioGroup, StudioItem, StudioModels, StudioRow, StudioRowsHead,
+    StudioRowsPart, StudioState, StudioText, StudioValue, edit_camera_ok, edit_kind_ok, edit_snap_ok,
+    studio_attr_key_ok, studio_catalog_source, studio_id_ok, studio_items_ok, studio_key_ok, studio_text_ok,
 };
 pub use player::{
     ANIM_FLAG_DONT_INTERRUPT, ANIM_FLAG_FREEZE, ANIM_FLAG_LOCK_X, ANIM_FLAG_LOCK_Y, ANIM_FLAG_LOOP,
@@ -105,13 +108,20 @@ pub use player::{
     DEFAULT_FIGHTING_STYLE, DEFAULT_GRAVITY, FRAME_KEYS, Frame, JET_ANGLE_MAX, JET_STRAFE_MAX, MAX_ANIM_SPEED,
     MAX_AREA, MAX_AUDIO_STREAM_DISTANCE, MAX_AUDIO_STREAM_URL_LEN, MAX_GRAVITY, MAX_PARACHUTE_STAGE, MAX_PLAYER_STAT,
     MAX_SET_VELOCITY, MAX_SOUND_OFFSET, MAX_SPECIAL_ACTION, MAX_WANTED_LEVEL, MAX_WEAPON_STATE, MAX_WORLD_BOUND,
-    NO_AIM_TARGET, PlayerTraits, REPLAYED_KEYS, SOUNDS, SPECIAL_ACTION_CARRY, SPECIAL_ACTION_DANCE1,
-    SPECIAL_ACTION_DANCE2, SPECIAL_ACTION_DANCE3, SPECIAL_ACTION_DANCE4, SPECIAL_ACTION_HANDS_UP,
-    SPECIAL_ACTION_JETPACK, SPECIAL_ACTION_NONE, SPECIAL_ACTION_PHONE, WORLD_SOUNDS, audio_stream_distance_ok,
+    NO_AIM_TARGET, PlayerTraits, REPLAYED_KEYS, SOUNDS, SPECIAL_ACTION_BEER, SPECIAL_ACTION_CARRY,
+    SPECIAL_ACTION_CUFFED, SPECIAL_ACTION_DANCE1, SPECIAL_ACTION_DANCE2, SPECIAL_ACTION_DANCE3, SPECIAL_ACTION_DANCE4,
+    SPECIAL_ACTION_HANDS_UP, SPECIAL_ACTION_JETPACK, SPECIAL_ACTION_NONE, SPECIAL_ACTION_PHONE, SPECIAL_ACTION_SMOKE,
+    SPECIAL_ACTION_SPRUNK, SPECIAL_ACTION_URINATE, SPECIAL_ACTION_WINE, WORLD_SOUNDS, audio_stream_distance_ok,
     audio_stream_url_ok, audio_stream_url_str_ok, audio_stream_volume_ok, gravity_ok, is_fighting_style, padded_text,
-    set_velocity_ok, sound_ok, sound_state_ok, world_bounds_ok, world_sound_ok,
+    set_velocity_ok, sound_ok, sound_state_ok, special_action_holds_item, world_bounds_ok, world_sound_ok,
 };
 pub use player::{CLOTHING_SLOTS, FIRST_RESOURCE_ITEM, MAX_RESOURCE_ITEMS, outfit_ok, resource_item_number_ok};
+pub use player::{
+    CONTROL_AIM, CONTROL_CROUCH, CONTROL_ENTER_EXIT, CONTROL_FIRE, CONTROL_JUMP, CONTROL_SPRINT, CONTROL_VEHICLE_FIRE,
+    CONTROL_WEAPON_SWITCH, CONTROLS_ALL, control_keys, controls_ok,
+};
+pub use player::{Carrier, CarrierKind, MAX_CARRIAGE, MAX_CARRIER_OFFSET};
+pub use player::{DAMAGE_PROOF_ALL, DAMAGE_PROOF_ENVIRONMENT, DAMAGE_PROOF_PLAYERS, damage_proof_ok};
 #[cfg(test)]
 use player::{FrameKeys, PKT_REMOTE_PLAYER_SYNC};
 
@@ -193,19 +203,20 @@ pub use vehicles::{
     HYDRAULICS_RAISED, MAX_VEHICLE_COMPONENT, MAX_VEHICLE_DIRT, MAX_VEHICLE_MODEL, MAX_VEHICLE_NITRO,
     MAX_VEHICLE_PAINTJOBS, MAX_VEHICLE_SHOT_RAYS, MIN_VEHICLE_COMPONENT, MIN_VEHICLE_MODEL, OCCUPANCY_DENY,
     OCCUPANCY_ENTER, OCCUPANCY_EXIT, OCCUPANCY_JACKED, OCCUPANCY_WARP, Ray, TRAIN_MAX_SPEED, TRAIN_STATE_CLOCKWISE,
-    TRAIN_STATE_DERAILED, TRAIN_STATE_SPEED, TRAIN_TRACKS, TUNING_UNSET, VEHICLE_COMPONENT_SLOTS,
-    VEHICLE_CONTROL_ENGINE, VEHICLE_CONTROL_LIGHTS, VEHICLE_CONTROL_LOCK, VEHICLE_DEATH_DROWNED,
-    VEHICLE_DEATH_EXPLODED, VEHICLE_DOOR_COUNT, VEHICLE_DOOR_OPEN, VEHICLE_FLAG_DERAILED, VEHICLE_FLAG_HANDBRAKE,
-    VEHICLE_FLAG_HELD, VEHICLE_FLAG_HOP_JUMP, VEHICLE_FLAG_HORN, VEHICLE_FLAG_SEARCHLIGHT, VEHICLE_FLAG_SIREN,
-    VEHICLE_FLAG_WATER_CANNON, VEHICLE_FLAGS_MASK, VEHICLE_FULL_HEALTH, VEHICLE_LIGHTS_MASK, VEHICLE_MAX_COLOR,
-    VEHICLE_MAX_DOOR_STATE, VEHICLE_MAX_EXTRA, VEHICLE_MAX_FLIGHT_CONTROL, VEHICLE_MAX_HEALTH, VEHICLE_MAX_HOP,
-    VEHICLE_MAX_HYDRAULIC_AXIS, VEHICLE_MAX_HYDRAULICS, VEHICLE_MAX_LEAN_ANGLE, VEHICLE_MAX_MOVE_SPEED,
-    VEHICLE_MAX_PANEL_STATE, VEHICLE_MAX_PART, VEHICLE_MAX_PEDAL, VEHICLE_MAX_RAIL, VEHICLE_MAX_ROTOR,
-    VEHICLE_MAX_STEER_ANGLE, VEHICLE_MAX_TURN_SPEED, VEHICLE_MAX_TURRET_PITCH, VEHICLE_MAX_TURRET_YAW,
-    VEHICLE_MAX_WHEEL_STATE, VEHICLE_NO_EXTRA, VEHICLE_PANELS, VEHICLE_PARAM_ALARM, VEHICLE_PARAM_ENGINE,
-    VEHICLE_PARAM_HAS_SIREN, VEHICLE_PARAM_LIGHTS, VEHICLE_PARAM_LOCKED, VEHICLE_PARAM_MAGNET, VEHICLE_PARAM_OBJECTIVE,
-    VEHICLE_PARAM_SIREN, VEHICLE_PARAM_SMALL_MAGNET, VEHICLE_PLATE_LEN, VEHICLE_ROT_NORM_TOLERANCE,
-    VEHICLE_TRANSFORM_FROZEN, VEHICLE_TRANSFORM_MOVE, VEHICLE_TRANSFORM_POS, VEHICLE_TRANSFORM_ROT,
+    TRAIN_STATE_DERAILED, TRAIN_STATE_NO_DERAIL, TRAIN_STATE_SPEED, TRAIN_TRACKS, TUNING_UNSET,
+    VEHICLE_COMPONENT_SLOTS, VEHICLE_CONTROL_ENGINE, VEHICLE_CONTROL_LIGHTS, VEHICLE_CONTROL_LOCK,
+    VEHICLE_DEATH_DROWNED, VEHICLE_DEATH_EXPLODED, VEHICLE_DOOR_COUNT, VEHICLE_DOOR_OPEN, VEHICLE_FLAG_DERAILED,
+    VEHICLE_FLAG_HANDBRAKE, VEHICLE_FLAG_HELD, VEHICLE_FLAG_HOP_JUMP, VEHICLE_FLAG_HORN, VEHICLE_FLAG_SEARCHLIGHT,
+    VEHICLE_FLAG_SIREN, VEHICLE_FLAG_WATER_CANNON, VEHICLE_FLAGS_MASK, VEHICLE_FULL_HEALTH, VEHICLE_GEAR_POSITION,
+    VEHICLE_GEAR_UP, VEHICLE_LIGHTS_MASK, VEHICLE_MAX_COLOR, VEHICLE_MAX_DOOR_STATE, VEHICLE_MAX_EXTRA,
+    VEHICLE_MAX_FLIGHT_CONTROL, VEHICLE_MAX_HEALTH, VEHICLE_MAX_HOP, VEHICLE_MAX_HYDRAULIC_AXIS,
+    VEHICLE_MAX_HYDRAULICS, VEHICLE_MAX_LEAN_ANGLE, VEHICLE_MAX_MOVE_SPEED, VEHICLE_MAX_PANEL_STATE, VEHICLE_MAX_PART,
+    VEHICLE_MAX_PEDAL, VEHICLE_MAX_RAIL, VEHICLE_MAX_ROTOR, VEHICLE_MAX_STEER_ANGLE, VEHICLE_MAX_TURN_SPEED,
+    VEHICLE_MAX_TURRET_PITCH, VEHICLE_MAX_TURRET_YAW, VEHICLE_MAX_WHEEL_STATE, VEHICLE_NO_EXTRA, VEHICLE_PANELS,
+    VEHICLE_PARAM_ALARM, VEHICLE_PARAM_DAMAGE_PROOF, VEHICLE_PARAM_ENGINE, VEHICLE_PARAM_HAS_SIREN,
+    VEHICLE_PARAM_LIGHTS, VEHICLE_PARAM_LOCKED, VEHICLE_PARAM_MAGNET, VEHICLE_PARAM_OBJECTIVE, VEHICLE_PARAM_SIREN,
+    VEHICLE_PARAM_SMALL_MAGNET, VEHICLE_PLATE_LEN, VEHICLE_ROT_NORM_TOLERANCE, VEHICLE_TRANSFORM_FROZEN,
+    VEHICLE_TRANSFORM_MOVE, VEHICLE_TRANSFORM_POS, VEHICLE_TRANSFORM_RAIL, VEHICLE_TRANSFORM_ROT,
     VEHICLE_TRANSFORM_TURN, VEHICLE_TUNING_NITRO_HOLD, VEHICLE_TUNING_TAXI_LIGHT, VEHICLE_WHEELS_KNOWN,
     VehicleDamageStatus, VehicleState, handling_suspension_ok, handling_value_ok, handling_whole, plate_is_valid,
     vehicle_health_ok, vehicle_max_part, vehicle_state_ok,
@@ -214,25 +225,25 @@ pub use world::{
     ACTOR_AIM_NONE, ACTOR_AIM_PLAYER, ACTOR_AIM_POINT, ACTOR_DEAD, ACTOR_FIRING, ACTOR_VULNERABLE, AMMO_CLIP_UNSET,
     ATTACH_ACTOR, ATTACH_NONE, ATTACH_OBJECT, ATTACH_PLAYER, BLIP_PULSE, BLIP_SHORT_RANGE, BUILDING_ANY_MODEL,
     CHECKPOINT_AIR, CHECKPOINT_AIR_FINISH, CHECKPOINT_NORMAL, CHECKPOINT_RACE, CHECKPOINT_RACE_FINISH, COLSHAPE_BOX,
-    COLSHAPE_CYLINDER, COLSHAPE_MAX_SIZE, COLSHAPE_SPHERE, DEFAULT_MINUTE_MS, ENTITY_ACTOR, ENTITY_OBJECT,
-    ENTITY_PLAYER, ENTITY_TEXTURE_ENTRY_LEN, ENTITY_TEXTURES_BODY_LEN, ENTITY_VEHICLE, GAME_DRAW_DISTANCE,
-    GAME_MODEL_HOURS, GARAGE_COUNT, LABEL_TEXT_LEN, MAX_ACTOR_HEADING, MAX_ANY_MODEL_REMOVAL_RADIUS, MAX_BLIP_SIZE,
-    MAX_BLIP_SPRITE, MAX_BUILDING_MODEL, MAX_BUILDING_REMOVAL_RADIUS, MAX_CHECKPOINT_RADIUS, MAX_EFFECT,
-    MAX_EFFECT_DURATION_MS, MAX_EFFECT_OFFSET, MAX_ENTITY_EFFECTS, MAX_ENTITY_TEXTURES, MAX_LABEL_DRAW_DISTANCE,
-    MAX_MINUTE_MS, MAX_MODEL_DRAW_DISTANCE, MAX_MODEL_DRAW_DISTANCES, MAX_MODEL_HOUR_OFF, MAX_MODEL_HOUR_ON,
-    MAX_MODEL_HOURS, MAX_MODEL_MATERIALS, MAX_MODEL_PHYSICS, MAX_OBJECT_BONE, MAX_OBJECT_MATERIAL_SLOT,
-    MAX_OBJECT_MATERIALS, MAX_OBJECT_MODEL, MAX_OBJECT_MOVE_MS, MAX_OBJECT_OFFSET, MAX_OBJECT_RADIUS,
-    MAX_OBJECT_ROTATION, MAX_OBJECT_SCALE, MAX_SEA_LEVEL, MAX_TIME_HOURS, MAX_TIME_MINUTES, MAX_WAYPOINT_COORD,
-    MAX_WEATHER, MAX_WORLD_MARKER_SIZE, MIN_BLIP_SIZE, MIN_MINUTE_MS, MIN_MODEL_DRAW_DISTANCE, MIN_OBJECT_SCALE,
-    MIN_SEA_LEVEL, MODEL_DRAW_DISTANCE_ENTRY_LEN, MODEL_DRAW_DISTANCES_BODY_LEN, MODEL_DRAW_DISTANCES_PER_PACKET,
-    MODEL_HOURS_BODY_LEN, MODEL_HOURS_ENTRY_LEN, MODEL_HOURS_PER_PACKET, MODEL_PHYSICS_BODY_LEN,
-    MODEL_PHYSICS_ENTRY_LEN, MODEL_PHYSICS_FIXED, MODEL_PHYSICS_MASS, MODEL_PHYSICS_PER_PACKET,
+    COLSHAPE_CYLINDER, COLSHAPE_MAX_POINTS, COLSHAPE_MAX_SIZE, COLSHAPE_PART_POINTS, COLSHAPE_POLYGON, COLSHAPE_SPHERE,
+    DEFAULT_MINUTE_MS, ENTITY_ACTOR, ENTITY_OBJECT, ENTITY_PLAYER, ENTITY_TEXTURE_ENTRY_LEN, ENTITY_TEXTURES_BODY_LEN,
+    ENTITY_VEHICLE, GAME_DRAW_DISTANCE, GAME_MODEL_HOURS, GARAGE_COUNT, LABEL_TEXT_LEN, MAX_ACTOR_HEADING,
+    MAX_ANY_MODEL_REMOVAL_RADIUS, MAX_BLIP_SIZE, MAX_BLIP_SPRITE, MAX_BUILDING_MODEL, MAX_BUILDING_REMOVAL_RADIUS,
+    MAX_CHECKPOINT_RADIUS, MAX_EFFECT, MAX_EFFECT_DURATION_MS, MAX_EFFECT_OFFSET, MAX_ENTITY_EFFECTS,
+    MAX_ENTITY_TEXTURES, MAX_LABEL_DRAW_DISTANCE, MAX_MINUTE_MS, MAX_MODEL_DRAW_DISTANCE, MAX_MODEL_DRAW_DISTANCES,
+    MAX_MODEL_HOUR_OFF, MAX_MODEL_HOUR_ON, MAX_MODEL_HOURS, MAX_MODEL_MATERIALS, MAX_MODEL_PHYSICS, MAX_OBJECT_BONE,
+    MAX_OBJECT_MATERIAL_SLOT, MAX_OBJECT_MATERIALS, MAX_OBJECT_MODEL, MAX_OBJECT_MOVE_MS, MAX_OBJECT_OFFSET,
+    MAX_OBJECT_RADIUS, MAX_OBJECT_ROTATION, MAX_OBJECT_SCALE, MAX_SEA_LEVEL, MAX_TIME_HOURS, MAX_TIME_MINUTES,
+    MAX_WAYPOINT_COORD, MAX_WEATHER, MAX_WORLD_MARKER_SIZE, MIN_BLIP_SIZE, MIN_MINUTE_MS, MIN_MODEL_DRAW_DISTANCE,
+    MIN_OBJECT_SCALE, MIN_SEA_LEVEL, MODEL_DRAW_DISTANCE_ENTRY_LEN, MODEL_DRAW_DISTANCES_BODY_LEN,
+    MODEL_DRAW_DISTANCES_PER_PACKET, MODEL_HOURS_BODY_LEN, MODEL_HOURS_ENTRY_LEN, MODEL_HOURS_PER_PACKET,
+    MODEL_PHYSICS_BODY_LEN, MODEL_PHYSICS_ENTRY_LEN, MODEL_PHYSICS_FIXED, MODEL_PHYSICS_MASS, MODEL_PHYSICS_PER_PACKET,
     MODEL_PHYSICS_PROPERTIES, MODEL_PHYSICS_VALUES, ModelPhysics, ObjectMaterial, SATCHEL_OBJECT_MODEL,
     TEXTURE_TARGET_MATERIAL, TEXTURE_TARGET_NAME, TEXTURE_TARGET_PAINTJOB, actor_heading_ok, blip_ok,
-    building_removal_ok, checkpoint_ok, colshape_shape_ok, effect_ok, gang_zone_ok, is_actor_weapon, label_ok,
-    model_draw_distance_ok, model_hours_ok, object_materials_ok, object_offset_ok, object_rotation_ok, object_scale_ok,
-    put_entity_texture_entry, put_model_draw_distance_entry, put_model_hours_entry, put_model_physics_entry,
-    sea_level_ok, waypoint_ok, world_marker_ok,
+    building_removal_ok, checkpoint_ok, colshape_points_ok, colshape_shape_ok, effect_ok, gang_zone_ok,
+    is_actor_weapon, label_ok, model_draw_distance_ok, model_hours_ok, object_materials_ok, object_offset_ok,
+    object_rotation_ok, object_scale_ok, put_entity_texture_entry, put_model_draw_distance_entry,
+    put_model_hours_entry, put_model_physics_entry, sea_level_ok, waypoint_ok, world_marker_ok,
 };
 pub use world::{
     ANIMATION_REPLACEMENT_ENTRY_LEN, ANIMATION_REPLACEMENTS_BODY_LEN, GAME_ANIM_BLOCK_LEN, GAME_ANIM_CLIP_LEN,
@@ -243,6 +254,10 @@ pub use world::{
     SURFACE_PROPERTIES_BODY_LEN, SURFACE_PROPERTIES_ENTRY_LEN, SURFACE_PROPERTIES_PER_PACKET, SURFACE_SKIDMARKS,
     SURFACE_SWITCH_COUNT, SURFACE_SWITCHES, SurfaceProperties, put_surface_properties_entry,
     surface_properties_entries,
+};
+pub use world::{
+    MAX_WORLD_WEAPON_INTERVAL_MS, MIN_WORLD_WEAPON_INTERVAL_MS, WORLD_WEAPON_AIM_NONE, WORLD_WEAPON_AIM_PLAYER,
+    WORLD_WEAPON_AIM_POINT, WORLD_WEAPON_AIM_VEHICLE, WorldWeaponAim, world_weapon_ok,
 };
 pub use world::{WORLD_MARKER_ARROW, WORLD_MARKER_CORONA, WORLD_MARKER_CYLINDER, WORLD_MARKER_RING};
 /// A `ReliableBundle`'s `packet_id`, `event_id` and `count`.
@@ -1084,7 +1099,8 @@ pub enum Inbound {
         count: u8,
         values: [u8; DIALOG_FORM_VALUES_LEN],
     },
-    // What the player of an edit session proposes for an entity of `kind`. The server decides.
+    // What the player of an edit session proposes for an entity of `kind`. The server decides. A polygon colshape's
+    // commit carries its points in parts.
     EntityEdit {
         event_id: u32,
         action: u8,
@@ -1093,6 +1109,7 @@ pub enum Inbound {
         rev: u32,
         pos: [f32; 3],
         rot: [f32; 3],
+        points: EditPoints,
     },
     // A player's action in its Studio (docs/protocol/editor.md §StudioAction), checked by its shape here and by the
     // session in the roster.
@@ -1125,6 +1142,12 @@ pub enum Inbound {
     PlayerListShown {
         event_id: u32,
         rows: u16,
+    },
+    // The player's answer to its open move to another server: 1 takes it, 0 turns it down.
+    RedirectResponse {
+        event_id: u32,
+        redirect_id: u32,
+        accept: u8,
     },
     // The player's answer to its open offer: 1 takes it, 0 turns it down.
     OfferResponse {
@@ -1319,11 +1342,13 @@ pub enum Outbound {
         victim_token: u32,
         event_id: u32,
     },
-    // Respawn grant at `spawn`/`heading` in interior `area` (ADR 0017).
+    // Respawn grant at `spawn`/`heading` in interior `area` (ADR 0017). `life` is the life it starts, the same on a
+    // repeated grant, so the client never applies a grant of a life it already started.
     RespawnPlayer {
         spawn: [f32; 3],
         heading: f32,
         area: i32,
+        life: u16,
     },
     // Connect-spawn grant with the gamemode-armed spawn info (`spawn`/`heading`/`skin`/`variant`, ADR 0022/0023). Skin
     // rides the connect spawn only.
@@ -1388,15 +1413,24 @@ pub enum Outbound {
         tractor: Option<u32>,
         // The helicopter whose winch carries it, if any.
         lifter: Option<u32>,
-        // A train: it faces along its track, it is off its rails (false for other vehicles).
+        // A train: it faces along its track, it is off its rails (false for other vehicles), the game may derail it
+        // (true for other vehicles).
         train_clockwise: bool,
         train_derailed: bool,
-        // Its moving part as of `relay_seq` (`VehicleState.part`).
+        train_derailable: bool,
+        // Its moving part, landing gear and turret as of `relay_seq` (`VehicleState.part`, `gear`, `turret_yaw` and
+        // `turret_pitch`).
         part: u16,
+        gear: u8,
+        turret: [f32; 2],
         // The revision of the gamemode's last siren switch (`VehicleState.siren_rev`).
         siren_rev: u16,
         // The revision of the gamemode's last transform (`VehicleState.pose_rev`).
         pose_rev: u16,
+        // The revisions of the gamemode's last landing gear, turret and moving part commands (`VehicleMovingParts`).
+        gear_rev: u16,
+        turret_rev: u16,
+        part_rev: u16,
         // The extras it shows (`VEHICLE_NO_EXTRA` on the wire for none).
         variant: [Option<u8>; 2],
         // Its dirt level, 0..=`MAX_VEHICLE_DIRT`.
@@ -1469,13 +1503,14 @@ pub enum Outbound {
         vehicle_id: u32,
         heli: Option<u32>,
     },
-    // The server's direction and derail of train `vehicle_id`, to everyone it is streamed to; `speed` (along the track,
-    // units per step) = the gamemode set it, every copy takes it once.
+    // The server's direction, derail and derail protection of train `vehicle_id`, to everyone it is streamed to;
+    // `speed` (along the track, units per step) = the gamemode set it, every copy takes it once.
     TrainState {
         event_id: u32,
         vehicle_id: u32,
         clockwise: bool,
         derailed: bool,
+        derailable: bool,
         speed: Option<f32>,
     },
     // The vehicle the recipient drives remotely now (an RC; `None` = none any more), with whether the fire key blows it
@@ -1495,6 +1530,21 @@ pub enum Outbound {
         doors_set: u8,
         siren_rev: u16,
     },
+    // The landing gear (`VehicleState.gear`), turret (yaw, pitch) and moving part the server holds, whole state, with the
+    // revision of the gamemode's last command to each; a copy takes a command once and its controller echoes the
+    // revisions in its frames. `relay_seq` is the vehicle's relay serial when it was built: no `RemoteVehicleFrame` up
+    // to it is newer.
+    VehicleMovingParts {
+        event_id: u32,
+        vehicle_id: u32,
+        relay_seq: u32,
+        gear: u8,
+        turret: [f32; 2],
+        part: u16,
+        gear_rev: u16,
+        turret_rev: u16,
+        part_rev: u16,
+    },
     // The answer to a `ClientHello` that got no slot, as the reason of the connection's close. `text` is the gamemode's or
     // the ban's NUL-padded UTF-8 reason, zeros otherwise; `ban_seconds` the seconds a ban has left, 0 for a permanent ban
     // and every other reason.
@@ -1510,6 +1560,15 @@ pub enum Outbound {
     // The kick notice, as the reason of the connection's close; `reason` NUL-padded UTF-8. Others see `PlayerLeave`.
     KickNotify {
         reason: [u8; KICK_REASON_LEN],
+    },
+    // A move to another server for the player to agree to (ADR 0125); an empty `host` is the address the player joined
+    // by, an empty `password` none. Both NUL-padded.
+    RedirectOffer {
+        event_id: u32,
+        redirect_id: u32,
+        host: Box<[u8; REDIRECT_HOST_LEN]>,
+        port: u16,
+        password: [u8; MAX_PASSWORD_BYTES],
     },
     // Teleport of the recipient's own player (`pos`, `heading` degrees, `area`); the catalog stays server-side.
     // With `ground` the client ignores `pos` z and stands the player on the ground under x, y.
@@ -1740,7 +1799,8 @@ pub enum Outbound {
         entries: Box<[u8; ANIMATION_REPLACEMENTS_BODY_LEN]>,
     },
     // The form of a colshape shown to this player, same `active` contract: `a` and `b` as `colshape_shape_ok` reads them.
-    // `rev` grows with each change and an `EntityEdit` commit carries it.
+    // `rev` grows with each change and an `EntityEdit` commit carries it. A polygon's `points` in all go in parts: this
+    // one holds `part` from index `first`.
     ColshapeShape {
         event_id: u32,
         colshape_id: u32,
@@ -1749,6 +1809,9 @@ pub enum Outbound {
         a: [f32; 3],
         b: [f32; 3],
         rev: u32,
+        points: u16,
+        first: u16,
+        part: Vec<[f32; 2]>,
     },
     // Run `generation` of resource `name` has `files` client files; its manifest, served over HTTP, is `size` bytes with
     // this SHA-256. A newer generation replaces the manifest.
@@ -2005,6 +2068,22 @@ pub enum Outbound {
         attach_kind: u8,
         attach_id: u32,
         remaining_ms: u32,
+    },
+    // A world weapon shown, changed or hidden: a weapon that stands at `pos` on its own, aims at `aim` and fires while
+    // `firing`, and fires `shots - held shots` single shots when `shots` grows.
+    WorldWeaponState {
+        event_id: u32,
+        weapon_id: u32,
+        active: bool,
+        weapon: u8,
+        pos: [f32; 3],
+        rot: [f32; 3],
+        interior: u8,
+        rev: u32,
+        aim: WorldWeaponAim,
+        firing: bool,
+        shots: u32,
+        interval_ms: u16,
     },
     // An edit session opened, changed or closed. Sent on any change of these fields.
     EditState {
@@ -2321,9 +2400,12 @@ pub enum Outbound {
         values: [f32; HANDLING_PROPERTIES],
     },
     // The gamemode moved `vehicle_id` (life `epoch`), to everyone it is streamed to: the fields `flags` names
-    // (`VEHICLE_TRANSFORM_*`; the others are 0) go on every copy, speeds in units per physics step, and a frozen vehicle
-    // is held still at `pos` / `rot`, or at the copy's own position and rotation for a field it does not carry. `relay_seq` is the vehicle's relay serial when it was built: no `RemoteVehicleFrame`
-    // up to it is newer. Its controller echoes `pose_rev` from then on. Also sent after a show of a frozen vehicle.
+    // (`VEHICLE_TRANSFORM_*`; the others are 0) go on every copy, speeds in units per physics step, and a frozen
+    // vehicle is held still at `pos` / `rot`, or at the copy's own position and rotation for a field it does not carry.
+    // `relay_seq` is the vehicle's relay serial when it was built: no `RemoteVehicleFrame` up to it is newer. Its
+    // controller echoes `pose_rev` from then on. A train takes only its place on its track: `rail` (meters from the
+    // track start) on `track`, at rest. Also sent after a show of a frozen vehicle or of a train whose place the server
+    // knows.
     VehicleTransform {
         event_id: u32,
         vehicle_id: u32,
@@ -2335,6 +2417,8 @@ pub enum Outbound {
         rot: [f32; 4],
         move_speed: [f32; 3],
         turn_speed: [f32; 3],
+        rail: f32,
+        track: u8,
     },
     // The gamemode painted `vehicle_id` with `colors` (primary, secondary; 0..=`VEHICLE_MAX_COLOR`), to everyone it is
     // streamed to.
@@ -2442,6 +2526,18 @@ pub enum Outbound {
     SetHeadless {
         event_id: u32,
         headless: bool,
+    },
+    // The damage classes the recipient's own player is protected from (ADR 0133); stored, and sent to others in
+    // `PlayerTraits`.
+    SetDamageProof {
+        event_id: u32,
+        classes: u8,
+    },
+    // The controls (`CONTROL_*`) the recipient's own player may not use. Stored by the server; no one else needs them,
+    // the relayed frames carry none of their keys.
+    SetDisabledControls {
+        event_id: u32,
+        controls: u16,
     },
     // How the subject's nametag looks to this recipient: the whole state, from the server's copy. It also carries the
     // subject's name, which the relayed frames do not: a show and every rename send it.
@@ -2585,6 +2681,18 @@ pub enum Outbound {
         creator: Option<(u32, u32)>,
         relation: Relation, // the creator's relation to this recipient
     },
+    // A projectile the gamemode launched at `origin`: every recipient creates it natively with `velocity` (and a rocket
+    // oriented along `forward`), created by `creator` (id, token) when set and homing on `target` (id, life) when set.
+    CreateProjectile {
+        event_id: u32,
+        weapon: u8,
+        origin: [f32; 3],
+        velocity: [f32; 3],
+        forward: [f32; 3],
+        creator: Option<(u32, u32)>,
+        target: Option<(u32, u8)>,
+        relation: Relation, // the creator's relation to this recipient
+    },
     // The recipient's own satchels blow up: those thrown by its C->S reliable events up to `through_event`.
     DetonateSatchels {
         event_id: u32,
@@ -2689,6 +2797,7 @@ impl Inbound {
             | Inbound::MenuInput { event_id, .. }
             | Inbound::PlayerListShown { event_id, .. }
             | Inbound::OfferResponse { event_id, .. }
+            | Inbound::RedirectResponse { event_id, .. }
             | Inbound::DeathReport { event_id, .. }
             | Inbound::ViewStatus { event_id, .. }
             | Inbound::ViewAction { event_id, .. }
@@ -2756,6 +2865,7 @@ impl Outbound {
             | Outbound::TrainState { event_id, .. }
             | Outbound::VehicleRemote { event_id, .. }
             | Outbound::VehicleParams { event_id, .. }
+            | Outbound::VehicleMovingParts { event_id, .. }
             | Outbound::AuthAccepted { event_id, .. }
             | Outbound::TeleportPlayer { event_id, .. }
             | Outbound::GiveWeapon { event_id, .. }
@@ -2806,6 +2916,7 @@ impl Outbound {
             | Outbound::ObjectState { event_id, .. }
             | Outbound::ActorState { event_id, .. }
             | Outbound::EffectState { event_id, .. }
+            | Outbound::WorldWeaponState { event_id, .. }
             | Outbound::EditState { event_id, .. }
             | Outbound::StudioState { event_id, .. }
             | Outbound::StudioRows { event_id, .. }
@@ -2815,6 +2926,7 @@ impl Outbound {
             | Outbound::MenuShow { event_id, .. }
             | Outbound::MenuHide { event_id, .. }
             | Outbound::OfferShow { event_id, .. }
+            | Outbound::RedirectOffer { event_id, .. }
             | Outbound::OfferHide { event_id, .. }
             | Outbound::ObjectiveMarker { event_id, .. }
             | Outbound::HudGauge { event_id, .. }
@@ -2864,6 +2976,8 @@ impl Outbound {
             | Outbound::PlayerClothes { event_id, .. }
             | Outbound::PlayerTraits { event_id, .. }
             | Outbound::SetHeadless { event_id, .. }
+            | Outbound::SetDamageProof { event_id, .. }
+            | Outbound::SetDisabledControls { event_id, .. }
             | Outbound::PlayerNametag { event_id, .. }
             | Outbound::PlayerChatBubble { event_id, .. }
             | Outbound::PlayerListEntry { event_id, .. }
@@ -2881,6 +2995,7 @@ impl Outbound {
             | Outbound::AudioStreamStop { event_id, .. }
             | Outbound::SoundState { event_id, .. }
             | Outbound::CreateExplosion { event_id, .. }
+            | Outbound::CreateProjectile { event_id, .. }
             | Outbound::DetonateSatchels { event_id, .. }
             | Outbound::DestroySatchels { event_id, .. }
             | Outbound::ScopeChanged { event_id, .. }

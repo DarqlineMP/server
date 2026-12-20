@@ -20,6 +20,7 @@ use crate::anticheat::{
 use crate::client_files::ClientResource;
 use crate::clock::ClockPolicy;
 use crate::colshapes::{Collider, ColshapeForm, ColshapePass, Colshapes};
+use crate::damage_proof::{DamageClass, DamageProof, VehicleProofRemovals};
 use crate::dialogs::{
     DialogResponseError, FormAnswer, FormContent, FormRule, MenuInputError, MenuLevel, MenuOutcome, OfferAnswer,
     OfferResponseError, OfferShowError, OpenDialog, OpenMenu, OpenOffer, ShownTable, TableContent, parse_form_values,
@@ -36,10 +37,14 @@ use crate::event::{EventStream, GameEvent};
 use crate::handshake::random_nonzero;
 use crate::hud::{HudOwner, HudPacket, HudState, HudTarget};
 use crate::id_hash::{IdMap, IdSet};
-use crate::ids::{ActorId, CheckpointId, ColshapeId, ObjectId, OfferId, PlayerId, VehicleId, WorldMarkerId};
+use crate::ids::{
+    ActorId, CheckpointId, ColshapeId, ObjectId, OfferId, PlayerId, VehicleId, WorldMarkerId, WorldWeaponId,
+};
 use crate::input_actions::DEFAULT_PLATFORM_KEYS;
-use crate::objects::{LANDING_OBJECTS_REQUIRED, ObjectPass, ParentPlace, ShotMark, ShownObject};
-use crate::objects::{ObjectEditError, ObjectParent, ObjectParents, ObjectSpec, ObjectViewer, Objects};
+use crate::objects::{LANDING_OBJECTS_REQUIRED, ObjectMovement, ObjectPass, ParentPlace, ShotMark, ShownObject};
+use crate::objects::{
+    ObjectEditError, ObjectParent, ObjectParents, ObjectSpec, ObjectViewer, Objects, rotate, unit_or_none,
+};
 use crate::perf::{Census, LaneStats};
 use crate::pickups::{PickupBehavior, PickupSpec};
 use crate::player_set::PlayerSet;
@@ -50,27 +55,32 @@ use crate::protocol::{
     CHAT_BUBBLE_TEXT_LEN, CHAT_LEN, CHAT_SEGMENTS, ChatSegment, DEFAULT_DEATH_POSE, DEFAULT_FIGHTING_STYLE,
     DIALOG_BODY_LEN, DIALOG_BUTTON_LEN, DIALOG_FORM, DIALOG_TABLE, DIALOG_TITLE_LEN, DRIVEBY_ON_FOOT,
     DRIVEBY_WEAPON_COUNT, FRAME_KEYS, Frame, GARAGE_COUNT, HANDLING_PROPERTIES, HANDLING_SUSPENSION_LOWER,
-    HANDLING_SUSPENSION_UPPER, JET_ANGLE_MAX, JET_STRAFE_MAX, KEEPALIVE_NO_RTT, KEY_FIRE, MAX_MONEY,
+    HANDLING_SUSPENSION_UPPER, JET_ANGLE_MAX, JET_STRAFE_MAX, KEEPALIVE_NO_RTT, KEY_AIM, KEY_FIRE, MAX_MONEY,
     MAX_PARACHUTE_STAGE, MAX_SPECIAL_ACTION, MAX_VEHICLE_DIRT, MAX_WEAPON_AMMO, MIN_MONEY, NAME_LEN,
     NAMETAG_DEFAULT_DISTANCE, NAMETAG_TEXT_LEN, NO_AIM_TARGET, NO_PLAYER, OCCUPANCY_DENY, OCCUPANCY_ENTER,
     OCCUPANCY_EXIT, OCCUPANCY_JACKED, OCCUPANCY_WARP, Outbound, PLATFORM_ACTIONS, PLAYER_COLOR_DEFAULT,
-    PLAYER_LIST_PING_MAX_ROWS, Ray, Relation, SPECIAL_ACTION_JETPACK, SPECIAL_ACTION_NONE, ShotHit, ShotRewind,
-    TUNING_UNSET, UiTheme, VEHICLE_COMPONENT_SLOTS, VEHICLE_CONTROL_ENGINE, VEHICLE_CONTROL_LIGHTS,
-    VEHICLE_CONTROL_LOCK, VEHICLE_DEATH_DROWNED, VEHICLE_DEATH_EXPLODED, VEHICLE_FLAG_DERAILED,
-    VEHICLE_FLAG_SEARCHLIGHT, VEHICLE_FLAG_SIREN, VEHICLE_FLAG_WATER_CANNON, VEHICLE_PARAM_ALARM, VEHICLE_PARAM_ENGINE,
-    VEHICLE_PARAM_HAS_SIREN, VEHICLE_PARAM_LIGHTS, VEHICLE_PARAM_LOCKED, VEHICLE_PARAM_MAGNET, VEHICLE_PARAM_OBJECTIVE,
-    VEHICLE_PARAM_SIREN, VEHICLE_PARAM_SMALL_MAGNET, VEHICLE_PLATE_LEN, VEHICLE_TRANSFORM_FROZEN,
-    VEHICLE_TRANSFORM_MOVE, VEHICLE_TRANSFORM_POS, VEHICLE_TRANSFORM_ROT, VEHICLE_TRANSFORM_TURN,
-    VEHICLE_TUNING_NITRO_HOLD, VEHICLE_TUNING_TAXI_LIGHT, VehicleDamageStatus, VehicleState, WEAPON_EXPLOSION,
-    WEAPON_EXTINGUISHER, WEAPON_FLAMETHROWER, WEAPON_PROPERTIES, WEAPON_PROPERTY_DAMAGE, WEAPON_ROCKET_HS,
-    WEAPON_SKILL_COUNT, WEAPON_SKILL_STD, WEAPON_SPRAYCAN, is_area_damage_weapon, is_continuous_damage_weapon,
+    PLAYER_LIST_PING_MAX_ROWS, Ray, Relation, SPECIAL_ACTION_BEER, SPECIAL_ACTION_CUFFED, SPECIAL_ACTION_JETPACK,
+    SPECIAL_ACTION_NONE, SPECIAL_ACTION_URINATE, SPECIAL_ACTION_WINE, ShotHit, ShotRewind, TUNING_UNSET, UiTheme,
+    VEHICLE_COMPONENT_SLOTS, VEHICLE_CONTROL_ENGINE, VEHICLE_CONTROL_LIGHTS, VEHICLE_CONTROL_LOCK,
+    VEHICLE_DEATH_DROWNED, VEHICLE_DEATH_EXPLODED, VEHICLE_FLAG_DERAILED, VEHICLE_FLAG_SEARCHLIGHT, VEHICLE_FLAG_SIREN,
+    VEHICLE_FLAG_WATER_CANNON, VEHICLE_GEAR_POSITION, VEHICLE_GEAR_UP, VEHICLE_PARAM_ALARM, VEHICLE_PARAM_DAMAGE_PROOF,
+    VEHICLE_PARAM_ENGINE, VEHICLE_PARAM_HAS_SIREN, VEHICLE_PARAM_LIGHTS, VEHICLE_PARAM_LOCKED, VEHICLE_PARAM_MAGNET,
+    VEHICLE_PARAM_OBJECTIVE, VEHICLE_PARAM_SIREN, VEHICLE_PARAM_SMALL_MAGNET, VEHICLE_PLATE_LEN,
+    VEHICLE_TRANSFORM_FROZEN, VEHICLE_TRANSFORM_MOVE, VEHICLE_TRANSFORM_POS, VEHICLE_TRANSFORM_RAIL,
+    VEHICLE_TRANSFORM_ROT, VEHICLE_TRANSFORM_TURN, VEHICLE_TUNING_NITRO_HOLD, VEHICLE_TUNING_TAXI_LIGHT,
+    VehicleDamageStatus, VehicleState, WEAPON_EXPLOSION, WEAPON_EXTINGUISHER, WEAPON_FLAMETHROWER,
+    WEAPON_FREEFALL_BOMB, WEAPON_PROPERTIES, WEAPON_PROPERTY_DAMAGE, WEAPON_ROCKET_HS, WEAPON_SKILL_COUNT,
+    WEAPON_SKILL_STD, WEAPON_SPRAYCAN, is_area_damage_weapon, is_continuous_damage_weapon,
     is_environment_damage_weapon, is_hitscan_weapon, is_melee_weapon, is_vehicle_damage_weapon, is_vehicle_ordnance,
+    special_action_holds_item,
 };
-use crate::protocol::{DEFAULT_GRAVITY, MAX_PLAYER_STAT, ObjectMaterial, PlayerTraits};
 use crate::protocol::{
-    EDIT_COMMIT, EDIT_DESELECT, EDIT_KIND_COLSHAPE, EDIT_KIND_GANG_ZONE, EDIT_KIND_OBJECT, EDIT_KIND_PICKUP,
-    EDIT_KIND_VEHICLE, EDIT_PICK, EDIT_SELECT, edit_kind_ok, object_offset_ok, object_rotation_ok,
+    COLSHAPE_POLYGON, EDIT_COMMIT, EDIT_DESELECT, EDIT_KIND_COLSHAPE, EDIT_KIND_GANG_ZONE, EDIT_KIND_OBJECT,
+    EDIT_KIND_PICKUP, EDIT_KIND_VEHICLE, EDIT_PICK, EDIT_SELECT, EditPoints, edit_kind_ok, object_offset_ok,
+    object_rotation_ok,
 };
+use crate::protocol::{CONTROL_AIM, CONTROL_CROUCH, CONTROL_FIRE, CONTROL_SPRINT, CONTROL_VEHICLE_FIRE, control_keys};
+use crate::protocol::{Carrier, CarrierKind, DEFAULT_GRAVITY, MAX_PLAYER_STAT, ObjectMaterial, PlayerTraits};
 use crate::protocol::{MENU_INPUT_BACK, MENU_INPUT_HOVER, MENU_INPUT_SELECT, MENU_NO_ITEM, OFFER_TEXT_LEN};
 use crate::protocol::{
     TRAIN_MAX_SPEED, VEHICLE_DOOR_OPEN, VEHICLE_FLAG_HANDBRAKE, VEHICLE_FLAG_HELD, VEHICLE_FLAG_HOP_JUMP,
@@ -83,6 +93,7 @@ use crate::reliable::{Lanes, MAX_PENDING_RELIABLE, RELIABLE_STALL_LIMIT, Reliabl
 use crate::send::Send;
 use crate::sounds::{SoundEntity, SoundLimit, SoundSpec, Sounds};
 use crate::spawn::SpawnPoint;
+use crate::train_tracks;
 use crate::vehicle_handling;
 use crate::vehicle_models;
 use crate::vehicle_tuning;
@@ -96,10 +107,11 @@ use crate::weapons::{
 };
 use crate::world_elements::MAX_ELEMENTS;
 use crate::world_elements::{
-    Attach, BlipSpec, BuildingRemovalSpec, CheckpointSpec, Entities, GangZoneSpec, LabelSpec, MarkerSpec, SeaWitness,
-    Shown, Viewer, WorldElements, WorldMarkerSpec, reconcile_colshapes,
+    Attach, BlipSpec, BuildingRemovalSpec, CheckpointSpec, Entities, GangZoneSpec, LabelSpec, MarkerSpec,
+    PlayerVisibility, SeaWitness, Shown, Viewer, WorldElements, WorldMarkerSpec, reconcile_colshapes,
 };
 use crate::world_scope::WorldScope;
+use crate::world_weapons::{HeldWorldWeapon, WorldWeaponSpec, WorldWeapons};
 
 mod actor_combat;
 mod auth;
@@ -110,11 +122,15 @@ mod combat;
 mod damage;
 mod deadlines;
 pub(crate) use deadlines::DeathWatch;
-use deadlines::PlayerDeadlines;
+use deadlines::IdDeadlines;
 mod draw_distances;
 mod entity_textures;
 mod hud_pages;
+mod idle;
 pub(crate) use entity_textures::{EntityKey, EntitySurface, SurfaceLayer, TextureTarget};
+#[cfg(test)]
+pub(crate) use idle::INPUT_SETTLE;
+use idle::{InputSample, InputWatch, Lane};
 mod animations;
 pub(crate) use animations::AnimationReplacement;
 mod edit;
@@ -128,6 +144,8 @@ mod model_hours;
 mod model_physics;
 mod player_state;
 mod players;
+mod redirect;
+pub(crate) use redirect::RedirectError;
 pub(crate) mod screens;
 mod streaming;
 mod studio;
@@ -142,13 +160,14 @@ mod towing;
 mod ui;
 mod vehicle_model;
 mod vehicle_table;
-use vehicle_table::VehicleTable;
+use vehicle_table::{Idle, VehicleTable};
 mod vehicles;
 mod viewers;
 use viewers::Viewers;
 mod views;
 mod waypoint;
 mod weapon_rules;
+mod world_weapon_combat;
 
 pub(crate) use actor_combat::*;
 pub(crate) use auth::*;
@@ -174,6 +193,7 @@ pub(crate) use teams::*;
 pub(crate) use towing::*;
 pub(crate) use ui::*;
 pub(crate) use vehicles::*;
+use views::ResourceVehicle;
 pub(crate) use views::ViewError;
 #[cfg(test)]
 pub(crate) use weapon_rules::WEAPON_PROPERTY_REV_GRACE;
@@ -196,7 +216,7 @@ pub(crate) struct Roster {
     viewers: Viewers,
     // The lives the server looks at by a moment, and the players by when the time of their last offer is up.
     deaths: DeathWatch,
-    offer_deadlines: PlayerDeadlines,
+    offer_deadlines: IdDeadlines,
     slot_used: [bool; MAX_PLAYERS],
     // Slots open to connections, `1..=MAX_PLAYERS`: ids are taken lowest first, so every id stays below it.
     max_players: usize,
@@ -210,8 +230,8 @@ pub(crate) struct Roster {
     // What a new connection must prove it knows (`text::password_ok`); None lets everyone in.
     password: Option<String>,
     next_token: u32, // monotonic nonce source; nonzero, unique while this process lives
-    // Server-owned world pickups. Global (not per-player); broadcast to every connection on the
-    // reliable lane and replayed to a newcomer on join. `next_pickup_id` is monotonic 1-based.
+    // Server-owned world pickups, streamed to each player they are shown to (`reconcile_client`).
+    // `next_pickup_id` is monotonic 1-based.
     pickups: Vec<Pickup>,
     next_pickup_id: u32,
     // Server-owned vehicles, streamed per player like pickups. `next_vehicle_id` is 1-based.
@@ -230,6 +250,8 @@ pub(crate) struct Roster {
     driveby_intervals: [u16; DRIVEBY_WEAPON_COUNT],
     // Server-wide open garage doors, bit per garage id; all shut by default.
     garage_doors: u64,
+    // The weather every player sees unless it has its own (ADR 0010).
+    world_weather: u8,
     // Server-wide draw distances of object models, by model (ADR 0085); every client draws the models by them.
     model_draw_distances: BTreeMap<u16, ModelDrawDistance>,
     // Handling profiles of vehicle models in the order they were set (`model_handling`).
@@ -275,6 +297,7 @@ pub(crate) struct Roster {
     actors: Actors,
     effects: Effects,
     sounds: Sounds,
+    world_weapons: WorldWeapons,
     // Whether frames are held to the movement limits: always, but for tests that place a body by its frames to reach
     // some other rule. New players and frames read it.
     strict_checks: bool,
@@ -289,15 +312,16 @@ pub(crate) struct Roster {
     next_menu_id: u32,
     // Monotonic for the same reason: an answer to an offer gone can never match the open one.
     next_offer_id: u32,
+    // And an answer to a replaced move can never match the open one.
+    next_redirect_id: u32,
     // The client parts of the running resources: every connection has their manifests.
     client_resources: Vec<Arc<ClientResource>>,
     // The number each model of a running resource holds: resource, model name, number (ADR 0074).
     resource_models: Vec<(String, String, u16)>,
     // A run, a connection or a player's choice changed what some client should be sent of the runs' looks (ADR 0081).
     looks_changed: bool,
-    // The base and the own tuning of each running resource vehicle model (ADR 0079), by number; object models are in
-    // `objects`.
-    resource_vehicles: std::collections::HashMap<u16, (u16, std::sync::Arc<crate::vehicle_tuning::ModelTuning>)>,
+    // Each running resource vehicle model (ADR 0079), by number; object models are in `objects`.
+    resource_vehicles: std::collections::HashMap<u16, ResourceVehicle>,
     // The base skin of each running resource ped model (ADR 0080), by number.
     resource_peds: std::collections::HashMap<u16, u16>,
     // The clothing items of the running resources and their numbers (ADR 0086).
@@ -375,18 +399,19 @@ fn rtt_wire_ms(rtt: Option<Duration>) -> u16 {
 }
 
 impl Roster {
-    /// The world's own step, once per tick: due pickups come back, crossings and waypoints are told, objects move, timed
+    /// The world's own step, once per tick: due pickups come back, vehicles idle for their respawn delay respawn, crossings and waypoints are told, objects move, timed
     /// actor animations end, the streaming of the viewers of `part` follows all of it and spawn grants held for their
     /// floor go out; static pickup latches clear for players who left; a running clock is resynced to everyone every
     /// `CLOCK_RESYNC_INTERVAL`.
     pub(crate) fn step_world(&mut self, clock: &ClockPolicy, part: TickPart) -> Vec<Send> {
         self.reactivate_due_pickups();
+        let mut sends = self.respawn_idle_vehicles();
         self.update_all_crossings();
         self.tell_waypoints();
         self.advance_objects();
         self.expire_actor_anims();
         self.effects.expire(self.now);
-        let mut sends = self.stream_changes(part);
+        sends.extend(self.stream_changes(part));
         let now = self.now;
         self.reconcile_screens(now, &mut sends);
         self.reconcile_huds(now, &mut sends);
@@ -415,7 +440,7 @@ impl Roster {
             clients: Clients::default(),
             viewers: Viewers::default(),
             deaths: DeathWatch::default(),
-            offer_deadlines: PlayerDeadlines::default(),
+            offer_deadlines: IdDeadlines::default(),
             pending: HashMap::new(),
             auth_providers: Vec::new(),
             lanes: Lanes::default(),
@@ -437,6 +462,7 @@ impl Roster {
             player_list_scope: PlayerListScope::default(),
             driveby_intervals: [DRIVEBY_ON_FOOT; DRIVEBY_WEAPON_COUNT],
             garage_doors: 0,
+            world_weather: DEFAULT_WEATHER,
             model_draw_distances: BTreeMap::new(),
             model_handlings: Vec::new(),
             model_hours: Vec::new(),
@@ -463,6 +489,7 @@ impl Roster {
             actors: Actors::default(),
             effects: Effects::default(),
             sounds: Sounds::default(),
+            world_weapons: WorldWeapons::default(),
             strict_checks: !cfg!(test),
             colshapes: Colshapes::new(),
             teams: BTreeMap::new(),
@@ -471,6 +498,7 @@ impl Roster {
             next_dialog_id: 1,
             next_menu_id: 1,
             next_offer_id: 1,
+            next_redirect_id: 1,
             client_resources: Vec::new(),
             resource_models: Vec::new(),
             looks_changed: false,
@@ -775,6 +803,8 @@ impl Roster {
                 keepalive: None,
                 credential: None,
                 binding,
+                account: None,
+                roles_confirmed: false,
             },
             player: PlayerState {
                 id,
@@ -797,7 +827,9 @@ impl Roster {
                 deaths: self.deaths.clone(),
                 death_watched: None,
                 death_fence: None,
-                carrier_scan: None,
+                carrier: None,
+                carrier_speed: 0.0,
+                boarded: None,
                 blow_claim: None,
                 loss_at: None,
                 blown_at: None,
@@ -824,6 +856,7 @@ impl Roster {
                 on_fire: false,
                 pause_edge_at: None,
                 last_frame_at: None,
+                input: InputWatch::new(self.now),
                 fire_edge_at: None,
                 ignite_sent: false,
                 last_sync_seq: None,
@@ -850,7 +883,7 @@ impl Roster {
                 spawn_pending: true, // connect ped owes a spawn edge, fired on its first alive PlayerSync
                 skills: skills_for(id),
                 previous_skills: None,
-                streamed: HashSet::new(),
+                streamed: HashMap::new(),
                 streamed_vehicles: IdSet::default(),
                 streamed_players: PlayerSet::default(),
                 paced_frames: IdMap::default(),
@@ -881,6 +914,7 @@ impl Roster {
                 headless: false,
                 hidden: false,
                 frozen: false,
+                disabled_controls: 0,
                 frozen_by_mode: false,
                 camera: Camera::Own,
                 camera_move: None,
@@ -889,8 +923,12 @@ impl Roster {
                 freeze_anchor: [0.0; 3],
                 team: None,
                 damage_group: NO_DAMAGE_GROUP,
+                damage_proof: DamageProof::default(),
+                vehicle_proof_removals: VehicleProofRemovals::default(),
                 special_action: SPECIAL_ACTION_NONE,
                 special_rev: 0,
+                special_uses: 0,
+                special_use_at: None,
                 special_sent: false,
                 own_gravity: None,
                 gravity: DEFAULT_GRAVITY,
@@ -903,6 +941,8 @@ impl Roster {
                 stamina: MAX_PLAYER_STAT,
                 lung_capacity: MAX_PLAYER_STAT,
                 world_bounds: None,
+                own_time: None,
+                own_weather: None,
                 anim: None,                         // nothing playing on a fresh connect
                 weapons: [None; WEAPON_SLOT_COUNT], // fresh connect is weaponless (the spawn baseline)
                 armed_weapon: 0,
@@ -921,11 +961,13 @@ impl Roster {
             passive_table: None,
             menu: None,
             offer: None,
+            redirect: None,
             waypoint: None,
             waypoint_told: None,
             shown_elements: Shown::default(),
             shown_objects: HashMap::new(),
             shown_actors: HashMap::new(),
+            shown_world_weapons: HashMap::new(),
             shown_effects: HashSet::new(),
             shown_sounds: HashSet::new(),
             sent_textures: HashMap::new(),
@@ -1040,6 +1082,7 @@ impl Roster {
                     player: PlayerId(id),
                     killer: ctx.killer.map(PlayerId),
                     actor: ctx.actor.map(ActorId),
+                    world_weapon: ctx.world_weapon.map(WorldWeaponId),
                     weapon: ctx.weapon,
                     body_part: ctx.body_part,
                 }),
@@ -1083,7 +1126,9 @@ impl Roster {
         self.objects.forget_player(id);
         self.colshapes.forget_player(id);
         self.forget_player_latches(id);
+        self.forget_player_pickups(id);
         self.actors.forget_player(id);
+        self.world_weapons.forget_player(id);
         self.effects.forget(Attach::Player(id));
         self.sounds.forget_player(id);
         self.drop_entity_surfaces(EntityKey::Player(id));
@@ -1108,10 +1153,10 @@ impl Roster {
         // A departed player's seat is free again; no occupancy broadcast — the PlayerLeave every
         // client receives retires the occupant itself.
         if let Some((vehicle, seat)) = self.vehicles.seat_of(id) {
-            self.vehicles.set_occupant(vehicle, seat, None);
+            self.vehicles.set_occupant(vehicle, seat, None, self.now);
         }
         if let Some(rc) = self.vehicles.remote_of(id) {
-            self.vehicles.set_remote(rc, None);
+            self.vehicles.set_remote(rc, None, self.now);
         }
         for v in self.vehicles.iter_mut() {
             if v.last_driver == Some(id) {
@@ -1315,6 +1360,16 @@ impl Roster {
         self.clients.values().map(|c| c.player.summary(self.now)).collect()
     }
 
+    /// Where each spawned player stands, as (id, latest frame position, world scope), without the rest of a summary.
+    /// Order is unspecified.
+    pub(crate) fn spawned_player_positions(&self) -> impl Iterator<Item = (u32, [f32; 3], WorldScope)> + '_ {
+        self.clients
+            .values()
+            .map(|c| &c.player)
+            .filter(|p| p.is_spawned())
+            .map(|p| (p.id, p.last_pos(), p.scope))
+    }
+
     /// Read-only summary of one player by id (facade lookup), or None if no such id is connected.
     pub(crate) fn player_summary(&self, id: u32) -> Option<PlayerSummary> {
         self.clients.by_id(id).map(|c| c.player.summary(self.now))
@@ -1375,6 +1430,17 @@ impl Roster {
 
     pub(crate) fn player_frozen(&self, id: u32) -> bool {
         self.clients.by_id(id).is_some_and(|c| c.player.frozen)
+    }
+
+    /// Whether player `id` may not use any of `controls` (`CONTROL_*`).
+    pub(crate) fn player_control_disabled(&self, id: u32, controls: u16) -> bool {
+        self.clients
+            .by_id(id)
+            .is_some_and(|c| c.player.control_disabled(controls))
+    }
+
+    pub(crate) fn player_cuffed(&self, id: u32) -> bool {
+        self.clients.by_id(id).is_some_and(|c| c.player.cuffed())
     }
 
     fn player_inactive(&self, id: u32) -> bool {

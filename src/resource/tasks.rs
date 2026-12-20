@@ -1,6 +1,8 @@
 //! Tasks (`dlmp.async`, ADR 0068): coroutines the server owns. A task suspends on the ticket of the request it queued,
 //! and the server resumes it with the answer, as a callback of its own. The resource has no way to resume one itself.
 
+use std::net::IpAddr;
+
 use mlua::thread::ThreadStatus;
 use mlua::{Function, Lua, MultiValue, Table, Thread, Value};
 use tracing::warn;
@@ -8,7 +10,7 @@ use tracing::warn;
 use super::actions::{self, fail, ok_true};
 use super::dispatch::{self, SharedDispatch, Watchdog, WatchdogScope};
 use super::lua_time::{Call, CallKind};
-use super::registry::SharedRegistries;
+use super::registry::{IssuerBinding, SharedRegistries};
 use super::{AUTH_FAILED_TEXT, ResourceId};
 use crate::sdk::PlayerId;
 
@@ -28,6 +30,11 @@ pub(crate) struct TaskEntry {
     /// The waiting connection the task signs in: an error that ends the task turns the connection away, and the end of
     /// the connection without a decision drops the task.
     pub pending: Option<PendingKey>,
+    /// The request whose handler started the task: `dlmp.issuer()` in it returns that request's issuer (ADR 0132).
+    pub issuer: Option<IssuerBinding>,
+    /// The address of the auth request whose handler started the task: its password jobs count toward that address's
+    /// share after a wait too.
+    pub address: Option<IpAddr>,
 }
 
 /// The resource a task runs for, and the server wiring a segment needs.
@@ -98,17 +105,27 @@ pub(crate) fn install(
                 let Value::Function(f) = f else {
                     return Err(mlua::Error::RuntimeError("dlmp.async needs a function".into()));
                 };
+                // A task that runs now, such as the one starting this, waits next and counts already.
                 let waiting = {
                     let reg = owner.registries.borrow();
-                    reg.tasks.iter().filter(|t| t.resource == owner.resource).count()
+                    let running = reg.running_tasks.iter().filter(|&&r| r == owner.resource).count();
+                    reg.tasks.iter().filter(|t| t.resource == owner.resource).count() + running
                 };
                 if waiting >= MAX_TASKS {
                     return fail(lua, &format!("{MAX_TASKS} tasks are already waiting"));
                 }
                 let thread = lua.create_thread(body.clone())?;
-                let pending = match owner.registries.borrow().task_binding {
-                    Some((resource, pending)) if resource == owner.resource => Some(pending),
-                    _ => None,
+                let (pending, issuer, address) = {
+                    let reg = owner.registries.borrow();
+                    let pending = match reg.task_binding {
+                        Some((resource, pending)) if resource == owner.resource => Some(pending),
+                        _ => None,
+                    };
+                    let issuer = match &reg.issuer_binding {
+                        Some((resource, binding)) if *resource == owner.resource => Some(binding.clone()),
+                        _ => None,
+                    };
+                    (pending, issuer, reg.auth_address)
                 };
                 // The hook stays on the thread across its waits, so a resume sets none: setting one allocates in the
                 // VM and could fail the answer near the memory limit. A task without the hook must not run.
@@ -118,7 +135,7 @@ pub(crate) fn install(
                         let scope = owner.watchdog.arm_within();
                         let mut call = MultiValue::from_vec(vec![Value::Function(f.clone())]);
                         call.extend(args);
-                        run(&owner, &scope, thread, f, call, pending);
+                        run(&owner, &scope, thread, f, call, (pending, issuer, address));
                     }
                     Err(e) => failed(&owner, pending, &e.to_string()),
                 }
@@ -175,22 +192,34 @@ stack traceback:",
     message
 }
 
-/// Runs `thread`, the task of `func`, with `args` until it suspends or ends, within the deadline `scope` armed. A
-/// suspended task is kept with its ticket; one that failed or ran past the deadline is logged, and the connection it
-/// signs in is turned away.
+/// Runs `thread`, the task of `func`, with `args` until it suspends or ends, within the deadline `scope` armed, with the
+/// connection it signs in, the request whose issuer it acts for and the address of the auth request that started it. A suspended task is kept with its ticket; one that
+/// failed or ran past the deadline is logged, and the connection it signs in is turned away.
 pub(crate) fn run(
     owner: &Owner,
     scope: &WatchdogScope<'_>,
     thread: Thread,
     func: Function,
     args: MultiValue,
-    pending: Option<PendingKey>,
+    (pending, issuer, address): (Option<PendingKey>, Option<IssuerBinding>, Option<IpAddr>),
 ) {
     let binding = pending.map(|p| (owner.resource, p));
-    let outer = std::mem::replace(&mut owner.registries.borrow_mut().task_binding, binding);
+    let (outer, outer_issuer, outer_address) = {
+        let mut reg = owner.registries.borrow_mut();
+        let issuer = issuer.clone().map(|b| (owner.resource, b));
+        (
+            std::mem::replace(&mut reg.task_binding, binding),
+            std::mem::replace(&mut reg.issuer_binding, issuer),
+            std::mem::replace(&mut reg.auth_address, address),
+        )
+    };
+    owner.registries.borrow_mut().running_tasks.push(owner.resource);
     let result = thread.resume::<MultiValue>(args);
     let signs_in = {
         let mut reg = owner.registries.borrow_mut();
+        reg.running_tasks.pop();
+        reg.issuer_binding = outer_issuer;
+        reg.auth_address = outer_address;
         let signs_in = reg.task_binding.is_some();
         // A decision in this segment also ends the binding of the code that started the task, for the same connection.
         reg.task_binding = match outer {
@@ -217,6 +246,8 @@ pub(crate) fn run(
                 func,
                 ticket: ticket as u64,
                 pending,
+                issuer,
+                address,
             }),
             _ => failed(owner, pending, "the task suspended without a request"),
         },
@@ -246,7 +277,14 @@ pub(crate) fn resume(owner: &Owner, task: TaskEntry, answer: mlua::Result<MultiV
     let func = task.func.clone();
     let scope = owner.watchdog.arm(Call::new(CallKind::Task, waited, &func));
     match answer {
-        Ok(args) => run(owner, &scope, task.thread, task.func, args, task.pending),
+        Ok(args) => run(
+            owner,
+            &scope,
+            task.thread,
+            task.func,
+            args,
+            (task.pending, task.issuer, task.address),
+        ),
         Err(e) => failed(owner, task.pending, &e.to_string()),
     }
 }
@@ -270,6 +308,7 @@ pub(crate) fn drop_signing_in(registries: &SharedRegistries, pending: PendingKey
             .into_iter()
             .partition(|t| t.pending == Some(pending));
         reg.tasks = kept;
+        reg.sleeps.retain(|s| !gone.iter().any(|t| t.ticket == s.ticket));
         gone
     };
     drop(gone);

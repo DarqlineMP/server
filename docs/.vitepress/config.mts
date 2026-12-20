@@ -23,7 +23,9 @@ const guide: DefaultTheme.SidebarItem[] = [
   { text: 'Get started', items: ['/start/', '/start/first-resource'].map(page) },
   {
     text: 'Server',
-    items: ['/server/', '/server/configuration', '/server/remote-console', '/server/listing'].map(page),
+    items: ['/server/', '/server/configuration', '/server/roles', '/server/remote-console', '/server/listing'].map(
+      page,
+    ),
   },
   {
     text: 'Scripting',

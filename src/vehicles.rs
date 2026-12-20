@@ -14,6 +14,8 @@ pub struct VehicleSpec {
     pub variant: Option<VehicleVariant>,
     /// Its dirt level, 0 ..= `MAX_VEHICLE_DIRT`; None picks one at random, as the game does.
     pub dirt: Option<u8>,
+    /// Whether it starts damage-proof (ADR 0134).
+    pub damage_proof: bool,
 }
 
 /// The extras a vehicle shows, the same on every client: two of its model's alternative parts (the frames `extra1` ..

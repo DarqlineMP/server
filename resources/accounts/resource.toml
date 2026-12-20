@@ -4,10 +4,11 @@ type = "library"
 [server]
 scripts = ["server.lua"]
 exports = ["account_id"]
+events = ["login", "logout"]
 
 [storage.migrations]
-sqlite = ["migrations/sqlite/001_accounts.sql"]
-postgres = ["migrations/postgres/001_accounts.sql"]
+sqlite = ["migrations/sqlite/001_accounts.sql", "migrations/sqlite/002_account_keys.sql"]
+postgres = ["migrations/postgres/001_accounts.sql", "migrations/postgres/002_account_keys.sql"]
 # One schema for both products.
-mysql = ["migrations/mysql/001_accounts.sql"]
-mariadb = ["migrations/mysql/001_accounts.sql"]
+mysql = ["migrations/mysql/001_accounts.sql", "migrations/mysql/002_account_keys.sql"]
+mariadb = ["migrations/mysql/001_accounts.sql", "migrations/mysql/002_account_keys.sql"]

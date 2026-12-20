@@ -4,6 +4,9 @@ type = "gamemode"
 [server]
 scripts = ["server.lua"]
 dependencies = ["accounts"]
+# What roles in server.toml grant as "demo:<right>": bans for a time, for good and by address, lifting them, and the list
+# of bans with their addresses.
+rights = ["ban", "ban_permanent", "ban_ip", "unban", "bans"]
 
 [storage.migrations]
 sqlite = ["migrations/sqlite/001_records.sql"]

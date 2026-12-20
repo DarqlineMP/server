@@ -1,19 +1,21 @@
-//! Handles of pickups, objects, actors, effects and sounds.
+//! Handles of pickups, objects, actors, world weapons, effects and sounds.
 
-use mlua::{AnyUserData, IntoLuaMulti, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value};
+use mlua::{AnyUserData, IntoLua, IntoLuaMulti, Lua, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value};
 
 use crate::resource::actions;
 use crate::resource::args;
 use crate::resource::dispatch::{self, SharedDispatch};
 use crate::roster::EntityKey;
 use crate::sdk::{
-    ActorAimTarget, ActorId, EffectId, ObjectId, ObjectParentId, PickupId, SoundEntity, SoundId, StreamSource,
+    ActorAimTarget, ActorId, EffectId, ObjectAttachment, ObjectId, ObjectMovement, ObjectParentId, PickupId,
+    SoundEntity, SoundId, StreamSource, WorldWeaponAimTarget, WorldWeaponId,
 };
 
 use super::players::{LuaPlayer, player_arg};
 use super::vehicles::{LuaVehicle, vehicle_arg};
 
-/// `pickup:id()`, `pickup:set_position(x, y, z)`; `nil, err` once gone.
+/// `pickup:id()`, `pickup:position()`, `pickup:is_shown_to(player)`, `pickup:set_position(x, y, z)`,
+/// `pickup:show(player?)`, `pickup:hide(player?)`; `nil, err` once gone.
 pub(crate) struct LuaPickup {
     pub id: PickupId,
     pub ctx: SharedDispatch,
@@ -26,13 +28,36 @@ impl UserData for LuaPickup {
         });
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(format!("pickup:{}", this.id.0)));
         methods.add_method("id", |_, this, ()| Ok(this.id.0));
+        methods.add_method("position", |lua, this, ()| {
+            super::read_live(
+                lua,
+                &this.ctx,
+                ("pickup", this.id.0),
+                |api| api.pickup(this.id),
+                |p| (p.pos[0], p.pos[1], p.pos[2]),
+            )
+        });
+        methods.add_method("is_shown_to", |lua, this, player: AnyUserData| {
+            let player = player_arg(&player)?;
+            match dispatch::read(&this.ctx, |api| api.pickup_shown(this.id, player))? {
+                Ok(shown) => shown.into_lua_multi(lua),
+                Err(e) => (Value::Nil, e.to_string()).into_lua_multi(lua),
+            }
+        });
         methods.add_method("set_position", |lua, this, (x, y, z): (f32, f32, f32)| {
             actions::act(lua, &this.ctx, |api| api.set_pickup_position(this.id, [x, y, z]))
         });
+        for (name, visible) in [("show", true), ("hide", false)] {
+            methods.add_method(name, move |lua, this, player: Option<AnyUserData>| {
+                let player = player.map(|ud| player_arg(&ud)).transpose()?;
+                actions::act(lua, &this.ctx, |api| api.set_pickup_visible(this.id, player, visible))
+            });
+        }
     }
 }
 
-/// `object:id()`, `object:model()`, `object:position()`, `object:rotation()`, `object:is_moving()`,
+/// `object:id()`, `object:model()`, `object:position()`, `object:rotation()`, `object:is_moving()`, `object:movement()`,
+/// `object:attachment()`,
 /// `object:set_position(x, y, z)`, `object:set_rotation(rx, ry, rz)`, `object:move(x, y, z, duration_ms, rx?, ry?, rz?)`, `object:stop()`,
 /// `object:attach(parent, x?, y?, z?, rx?, ry?, rz?)`, `object:detach()`; reads and actions are `nil, err` once gone.
 /// The position and rotation are relative to the parent while attached.
@@ -97,6 +122,24 @@ impl UserData for LuaObject {
                 Some(moving) => moving.into_lua_multi(lua),
                 None => (Value::Nil, format!("object {} not found", this.id.0)).into_lua_multi(lua),
             }
+        });
+        methods.add_method("movement", |lua, this, ()| {
+            super::read_live(
+                lua,
+                &this.ctx,
+                ("object", this.id.0),
+                |api| api.object_movement(this.id),
+                |m| m.map(MovementTable),
+            )
+        });
+        methods.add_method("attachment", |lua, this, ()| {
+            super::read_live(
+                lua,
+                &this.ctx,
+                ("object", this.id.0),
+                |api| api.object_attachment(this.id),
+                |a| a.map(|a| AttachmentTable(a, this.ctx.clone())),
+            )
         });
         methods.add_method("is_broken", |lua, this, ()| {
             match dispatch::read(&this.ctx, |api| api.object_broken(this.id))? {
@@ -225,6 +268,61 @@ impl UserData for LuaObject {
         methods.add_method("detach", |lua, this, ()| {
             actions::act(lua, &this.ctx, |api| api.detach_object(this.id).map(|(_, v)| v))
         });
+    }
+}
+
+/// `object:movement()`: `{ x, y, z, rx, ry, rz, speed }`, where the movement ends and its speed in m/s.
+struct MovementTable(ObjectMovement);
+
+impl IntoLua for MovementTable {
+    fn into_lua(self, lua: &Lua) -> mlua::Result<Value> {
+        let ObjectMovement {
+            target,
+            rotation,
+            speed,
+        } = self.0;
+        let t = lua.create_table()?;
+        for (key, value) in ["x", "y", "z"].into_iter().zip(target) {
+            t.set(key, value)?;
+        }
+        for (key, value) in ["rx", "ry", "rz"].into_iter().zip(rotation) {
+            t.set(key, value)?;
+        }
+        t.set("speed", speed)?;
+        Ok(Value::Table(t))
+    }
+}
+
+/// `object:attachment()`: `{ parent, bone?, x, y, z, rx, ry, rz }`, the offset and rotation relative to the parent or bone.
+struct AttachmentTable(ObjectAttachment, SharedDispatch);
+
+impl IntoLua for AttachmentTable {
+    fn into_lua(self, lua: &Lua) -> mlua::Result<Value> {
+        let AttachmentTable(
+            ObjectAttachment {
+                parent,
+                offset,
+                rotation,
+            },
+            ctx,
+        ) = self;
+        let t = lua.create_table()?;
+        match parent {
+            ObjectParentId::Player(id) => t.set("parent", LuaPlayer::new(id, &ctx))?,
+            ObjectParentId::PlayerBone(id, bone) => {
+                t.set("parent", LuaPlayer::new(id, &ctx))?;
+                t.set("bone", bone.name())?;
+            }
+            ObjectParentId::Vehicle(id) => t.set("parent", LuaVehicle { id, ctx })?,
+            ObjectParentId::Object(id) => t.set("parent", LuaObject { id, ctx })?,
+        }
+        for (key, value) in ["x", "y", "z"].into_iter().zip(offset) {
+            t.set(key, value)?;
+        }
+        for (key, value) in ["rx", "ry", "rz"].into_iter().zip(rotation) {
+            t.set(key, value)?;
+        }
+        Ok(Value::Table(t))
     }
 }
 
@@ -601,6 +699,129 @@ pub(crate) fn effect_arg(ud: &AnyUserData) -> mlua::Result<EffectId> {
     ud.borrow::<LuaEffect>()
         .map(|e| e.id)
         .map_err(|_| mlua::Error::RuntimeError("expected an effect handle".into()))
+}
+
+/// `weapon:id()`, `weapon:weapon()`, `weapon:position()`, `weapon:rotation()`, `weapon:set_position(x, y, z)`,
+/// `weapon:set_rotation(rx, ry, rz)`, `weapon:aim_at(player | vehicle | x, y, z)`, `weapon:stop_aiming()`,
+/// `weapon:aim_target()`, `weapon:set_firing(on)`, `weapon:is_firing()`, `weapon:fire()`, `weapon:fire_interval()`,
+/// `weapon:set_fire_interval(ms | nil)`; reads and actions are `nil, err` once gone.
+pub(crate) struct LuaWorldWeapon {
+    pub id: WorldWeaponId,
+    pub ctx: SharedDispatch,
+}
+
+impl LuaWorldWeapon {
+    fn gone(&self, lua: &mlua::Lua) -> mlua::Result<MultiValue> {
+        (Value::Nil, format!("weapon {} not found", self.id.0)).into_lua_multi(lua)
+    }
+}
+
+impl UserData for LuaWorldWeapon {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other
+                .borrow::<LuaWorldWeapon>()
+                .map(|w| w.id == this.id)
+                .unwrap_or(false))
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(format!("weapon:{}", this.id.0)));
+        methods.add_method("id", |_, this, ()| Ok(this.id.0));
+        methods.add_method("weapon", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.world_weapon(this.id))? {
+                Some(w) => w.weapon.into_lua_multi(lua),
+                None => this.gone(lua),
+            }
+        });
+        methods.add_method("position", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.world_weapon(this.id))? {
+                Some(w) => (w.pos[0], w.pos[1], w.pos[2]).into_lua_multi(lua),
+                None => this.gone(lua),
+            }
+        });
+        methods.add_method("rotation", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.world_weapon(this.id))? {
+                Some(w) => (w.rot[0], w.rot[1], w.rot[2]).into_lua_multi(lua),
+                None => this.gone(lua),
+            }
+        });
+        methods.add_method("set_position", |lua, this, (x, y, z): (f32, f32, f32)| {
+            actions::act(lua, &this.ctx, |api| api.set_world_weapon_position(this.id, [x, y, z]))
+        });
+        methods.add_method("set_rotation", |lua, this, (rx, ry, rz): (f32, f32, f32)| {
+            actions::act(lua, &this.ctx, |api| {
+                api.set_world_weapon_rotation(this.id, [rx, ry, rz])
+            })
+        });
+        // aim_at(player), aim_at(vehicle) or aim_at(x, y, z).
+        methods.add_method("aim_at", |lua, this, args: MultiValue| {
+            let target = match args.front() {
+                Some(Value::UserData(ud)) => match (player_arg(ud), vehicle_arg(ud)) {
+                    (Ok(player), _) => WorldWeaponAimTarget::Player(player),
+                    (_, Ok(vehicle)) => WorldWeaponAimTarget::Vehicle(vehicle),
+                    _ => {
+                        return Err(mlua::Error::RuntimeError(
+                            "expected a player, a vehicle or x, y, z".into(),
+                        ));
+                    }
+                },
+                _ => {
+                    let (x, y, z): (f32, f32, f32) = mlua::FromLuaMulti::from_lua_multi(args, lua)?;
+                    WorldWeaponAimTarget::Point([x, y, z])
+                }
+            };
+            actions::act(lua, &this.ctx, |api| api.set_world_weapon_aim(this.id, Some(target)))
+        });
+        methods.add_method("stop_aiming", |lua, this, ()| {
+            actions::act(lua, &this.ctx, |api| api.set_world_weapon_aim(this.id, None))
+        });
+        // A player or vehicle handle, or x, y, z; nil for none; nil, err when the weapon is gone.
+        methods.add_method("aim_target", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.world_weapon(this.id))? {
+                Some(w) => match w.aim {
+                    Some(WorldWeaponAimTarget::Player(player)) => {
+                        Value::UserData(lua.create_userdata(LuaPlayer::new(player, &this.ctx))?).into_lua_multi(lua)
+                    }
+                    Some(WorldWeaponAimTarget::Vehicle(vehicle)) => {
+                        Value::UserData(lua.create_userdata(LuaVehicle {
+                            id: vehicle,
+                            ctx: this.ctx.clone(),
+                        })?)
+                        .into_lua_multi(lua)
+                    }
+                    Some(WorldWeaponAimTarget::Point(p)) => (p[0], p[1], p[2]).into_lua_multi(lua),
+                    None => Value::Nil.into_lua_multi(lua),
+                },
+                None => this.gone(lua),
+            }
+        });
+        methods.add_method("set_firing", |lua, this, firing: bool| {
+            actions::act(lua, &this.ctx, |api| api.set_world_weapon_firing(this.id, firing))
+        });
+        methods.add_method("is_firing", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.world_weapon(this.id))? {
+                Some(w) => w.firing.into_lua_multi(lua),
+                None => this.gone(lua),
+            }
+        });
+        methods.add_method("fire", |lua, this, ()| {
+            actions::act(lua, &this.ctx, |api| api.fire_world_weapon(this.id))
+        });
+        methods.add_method("fire_interval", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.world_weapon(this.id))? {
+                Some(w) => w.interval_ms.into_lua_multi(lua),
+                None => this.gone(lua),
+            }
+        });
+        methods.add_method("set_fire_interval", |lua, this, ms: Option<u32>| {
+            actions::act(lua, &this.ctx, |api| api.set_world_weapon_interval(this.id, ms))
+        });
+    }
+}
+
+pub(crate) fn world_weapon_arg(ud: &AnyUserData) -> mlua::Result<WorldWeaponId> {
+    ud.borrow::<LuaWorldWeapon>()
+        .map(|w| w.id)
+        .map_err(|_| mlua::Error::RuntimeError("expected a weapon handle".into()))
 }
 
 pub(crate) fn actor_arg(ud: &AnyUserData) -> mlua::Result<ActorId> {

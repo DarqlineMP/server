@@ -76,6 +76,7 @@ fn car_spec(pos: [f32; 3]) -> VehicleSpec {
         clockwise: false,
         variant: None,
         dirt: None,
+        damage_proof: false,
     }
 }
 

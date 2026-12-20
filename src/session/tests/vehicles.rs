@@ -17,6 +17,7 @@ fn an_rc_tigers_minigun_fires_for_its_remote_driver_only() {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0
@@ -298,6 +299,7 @@ fn a_turret_and_a_water_cannon_reach_others_only_from_their_models() {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0
@@ -987,6 +989,7 @@ fn vehicle_enter_is_validated_and_broadcast_to_streamed_players() {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0
@@ -1039,27 +1042,11 @@ fn a_train_derails_from_its_drivers_frame_only_at_speed() {
     let mut s = session();
     join(&mut s, addr(1)); // id 0, the driver
     let _tok_b = join(&mut s, addr(2)).token; // id 1, an observer
-    let pos = s.api().spawn_point().pos;
-    let (VehicleId(train), _) = s
-        .api()
-        .add_vehicle_scoped(
-            crate::vehicles::VehicleSpec {
-                model: 538,
-                pos,
-                heading: 0.0,
-                colors: [1, 1],
-                clockwise: true,
-                variant: None,
-                dirt: None,
-            },
-            WorldScope::default(),
-        )
-        .expect("valid vehicle");
-    s.tick();
+    let train = train_at_station(&mut s, 538, &[addr(1), addr(2)]);
     enter(&mut s, addr(1), 1, train, 0);
     let rail = |speed: f32, derailed: bool| {
-        let mut st = driving_state(pos);
-        (st.rail, st.rail_speed, st.track) = (850.0, speed, 1);
+        let mut st = on_rails(STATION_RAIL, 0);
+        st.rail_speed = speed;
         st.flags = if derailed { VEHICLE_FLAG_DERAILED } else { 0 };
         st
     };
@@ -1069,7 +1056,7 @@ fn a_train_derails_from_its_drivers_frame_only_at_speed() {
     let sends = vehicle_frame(&mut s, addr(1), train, rail(0.5, true));
     assert!(train_states(&sends).is_empty());
     assert_eq!(relayed_state(&sends).flags & VEHICLE_FLAG_DERAILED, 0);
-    assert_eq!(relayed_state(&sends).rail, 850.0);
+    assert_eq!(relayed_state(&sends).rail, STATION_RAIL);
     assert!(!derailed(&mut s));
     assert_eq!(
         s.api().vehicle(VehicleId(train)).unwrap().train.unwrap().speed_kmh,
@@ -1104,6 +1091,15 @@ fn a_train_derails_from_its_drivers_frame_only_at_speed() {
     fast = rail(0.5, false);
     fast.track = 4;
     assert!(vehicle_frame(&mut s, addr(1), train, fast).is_empty());
+    // On its rails, a train stands where its track puts it for its distance.
+    s.api().set_train_derailed(VehicleId(train), false).unwrap();
+    let mut elsewhere = rail(0.5, false);
+    elsewhere.rail += 500.0;
+    assert!(vehicle_frame(&mut s, addr(1), train, elsewhere).is_empty());
+    elsewhere.track = 0;
+    elsewhere.rail = STATION_RAIL;
+    assert!(vehicle_frame(&mut s, addr(1), train, elsewhere).is_empty());
+    assert!(!vehicle_frame(&mut s, addr(1), train, rail(0.5, false)).is_empty());
 }
 
 #[test]
@@ -1122,6 +1118,7 @@ fn a_train_never_blows_up_or_drowns() {
                 clockwise: true,
                 variant: None,
                 dirt: None,
+                damage_proof: false,
             },
             WorldScope::default(),
         )
@@ -1168,6 +1165,7 @@ fn nobody_fires_from_a_train() {
                 clockwise: true,
                 variant: None,
                 dirt: None,
+                damage_proof: false,
             },
             WorldScope::default(),
         )
@@ -1196,6 +1194,7 @@ fn a_train_seats_its_carriages_along_its_length() {
                 clockwise: true,
                 variant: None,
                 dirt: None,
+                damage_proof: false,
             },
             WorldScope::default(),
         )
@@ -1235,31 +1234,15 @@ fn only_its_driver_derails_a_train() {
     let mut s = session();
     join(&mut s, addr(1)); // id 0
     join(&mut s, addr(2)); // id 1
-    let pos = s.api().spawn_point().pos;
-    let (VehicleId(train), _) = s
-        .api()
-        .add_vehicle_scoped(
-            crate::vehicles::VehicleSpec {
-                model: 538,
-                pos,
-                heading: 0.0,
-                colors: [1, 1],
-                clockwise: true,
-                variant: None,
-                dirt: None,
-            },
-            WorldScope::default(),
-        )
-        .expect("valid vehicle");
-    s.tick();
+    let train = train_at_station(&mut s, 538, &[addr(1), addr(2)]);
     let syncer = s
         .api()
         .vehicle_syncer(VehicleId(train))
         .map(|p| p.0)
         .expect("an empty train near players has a syncer");
     let rail = |speed: f32, derailed: bool| {
-        let mut st = driving_state(pos);
-        (st.rail, st.rail_speed, st.track) = (850.0, speed, 1);
+        let mut st = on_rails(STATION_RAIL, 0);
+        st.rail_speed = speed;
         st.flags = if derailed { VEHICLE_FLAG_DERAILED } else { 0 };
         st
     };
@@ -1271,6 +1254,292 @@ fn only_its_driver_derails_a_train() {
     assert!(
         !s.api().vehicle(VehicleId(train)).unwrap().train.unwrap().derailed,
         "the syncer of an empty train"
+    );
+    // Nor does its copy, off its rails, tell where on its track the train is.
+    let mut off = rail(0.0, true);
+    off.rail = STATION_RAIL + 300.0;
+    vehicle_frame(&mut s, addr(syncer as u16 + 1), train, off);
+    assert_eq!(
+        s.api().vehicle(VehicleId(train)).unwrap().train.unwrap().position,
+        Some(STATION_RAIL)
+    );
+}
+
+#[test]
+fn a_derail_the_server_refuses_frees_no_position_from_the_track() {
+    use crate::protocol::VEHICLE_FLAG_DERAILED;
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    join(&mut s, addr(2)); // id 1
+    let train = train_at_station(&mut s, 538, &[addr(1), addr(2)]);
+    let syncer = s
+        .api()
+        .vehicle_syncer(VehicleId(train))
+        .map(|p| p.0)
+        .expect("an empty train near players has a syncer");
+    let lifted = |derailed: bool| {
+        let mut st = on_rails(STATION_RAIL, 0);
+        st.rail_speed = 1.2;
+        st.flags = if derailed { VEHICLE_FLAG_DERAILED } else { 0 };
+        st.pos[2] += 40.0;
+        st
+    };
+    let pos = |s: &mut Session| s.api().vehicle(VehicleId(train)).unwrap().pos;
+    vehicle_frame(&mut s, addr(syncer as u16 + 1), train, on_rails(STATION_RAIL, 0));
+    let at = pos(&mut s);
+
+    // The syncer of the empty train derails nothing, so its frame off the track is dropped like one without the bit.
+    let sends = vehicle_frame(&mut s, addr(syncer as u16 + 1), train, lifted(true));
+    assert!(sends.is_empty(), "the syncer's frame off the track is dropped");
+    assert_eq!(pos(&mut s), at);
+
+    // The driver of a train the gamemode keeps on its rails: the same.
+    enter(&mut s, addr(1), 1, train, 0);
+    s.api().set_train_derailable(VehicleId(train), false).unwrap();
+    let mut fast = on_rails(STATION_RAIL, 0);
+    fast.rail_speed = 1.2;
+    vehicle_frame(&mut s, addr(1), train, fast);
+    let sends = vehicle_frame(&mut s, addr(1), train, lifted(true));
+    assert!(sends.is_empty(), "the driver's refused derail off the track is dropped");
+    assert_eq!(pos(&mut s), at);
+    assert!(!s.api().vehicle(VehicleId(train)).unwrap().train.unwrap().derailed);
+
+    // On the track the refused derail is taken without its bit, and the train keeps its place there.
+    let mut near = fast;
+    near.flags = VEHICLE_FLAG_DERAILED;
+    let relayed = relayed_states(&vehicle_frame(&mut s, addr(1), train, near));
+    assert!(!relayed.is_empty(), "the frame on the track is taken");
+    assert!(
+        relayed.iter().all(|r| r.flags & VEHICLE_FLAG_DERAILED == 0),
+        "{relayed:?}"
+    );
+    let view = s.api().vehicle(VehicleId(train)).unwrap().train.unwrap();
+    assert!(!view.derailed);
+    assert_eq!(view.track, Some(STATION_TRACK));
+
+    // A derail slower than the game's is refused too, from the driver of a train that may derail.
+    s.api().set_train_derailable(VehicleId(train), true).unwrap();
+    vehicle_frame(&mut s, addr(1), train, on_rails(STATION_RAIL, 0));
+    let mut slow = lifted(true);
+    slow.rail_speed = 0.5;
+    let sends = vehicle_frame(&mut s, addr(1), train, slow);
+    assert!(sends.is_empty(), "a slow derail off the track is dropped");
+    assert_eq!(pos(&mut s), at);
+
+    // A derail the server takes frees the train from its track at once.
+    s.advance(Duration::from_secs(1)); // the driver's frame budget refills
+    vehicle_frame(&mut s, addr(1), train, fast);
+    vehicle_frame(&mut s, addr(1), train, lifted(true));
+    let view = s.api().vehicle(VehicleId(train)).unwrap();
+    assert!(view.train.unwrap().derailed);
+    assert_eq!(view.pos, lifted(true).pos);
+}
+
+// Unity Station: a place on track 3 where the tests' trains stand.
+const STATION_TRACK: u8 = 3;
+const STATION_RAIL: f32 = 2961.67;
+
+// Where the track puts a train's engine `distance` along the station's track.
+fn station_at(distance: f32) -> [f32; 3] {
+    crate::train_tracks::engine_at(STATION_TRACK, distance).expect("a track the game has")
+}
+
+// A train of `model` at the station, with the players at `players` beside it.
+fn train_at_station(s: &mut Session, model: u16, players: &[SocketAddr]) -> u32 {
+    let pos = station_at(STATION_RAIL);
+    let train = vehicle_of(s, model, pos);
+    for a in players {
+        s.place_for_test(a, pos);
+    }
+    s.tick();
+    train
+}
+
+// The (recipient, rail, track, pose_rev) of every place on its track a train is given in `sends`.
+fn train_places(sends: &[Send]) -> Vec<(SocketAddr, f32, u8, u16)> {
+    use crate::protocol::VEHICLE_TRANSFORM_RAIL;
+    let mut places: Vec<_> = sends
+        .iter()
+        .filter_map(|s| match s.packet {
+            Outbound::VehicleTransform {
+                flags,
+                rail,
+                track,
+                pose_rev,
+                ..
+            } if flags == VEHICLE_TRANSFORM_RAIL => Some((s.to[0], rail, track, pose_rev)),
+            _ => None,
+        })
+        .collect();
+    places.sort_by_key(|p| p.0);
+    places
+}
+
+// A train state on its rails `distance` along the station's track, where the track puts its engine, at rest, echoing
+// transform revision `pose_rev`.
+fn on_rails(distance: f32, pose_rev: u16) -> VehicleState {
+    let mut st = driving_state(station_at(distance));
+    (st.move_speed, st.turn_speed) = ([0.0; 3], [0.0; 3]);
+    (st.rail, st.rail_speed, st.track) = (distance, 0.0, STATION_TRACK);
+    st.pose_rev = pose_rev;
+    st
+}
+
+#[test]
+fn a_train_set_on_its_track_moves_there_and_waits_for_its_controller_there() {
+    let (mut s, _, _) = strict_pair(station_at(STATION_RAIL));
+    let train = vehicle_of(&mut s, 538, station_at(STATION_RAIL));
+    s.tick();
+    enter(&mut s, addr(1), 1, train, 0);
+    let view = |s: &mut Session| s.api().vehicle(VehicleId(train)).unwrap();
+    vehicle_frame(&mut s, addr(1), train, on_rails(STATION_RAIL, 0));
+    let t = view(&mut s).train.unwrap();
+    assert_eq!(
+        (t.position, t.track),
+        (Some(STATION_RAIL), Some(STATION_TRACK)),
+        "as its driver reports it"
+    );
+
+    let sends = s.api().set_train_position(VehicleId(train), 3082.0, None).unwrap();
+    assert_eq!(
+        train_places(&sends),
+        vec![(addr(1), 3082.0, STATION_TRACK, 1), (addr(2), 3082.0, STATION_TRACK, 1)],
+        "every copy, its driver's too, on the track it is on"
+    );
+    // The server moves it, and its driver with it, to where the track puts it.
+    let there = station_at(3082.0);
+    assert_eq!(view(&mut s).pos, there);
+    assert_eq!(s.api().player(PlayerId(0)).unwrap().pos, there);
+
+    // A frame sent before the driver's copy took the place would take the train back: it is dropped.
+    assert!(vehicle_frame(&mut s, addr(1), train, on_rails(STATION_RAIL + 10.0, 0)).is_empty());
+    // A copy that shows the train anywhere but there is held there, its place too, as a teleported body is.
+    let sends = vehicle_frame(&mut s, addr(1), train, on_rails(6000.0, 1));
+    assert_eq!((relayed_state(&sends).pos, relayed_state(&sends).rail), (there, 3082.0));
+    assert_eq!(view(&mut s).train.unwrap().position, Some(3082.0));
+    // So does one off its rails whose derail the server refuses.
+    s.advance(crate::roster::PACED_FRAME_INTERVAL); // the watcher is far
+    let mut off = on_rails(6000.0, 1);
+    off.flags = crate::protocol::VEHICLE_FLAG_DERAILED;
+    let relayed = relayed_state(&vehicle_frame(&mut s, addr(1), train, off));
+    assert_eq!(
+        (relayed.pos, relayed.rail, relayed.track),
+        (there, 3082.0, STATION_TRACK)
+    );
+    // One that shows it there ends the hold: the next frame carries on from there.
+    vehicle_frame(&mut s, addr(1), train, on_rails(3082.0, 1));
+    let mut on = on_rails(3083.0, 1);
+    on.rail_speed = 0.02;
+    vehicle_frame(&mut s, addr(1), train, on);
+    assert_eq!(view(&mut s).train.unwrap().position, Some(3083.0));
+    assert!(suspicions(&mut s).is_empty());
+}
+
+#[test]
+fn a_train_set_on_its_track_stays_held_there_for_a_new_controller() {
+    let (mut s, _, _) = strict_pair(station_at(STATION_RAIL));
+    let train = vehicle_of(&mut s, 538, station_at(STATION_RAIL));
+    s.tick();
+    let syncer = s
+        .api()
+        .vehicle_syncer(VehicleId(train))
+        .map(|p| p.0)
+        .expect("an empty train near players has a syncer");
+    let from = addr(syncer as u16 + 1);
+    s.api()
+        .set_train_position(VehicleId(train), 3082.0, Some(STATION_TRACK))
+        .unwrap();
+    // The syncer's first frame of this train shows it far from its place: the train stays there.
+    vehicle_frame(&mut s, from, train, on_rails(6000.0, 1));
+    assert_eq!(s.api().vehicle(VehicleId(train)).unwrap().pos, station_at(3082.0));
+    assert!(suspicions(&mut s).is_empty());
+}
+
+#[test]
+fn a_train_kept_on_its_rails_refuses_its_drivers_derail() {
+    use crate::protocol::VEHICLE_FLAG_DERAILED;
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0, the driver
+    join(&mut s, addr(2)); // id 1, an observer
+    let train = train_at_station(&mut s, 537, &[addr(1), addr(2)]);
+    enter(&mut s, addr(1), 1, train, 0);
+    let fast = |derailed: bool| {
+        let mut st = on_rails(STATION_RAIL, 0);
+        st.rail_speed = 1.2;
+        st.flags = if derailed { VEHICLE_FLAG_DERAILED } else { 0 };
+        st
+    };
+    let derailable = |sends: &[Send]| {
+        let mut told: Vec<_> = sends
+            .iter()
+            .filter_map(|s| match s.packet {
+                Outbound::TrainState { derailable, .. } => Some((s.to[0], derailable)),
+                _ => None,
+            })
+            .collect();
+        told.sort_by_key(|t| t.0);
+        told
+    };
+
+    let sends = s.api().set_train_derailable(VehicleId(train), false).unwrap();
+    assert_eq!(derailable(&sends), vec![(addr(1), false), (addr(2), false)]);
+    vehicle_frame(&mut s, addr(1), train, fast(false));
+    let sends = vehicle_frame(&mut s, addr(1), train, fast(true));
+    assert!(train_states(&sends).is_empty());
+    assert_eq!(relayed_state(&sends).flags & VEHICLE_FLAG_DERAILED, 0);
+    let t = s.api().vehicle(VehicleId(train)).unwrap().train.unwrap();
+    assert!(!t.derailed);
+    assert_eq!(
+        t.position,
+        Some(STATION_RAIL),
+        "its place stays the last one on its rails"
+    );
+
+    // Let derail again, the next such frame derails it.
+    s.api().set_train_derailable(VehicleId(train), true).unwrap();
+    vehicle_frame(&mut s, addr(1), train, fast(false));
+    let sends = vehicle_frame(&mut s, addr(1), train, fast(true));
+    assert_eq!(derailable(&sends), vec![(addr(1), true), (addr(2), true)]);
+    assert!(s.api().vehicle(VehicleId(train)).unwrap().train.unwrap().derailed);
+}
+
+#[test]
+fn a_train_shown_later_goes_to_its_place_on_the_track() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    join(&mut s, addr(2));
+    let train = train_at_station(&mut s, 449, &[addr(1), addr(2)]);
+    s.api().set_train_derailable(VehicleId(train), false).unwrap();
+    let shows = |sends: &[Send]| {
+        sends
+            .iter()
+            .filter_map(|s| match s.packet {
+                Outbound::VehicleSync {
+                    vehicle_id,
+                    active: true,
+                    train_derailable,
+                    ..
+                } if vehicle_id == train => Some((s.to[0], train_derailable)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // Before the server knows its place, a show places the copy at the track point nearest the train's position.
+    let away = s.api().set_virtual_world(PlayerId(1), 1).expect("away");
+    assert!(train_places(&away).is_empty());
+    let back = s.api().set_virtual_world(PlayerId(1), 0).expect("back");
+    assert_eq!(shows(&back), vec![(addr(2), false)], "shown kept on its rails");
+    assert!(train_places(&back).is_empty());
+
+    s.api().set_virtual_world(PlayerId(1), 1).expect("away");
+    let sends = s.api().set_train_position(VehicleId(train), 3000.0, Some(3)).unwrap();
+    assert_eq!(train_places(&sends), vec![(addr(1), 3000.0, STATION_TRACK, 1)]);
+    let back = s.api().set_virtual_world(PlayerId(1), 0).expect("back");
+    assert_eq!(shows(&back), vec![(addr(2), false)]);
+    assert_eq!(
+        train_places(&back),
+        vec![(addr(2), 3000.0, STATION_TRACK, 1)],
+        "then put at its place"
     );
 }
 
@@ -1291,6 +1560,7 @@ fn nobody_gets_into_a_derailed_train_on_its_own() {
                 clockwise: true,
                 variant: None,
                 dirt: None,
+                damage_proof: false,
             },
             WorldScope::default(),
         )
@@ -1736,6 +2006,7 @@ fn a_vehicle_blows_up_only_after_burning_and_an_aircraft_on_impact() {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0
@@ -2828,6 +3099,7 @@ fn vehicle_at_spawn(s: &mut Session, model: u16) -> u32 {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0
@@ -4034,6 +4306,7 @@ fn a_model_profile_reaches_every_vehicle_of_the_model_under_their_own() {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle");
     assert_eq!(handling_of(&sends, later.0).len(), 2);
@@ -4585,6 +4858,7 @@ fn a_jack_is_denied_when_jacking_is_off_too_far_or_stale() {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0

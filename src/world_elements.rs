@@ -16,8 +16,8 @@ use crate::player_set::PlayerSet;
 use crate::protocol::pos_in_world;
 use crate::protocol::{
     ATTACH_NONE, ATTACH_PLAYER, ATTACH_VEHICLE, BLIP_PULSE, BLIP_SHORT_RANGE, BUILDING_ANY_MODEL, CHECKPOINT_AIR,
-    CHECKPOINT_AIR_FINISH, DEFAULT_GRAVITY, LABEL_TEXT_LEN, MARKER_TEXT_LEN, Outbound, WORLD_MARKER_CORONA,
-    WORLD_MARKER_CYLINDER,
+    CHECKPOINT_AIR_FINISH, COLSHAPE_PART_POINTS, DEFAULT_GRAVITY, LABEL_TEXT_LEN, MARKER_TEXT_LEN, Outbound,
+    WORLD_MARKER_CORONA, WORLD_MARKER_CYLINDER,
 };
 use crate::reliable::{ReliableEndpoint, bundles_for};
 use crate::send::Send;
@@ -53,6 +53,9 @@ const MAX_SHOWN_WORLD_MARKERS: usize = 12;
 const MAX_SHOWN_CORONAS: usize = 32;
 const MAX_SHOWN_GANG_ZONES: usize = 1024;
 const MAX_SHOWN_COLSHAPES: usize = 256;
+// Queue room colshape shows leave free: a polygon takes up to two packets of a kilobyte, and 256 of them must not hold
+// up the chat line behind them.
+const COLSHAPE_QUEUE_RESERVE: usize = 32;
 const MAX_SHOWN_BUILDING_REMOVALS: usize = 1024;
 // A ground checkpoint is a cylinder at least this tall each way: a jump or a ramp does not leave it.
 const CHECKPOINT_MIN_HALF_HEIGHT: f32 = 5.0;
@@ -153,23 +156,36 @@ impl WorldMarkerSpec {
     }
 }
 
-/// Who a gang zone is shown to: everyone but `except`, or nobody but `except`.
+/// Who a gang zone or a pickup is shown to: everyone but `except`, or nobody but `except`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ZoneVisibility {
+pub struct PlayerVisibility {
     pub everyone: bool,
     pub except: Vec<u32>,
 }
 
-impl ZoneVisibility {
-    fn shows(&self, player: u32) -> bool {
+impl PlayerVisibility {
+    /// Shown to everyone or to nobody, with no per-player choice.
+    pub(crate) fn all(visible: bool) -> Self {
+        Self {
+            everyone: visible,
+            except: Vec::new(),
+        }
+    }
+
+    pub(crate) fn shows(&self, player: u32) -> bool {
         self.everyone != self.except.contains(&player)
     }
 
-    fn set_for(&mut self, player: u32, visible: bool) {
+    pub(crate) fn set_for(&mut self, player: u32, visible: bool) {
         self.except.retain(|&p| p != player);
         if visible != self.everyone {
             self.except.push(player);
         }
+    }
+
+    /// Drops the choice made for a departed player: its id will name another one.
+    pub(crate) fn forget(&mut self, player: u32) {
+        self.except.retain(|&p| p != player);
     }
 }
 
@@ -250,7 +266,7 @@ struct WorldMarker {
 struct GangZone {
     id: u32,
     spec: GangZoneSpec,
-    visibility: ZoneVisibility,
+    visibility: PlayerVisibility,
     rev: u32,
 }
 
@@ -739,10 +755,7 @@ impl WorldElements {
         self.gang_zones.push(GangZone {
             id,
             spec,
-            visibility: ZoneVisibility {
-                everyone,
-                except: Vec::new(),
-            },
+            visibility: PlayerVisibility::all(everyone),
             rev: 1,
         });
         Some(id)
@@ -761,6 +774,10 @@ impl WorldElements {
         let before = self.building_removals.len();
         self.building_removals.retain(|r| r.id != id);
         self.building_removals.len() != before
+    }
+
+    pub(crate) fn building_removal_exists(&self, id: u32) -> bool {
+        self.building_removals.iter().any(|r| r.id == id)
     }
 
     /// Sets the sea of `scope` to `level` until this one is removed or a later one is set for the scope.
@@ -900,6 +917,10 @@ impl WorldElements {
         true
     }
 
+    pub(crate) fn label(&self, id: u32) -> Option<LabelSpec> {
+        self.labels.iter().find(|l| l.id == id).map(|l| l.spec)
+    }
+
     pub(crate) fn marker(&self, id: u32) -> Option<MarkerSpec> {
         self.markers.iter().find(|m| m.id == id).map(|m| m.spec)
     }
@@ -923,6 +944,18 @@ impl WorldElements {
             .map(|z| (z.spec.min, z.spec.max))
     }
 
+    pub(crate) fn gang_zone(&self, id: u32) -> Option<&GangZoneSpec> {
+        self.gang_zones.iter().find(|z| z.id == id).map(|z| &z.spec)
+    }
+
+    /// Whether the gang zone's show and hide choices show it to `player`, its scope aside; None if it is gone.
+    pub(crate) fn gang_zone_shows(&self, id: u32, player: u32) -> Option<bool> {
+        self.gang_zones
+            .iter()
+            .find(|z| z.id == id)
+            .map(|z| z.visibility.shows(player))
+    }
+
     /// Applies `edit` to the gang zone and marks it changed; false if it is gone.
     pub(crate) fn edit_gang_zone(&mut self, id: u32, edit: impl FnOnce(&mut GangZoneSpec)) -> bool {
         let Some(zone) = self.gang_zones.iter_mut().find(|z| z.id == id) else {
@@ -941,12 +974,7 @@ impl WorldElements {
         };
         match player {
             Some(player) => zone.visibility.set_for(player, visible),
-            None => {
-                zone.visibility = ZoneVisibility {
-                    everyone: visible,
-                    except: Vec::new(),
-                }
-            }
+            None => zone.visibility = PlayerVisibility::all(visible),
         }
         true
     }
@@ -962,6 +990,10 @@ impl WorldElements {
 
     pub(crate) fn checkpoint_player(&self, id: u32) -> Option<u32> {
         self.checkpoints.iter().find(|c| c.id == id).map(|c| c.spec.player)
+    }
+
+    pub(crate) fn checkpoint_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.checkpoints.iter().map(|c| c.id)
     }
 
     // The removals a player at `pos` in `scope` is shown, nearest first.
@@ -1045,7 +1077,7 @@ impl WorldElements {
             marker.inside.remove(id);
         }
         for zone in &mut self.gang_zones {
-            zone.visibility.except.retain(|&p| p != id);
+            zone.visibility.forget(id);
         }
         self.checkpoints.retain(|c| c.spec.player != id);
     }
@@ -1555,8 +1587,10 @@ impl WorldElements {
 }
 
 /// Brings the colshape forms `viewer` is shown to `shapes`, the ones shown to it now in its scope, as `reconcile` does.
+/// A form goes in its parts all at once, while the lane keeps `COLSHAPE_QUEUE_RESERVE` free; the rest waits for a later
+/// pass.
 pub(crate) fn reconcile_colshapes(
-    mut shapes: Vec<ShownColshape>,
+    mut shapes: Vec<ShownColshape<'_>>,
     shown: &mut Shown,
     reliable: &mut ReliableEndpoint<Outbound>,
     addr: SocketAddr,
@@ -1567,29 +1601,47 @@ pub(crate) fn reconcile_colshapes(
         shapes.sort_by(|a, b| a.dist2.total_cmp(&b.dist2));
         shapes.truncate(MAX_SHOWN_COLSHAPES);
     }
-    let wanted: Vec<(u32, u32)> = shapes.iter().map(|s| (s.id, s.rev)).collect();
-    sync_family(
-        &wanted,
-        &mut shown.colshapes,
-        reliable,
-        addr,
-        now,
-        out,
-        colshape_hide,
-        |id, event_id| {
-            let s = shapes.iter().find(|s| s.id == id)?;
-            let (form, a, b) = s.form.wire();
-            Some(Outbound::ColshapeShape {
+    let keep: HashSet<u32> = shapes.iter().map(|s| s.id).collect();
+    hide_stale(&keep, &mut shown.colshapes, reliable, addr, now, out, colshape_hide);
+    for s in &shapes {
+        if shown.colshapes.get(&s.id) == Some(&s.rev) {
+            continue;
+        }
+        let (form, a, b, points) = s.form.wire();
+        let total = u16::try_from(points.len()).unwrap_or(u16::MAX);
+        let parts: Vec<(u16, &[[f32; 2]])> = if points.is_empty() {
+            vec![(0, &[])]
+        } else {
+            (0u16..)
+                .step_by(COLSHAPE_PART_POINTS)
+                .zip(points.chunks(COLSHAPE_PART_POINTS))
+                .collect()
+        };
+        if reliable.droppable_room() < parts.len() + COLSHAPE_QUEUE_RESERVE {
+            return;
+        }
+        for (first, part) in parts {
+            let packet = |event_id| Outbound::ColshapeShape {
                 event_id,
-                colshape_id: id,
+                colshape_id: s.id,
                 active: true,
                 form,
                 a,
                 b,
                 rev: s.rev,
-            })
-        },
-    );
+                points: total,
+                first,
+                part: part.to_vec(),
+            };
+            // Not refused: the room was checked. The client drops an unfinished polygon at its next show.
+            let Some(pkt) = reliable.enqueue(now, packet) else {
+                warn!(from = %addr, "reliable tx queue full - colshape show retried on the next reconcile");
+                return;
+            };
+            out.push(Send::one(addr, pkt));
+        }
+        shown.colshapes.insert(s.id, s.rev);
+    }
 }
 
 fn colshape_hide(event_id: u32, colshape_id: u32) -> Outbound {
@@ -1601,6 +1653,9 @@ fn colshape_hide(event_id: u32, colshape_id: u32) -> Outbound {
         a: [0.0; 3],
         b: [0.0; 3],
         rev: 0,
+        points: 0,
+        first: 0,
+        part: Vec::new(),
     }
 }
 
@@ -1731,6 +1786,28 @@ pub(crate) struct ElementRoom {
     pub(crate) building_removals: usize,
 }
 
+// Hides what `shown` holds and `keep` does not; one the lane refuses stays shown for the next pass.
+fn hide_stale(
+    keep: &HashSet<u32>,
+    shown: &mut HashMap<u32, u32>,
+    reliable: &mut ReliableEndpoint<Outbound>,
+    addr: SocketAddr,
+    now: Instant,
+    out: &mut Vec<Send>,
+    hide: fn(u32, u32) -> Outbound,
+) {
+    let stale: Vec<u32> = shown.keys().copied().filter(|id| !keep.contains(id)).collect();
+    for id in stale {
+        match reliable.enqueue(now, |event_id| hide(event_id, id)) {
+            Some(pkt) => {
+                shown.remove(&id);
+                out.push(Send::one(addr, pkt));
+            }
+            None => warn!(from = %addr, "reliable tx queue full - primitive hide retried on the next reconcile"),
+        }
+    }
+}
+
 // One family's pass: `wanted` is what should be shown as (id, rev), `show` builds an id's packet.
 #[allow(clippy::too_many_arguments)]
 fn sync_family(
@@ -1744,16 +1821,7 @@ fn sync_family(
     show: impl Fn(u32, u32) -> Option<Outbound>,
 ) {
     let keep: HashSet<u32> = wanted.iter().map(|&(id, _)| id).collect();
-    let stale: Vec<u32> = shown.keys().copied().filter(|id| !keep.contains(id)).collect();
-    for id in stale {
-        match reliable.enqueue(now, |event_id| hide(event_id, id)) {
-            Some(pkt) => {
-                shown.remove(&id);
-                out.push(Send::one(addr, pkt));
-            }
-            None => warn!(from = %addr, "reliable tx queue full - primitive hide retried on the next reconcile"),
-        }
-    }
+    hide_stale(&keep, shown, reliable, addr, now, out, hide);
     for &(id, rev) in wanted {
         if shown.get(&id) == Some(&rev) {
             continue;

@@ -1,6 +1,6 @@
 # Objects and vehicles change their model in place
 
-Status: Accepted (2026-12-06); a vehicle shows extras of its new model, picked as for a new vehicle
+Status: Accepted (2026-12-06); revised 2026-12-17: a vehicle's landing gear and turret reset with its moving part
 
 ## Context
 
@@ -33,7 +33,7 @@ it tows, lifts or is driven remotely.
 - **Vehicle: reset.** Parts the new model does not take come off; the rest stay. The paintjob is removed, because
   paintjob numbers belong to a model. The taxi light goes off on a model that is not a taxi. The siren returns to the
   new model's own, and switches off if the new model has none. The moving part (ramp, blade, forks, boom) returns to
-  rest, the searchlight goes off on any model but the police Maverick, and the nitro and hydraulics state goes with
+  rest, the landing gear goes down, the turret turns straight ahead, the searchlight goes off on any model but the police Maverick, and the nitro and hydraulics state goes with
   their parts. Visible damage stays when the new model is of the same kind (car, bike, boat, and so on) and is repaired
   otherwise, because each kind lays out its doors, panels and wheels differently. The handling profile of the new model
   ([ADR 0091](0091-model-handling-profiles.md)) replaces the old model's. The extras (the alternative parts a vehicle

@@ -24,7 +24,7 @@ the first player to reach 10 kills. It has a health and an armor pickup, a kills
 | `CreatePickup(1240, 2, ...)` | `dlmp.create_pickup` with `respawn_ms`, and the health it gives in `pickup_interact` | A pickup does nothing on its own: the game mode decides its effect and collects it |
 | `CreateObject` | `dlmp.create_object` | Bigger mappings go through [`import-map`](map-import.md) into a map |
 | `SetTimer("Advert", 120000, true)` | `dlmp.set_timer(120000, 0, fn)` | A function instead of a public's name; 0 repeats until cancelled |
-| `SendClientMessageToAll` | `player:send_message` for each of `dlmp.players()` | Colors are `0xRRGGBB` in colored runs |
+| `SendClientMessageToAll` | `dlmp.send_message(dlmp.root, runs)` | Colors are `0xRRGGBB` in colored runs |
 | `SendDeathMessage` | `dlmp.add_kill_feed(dlmp.root, { killer, victim, cause })` | |
 | `OnPlayerDeath(playerid, killerid, reason)` | `player_death(player, killer, weapon)` | `killer` is a handle or `nil` instead of `INVALID_PLAYER_ID` |
 | `SetPlayerScore` and the kills text draw | `dlmp.set_status_line(player, 1, { label, text })` | There is no score column and no text draws; a status line stays on the screen |

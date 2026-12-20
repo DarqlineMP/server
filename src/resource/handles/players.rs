@@ -8,18 +8,22 @@ use std::time::Duration;
 use mlua::{AnyUserData, IntoLua, IntoLuaMulti, Lua, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value};
 
 use crate::protocol::{DEFAULT_AUDIO_STREAM_DISTANCE, NO_PLAYER};
-use crate::resource::actions;
+use crate::resource::actions::{self, LuaPair};
 use crate::resource::args;
 use crate::resource::dispatch::{self, SharedDispatch};
 use crate::resource::elements::{ElementId, LuaElement};
 use crate::roster::EntityKey;
-use crate::sdk::{CameraView, ChatRecipients, PLAYER_KEY_NAMES, PlayerId, PlayerView, SpectateTarget, TeamId};
+use crate::sdk::{
+    CameraView, ChatRecipients, PLAYER_KEY_NAMES, PlayerCarrier, PlayerId, PlayerView, SpectateTarget, TeamId,
+    WorldEntity,
+};
 
 use super::vehicles::{LuaVehicle, vehicle_arg};
+use super::world::LuaObject;
 
 /// The player verbs that are also `dlmp` functions taking the player first, as (`dlmp` name, `Player` method): the method
 /// is the one implementation, the function forwards to it.
-pub(crate) const PLAYER_TWINS: [(&str, &str); 55] = [
+pub(crate) const PLAYER_TWINS: [(&str, &str); 58] = [
     ("add_armor", "add_armor"),
     ("add_health", "add_health"),
     ("apply_animation", "apply_animation"),
@@ -34,8 +38,9 @@ pub(crate) const PLAYER_TWINS: [(&str, &str); 55] = [
     ("play_audio_stream", "play_audio_stream"),
     ("play_sound", "play_sound"),
     ("reset_camera", "reset_camera"),
+    ("reset_time", "reset_time"),
+    ("reset_weather", "reset_weather"),
     ("send_chat", "send_chat"),
-    ("send_message", "send_message"),
     ("set_ammo", "set_ammo"),
     ("set_animation_progress", "set_animation_progress"),
     ("set_animation_speed", "set_animation_speed"),
@@ -43,6 +48,8 @@ pub(crate) const PLAYER_TWINS: [(&str, &str); 55] = [
     ("set_armor", "set_armor"),
     ("set_camera", "set_camera"),
     ("set_chat_bubble", "set_chat_bubble"),
+    ("set_control_enabled", "set_control_enabled"),
+    ("set_damage_proof", "set_damage_proof"),
     ("set_drunk_level", "set_drunk_level"),
     ("set_fighting_style", "set_fighting_style"),
     ("set_frozen", "set_frozen"),
@@ -165,6 +172,11 @@ impl UserData for LuaPlayer {
         methods.add_method("is_paused", |lua, this, ()| {
             actions::read_view(lua, &this.ctx, this.id(), |v| v.paused)
         });
+        methods.add_method("idle_ms", |lua, this, ()| {
+            actions::read_view(lua, &this.ctx, this.id(), |v| {
+                u64::try_from(v.idle.as_millis()).unwrap_or(u64::MAX)
+            })
+        });
         methods.add_method("health", |lua, this, ()| {
             actions::read_view(lua, &this.ctx, this.id(), |v| v.health)
         });
@@ -200,6 +212,14 @@ impl UserData for LuaPlayer {
         });
         methods.add_method("is_frozen", |lua, this, ()| {
             actions::read_view(lua, &this.ctx, this.id(), |v| v.frozen)
+        });
+        methods.add_method("is_damage_proof", |lua, this, class: String| {
+            let class = args::damage_proof_class(&class)?;
+            actions::read_view(lua, &this.ctx, this.id(), |v| v.damage_proof & class == class)
+        });
+        methods.add_method("is_control_enabled", |lua, this, control: String| {
+            let controls = args::player_controls(&control)?;
+            actions::read_view(lua, &this.ctx, this.id(), |v| v.disabled_controls & controls == 0)
         });
         methods.add_method("is_voice_muted", |lua, this, ()| {
             actions::read_or_gone(lua, &this.ctx, ("player", this.id().0), |api| {
@@ -481,6 +501,9 @@ impl UserData for LuaPlayer {
                 }
             });
         }
+        methods.add_method("distance_to", |lua, this, to: (Value, Option<f64>, Option<f64>)| {
+            super::distance_to(lua, &this.ctx, WorldEntity::Player(this.id()), to)
+        });
         methods.add_method("is_ducked", |lua, this, ()| {
             actions::read_view(lua, &this.ctx, this.id(), |v| v.ducked)
         });
@@ -502,6 +525,59 @@ impl UserData for LuaPlayer {
                 Some(state) => Ok((args::life_state_name(state).into_lua(lua)?, Value::Nil)),
                 None => actions::fail(lua, &format!("player {} not found", this.id.0)),
             }
+        });
+        // Roles and rights (ADR 0132): answered from the roles that act in the session at the call; a resource asks at
+        // every action and keeps no copy.
+        methods.add_method("has_right", |lua, this, right: String| -> mlua::Result<LuaPair> {
+            crate::resource::bindings::roles::check_right(lua, &right)?;
+            match dispatch::read(&this.ctx, |api| api.player_authority(this.id()))? {
+                Ok(authority) => Ok((Value::Boolean(authority.has_right(&right)), Value::Nil)),
+                Err(e) => actions::fail(lua, &e.to_string()),
+            }
+        });
+        methods.add_method("outranks", |lua, this, target: Value| -> mlua::Result<LuaPair> {
+            let target = crate::resource::bindings::roles::role_target(&target)?;
+            let answer = dispatch::read(&this.ctx, |api| {
+                let authority = api.player_authority(this.id()).map_err(|e| e.to_string())?;
+                let rank = api.target_rank(&target).map_err(|e| e.to_string())?;
+                Ok::<_, String>(authority.outranks(rank))
+            })?;
+            match answer {
+                Ok(outranks) => Ok((Value::Boolean(outranks), Value::Nil)),
+                Err(e) => actions::fail(lua, &e),
+            }
+        });
+        // The rank that acts in the session: 0 without a role with a rank, or before the auth resource confirms one
+        // with `confirm`.
+        methods.add_method("rank", |lua, this, ()| -> mlua::Result<LuaPair> {
+            match dispatch::read(&this.ctx, |api| api.player_authority(this.id()))? {
+                Ok(authority) => Ok((authority.rank().into_lua(lua)?, Value::Nil)),
+                Err(e) => actions::fail(lua, &e.to_string()),
+            }
+        });
+        methods.add_method("roles", |lua, this, ()| -> mlua::Result<LuaPair> {
+            match dispatch::read(&this.ctx, |api| api.player_roles(this.id()))? {
+                Ok(roles) => Ok((Value::Table(lua.create_sequence_from(roles)?), Value::Nil)),
+                Err(e) => actions::fail(lua, &e.to_string()),
+            }
+        });
+        // The account key the auth resource named; nil without an err for a guest.
+        methods.add_method("account", |lua, this, ()| -> mlua::Result<LuaPair> {
+            match dispatch::read(&this.ctx, |api| api.player_account(this.id()))? {
+                Ok(account) => Ok((account.into_lua(lua)?, Value::Nil)),
+                Err(e) => actions::fail(lua, &e.to_string()),
+            }
+        });
+        // Only the auth resource confirms a session; its roles with `confirm` act from then on.
+        methods.add_method("confirm_roles", |lua, this, ()| {
+            let caller = crate::resource::this_resource_name(lua)?;
+            let auth = dispatch::read(&this.ctx, |api| api.role_auth_resource().map(str::to_string))?;
+            if auth.as_deref() != Some(caller.as_str()) {
+                return Err(mlua::Error::RuntimeError(
+                    "only the auth resource confirms the roles of a session".into(),
+                ));
+            }
+            actions::act(lua, &this.ctx, |api| api.confirm_player_roles(this.id()))
         });
         methods.add_method("ip", |lua, this, ()| {
             match dispatch::read(&this.ctx, |api| api.player_ip(this.id()))? {
@@ -531,6 +607,44 @@ impl UserData for LuaPlayer {
                 }
                 None => actions::fail(lua, &format!("player {} not found", this.id.0)),
             }
+        });
+
+        // What the player stands on: the vehicle or object, the offset in its axes and the carriage; nil when nothing, or
+        // nil, err when the player is gone.
+        methods.add_method("carrier", |lua, this, ()| {
+            let found = dispatch::read(&this.ctx, |api| {
+                api.player(this.id()).map(|_| api.player_carrier(this.id()))
+            })?;
+            let (handle, offset, carriage) = match found {
+                Some(Some(PlayerCarrier::Vehicle {
+                    vehicle,
+                    carriage,
+                    offset,
+                })) => {
+                    let handle = lua.create_userdata(LuaVehicle {
+                        id: vehicle,
+                        ctx: this.ctx.clone(),
+                    })?;
+                    (handle, offset, carriage)
+                }
+                Some(Some(PlayerCarrier::Object { object, offset })) => {
+                    let handle = lua.create_userdata(LuaObject {
+                        id: object,
+                        ctx: this.ctx.clone(),
+                    })?;
+                    (handle, offset, 0)
+                }
+                Some(None) => return Value::Nil.into_lua_multi(lua),
+                None => return actions::fail(lua, &format!("player {} not found", this.id.0))?.into_lua_multi(lua),
+            };
+            (
+                Value::UserData(handle),
+                offset[0],
+                offset[1],
+                offset[2],
+                i64::from(carriage),
+            )
+                .into_lua_multi(lua)
         });
 
         // Thin sugar over the same facade paths as the flat dlmp.* verbs.
@@ -646,6 +760,24 @@ impl UserData for LuaPlayer {
         methods.add_method("set_weather", |lua, this, w: u8| {
             actions::act(lua, &this.ctx, |api| api.set_weather(this.id(), w))
         });
+        methods.add_method("reset_time", |lua, this, ()| {
+            actions::act(lua, &this.ctx, |api| api.reset_time(this.id()))
+        });
+        methods.add_method("reset_weather", |lua, this, ()| {
+            actions::act(lua, &this.ctx, |api| api.reset_weather(this.id()))
+        });
+        // The hour and minute the player sees, or nil, err for a gone player.
+        methods.add_method("time", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.player_time(this.id()))? {
+                Some((hour, minute)) => (hour, minute).into_lua_multi(lua),
+                None => actions::fail(lua, &format!("player {} not found", this.id.0))?.into_lua_multi(lua),
+            }
+        });
+        methods.add_method("weather", |lua, this, ()| {
+            actions::read_or_gone(lua, &this.ctx, ("player", this.id.0), |api| {
+                api.player_weather(this.id())
+            })
+        });
         methods.add_method("set_money", |lua, this, amount: i32| {
             actions::act(lua, &this.ctx, |api| api.set_money(this.id(), amount))
         });
@@ -739,6 +871,19 @@ impl UserData for LuaPlayer {
         methods.add_method("set_headless", |lua, this, headless: bool| {
             actions::act(lua, &this.ctx, |api| api.set_headless(this.id(), headless))
         });
+        methods.add_method("set_damage_proof", |lua, this, (class, proof): (String, bool)| {
+            let class = args::damage_proof_class(&class)?;
+            actions::act(lua, &this.ctx, |api| api.set_damage_proof(this.id(), class, proof))
+        });
+        methods.add_method(
+            "set_control_enabled",
+            |lua, this, (control, enabled): (String, bool)| {
+                let controls = args::player_controls(&control)?;
+                actions::act(lua, &this.ctx, |api| {
+                    api.set_controls_enabled(this.id(), controls, enabled)
+                })
+            },
+        );
         methods.add_method("set_visible", |lua, this, visible: bool| {
             actions::act(lua, &this.ctx, |api| api.set_visible(this.id(), visible))
         });

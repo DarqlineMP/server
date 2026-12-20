@@ -38,6 +38,35 @@ A hit from an action accepted before a change is judged by the old value: the vi
 discards that report. A grenade in flight and a fire already burning are judged by the value at the moment of the hit;
 the discrepancy is at most the delivery of the `PlayerTraits`.
 
+### Damage protection
+
+The gamemode protects a player from classes of damage ([ADR 0133](../adr/0133-damage-protection-of-players.md)):
+
+| Class | Bit | Damage |
+|---|---|---|
+| players | `0x01` | another player's: a report that names another player (`attacker_kind = 0`, `attacker_id` not `NO_PLAYER`), a stealth kill, a vehicle explosion credited to a player other than the occupant |
+| environment | `0x02` | everything else: a report with `attacker_id = NO_PLAYER`, a static actor's or a world weapon's shot, a vehicle explosion with no credited killer or credited to the occupant itself |
+
+The owner receives its classes in [`SetDamageProof`](player.md#setdamageproof-0xd7), the players it is shown to in its
+[`PlayerTraits`](player.md#playertraits-0xc7). Both are on the reliable lane, so the owner's client receives a change
+and a [`VehicleDeath`](vehicles.md#vehicledeath-0x3e) in the order the server sent them. A `VehicleDeath` follows the
+changed `PlayerTraits` of the vehicle's occupants on every client they are shown to. A client judges the occupants by
+the protection it held when the `VehicleDeath` arrived.
+
+- The victim's client refuses a hit of a protected class before it applies, as a teammate's ([Damage groups and
+  relations](#damage-groups-and-relations)): no loss, no hit reaction, no choking, no `DamageReport`. The copies of the
+  player on other clients refuse the same classes. A protected occupant of a vehicle that blew up stays alive. A player
+  protected from both classes does not catch fire; otherwise a fire whose damage it refuses goes out after its first tick.
+- The server discards a `DamageReport` or `LethalDamageReport` of a class the victim is protected from, by the protection
+  it holds when the report arrives: no `player_damage`, no last damage, no floor, the ledger untouched. A frame that shows
+  the loss of such a hit (applied before the client received the protection) lowers the ledger without attribution.
+- The server refuses a [`StealthKillRequest`](#stealthkillrequest-0x34) on a player protected from `players`, and neither
+  counts dead nor gives the killer to an occupant protected from the class of a vehicle explosion.
+- The server does not count a bullet through the player as unfelt (the `god_mode` flag) while the player is protected
+  from `players`, and after a removal of that class until 2 s past the `ClientAck` of its `SetDamageProof`. Bullets still
+  waiting to be judged when the protection from `players` comes are dropped.
+- `SetHealth` and `SetArmor` are not damage: they apply to a protected player as to any other.
+
 ### Health accounting and death
 
 The server keeps the health and armor of each player's life ([ADR 0045](../adr/0045-server-vital-ledger.md)); the
@@ -52,7 +81,7 @@ gamemode reads this ledger and the relay carries it as `Frame.hp` / `armor`.
 | Floor | An accepted bullet report ([`WeaponShot`](#weaponshot-0x09), [`VehicleShot`](vehicles.md#vehicleshot-0x47)) and an accepted melee report deduct at least a floor, armor first. Bullet: 0.33 × the weapon's `damage` from the [`WeaponProperties`](#weaponproperties-0x60) revision the shot echoed, at the shooter's tier (within 5 s of a skill change, the lower of the two tiers); vehicle guns at the std tier; the Predator's guns (52): 0.33 × 15; a shotgun: one pellet. A blow with any melee weapon, the fist or a gun butt: 1.32 (0.33 × the weakest blow). The melee floor and the Predator bullet floor are multiplied by the class multiplier ([`DamageMultipliers`](#damagemultipliers-0xa0)); while the victim's client may still apply the previous table, by the lower of that and the current one. A gun-butt blow takes no multiplier. 0.01 is subtracted from every floor. A report that arrives after a frame credited without it collects the rest of the floor beyond what was deducted by the frame that passed its `damage_seq` after the last vital command; the loss such a frame showed counts toward the floor of only the first report after the frame starts, so one hit's loss never pays another hit's floor. The body part and the claimed damage do not affect the floor; fire, spray, explosion, ramming and environmental reports have no floor |
 | Revision | A frame or report echoing a `vital_rev` older than the last command sent does not touch the ledger (a report still gives attribution) until the command is settled: echoed, 2 s after the `ClientAck` of its event, or 15 s after it was sent. A frame does not take an echo newer than what was sent, and a report with such an echo is discarded |
 | Order | A frame with a `damage_seq` newer than the last credited report waits for that report up to 1 s (a new frame does not restart the wait), then is credited on its own; one loss is deducted once |
-| Death by the ledger | When the ledger's health reaches 0, on an accepted vehicle explosion ([`VehicleExplode`](vehicles.md#vehicleexplode-0x3d) with an explosion) for its occupants (except the killer's teammates while friendly fire is off), or on an accepted stealth kill, the server waits for the [`DeathReport`](player.md#deathreport-0x1b) for 2 × RTT + 1 s (RTT counted up to 1 s; a stealth kill adds 10 s for its animation), then commits the death itself: the victim gets `SetHealth(0)` (critical; the victim gets a respawn only after its `ClientAck` of that event), everyone else [`PlayerWasted`](player.md#playerwasted-0x1c) with the default pose `(0, 0, 15)` (a stealth kill: the knife victim pose `(4, 87, 352)`), the gamemode `player_death` with the killer from the last damage. Leaving the vehicle after an accepted explosion does not cancel the death; of two counted deaths, the earlier deadline applies |
+| Death by the ledger | When the ledger's health reaches 0, on an accepted vehicle explosion ([`VehicleExplode`](vehicles.md#vehicleexplode-0x3d) with an explosion) for its occupants (except the killer's teammates while friendly fire is off, and those protected from the explosion's class, see [Damage protection](#damage-protection)), or on an accepted stealth kill, the server waits for the [`DeathReport`](player.md#deathreport-0x1b) for 2 × RTT + 1 s (RTT counted up to 1 s; a stealth kill adds 10 s for its animation), then commits the death itself: the victim gets `SetHealth(0)` (critical; the victim gets a respawn only after its `ClientAck` of that event), everyone else [`PlayerWasted`](player.md#playerwasted-0x1c) with the default pose `(0, 0, 15)` (a stealth kill: the knife victim pose `(4, 87, 352)`), the gamemode `player_death` with the killer from the last damage. Leaving the vehicle after an accepted explosion does not cancel the death; of two counted deaths, the earlier deadline applies |
 | Leaving | A player counted dead leaves dead: `player_death` comes before its `player_disconnect` |
 
 ## Packets
@@ -81,7 +110,9 @@ Total: 44 bytes. A `hit_kind` / `hit_id` / `hit_gen` combination outside these r
 the shot ([ADR 0024](../adr/0024-server-owned-weapon-inventory-reconciliation.md)); a failed check drops the packet:
 
 - **lifecycle:** the shooter is spawned and alive (a corpse and a player not yet spawned do not fire). Shots of a frozen
-  player and of a player driving a remote-controlled vehicle are ignored;
+  or cuffed player, of a player without fire ([SetDisabledControls](player.md#setdisabledcontrols-0xd8)), of a passenger
+  without aim, of the sniper rifle (34) without aim, burning or not, and of a player driving a
+  remote-controlled vehicle are ignored;
 - **weapon:** a hitscan weapon only, pistols to rifles 22–34 and the minigun 38 (a spoofed or garbage `weapon` never
   reaches the recipients), and not disallowed by the gamemode ([`WeaponProperties`](#weaponproperties-0x60));
 - **inventory:** the weapon is in the server-owned inventory with `total_ammo > 0`. It need not equal the armed weapon:
@@ -213,7 +244,9 @@ loss would be visible, so it rides the same reliable C→S lane (the same `event
 event ([`ServerAck`](connection.md#serverack-0x0f)) and then validates it; a failed check drops the throw without
 relaying it or spending ammo:
 
-- the sender is spawned and alive; a frozen sender's throw is dropped;
+- the sender is spawned and alive; a frozen or cuffed sender's throw is dropped, and so is a throw without fire, a
+  rocket (19, 20) from a rocket launcher without aim, burning or not, or a vehicle's launch without vehicle fire
+  ([SetDisabledControls](player.md#setdisabledcontrols-0xd8));
 - `seen_event` is not past the last event sent to the client, and not before the last scope barrier (below);
 - on foot: not seated and not driving a remote-controlled vehicle; `weapon` is a projectile weapon (16..=20, 39); the
   backing weapon is not disallowed by the gamemode and is in the server inventory with ammo; `origin` within the same
@@ -307,11 +340,12 @@ Client → Server, on the [reliable event lane](README.md#reliable-event-lane) (
 Total: 5 bytes. A press of the detonator (weapon 40). **Only a request:** the client sends it when it has at least one
 satchel of its own, at most once per second, and explodes nothing itself — its satchels explode on the server's answer
 ([`DetonateSatchels`](#detonatesatchels-0x5b)). The packet carries no position and no ammo. The server checks the
-lifecycle (spawned and alive), the **satchel latch** (armed by an accepted `ProjectileCreate(39)`) and the rate (at most
+lifecycle (spawned and alive, not frozen or cuffed, with fire: [SetDisabledControls](player.md#setdisabledcontrols-0xd8)), the **satchel latch** (armed by an accepted `ProjectileCreate(39)`) and the rate (at most
 once per 1 s per connection: a refused event keeps the satchels, so without the rate limit a client could flood it), then
 asks the gamemode through the refusable `player_detonate_satchels(player)`
 ([ADR 0038](../adr/0038-refusable-events-fail-closed.md)). A refusal changes nothing: the satchels stay on every copy and
-the latch stays armed. An allowed detonation consumes the latch (all satchels blow up at once: one detonation per batch of
+the latch stays armed. Neither does an allowed detonation if the player's fire was disabled meanwhile. Otherwise an
+allowed detonation consumes the latch (all satchels blow up at once: one detonation per batch of
 throws), becomes a damage cause ([`DamageReport`](#damagereport-0x0b)) and goes to the owner as `DetonateSatchels` and to
 the players it is shown to as [`RemoteSatchelDetonate`](#remotesatcheldetonate-0x33). Both are critical: never dropped, a
 queue overflow disconnects ([Disconnect](connection.md#disconnect)). `dlmp.detonate_satchels(player)` takes the same path
@@ -362,7 +396,8 @@ the server. The client **does not kill the other player itself** and **plays no 
 
 The server re-checks everything against its own state and trusts no claim of the client: both players are spawned and
 alive and in the same world scope, not in the same damage group ([Damage groups and relations](#damage-groups-and-relations)),
-the attacker has **weapon 4 armed** (in hand, not merely in the inventory), the distance is ≤ 2.5, the attacker is
+the victim is not protected from `players` ([Damage protection](#damage-protection)), the attacker is not frozen or cuffed, has fire and aim ([SetDisabledControls](player.md#setdisabledcontrols-0xd8)) and has **weapon 4 armed** (in hand, not merely in the inventory), the distance is
+≤ 2.5, the attacker is
 **behind the victim** (`dot(victim.pos − attacker.pos, victim.forward) > 0`, where `forward = (−sin yaw, cos yaw)` from
 the victim's heading), the victim does not run (`move_state < 6`) and does not crouch, the attacker's cadence (at most one
 accepted attempt per 2.5 s) and the victim is not already doomed by another confirmed kill (an accepted kill holds its
@@ -419,7 +454,8 @@ checked instead. Both are validation and attribution; an accepted report also lo
 ([Health accounting and death](#health-accounting-and-death)). A report is accepted only from a spawned, living victim,
 with a loss of at most `2 × 200` (twice the largest absolute health) and `body_part` 0..=9. A report whose attacker of the
 same generation is in the victim's damage group ([Damage groups and relations](#damage-groups-and-relations)) is discarded
-before the class checks, with no `player_damage` and no last damage. For a bullet, the ray extended by 10 m must have
+before the class checks, with no `player_damage` and no last damage; so is a report of a class the victim is protected
+from ([Damage protection](#damage-protection)). For a bullet, the ray extended by 10 m must have
 passed the victim's path, since the moment the shooter saw ([`RemoteWeaponShot`](#remoteweaponshot-0x0a)), within 3 + the
 victim's speed (its vehicle's, if seated; m/s, capped at 60) × 0.15, plus 5 more when seated. The target health model is
 [ADR 0045](../adr/0045-server-vital-ledger.md).
@@ -439,10 +475,11 @@ victim's speed (its vehicle's, if seated; m/s, capped at 60) × 0.15, plus 5 mor
 [f32 hp_after]            // health after the hit
 [f32 armor_after]         // armor after the hit
 [u16 vital_rev]           // revision of the last health / armor command the client had taken when the damage came (as Frame.vital_rev)
-[u8  attacker_kind]       // 0: attacker_id is a player (or NO_PLAYER); 1: a static actor, with attacker_token and shot_order 0
+[u8  attacker_kind]       // 0: attacker_id is a player (or NO_PLAYER); 1: a static actor, 2: a world weapon, either with
+                          // attacker_token and shot_order 0
 ```
 
-Total: 48 bytes. An `attacker_kind` above 1, or 1 with `attacker_id = NO_PLAYER` or a non-zero `attacker_token` or
+Total: 48 bytes. An `attacker_kind` above 2, or 1 or 2 with `attacker_id = NO_PLAYER` or a non-zero `attacker_token` or
 `shot_order`, drops the packet at decode. A report with `hp_after <= 0` is not sent in this packet but as
 [`LethalDamageReport`](#lethaldamagereport-0x44). The server identifies the victim by its game connection, drops
 non-finite numbers (NaN / Inf) at decode, then branches by the class of `weapon`:
@@ -455,7 +492,7 @@ last 32 rays. Hits from the Predator's guns arrive with `weapon = 52` and are co
 
 **Melee, or a hitscan weapon with `shot_order == 0`.** The latter is a gun butt / pistol whip (a close blow attributed to
 the held firearm, with no bullet; a bullet always carries `order >= 1`). Both branches check that the attacker is alive
-and spawned (the same generation token), holds this weapon in its server-owned inventory (fists 0 always), is within 6 of
+and spawned (the same generation token), is not frozen or cuffed, has fire ([SetDisabledControls](player.md#setdisabledcontrols-0xd8)), holds this weapon in its server-owned inventory (fists 0 always), is within 6 of
 the victim and is not over the melee cadence (one blow per 40 ms); a self-attribution is not accepted.
 
 **Explosion (`weapon = 51`), fire (`37`) and spray (`41` spraycan, `42` extinguisher), `shot_order = 0`.** Credited if
@@ -471,16 +508,21 @@ the attacker of the same generation (it need not be alive) has an accepted cause
 | 41, 42 | `PlayerSync` with the same `weapon` and Fire (the weapon in the inventory) | 2 s | 15 |
 | 51 | a vehicle explosion credited to the attacker (`VehicleExplode`) | 1 s | 30 |
 | 51 | `CreateExplosion` with this creator | 1 s | 30 |
+| 51 | `CreateProjectile` 16 (grenade) with this creator | 3 s | 60 + its flight |
+| 51 | `CreateProjectile` 19 / 20 (rocket) with this creator | 4 s / 11 s | 120 + its flight |
+| 51 | `CreateProjectile` 21 (freefall bomb) with this creator | 30 s | 60 + its flight across, any height below its start |
 | 51 | a Rhino cannon shot (`VehicleShot`), from the ray segment | 1 s | 30 |
 | 37 | a vehicle explosion credited to the attacker | 65 s | 80 |
 | 37 | `CreateExplosion` with this creator | 65 s | 80 |
 | 37 | `CreateFire` with this creator | 65 s | 80 |
+| 37 | `CreateProjectile` 18 (molotov), 19 / 20 (rocket) with this creator | 65 s | 80 + its flight |
 | 37 | a Rhino cannon shot, from the ray segment | 65 s | 80 |
 
-The distance of a rocket launched from a vehicle is larger by the distance it flies at its launch speed in 3 s; a rocket 20
-also matches a victim within the same distance of its target vehicle. The freshest matching cause is taken; its weapon
-(16, 19, 20, 39, 18, 37; for `CreateFire` 37; for a vehicle explosion, a Rhino cannon shot and `CreateExplosion` 51), not
-the damage class, goes to `player_damage` and the last damage. The cause and the victim must be in the same scope (virtual
+The distance of a rocket launched from a vehicle, and of every projectile of `CreateProjectile` ("its flight"), is larger
+by the distance it flies at its launch speed in 3 s; a rocket 20 also matches a victim within the same distance of its
+target vehicle. A freefall bomb has no fuse: it counts in the column below its start. The freshest matching cause is
+taken; its weapon (16, 19, 20, 21, 39, 18, 37; for `CreateFire` 37; for a vehicle explosion, a Rhino cannon shot and
+`CreateExplosion` 51), not the damage class, goes to `player_damage` and the last damage. The cause and the victim must be in the same scope (virtual
 world + interior). An explosion is credited to a victim at most twice and only within 1 s of the first accepted hit on
 it; after that the cause is spent for that victim. The victim sums fire and spray per attacker and weapon and sends them
 at most every 250 ms; the server rejects such reports from one attacker with the same weapon more often than every
@@ -504,6 +546,21 @@ poor tier. `player_damage` comes with `attacker = nil` and the actor as its last
 the actor, so a death it caused has no killer and names the actor; like environmental damage, it does not clear the
 vehicle killer window ([`VehicleExplode`](vehicles.md#vehicleexplode-0x3d))
 ([ADR 0124](../adr/0124-actor-health-and-attacker-reported-hits.md)).
+
+**A world weapon's shot, `attacker_kind = 2`.** The bullet of a world weapon that fires
+([`WorldWeaponState`](world.md#worldweaponstate-0xd5)). Credited if the weapon is shown to the victim and in its scope,
+is of the reported `weapon`, and fires, or fired a single shot or stopped firing within the last 2 s (a copy fires when
+the command reaches it); and if the victim's path in the last 500 ms passed the line from the weapon toward its aim (a
+point, a player still connected or a vehicle of its life that is shown to the victim; along its rotation otherwise), or
+a line it fired along before a move or aim change (within 2 s after the change if it was firing, else within 2 s after
+its last single shot or stop along that line), extended to the weapon's range limit at the std tier, within 3 + the
+victim's speed (m/s, capped at 60) × 0.15 + 0.1 × its distance from the weapon. While the weapon fires, reports of it at
+one victim within half its fire interval count as one shot; besides, each single shot and each stop of its fire (the
+last shot of a copy the stop has not reached yet) within the last 2 s counts as one shot. Each shot takes up to its
+pellets of reports (15 for a shotgun, 1 otherwise). The floor is that of a bullet of the weapon at the std tier.
+`player_damage` comes with `attacker = nil` and the world weapon as its last argument, and the last damage names the
+weapon, so a death it caused has no killer and names the weapon; like environmental damage, it does not clear the
+vehicle killer window ([ADR 0126](../adr/0126-projectiles-and-world-weapons-of-the-server.md)).
 
 **Environmental damage, `attacker_id = NO_PLAYER`, `attacker_token = 0`, `shot_order = 0`.** Damage no player dealt:
 drowning (`53`) and falls (`54`) always, and fire (`37`), explosions (`51`), ramming (`49`) and running over (`50`) when
@@ -571,7 +628,7 @@ hit only when the attacker is spawned and alive, the actor is shown to it
   up to 15 times, whichever actors the hits name. The loss is capped at 0.33 × the weapon's `damage` from the
   properties the shot was accepted with, at the shooter's tier (within 5 s of a skill change, the higher of the two).
 - **Blow** (melee, or a hitscan weapon with `shot_order = 0`): as for a player victim, the attacker holds the weapon, is
-  not frozen, is within 6 of the actor and not over the melee cadence; one blow of one weapon on one actor counts at
+  not frozen or cuffed, has fire, is within 6 of the actor and not over the melee cadence; one blow of one weapon on one actor counts at
   most once per 200 ms (the client sums a chainsaw's continuous damage over that time). The loss is capped at the
   strongest move of the combos the blow can come from, × 2.0 (the strongest strength) × 0.33: fists, knuckles and gun
   butts strike in the attacker's server-owned fighting style, other weapons in their own combo, every weapon also in
@@ -804,6 +861,52 @@ creator's, without a creator the main world). An explosion with a creator become
 it blows up ([`VehicleExplode`](vehicles.md#vehicleexplode-0x3d)); the weapon in `player_damage` is 51.
 
 Example: [`create_explosion.bin`](../fixtures/protocol/create_explosion.bin).
+
+### CreateProjectile (0xD4)
+
+Server → Client, on the [reliable event lane](README.md#reliable-event-lane). A projectile the gamemode launched, sent to
+every spawned player in its scope (distance does not matter; a recipient whose queue is full skips it), in order with the
+explosions, fires and the scope change. Every recipient creates the projectile itself, as the game launches one, and sets
+its state on the projectile: its velocity is `velocity`, and a rocket's orientation is `forward` (a rocket flies along its
+orientation). From then on each copy flies, bounces, homes and blows up on its own, so its damage to players and vehicles
+and the fire it starts are computed locally and victim-confirmed. With a `creator`, the recipient makes that player the
+creator: the creator's own client its own player, everyone else the creator's remote player of the same generation;
+without such a remote player the projectile has no creator, and its blast hurts as nobody's. With a `target`, a
+heat-seeking rocket homes on the recipient's copy of that vehicle of the same life (otherwise it flies straight).
+
+```
+[u8  packet_id = 0xD4]
+[u32 event_id]         // position in the per-recipient S→C reliable stream
+[u8  weapon]           // grenade 16, teargas 17, molotov 18, rocket 19, heat-seeking rocket 20, freefall bomb 21, flare 58
+[f32 origin_x/y/z]     // where it starts
+[f32 velocity_x/y/z]   // world units per physics step (1/50 s), magnitude at most 5.0
+[f32 forward_x/y/z]    // a rocket's (19 / 20) unit orientation; zero for anything else
+[u8  creator_present]  // 1: there is a creator, 0: none (id and token zeros); any other value is malformed
+[u32 creator_id]
+[u32 creator_token]    // the creator's generation
+[u32 target_id]        // the vehicle a heat-seeking rocket homes on; 0xFFFFFFFF none
+[u8  target_epoch]     // its life; 0 with no target, otherwise malformed
+[u32 relation_rev]     // see Damage groups and relations; ignored without a creator
+[u8  teammate]
+```
+
+Total: 61 bytes. The decoder drops a `weapon` outside the list, a point outside the world (as for `CreateExplosion`), a
+non-finite or too fast `velocity`, a `forward` that is neither zero nor of unit length (within 0.001), a non-zero `forward`
+for anything but a rocket, and a `target` for anything but a heat-seeking rocket. The satchel (39) is not one: only its
+thrower's detonator sets it off.
+
+The server checks in `create_projectile`: the type in the list; the point in the world; the direction finite and not zero,
+required for a rocket, straight down when left out; the speed 0..250 m/s, the game's launch speed of a rocket (20 m/s) and
+of a heat-seeking rocket (10 m/s) when left out, else 0; a target only for a heat-seeking rocket, a vehicle of its scope
+that is not a wreck; the interior 0..255; the creator a spawned player in the projectile's scope (the default scope is the
+creator's, without a creator the main world). A projectile with a creator that hurts (not teargas or a flare) becomes the
+creator's cause of the projectile's weapon: explosion damage 51 near its flight and fire damage 37 from it are credited
+to the creator ([`DamageReport`](#damagereport-0x0b)), as is a vehicle it blows up
+([`VehicleExplode`](vehicles.md#vehicleexplode-0x3d)); the weapon in `player_damage` is the projectile's. A heat-seeking
+rocket blows up at full strength on every copy, whoever created it; a client that cannot set the strength of a blast this
+way does not create one.
+
+Example: [`create_projectile.bin`](../fixtures/protocol/create_projectile.bin).
 
 ### DetonateSatchels (0x5B)
 

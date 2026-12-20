@@ -12,6 +12,7 @@ use dlmp_server::config::{self, CONFIG_FILE, Overrides, StorageBackend};
 use dlmp_server::control::listener::Limits as ControlLimits;
 use dlmp_server::identity::{self, IDENTITY_FILE, Identity, ROTATION_FILE};
 use dlmp_server::resource::ResourceHost;
+use dlmp_server::roles::{ROLE_FILE, RoleBook, RoleStore};
 use dlmp_server::server_loop::{self, Inputs, Parts, ServerLoop};
 use dlmp_server::session::Session;
 use dlmp_server::transport::Limits as GameLimits;
@@ -34,6 +35,20 @@ fn resources_root() -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+// The exact names of the folders under `root` that hold a `resource.toml`.
+fn installed_resources(root: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.path().join("resource.toml").is_file()
+            && let Ok(name) = entry.file_name().into_string()
+        {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 // Turns off SIO_UDP_CONNRESET so a closed peer's ICMP error can no longer break
@@ -558,6 +573,32 @@ async fn run_server(mode: Mode, ports: &[String]) {
             std::process::exit(1);
         }
     };
+    // Settings for a resource that is not installed are a typo the resource's start would never report (ADR 0130). Names
+    // compare exactly, as that start looks its table up: a case-insensitive file system would take `LOCAL_CHAT` for
+    // `local_chat`.
+    if !cfg.resources_with_settings.is_empty() {
+        let installed = match installed_resources(&resources_dir) {
+            Ok(names) => names,
+            Err(e) => {
+                error!(
+                    "config: resources.settings: cannot list {}: {e}; refusing to start (fail-closed)",
+                    resources_dir.display()
+                );
+                std::process::exit(1);
+            }
+        };
+        if let Some(name) = cfg
+            .resources_with_settings
+            .iter()
+            .find(|name| !installed.contains(name))
+        {
+            error!(
+                "config: resources.settings: no resource '{name}' in {}; refusing to start (fail-closed)",
+                resources_dir.display()
+            );
+            std::process::exit(1);
+        }
+    }
     let port = cfg.game_port;
     let files_port = cfg.client_files_port();
     let control_port = cfg.control_port();
@@ -638,7 +679,11 @@ async fn run_server(mode: Mode, ports: &[String]) {
         0
     });
     for operator in &cfg.operators {
-        info!("operator '{}' may run: {}", operator.name, operator.allow.join(", "));
+        info!(
+            "operator '{}' acts with the roles: {}",
+            operator.name,
+            operator.roles.join(", ")
+        );
     }
     session.set_max_players(cfg.max_players);
     session.set_max_connections_per_ip(cfg.max_connections_per_ip);
@@ -665,6 +710,27 @@ async fn run_server(mode: Mode, ports: &[String]) {
         }
         Err(e) => {
             error!("ban list unreadable: {e}; refusing to start (fail-closed)");
+            std::process::exit(1);
+        }
+    }
+    // An unreadable role file prevents the server from starting: an empty list would drop every role on the next write,
+    // and a file of another auth resource's accounts would give roles to whoever that resource names by the same keys.
+    let role_file = server_dir.join(ROLE_FILE);
+    match RoleStore::load(&role_file, cfg.auth_resource.as_deref(), &cfg.roles) {
+        Ok(store) => {
+            info!(
+                "role list: {} ({} role(s) defined, {} held)",
+                role_file.display(),
+                cfg.roles.iter().count(),
+                store.assignments().len()
+            );
+            session.set_roles(RoleBook {
+                set: cfg.roles.clone(),
+                store,
+            });
+        }
+        Err(e) => {
+            error!("role list unreadable: {e}; refusing to start (fail-closed)");
             std::process::exit(1);
         }
     }
@@ -703,6 +769,8 @@ async fn run_server(mode: Mode, ports: &[String]) {
         None => info!("no auth resource: everyone joins as a guest"),
     }
     resources.set_auth_resource(cfg.auth_resource.clone());
+    resources.set_server_details(cfg.name.clone(), cfg.max_players);
+    resources.set_settings_file(config_file);
     resources.set_slow_lua_call(
         (cfg.metrics_slow_lua_call_ms > 0).then(|| Duration::from_millis(u64::from(cfg.metrics_slow_lua_call_ms))),
     );

@@ -1,7 +1,8 @@
 # Death and respawn: server-owned life state plus reliable lifecycle events
 
-Status: Accepted (2026-06-25); revised 2026-12-11: the frame carries `alive` only, and the server keeps the life
-generation ([ADR 0117](0117-lean-frames.md)).
+Status: Accepted (2026-06-25); revised 2026-12-19: the frame carries `alive` only, and the server keeps the life
+generation ([ADR 0117](0117-lean-frames.md)); no teleport reaches a player from its death until its respawn is
+confirmed; a death reported before the first frame of the respawned life ends that life.
 
 ## Context
 
@@ -36,8 +37,11 @@ respawn rule. A death, on the other hand, is first seen by the victim's own game
 
 - The dying client sends [DeathReport](../protocol/player.md#deathreport-0x1b) on its reliable stream with the means of
   death and the death animation. The server replaces a pose the game cannot produce with the default one.
-- The server commits the death once per life, only for a spawned, living player that is not respawning. A death the
-  server has already committed from its own health ledger
+- The server commits the death once per life, only for a spawned, living player. A report that arrives while a
+  granted respawn is still unconfirmed comes from the new life: the client asks for a respawn only after the server
+  has acked the report of the death before, so it applied the grant and died again before a frame of the new life
+  arrived. The report ends that life, which raises no `player_spawn`. A death the server has already committed from
+  its own health ledger
   ([ADR 0045](0045-server-vital-ledger.md), [Health accounting and death](../protocol/combat.md#health-accounting-and-death))
   is not committed again by a late report. A frame with `alive = 0` never commits a death.
 - On a fresh commit the server sends [PlayerWasted](../protocol/player.md#playerwasted-0x1c) with the pose to the
@@ -47,17 +51,26 @@ respawn rule. A death, on the other hand, is first seen by the victim's own game
 ### Respawn is requested by the client and granted by the server
 
 - A dead client repeats [RespawnRequest](../protocol/player.md#respawnrequest-0x0c) on a timer. A timer, not a key: the
-  request is idempotent, repeating it is safe, and the server decides the moment anyway.
+  request is idempotent, repeating it is safe, and the server decides the moment anyway. The client starts only once
+  the server has acked its `DeathReport`. The server therefore has the report of a death before it grants the respawn
+  that ends it, so a report that arrives while that grant is unconfirmed can only come from the new life.
 - The server grants it when its policy allows: the gamemode's per-death decision or the core defaults
   ([ADR 0020](0020-gamemode-respawn-policy-decision.md), [ADR 0012](0012-server-owned-spawn-policy.md)). The grant
   starts a new generation, resets combat correlation so a shot or credit of the previous life cannot carry over, and
   sends [RespawnPlayer](../protocol/player.md#respawnplayer-0x0d) with the point to the respawning player. Until its
   first living frame confirms the new life, a repeated request gets the same grant again (a lost `RespawnPlayer`
   heals itself) without a new generation.
+- The client stays dead until it applies the grant. The grant names the life it starts, and a repeated grant names the
+  same one: the client applies a grant only for a life newer than the last one it started, so a repeat that arrives
+  after the new life has already died cannot end the next death. From a death the server counts until that first
+  living frame, the server refuses to teleport the player: the client can move a dead player only by ending its death,
+  and the grant places the player anyway. A teleport sent before the server learned of the death reaches a dead
+  client, which drops it; the grant waits until every teleport is acked, so none arrives after the respawn.
 - On the same grant the server sends [PlayerSpawned](../protocol/player.md#playerspawned-0x1d) to the players the
   subject is shown to. Receivers rebuild the subject's copy at the point instead of reviving the corpse in place:
   the result is always a clean copy, at the cost of a short blink.
-- The Lua event `player_spawn` is raised on the first living frame of the new life, as after the connect spawn.
+- The Lua event `player_spawn` is raised on the first living frame of the new life, as after the connect spawn. A life
+  whose death is reported before such a frame arrives raises none.
 
 ### The edges are never lost and never misapplied
 

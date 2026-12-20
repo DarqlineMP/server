@@ -50,6 +50,10 @@ pub struct ObjectId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ActorId(pub u32);
 
+/// Server-domain handle for a world weapon: a weapon that stands in the world on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WorldWeaponId(pub u32);
+
 /// Server-domain handle for a preset visual effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EffectId(pub u32);
@@ -85,6 +89,10 @@ pub struct MenuId(pub u32);
 /// Server-domain handle for one show of an offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OfferId(pub u32);
+
+/// Server-domain handle for one move to another server offered to a player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RedirectId(pub u32);
 
 /// Server-domain handle for a server-owned pickup (its registry id).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

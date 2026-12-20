@@ -37,13 +37,15 @@ The client drops the whole packet, without an ack, when `active` or `highlight` 
 `active = 1`, when the position or the scale is outside the ranges above. It checks model and position once more before
 placing the pickup; it places pickups at a resolution of 1/8 m, which is why |x| and |y| stop at 4095. A show
 (`active = 1`) of a pickup already shown to this client replaces it: the client places it anew at the new position or
-with the new model. A move is sent as such a show with a new `rev` to every client the pickup is streamed to, as
-critical: nothing else would resend it. The correction after a refused edit ([EntityEdit](editor.md#entityedit-0x8d))
-is critical as well.
+with the new model. A move is sent as such a show with a new `rev`, as critical, to every client the pickup is shown
+to. The correction after a refused edit ([EntityEdit](editor.md#entityedit-0x8d)) is critical as well. A client whose
+copy missed a move or kept a refused pose while its removal was still waiting in the queue gets a show at the current
+`rev` once the pickup is shown to it again.
 
-**Streaming.** Per player: a pickup is shown while it is within the server's draw distance of the player and in the
-player's scope (virtual world and interior), and removed when it leaves that distance, turns inactive (waiting for its
-respawn) or is deleted. A new connection receives the visible pickups again.
+**Streaming.** Per player: a pickup is shown while it is within the server's draw distance of the player, in the
+player's scope (virtual world and interior) and visible to that player (the game mode can show a pickup to one player
+only or hide it from some), and removed when it leaves that distance, turns inactive (waiting for its respawn), is
+hidden from the player or is deleted. A new connection receives the visible pickups again.
 
 **Touch and effect.** The pickup's type and reward are not on the wire: the client gives every pickup the same
 behavior, applies no effect itself and only detects touches ([PickupTouch](#pickuptouch-0x13)). The touch policy
@@ -71,9 +73,10 @@ rate while the player stays inside the radius and the server has not removed the
 
 The server does not trust the client's position. It checks the reliable order, that the player is
 spawned and alive, that the pickup exists and is active, that the player's last [PlayerSync](player.md#playersync-0x03)
-position is within the touch radius, and that the pickup is currently streamed to this player: a touch of a pickup
-never shown to the player, or already removed from their view, is refused even from a delayed packet. Touches are
-idempotent by `pickup_id`: a retransmission after the pickup was removed finds nothing and does nothing.
+position is within the touch radius, and that the pickup is currently streamed and visible to this player in their
+scope: a touch of a pickup never shown to the player, already removed from their view or hidden from them is refused
+even from a delayed packet. Touches are idempotent by `pickup_id`: a retransmission after the pickup was removed finds
+nothing and does nothing.
 
 An accepted touch never removes the pickup by itself; the server classifies it and hands the interaction to the
 gamemode:
@@ -101,17 +104,16 @@ Example: [`pickup_touch.bin`](../fixtures/protocol/pickup_touch.bin).
 [u8  minutes]          // 0..=59
 ```
 
-Total: 7 bytes. Server → Client, reliable event lane, to one player: the recipient's own time of day, in the same
-stream as [SetWanted (0x11)](player.md#setwanted-0x11) and [SetSkin (0x20)](player.md#setskin-0x20). The client stops
-its clock at this time and holds it there; the value overrides the time from
-[ServerHello (0x02)](connection.md#serverhello-0x02) until the next `SetTime` or `RunClock` or the end of the connection.
-The server does not store the per-player value.
+Total: 7 bytes. Server → Client, reliable event lane, to one player, in the same stream as
+[SetWanted (0x11)](player.md#setwanted-0x11) and [SetSkin (0x20)](player.md#setskin-0x20). The client stops its clock at
+this time and holds it there; the value overrides the time from [ServerHello (0x02)](connection.md#serverhello-0x02)
+until the next `SetTime` or `RunClock` or the end of the connection.
 
-`SetTime` is also the frozen half of the global clock policy (see [RunClock](#runclock-0x23)): freezing the global
-clock sends it to everyone, as critical. Different players can be on different times only while the global clock is
-frozen (the default); while it runs, the periodic `RunClock` resync resets every client, so a per-player `SetTime` lasts
-at most one resync interval. Both the server and the client decoder reject hours outside `0..=23` and minutes outside
-`0..=59`.
+`SetTime` carries either the player's own time of day or the frozen half of the global clock policy (see
+[RunClock](#runclock-0x23)). The server keeps a player's own time until the gamemode resets it; until then the global
+clock's `SetTime` and `RunClock`, resyncs included, skip that player. Freezing the global clock sends `SetTime` to every
+other player, as critical, and a reset sends the global clock to the player: `SetTime` while it is frozen, `RunClock`
+while it runs. Both the server and the client decoder reject hours outside `0..=23` and minutes outside `0..=59`.
 
 Example: [`set_time.bin`](../fixtures/protocol/set_time.bin).
 
@@ -125,8 +127,11 @@ Example: [`set_time.bin`](../fixtures/protocol/set_time.bin).
 
 Total: 6 bytes. Server → Client, reliable event lane, to one player, alongside `SetTime`. The client switches to
 `weather` at once whenever the target changes and holds it. Both the server and the client decoder reject an id above
-22: the client indexes its weather table by it, and `0..=22` is the complete set the game has. The server does not
-store the per-player value.
+22: the client indexes its weather table by it, and `0..=22` is the complete set the game has.
+
+`SetWeather` carries either the player's own weather or the world weather. The server keeps a player's own weather until
+the gamemode resets it, which sends the world weather. A change of the world weather goes to every player without its
+own, as critical, since no resync heals a lost one.
 
 Example: [`set_weather.bin`](../fixtures/protocol/set_weather.bin).
 
@@ -143,8 +148,9 @@ Example: [`set_weather.bin`](../fixtures/protocol/set_weather.bin).
 Total: 11 bytes. Server → Client, reliable event lane, in the same stream as `SetTime` / `SetWanted`. It switches the
 client to a free-running clock: the client stops holding the time, runs the clock at `minute_ms` per game minute from
 `hours:minutes` and lets the sky change smoothly. The running clock is one global, server-owned policy, sent per
-recipient. The server keeps the authoritative clock and sends `RunClock` on connect (when the clock runs), on a change
-of mode or rate, and as a periodic resync every 45 s.
+recipient without a time of its own (see [SetTime](#settime-0x21)). The server keeps the authoritative clock and sends
+`RunClock` on connect (when the clock runs), on a change of mode or rate, as a periodic resync every 45 s, and to a player
+whose own time is reset.
 
 The client treats the first packet, and any packet with a different `minute_ms`, as a hard establish: it sets the rate
 and jumps to the given time. Later packets are a resync: a small drift is corrected by briefly adjusting the clock's
@@ -688,26 +694,43 @@ Example: [`animation_replacements.bin`](../fixtures/protocol/animation_replaceme
 
 The outline of a colshape: only its form; who is inside is known only to the server. Server → Client, reliable event
 lane, per player, with the same `active` contract. Shown while the resource shows it to this player (`Colshape:show`,
-to nobody by default) and the player is in the colshape's scope; at most the 256 nearest by the form's center. The
-client draws the outline only during an edit session ([EditState](editor.md#editstate-0x8f)).
+to nobody by default) and the player is in the colshape's scope; at most the 256 nearest by the form's center. Shows
+leave 32 slots of the send queue free; the rest follow in later passes. The client draws the outline only during an
+edit session ([EditState](editor.md#editstate-0x8f)).
 
 ```
 [u8  packet_id = 0x95]
 [u32 event_id]
 [u32 colshape_id]
 [u8  active]
-[u8  form]             // 0 sphere, 1 cylinder, 2 box (axis-aligned)
-[f32 a_x, a_y, a_z]    // sphere: center; cylinder: center of the base; box: min
-[f32 b_x, b_y, b_z]    // sphere: (radius, 0, 0); cylinder: (radius, height, 0); box: max
+[u8  form]             // 0 sphere, 1 cylinder, 2 box (axis-aligned), 3 polygon
+[f32 a_x, a_y, a_z]    // sphere: center; cylinder: center of the base; box: min; polygon: (0, 0, floor)
+[f32 b_x, b_y, b_z]    // sphere: (radius, 0, 0); cylinder: (radius, height, 0); box: max; polygon: (0, 0, roof)
 [u32 rev]              // form revision, grows with every change; the `rev` an EntityEdit of the colshape carries
+[u16 points]           // polygon: its points in all, 3..256; otherwise 0
+[u16 first]            // polygon: the index of this packet's first point; otherwise 0
+[u8  count]            // polygon: points in this packet, 1..128; otherwise 0
+count × {
+  [f32 x, y]           // a point of the polygon, in its order
+}
 ```
 
-Total: 39 bytes. With `active = 1` the decoder rejects an unknown `form`, non-finite values, a radius or height not
-above 0 or above 12000, nonzero fields the form does not use, a box whose min is not below its max on any axis, and `a`
-(for a box, also `b`) outside world bounds. A new connection receives its outlines again; a show set for a player is
-discarded when the player leaves.
+Total: 44 bytes plus 8 per point. A polygon is a prism: the simple polygon through its points on the ground plane, in
+either winding, from the floor up to the roof. Its points go in parts of up to 128: the packets of one form follow each
+other on the lane, each repeats the fields before `points`, and `first` goes on from where the previous packet ended
+(0, then 128). The client takes the form when its last point arrives; a packet that does not go on from the previous
+one of the same colshape and revision drops the parts gathered so far. The server queues all packets of a form or
+none.
 
-Example: [`colshape_shape.bin`](../fixtures/protocol/colshape_shape.bin).
+With `active = 1` the decoder rejects an unknown `form`, non-finite values, a radius or height not above 0 or above
+12000, nonzero fields the form does not use, a box whose min is not below its max on any axis, `a` (for a box, also `b`)
+outside world bounds, a polygon whose floor is not below its roof, `points`, `first` and `count` other than 0 on a form
+that is not a polygon, a polygon's `points` outside 3..256, `count` outside 1..128 or past `points`, and a point outside
+world bounds at the floor or the roof. That the points form a simple polygon is the server's check. A new connection
+receives its outlines again; a show set for a player is discarded when the player leaves.
+
+Examples: [`colshape_shape.bin`](../fixtures/protocol/colshape_shape.bin),
+[`colshape_shape_polygon.bin`](../fixtures/protocol/colshape_shape_polygon.bin).
 
 ### ObjectState (0x8A)
 
@@ -969,6 +992,60 @@ outside world bounds without an entity, an offset above 50 on any axis with one,
 - The client plays at most 32 at once and drops a show past that.
 
 Example: [`effect_state.bin`](../fixtures/protocol/effect_state.bin).
+
+### WorldWeaponState (0xD5)
+
+Shows, changes and hides a world weapon: a hitscan weapon that stands in the world on its own, with nobody holding it, aims
+and fires as the server says ([ADR 0126](../adr/0126-projectiles-and-world-weapons-of-the-server.md)). Server → Client,
+reliable event lane, per player, with the same `active` contract. A world weapon is shown while the player is spawned, in
+its scope, within 350 units of the player's stream center (as far as the longest range a gamemode gives a weapon), and
+among the 64 nearest. Hides do not wait for queue room, and neither does a change that stops it firing, so a copy never
+keeps firing in a world the player left or after the gamemode stopped it; other shows and changes leave 32 slots of the
+send queue free, nearest first, the rest in following passes. Any change resends it with a new `rev`.
+
+```
+[u8  packet_id = 0xD5]
+[u32 event_id]
+[u32 weapon_id]        // monotonic, never reused
+[u8  active]
+[u8  weapon]           // a hitscan weapon: 22..34 or 38
+[f32 x, y, z]
+[f32 rx, ry, rz]       // degrees, absolute value up to 3600, as an object's rotation
+[u8  interior]         // the interior of its scope
+[u32 rev]              // world weapon revision
+[u8  aim]              // 0 none (along its rotation), 1 the point, 2 the player, 3 the vehicle
+[f32 aim_x, aim_y, aim_z] // the point with aim = 1, zeros otherwise
+[u32 aim_id]           // the player or vehicle with aim = 2 / 3, 0 otherwise
+[u32 aim_token]        // the player's connection generation with aim = 2, the vehicle's life (0..255) with aim = 3, 0 otherwise
+[u8  firing]           // 1: it fires at its pace
+[u32 shots]            // single shots it fired so far
+[u16 interval_ms]      // time between two shots while it fires, 15..60000
+```
+
+Total: 68 bytes. The decoder rejects an `aim` above 3, a field the aim does not use that is not zero, an aim point outside
+world bounds, a vehicle life above 255 and an `active` or `firing` other than 0 / 1 in any state; with `active = 1` also a
+`weapon` that is not a hitscan weapon, a non-finite position or one outside world bounds, a rotation that breaks the
+object rule and an `interval_ms` out of range.
+
+- The client shows the weapon's model as an object without collision: players, vehicles and shots pass through it. With
+  no aim it turns by `rx, ry, rz` and fires along its forward axis, the +Y of `Rz(rz) Rx(rx) Ry(ry)`: `rz` turns it as a
+  heading (0 north), `rx` tilts it up. With an aim it turns toward the point, toward the receiver's copy of the player of
+  `aim_token` (the receiver itself included), or toward its copy of the vehicle of that life, and fires at it; while no
+  such copy is here it fires along its rotation.
+- While `firing`, each receiver fires its own copy at the weapon's pace, every `interval_ms`, with unlimited rounds: a ray
+  from the model's muzzle along the line to the aim with a spread of up to 5 % of a unit direction, at the std skill tier
+  (the game's own fire of a weapon nobody holds), with the game's muzzle flash, tracer, impact and fire sound. A player the
+  ray hits reports the damage ([DamageReport](combat.md#damagereport-0x0b) with a world weapon attacker); a vehicle takes
+  it as from any shot.
+- `shots` counts the single shots the gamemode fired. A receiver fires one shot for each increase since it was first shown
+  the weapon, toward the aim of the state that counted it, before it applies the next state; a receiver shown it later
+  fires none of the earlier ones. It fires at most 8 in a frame and the rest in the next frames, still toward the aim of
+  the state that counted them but from where the weapon stands then; of more than 64 waiting it fires the last 64, and a
+  hide drops the ones still waiting.
+- The server removes a world weapon when its resource stops; the aim at a player ends when that player leaves, at a
+  vehicle when it is removed. A new connection is shown the current weapons again.
+
+Example: [`world_weapon_state.bin`](../fixtures/protocol/world_weapon_state.bin).
 
 ### PlayerWaypoint (0x9D)
 

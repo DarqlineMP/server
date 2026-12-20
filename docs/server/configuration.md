@@ -1,14 +1,19 @@
 # Configuration
 
-The server reads [`server.toml`](../../server.toml) once at startup, from the folder that contains `resources/`. The
-copy in the repository is the reference: it lists every setting with its default value, valid range and environment
-variable.
+The server reads [`server.toml`](../../server.toml) once at startup, from the folder that contains `resources/`; only
+`[resources.settings]` is read again, whenever a resource starts. The copy in the repository is the reference: it lists
+every setting with its default value, valid range and environment variable.
 
 - A missing file or key uses the default value.
 - Environment variables (`DARQLINEMP_*`) override the file, and ports given on the command line override both.
 - An unknown key, a value of the wrong type or a value out of range prevents the server from starting, so a typo never
-  goes unnoticed.
-- `name` is the server name shown in the launcher's server list.
+  goes unnoticed. The values in `[resources.settings]` are the exception: they are checked when their resource starts,
+  as described below.
+- `name` is the server name shown in the launcher's server list. `language`, `website` and `discord` add the
+  server's languages, website and Discord invite to its panel there (empty by default, which shows nothing). A link
+  that is not `https://` to a domain name, or a Discord link that is not an invite, prevents the server from starting.
+  A listed server shows the language of its [list entry](listing.md); the map comes from the game mode
+  (`dlmp.set_map_text`), like the mode text.
 - `[network] max_connections_per_ip` limits how many players may connect from one address (5 by default; local
   connections have no limit). Raise it when many players share one address, such as a LAN event behind one router.
 - `[network] connection_attempts_per_minute` limits how fast one address may start new connections: 5 at once, then
@@ -28,10 +33,16 @@ variable.
   default) sets how strongly; see [Occlusion](../protocol/voice.md#occlusion). A
   game mode can mute single players with `player:set_voice_muted`, give a player's voice its own distance with
   `dlmp.set_voice_distance` and put players into team or radio channels with `dlmp.create_voice_channel`.
-- `[[operators]]` lists who may use the [remote console](remote-console.md) and which commands each may run. Without
-  an entry the remote console is closed.
+- `[roles.<name>]` defines the roles of staff: their rights, rank, the roles each includes and may hand out, and
+  whether it waits for a second factor; see [Roles and rights](roles.md). Who holds which role is kept in `roles.toml`.
+- `[[operators]]` lists who may use the [remote console](remote-console.md) and the roles each acts with. Without an
+  entry the remote console is closed; an entry with the former `allow` key prevents the server from starting.
 - `[resources] startup` lists the resources that start with the server; see
   [Resources](../scripting/resources.md#startup-list-and-console).
+- `[resources.settings.<resource>]` sets the values of the settings a resource declares, such as `say_distance` of the
+  bundled `local_chat`; see [Settings](../scripting/resources.md#settings). A wrong value or a key the resource does not
+  declare keeps that resource from starting, and a table for a resource that is not installed stops the server. Edit the
+  table and run `resource reload <name>` to apply a change.
 - `[auth]` names the resource that decides who may join. The bundled `accounts` resource keeps one profile per launcher
   installation.
 - `[storage]` chooses where resources keep their data: SQLite files in `data/` (the default), a PostgreSQL 16, 17

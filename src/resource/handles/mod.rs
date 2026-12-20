@@ -15,20 +15,35 @@ pub(crate) use elements::{
     LuaWorldGravity, LuaWorldMarker, blip_arg, building_removal_arg, checkpoint_arg, colshape_arg, gang_zone_arg,
     label_arg, marker_arg, sea_level_arg, world_gravity_arg, world_marker_arg,
 };
-pub(crate) use players::{LuaPlayer, LuaTeam, PLAYER_TWINS, PlayerArg, player_arg, team_arg};
+pub(crate) use players::{LuaPlayer, LuaTeam, PLAYER_TWINS, PlayerArg, chat_recipients, player_arg, team_arg};
 pub(crate) use server::{LuaAuthRequest, LuaPending};
 pub(crate) use vehicles::{LuaVehicle, handling_table, vehicle_arg};
 pub(crate) use voice::{LuaVoiceChannel, voice_channel_arg};
 pub(crate) use world::{
-    LuaActor, LuaEffect, LuaObject, LuaPickup, LuaSound, actor_arg, effect_arg, object_arg, object_parent_arg,
-    pickup_arg, sound_arg, sound_entity_arg,
+    LuaActor, LuaEffect, LuaObject, LuaPickup, LuaSound, LuaWorldWeapon, actor_arg, effect_arg, object_arg,
+    object_parent_arg, pickup_arg, sound_arg, sound_entity_arg, world_weapon_arg,
 };
 
-use mlua::{Lua, Value};
+use mlua::{FromLua, IntoLuaMulti, Lua, MultiValue, Value};
 
 use crate::resource::actions;
 use crate::resource::dispatch::{self, SharedDispatch};
 use crate::roster::EntityKey;
+use crate::sdk::{ServerApi, WorldEntity};
+
+/// What `get` makes of the entity `read` finds, or `nil, "<kind> <id> not found"` once it is gone.
+fn read_live<T, R: IntoLuaMulti>(
+    lua: &Lua,
+    ctx: &SharedDispatch,
+    (kind, id): (&str, u32),
+    read: impl FnOnce(&mut ServerApi<'_>) -> Option<T>,
+    get: impl FnOnce(T) -> R,
+) -> mlua::Result<MultiValue> {
+    match dispatch::read(ctx, read)? {
+        Some(found) => get(found).into_lua_multi(lua),
+        None => (Value::Nil, format!("{kind} {id} not found")).into_lua_multi(lua),
+    }
+}
 
 /// `entity:set_texture(texture, image | nil)` of a vehicle, player, actor or object (ADR 0087): a bare name is an image
 /// or a screen (ADR 0108) of the calling resource.
@@ -129,5 +144,42 @@ fn replaced_animations(lua: &Lua, ctx: &SharedDispatch, key: EntityKey, what: &s
             Ok((Value::Table(t), Value::Nil))
         }
         None => actions::fail(lua, &format!("{what} not found")),
+    }
+}
+
+/// The player or vehicle a handle value is, or None for any other value.
+pub(crate) fn world_entity_arg(value: &Value) -> Option<WorldEntity> {
+    let Value::UserData(ud) = value else {
+        return None;
+    };
+    if let Ok(player) = ud.borrow::<LuaPlayer>() {
+        return Some(WorldEntity::Player(player.id()));
+    }
+    ud.borrow::<LuaVehicle>().ok().map(|v| WorldEntity::Vehicle(v.id))
+}
+
+/// `entity:distance_to(x, y, z)` or `entity:distance_to(other)` of a player or vehicle: meters, or nil, err when either
+/// entity is gone or a player has not spawned, and between entities in different virtual worlds or interiors.
+fn distance_to(
+    lua: &Lua,
+    ctx: &SharedDispatch,
+    from: WorldEntity,
+    (to, y, z): (Value, Option<f64>, Option<f64>),
+) -> mlua::Result<actions::LuaPair> {
+    let distance = match (world_entity_arg(&to), y, z) {
+        (Some(other), None, None) => dispatch::read(ctx, |api| api.distance_between(from, other))?,
+        (None, Some(y), Some(z)) if matches!(to, Value::Integer(_) | Value::Number(_)) => {
+            let x = f64::from_lua(to, lua)?;
+            dispatch::read(ctx, |api| api.distance_to_point(from, [x, y, z]))?
+        }
+        _ => {
+            return Err(mlua::Error::runtime(
+                "distance_to expects x, y, z or a player or vehicle handle",
+            ));
+        }
+    };
+    match distance {
+        Ok(meters) => Ok((Value::Number(meters), Value::Nil)),
+        Err(e) => actions::fail(lua, &e.to_string()),
     }
 }

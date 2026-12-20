@@ -58,6 +58,10 @@ const PKT_SET_FIGHTING_STYLE: u8 = 0x56;
 
 const PKT_SET_HEADLESS: u8 = 0x57;
 
+const PKT_SET_DAMAGE_PROOF: u8 = 0xD7;
+
+const PKT_SET_DISABLED_CONTROLS: u8 = 0xD8;
+
 const PKT_SET_FROZEN: u8 = 0x72;
 
 const PKT_SET_CAMERA: u8 = 0x73;
@@ -353,8 +357,9 @@ impl AudioSource {
     }
 }
 
-/// Special actions (`Frame.special_action`, `SetSpecialAction`): none, wearing a jetpack, hands up, on the phone, or one
-/// of four dances (`SPECIAL_ACTION_DANCE1 + style - 1`), or carrying.
+/// Special actions (`Frame.special_action`, `SetSpecialAction`): none, wearing a jetpack, hands up, on the phone, one of
+/// four dances (`SPECIAL_ACTION_DANCE1 + style - 1`), carrying, holding a beer, a cigarette, a wine bottle or a Sprunk
+/// can, cuffed, or urinating.
 pub const SPECIAL_ACTION_NONE: u8 = 0;
 
 pub const SPECIAL_ACTION_JETPACK: u8 = 1;
@@ -373,7 +378,27 @@ pub const SPECIAL_ACTION_DANCE4: u8 = 7;
 
 pub const SPECIAL_ACTION_CARRY: u8 = 8;
 
-pub const MAX_SPECIAL_ACTION: u8 = SPECIAL_ACTION_CARRY;
+pub const SPECIAL_ACTION_BEER: u8 = 9;
+
+pub const SPECIAL_ACTION_SMOKE: u8 = 10;
+
+pub const SPECIAL_ACTION_WINE: u8 = 11;
+
+pub const SPECIAL_ACTION_SPRUNK: u8 = 12;
+
+pub const SPECIAL_ACTION_CUFFED: u8 = 13;
+
+pub const SPECIAL_ACTION_URINATE: u8 = 14;
+
+pub const MAX_SPECIAL_ACTION: u8 = SPECIAL_ACTION_URINATE;
+
+/// Whether the special action puts an item in the hand that the player uses with the attack key (`Frame.special_uses`).
+pub const fn special_action_holds_item(action: u8) -> bool {
+    matches!(
+        action,
+        SPECIAL_ACTION_BEER | SPECIAL_ACTION_SMOKE | SPECIAL_ACTION_WINE | SPECIAL_ACTION_SPRUNK
+    )
+}
 
 /// How far from the origin a camera position or look-at point can be on any axis; the client drops a shot past it.
 pub const MAX_CAMERA_COORD: f32 = 100_000.0;
@@ -432,6 +457,58 @@ pub fn set_velocity_ok(vel: [f32; 3]) -> bool {
     vel.iter().all(|v| v.is_finite()) && vel.iter().map(|v| v * v).sum::<f32>() <= MAX_SET_VELOCITY * MAX_SET_VELOCITY
 }
 
+/// Damage protection classes (ADR 0133): damage another player deals.
+pub const DAMAGE_PROOF_PLAYERS: u8 = 0x01;
+/// Damage protection classes: everything else (the world, the player's own weapons, actors and world weapons).
+pub const DAMAGE_PROOF_ENVIRONMENT: u8 = 0x02;
+/// Every damage protection class.
+pub const DAMAGE_PROOF_ALL: u8 = DAMAGE_PROOF_PLAYERS | DAMAGE_PROOF_ENVIRONMENT;
+
+/// Whether a set of damage protection classes names only known classes.
+pub fn damage_proof_ok(classes: u8) -> bool {
+    classes & !DAMAGE_PROOF_ALL == 0
+}
+
+/// Player controls a gamemode can disable (`SetDisabledControls`): attacking with the player's own weapons.
+pub const CONTROL_FIRE: u16 = 0x0001;
+/// Player controls: aiming.
+pub const CONTROL_AIM: u16 = 0x0002;
+/// Player controls: switching weapons.
+pub const CONTROL_WEAPON_SWITCH: u16 = 0x0004;
+/// Player controls: getting into and out of vehicles.
+pub const CONTROL_ENTER_EXIT: u16 = 0x0008;
+/// Player controls: sprinting.
+pub const CONTROL_SPRINT: u16 = 0x0010;
+/// Player controls: jumping.
+pub const CONTROL_JUMP: u16 = 0x0020;
+/// Player controls: crouching.
+pub const CONTROL_CROUCH: u16 = 0x0040;
+/// Player controls: firing the weapons of a vehicle.
+pub const CONTROL_VEHICLE_FIRE: u16 = 0x0080;
+/// Every player control.
+pub const CONTROLS_ALL: u16 = 0x00FF;
+
+/// Whether a set of player controls names only known controls.
+pub fn controls_ok(controls: u16) -> bool {
+    controls & !CONTROLS_ALL == 0
+}
+
+/// The bits of `Frame.keys` that report the actions of `controls`; switching weapons has none.
+pub fn control_keys(controls: u16) -> u32 {
+    const KEYS: [(u16, u32); 7] = [
+        (CONTROL_FIRE, 1 << 7),
+        (CONTROL_AIM, 1 << 8),
+        (CONTROL_ENTER_EXIT, 1 << 10),
+        (CONTROL_SPRINT, 1 << 4),
+        (CONTROL_JUMP, 1 << 5),
+        (CONTROL_CROUCH, 1 << 9),
+        (CONTROL_VEHICLE_FIRE, 1 << 16),
+    ];
+    KEYS.iter()
+        .filter(|(control, _)| controls & control != 0)
+        .fold(0, |keys, (_, key)| keys | key)
+}
+
 /// Whether a player's gravity is one the client applies.
 pub fn gravity_ok(gravity: f32) -> bool {
     gravity.is_finite() && gravity.abs() <= MAX_GRAVITY
@@ -483,18 +560,80 @@ pub const FRAME_KEYS: u32 = 0x0003_FFFF;
 /// `Frame::keys` bits a receiver replays on its copy (forward .. aim); the relay carries only these.
 pub const REPLAYED_KEYS: u32 = 0x0000_01FF;
 
-/// `Frame` flags byte: the booleans and whether the jetpack block follows; the other bits are 0.
+/// `Frame` flags byte: the booleans and whether the jetpack block, the item-use count and the carrier block follow.
 const FRAME_DUCKED: u8 = 0x01;
 const FRAME_ON_GROUND: u8 = 0x02;
 const FRAME_ALIVE: u8 = 0x04;
 const FRAME_PAUSED: u8 = 0x08;
 const FRAME_ON_FIRE: u8 = 0x10;
 const FRAME_JETPACK: u8 = 0x20;
-const FRAME_FLAGS: u8 = 0x3F;
+const FRAME_USES: u8 = 0x40;
+const FRAME_CARRIER: u8 = 0x80;
+
+/// The most carriages behind a train's locomotive, the highest `CarrierKind::Vehicle` carriage.
+pub const MAX_CARRIAGE: u8 = 3;
+/// The longest offset a carrier may give, m: past the largest object's reach. The wire holds more.
+pub const MAX_CARRIER_OFFSET: f32 = 1000.0;
+const CARRIER_VEHICLE: u8 = 1;
+const CARRIER_OBJECT: u8 = 2;
+
+/// What a standing player stands on: a server vehicle, `carriage` n > 0 for the n-th carriage of its train, or a server
+/// object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarrierKind {
+    Vehicle { carriage: u8 },
+    Object,
+}
+
+/// The carrier a frame names and the body's position in the carrier's axes (right, forward, up), m. The owner claims it,
+/// the relay carries the one the server accepted (docs/protocol/player.md §PlayerSync).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Carrier {
+    pub kind: CarrierKind,
+    pub id: u32,
+    pub offset: [f32; 3],
+}
+
+impl Carrier {
+    /// Wire size of the carrier block.
+    pub const SIZE: usize = 1 + 4 + 1 + 9;
+
+    fn encode(&self, b: &mut Writer) {
+        let (kind, carriage) = match self.kind {
+            CarrierKind::Vehicle { carriage } => (CARRIER_VEHICLE, carriage),
+            CarrierKind::Object => (CARRIER_OBJECT, 0),
+        };
+        b.u8(kind);
+        b.put(self.id);
+        b.u8(carriage);
+        b.position(&self.offset);
+    }
+
+    // `None` for a kind other than a vehicle or an object, a carriage past `MAX_CARRIAGE` or an object with a carriage.
+    fn read(r: &mut Reader) -> Option<Carrier> {
+        let kind = r.u8()?;
+        let id = r.u32()?;
+        let carriage = r.u8()?;
+        let offset = r.position()?;
+        let kind = match (kind, carriage) {
+            (CARRIER_VEHICLE, c) if c <= MAX_CARRIAGE => CarrierKind::Vehicle { carriage: c },
+            (CARRIER_OBJECT, 0) => CarrierKind::Object,
+            _ => return None,
+        };
+        Some(Carrier { kind, id, offset })
+    }
+
+    /// Whether the offset is one a carrier may give: finite and no longer than `MAX_CARRIER_OFFSET`.
+    pub fn offset_valid(&self) -> bool {
+        let len = self.offset.iter().map(|c| c * c).sum::<f32>().sqrt();
+        len.is_finite() && len <= MAX_CARRIER_OFFSET
+    }
+}
 
 /// Per-tick motion + input of a player: `PlayerSync` carries it with the owner's echoes, `RemotePlayerSync` without them
 /// (`encode_motion`, `encode_echo`). The wire is fixed point (`fixed`): the position in mm-steps, the angles in 1/65536 of
-/// a turn, the vectors in i16, health and armor in 1/64; the jetpack block travels only while a control is not 0.
+/// a turn, the vectors in i16, health and armor in 1/64; the jetpack block travels only while a control is not 0, the
+/// item-use count only while it is not 0.
 /// Server-set traits of the player ride `PlayerTraits`. The server reads `hp`/`armor` (never relays a lethal hp while it
 /// holds the sender alive, ADR 0017), `alive` (life state; death actuation itself rides the reliable events) and the
 /// weapon fields (inventory observation). Field semantics: docs/protocol/player.md.
@@ -539,11 +678,18 @@ pub struct Frame {
     pub jet_stop: bool,
     pub jet_strafe: f32,
     pub jet_angle: f32,
+    // How many times the sender used the item of its special action (`special_action_holds_item`): a sip or a puff,
+    // counted from 0 at each `SetSpecialAction` and wrapping. Every receiver plays a use on the sender's copy when it
+    // changes; the server relays the count it accepted.
+    pub special_uses: u8,
     // The player the sender aims at (`NO_AIM_TARGET`: none), a claim the server checks. Not relayed.
     pub aim_target: u16,
     // Last APPLIED `SetVelocity` / `SetGravity` revision echoed by the client: the movement check takes what those
     // commands allow up to it. Not relayed.
     pub physics_rev: u16,
+    // What the sender stands on, while it stands on a server vehicle or object: the owner's claim, and in the relay the
+    // carrier the server accepted (ADR 0128).
+    pub carrier: Option<Carrier>,
     // Last health / armor command revision the client took, applied or dropped: the vitals count against the server's
     // only when it is the current one. Not relayed.
     pub vital_rev: u16,
@@ -583,8 +729,10 @@ impl Default for Frame {
             jet_stop: false,
             jet_strafe: 0.0,
             jet_angle: 0.0,
+            special_uses: 0,
             aim_target: NO_AIM_TARGET,
             physics_rev: 0,
+            carrier: None,
             vital_rev: 0,
             damage_seq: 0,
         }
@@ -605,6 +753,8 @@ impl Frame {
     pub const RELAY_MOTION_SIZE: usize = Self::MOTION_SIZE - 2;
     /// Wire size of the jetpack block.
     pub const JETPACK_SIZE: usize = 1 + 1 + 2 + 2;
+    /// Wire size of the item-use count.
+    pub const USES_SIZE: usize = 1;
     /// Wire size of the owner's echoes.
     pub const ECHO_SIZE: usize = 2 + 2 + 2 + 2 + 2 + 4;
 
@@ -630,6 +780,8 @@ impl Frame {
             (self.paused, FRAME_PAUSED),
             (self.on_fire, FRAME_ON_FIRE),
             (jetpack, FRAME_JETPACK),
+            (self.special_uses != 0, FRAME_USES),
+            (self.carrier.is_some(), FRAME_CARRIER),
         ]
         .into_iter()
         .fold(0, |acc, (set, bit)| if set { acc | bit } else { acc });
@@ -654,6 +806,12 @@ impl Frame {
             b.fixed_i16(self.jet_strafe, WIDE_SCALE);
             b.fixed_i16(self.jet_angle, WIDE_SCALE);
         }
+        if self.special_uses != 0 {
+            b.u8(self.special_uses);
+        }
+        if let Some(carrier) = &self.carrier {
+            carrier.encode(b);
+        }
     }
 
     /// Appends the owner's echoes, which only `PlayerSync` carries.
@@ -666,7 +824,7 @@ impl Frame {
         b.put(self.damage_seq);
     }
 
-    /// Reads the motion; the echoes keep their defaults. `None` for a flags bit outside `FRAME_FLAGS`.
+    /// Reads the motion; the echoes keep their defaults. `None` for a malformed carrier block.
     pub(super) fn read_motion(r: &mut Reader, keys: FrameKeys) -> Option<Frame> {
         let pos = r.position()?;
         let yaw = r.turn(TURN_DEGREES)?;
@@ -675,9 +833,6 @@ impl Frame {
             FrameKeys::Relay => u32::from(r.u16()?),
         };
         let flags = r.u8()?;
-        if flags & !FRAME_FLAGS != 0 {
-            return None;
-        }
         let cam = [
             r.fixed_i16(UNIT_SCALE)?,
             r.fixed_i16(UNIT_SCALE)?,
@@ -718,6 +873,12 @@ impl Frame {
             frame.jet_strafe = r.fixed_i16(WIDE_SCALE)?;
             frame.jet_angle = r.fixed_i16(WIDE_SCALE)?;
         }
+        if flags & FRAME_USES != 0 {
+            frame.special_uses = r.u8()?;
+        }
+        if flags & FRAME_CARRIER != 0 {
+            frame.carrier = Some(Carrier::read(r)?);
+        }
         Some(frame)
     }
 
@@ -734,7 +895,7 @@ impl Frame {
 }
 
 /// What the server sets of a player and its observers show on its copy, apart from the frame: model, appearance,
-/// styles, head, damage group and body gravity. `PlayerTraits` carries them.
+/// styles, head, damage group, body gravity and damage protection. `PlayerTraits` carries them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerTraits {
     pub skin: u32,
@@ -744,6 +905,8 @@ pub struct PlayerTraits {
     pub headless: bool,
     pub damage_group: u32,
     pub gravity: f32,
+    /// The classes of damage the player is protected from (`DAMAGE_PROOF_*`).
+    pub damage_proof: u8,
 }
 
 impl PlayerTraits {
@@ -755,6 +918,7 @@ impl PlayerTraits {
         b.u8(self.headless as u8);
         b.put(self.damage_group);
         b.put(self.gravity);
+        b.u8(self.damage_proof);
     }
 
     fn read(r: &mut Reader) -> Option<PlayerTraits> {
@@ -766,6 +930,7 @@ impl PlayerTraits {
             headless: r.bool()?,
             damage_group: r.u32()?,
             gravity: r.f32().filter(|&g| gravity_ok(g))?,
+            damage_proof: r.u8().filter(|&c| damage_proof_ok(c))?,
         })
     }
 }
@@ -870,11 +1035,17 @@ impl Outbound {
                 b.put(last_shot_order);
                 b.finish()
             }
-            Outbound::RespawnPlayer { spawn, heading, area } => {
+            Outbound::RespawnPlayer {
+                spawn,
+                heading,
+                area,
+                life,
+            } => {
                 let mut b = Writer::new(PKT_RESPAWN_PLAYER);
                 b.vec3(&spawn);
                 b.put(heading);
                 b.put(area);
+                b.put(life);
                 b.finish()
             }
             Outbound::SpawnPlayer {
@@ -1074,6 +1245,18 @@ impl Outbound {
                 b.u8(headless as u8);
                 b.finish()
             }
+            Outbound::SetDamageProof { event_id, classes } => {
+                let mut b = Writer::new(PKT_SET_DAMAGE_PROOF);
+                b.put(event_id);
+                b.u8(classes);
+                b.finish()
+            }
+            Outbound::SetDisabledControls { event_id, controls } => {
+                let mut b = Writer::new(PKT_SET_DISABLED_CONTROLS);
+                b.put(event_id);
+                b.put(controls);
+                b.finish()
+            }
             Outbound::SetFrozen { event_id, frozen } => {
                 let mut b = Writer::new(PKT_SET_FROZEN);
                 b.put(event_id);
@@ -1271,10 +1454,16 @@ impl Outbound {
                 let spawn = r.vec3()?;
                 let heading = r.f32()?;
                 let area = r.i32()?;
+                let life = r.u16()?;
                 if !spawn.iter().all(|v| v.is_finite()) || !heading.is_finite() || !(0..=MAX_AREA).contains(&area) {
                     return None; // reject NaN/Inf spawn point / heading and an area out of range
                 }
-                let packet = Outbound::RespawnPlayer { spawn, heading, area };
+                let packet = Outbound::RespawnPlayer {
+                    spawn,
+                    heading,
+                    area,
+                    life,
+                };
                 r.finish(packet)
             }
             PKT_SPAWN_PLAYER => {
@@ -1500,6 +1689,22 @@ impl Outbound {
                 let packet = Outbound::SetHeadless {
                     event_id: r.u32()?,
                     headless: r.bool()?,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_DAMAGE_PROOF => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::SetDamageProof {
+                    event_id: r.u32()?,
+                    classes: r.u8().filter(|&c| damage_proof_ok(c))?,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_DISABLED_CONTROLS => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::SetDisabledControls {
+                    event_id: r.u32()?,
+                    controls: r.u16().filter(|&c| controls_ok(c))?,
                 };
                 r.finish(packet)
             }

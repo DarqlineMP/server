@@ -113,15 +113,59 @@ impl Roster {
         Some(answered)
     }
 
-    /// Moves the pending connection of `id` with `token` into the players, its session and lane unchanged: (addr, name).
-    /// None when it is gone.
-    pub(crate) fn admit_pending(&mut self, id: u32, token: u32) -> Option<(SocketAddr, [u8; NAME_LEN])> {
+    /// Moves the pending connection of `id` with `token` into the players, its session and lane unchanged, as a player of
+    /// `account` (None: a guest): (addr, name). None when it is gone.
+    pub(crate) fn admit_pending(
+        &mut self,
+        id: u32,
+        token: u32,
+        account: Option<String>,
+    ) -> Option<(SocketAddr, [u8; NAME_LEN])> {
         let addr = self.pending(id, token)?.addr;
-        let p = self.pending.remove(&addr)?;
+        let mut p = self.pending.remove(&addr)?;
         let name = p.client.player.name;
+        p.client.conn.account = account;
         self.clients.insert(addr, p.client);
         self.note_join(addr);
         Some((addr, name))
+    }
+
+    /// Confirms the session of the pending connection `id` with `token` for its roles with `confirm`; false when it is
+    /// gone.
+    pub(crate) fn confirm_pending(&mut self, id: u32, token: u32) -> bool {
+        let Some(addr) = self.pending(id, token).map(|p| p.addr) else {
+            return false;
+        };
+        if let Some(p) = self.pending.get_mut(&addr) {
+            p.client.conn.roles_confirmed = true;
+        }
+        true
+    }
+
+    /// Confirms the session of player `id` for its roles with `confirm`: whether it was confirmed already, None without
+    /// the player.
+    pub(crate) fn confirm_session(&mut self, id: u32) -> Option<bool> {
+        let c = self.clients.by_id_mut(id)?;
+        Some(std::mem::replace(&mut c.conn.roles_confirmed, true))
+    }
+
+    /// The account of player `id` and whether its session is confirmed; None without the player.
+    pub(crate) fn account_session(&self, id: u32) -> Option<(Option<&str>, bool)> {
+        self.clients
+            .by_id(id)
+            .map(|c| (c.conn.account.as_deref(), c.conn.roles_confirmed))
+    }
+
+    /// The connected players of `account`, by id, with whether each session is confirmed.
+    pub(crate) fn account_players(&self, account: &str) -> Vec<(PlayerId, bool)> {
+        let mut players: Vec<_> = self
+            .clients
+            .values()
+            .filter(|c| c.conn.account.as_deref() == Some(account))
+            .map(|c| (PlayerId(c.player.id), c.conn.roles_confirmed))
+            .collect();
+        players.sort_by_key(|(id, _)| id.0);
+        players
     }
 
     /// `AuthAccepted` for the player `id` just admitted: the first event after what its lane carried in PreAuth.

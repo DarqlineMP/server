@@ -1,5 +1,6 @@
 -- Dialogs, forms, tables, menus and offers.
 
+local find_player = require("util").find_player
 local report = require("util").report
 
 -- The rows /dialog table chooses from.
@@ -122,12 +123,10 @@ dlmp.add_command_handler("menu", function(player)
     return true
 end)
 
--- /offer [id]: a card to that player, or to yourself.
-dlmp.add_command_handler("offer", function(player, id)
-    local target_id = math.tointeger(tonumber(id))
-    local target = id and target_id and dlmp.get_player(target_id) or (not id and player)
+-- /offer [player]: a card to that player, or to yourself.
+dlmp.add_command_handler("offer", function(player, whom)
+    local target = find_player(player, whom, player)
     if not target then
-        player:send_message("no such player")
         return true
     end
     report(
@@ -141,6 +140,23 @@ dlmp.add_command_handler("offer", function(player, id)
         }, function(who, answer)
             print(string.format("[sandbox] %s offer %s", who:name(), answer))
             player:send_message(who:name() .. " answered: " .. answer)
+        end)
+    )
+    return true
+end)
+
+-- /redirect <port> [host] [password]: a move to another server; an omitted host is the address you joined by.
+dlmp.add_command_handler("redirect", function(player, port, host, password)
+    local target_port = math.tointeger(tonumber(port))
+    if not target_port then
+        player:send_message("usage: /redirect <port> [host] [password]")
+        return true
+    end
+    report(
+        player,
+        dlmp.redirect_player(player, { host = host, port = target_port, password = password }, function(who, answer)
+            print(string.format("[sandbox] %s redirect %s", who:name(), answer))
+            who:send_message("move: " .. answer)
         end)
     )
     return true

@@ -24,7 +24,7 @@ use crate::storage::Completion;
 use crate::test_support::{Harness, TempDir, connect, session};
 
 // The demo's surface: the handlers of its modules, and /spawn, /city and /hub.
-const DEMO_EVENT_HANDLERS: usize = 33;
+const DEMO_EVENT_HANDLERS: usize = 34;
 const DEMO_COMMANDS: usize = 3;
 // The score tables' and the one that starts the next intercept.
 const DEMO_TIMERS: usize = 2;
@@ -459,6 +459,7 @@ fn player_death_records_decision_and_replies() {
             player: PlayerId(0),
             killer: None,
             actor: None,
+            world_weapon: None,
             weapon: 24,
             body_part: 0,
         })
@@ -492,6 +493,7 @@ fn player_death_scores_kill_and_sends_kill_feed() {
             player: PlayerId(1),
             killer: Some(PlayerId(0)),
             actor: None,
+            world_weapon: None,
             weapon: 24,
             body_part: 3,
         })
@@ -632,6 +634,8 @@ fn the_city_menu_moves_to_the_chosen_city_and_deaths_respawn_there() {
     let sends = demo.event(|h| h.dispatch_dialog_response(&response));
     let moved_to = teleport(&sends);
     assert!(moved_to.is_some_and(in_las_venturas), "teleported to {moved_to:?}");
+    // A respawn waits for the teleport's ack.
+    demo.h.session.handle(Inbound::ClientAck { ack: u32::MAX }, a);
 
     demo.h.session.handle(
         Inbound::DeathReport {
@@ -647,6 +651,7 @@ fn the_city_menu_moves_to_the_chosen_city_and_deaths_respawn_there() {
             player: PlayerId(0),
             killer: None,
             actor: None,
+            world_weapon: None,
             weapon: 24,
             body_part: 0,
         })
@@ -666,7 +671,7 @@ fn the_city_menu_moves_to_the_chosen_city_and_deaths_respawn_there() {
 }
 
 #[test]
-fn a_blown_up_map_vehicle_comes_back_after_its_respawn_delay() {
+fn the_maps_vehicles_respawn_by_the_core_after_the_maps_delay() {
     let (mut demo, _tokens) = Demo::with_players(1);
     let id = demo.id;
     demo.event(|h| {
@@ -676,12 +681,9 @@ fn a_blown_up_map_vehicle_comes_back_after_its_respawn_delay() {
             killer: None,
         })
     });
-    assert_eq!(demo.h.host.timer_count(id), DEMO_TIMERS + 1, "the respawn waits");
+    assert_eq!(demo.h.host.timer_count(id), DEMO_TIMERS, "the demo times no respawn");
     // Every vehicle of the map waits 60 s.
-    demo.wait(Duration::from_secs(59));
-    assert_eq!(demo.h.host.timer_count(id), DEMO_TIMERS + 1, "not yet");
-    demo.wait(Duration::from_secs(2));
-    assert_eq!(demo.h.host.timer_count(id), DEMO_TIMERS, "the respawn ran");
+    assert_eq!(demo.h.session.api().vehicle(VehicleId(1)).unwrap().respawn_delay, 60);
 }
 
 #[test]
@@ -851,6 +853,7 @@ fn a_time_trial_runs_through_the_route_and_scores() {
         player: PlayerId(0),
         name: "demo_score".into(),
         pressed: true,
+        from_client: true,
     };
     let sends = demo.event(|h| h.dispatch_player_action(&input));
     let rows = sends.iter().find_map(|s| match &s.packet {
@@ -881,6 +884,7 @@ fn a_route_ends_on_timeout_death_and_departure_without_leftovers() {
             player: PlayerId(0),
             killer: None,
             actor: None,
+            world_weapon: None,
             weapon: 54,
             body_part: 0,
         })
@@ -994,6 +998,7 @@ fn the_intercept_van_changes_drivers_and_its_deliverer_wins() {
             player: PlayerId(0),
             killer: None,
             actor: None,
+            world_weapon: None,
             weapon: 54,
             body_part: 0,
         })
@@ -1112,6 +1117,21 @@ fn a_best_time_outlives_a_reconnect_and_a_restart() {
             (2, true),
             "the record is there after a reconnect"
         );
+        let resource = demo.id;
+        let best_loaded = demo.h.run_in_dispatch(|host| {
+            host.vm_of(resource)
+                .expect("demo runs")
+                .load(format!(
+                    "local store, player = require('store'), dlmp.get_player({id})
+                     for _, city in ipairs({{ 'ls', 'sf', 'lv' }}) do
+                         if store.best(player, city) then return true end
+                     end
+                     return false"
+                ))
+                .eval::<bool>()
+                .expect("read the best times")
+        });
+        assert!(best_loaded.0, "accounts:login loaded the player's best time");
         let (other, _token) = sign_in(&mut demo, 3, "trinity", 2);
         assert_eq!(records(&mut demo, other, "neo"), (2, true), "and everyone sees it");
     }
@@ -1168,4 +1188,182 @@ fn the_heist_runs_its_map_in_a_world_of_its_own_and_ends_in_the_hub() {
         .0
         .expect("demo reloads");
     assert_eq!(demo.world_of(0), 0);
+}
+
+#[test]
+fn ban_runs_for_a_time_with_its_right_and_checks_the_rights_of_a_permanent_ban_and_a_ban_by_address() {
+    use crate::roles::{RoleBook, RoleDef, RoleSet, RoleStore};
+    use crate::sdk::Issuer;
+    let (mut demo, _) = Demo::with_players(3);
+    let role = |name: &str, rights: &[&str]| RoleDef {
+        name: name.into(),
+        rank: Some(10),
+        rights: rights.iter().map(|r| r.to_string()).collect(),
+        ..RoleDef::default()
+    };
+    demo.h.session.set_roles(RoleBook {
+        set: RoleSet::resolve(vec![
+            role("temp", &["demo:ban"]),
+            role("forever", &["demo:ban", "demo:ban_permanent"]),
+            role("address", &["demo:ban", "demo:ban_ip"]),
+            RoleDef {
+                rank: None,
+                ..role("unranked", &["demo:ban"])
+            },
+        ])
+        .expect("roles"),
+        store: RoleStore::in_memory(None),
+    });
+    let mut ban = |line: &str, roles: &[&str]| {
+        let issuer = Issuer::Operator {
+            name: "mod".into(),
+            roles: roles.iter().map(|r| r.to_string()).collect(),
+        };
+        let (answer, _) = demo.h.run_in_dispatch(|h| h.run_console_command(line, &issuer));
+        // A refusal is the handler's `false`: an error with what it printed.
+        let text = match answer.expect("held") {
+            Ok(text) => {
+                assert!(!text.contains("refused"), "{text}");
+                text
+            }
+            Err(text) => {
+                assert!(text.contains("refused") || text.starts_with("usage"), "{text}");
+                text
+            }
+        };
+        text.trim_end().to_string()
+    };
+    assert_eq!(
+        ban("ban 0 10 spam", &["unranked"]),
+        "ban: refused: p127.0.0.1:5555 is not below your rank",
+        "a player of the same rank, 0, is not below the issuer"
+    );
+    assert_eq!(ban("ban 0 10 spam", &["temp"]), "ban: 0 banned");
+    assert_eq!(
+        ban("ban 1 0 spam", &["temp"]),
+        "ban: refused: a permanent ban needs the right demo:ban_permanent"
+    );
+    assert_eq!(
+        ban("ban 1 525601 spam", &["temp"]),
+        "ban: refused: a ban longer than 365 days needs the right demo:ban_permanent"
+    );
+    assert_eq!(
+        ban("ban 203.0.113.9 10", &["temp"]),
+        "ban: refused: a ban by address needs the right demo:ban_ip"
+    );
+    assert_eq!(
+        ban("ban 203.0.113.09 10", &["temp"]),
+        "ban: refused: '203.0.113.09' is not an IP address",
+        "a leading zero makes no address, so the name is looked up and needs no right of a ban by address"
+    );
+    assert_eq!(ban("ban 203.0.113.9 10", &["address"]), "ban: 203.0.113.9 banned");
+    assert_eq!(ban("ban 1 0 spam", &["forever"]), "ban: 1 banned");
+    // A colon makes no address of a name: the third player is found by the whole of it.
+    assert_eq!(
+        ban("ban p127.0.0.3:5555 10 spam", &["temp"]),
+        "ban: p127.0.0.3:5555 banned"
+    );
+    assert_eq!(
+        ban("ban abc:def 10", &["address"]),
+        "ban: refused: 'abc:def' is not an IP address",
+        "two groups are no IPv6 address, and no player has the name"
+    );
+    let bans = demo.h.session.api().bans();
+    let permanent = bans.iter().filter(|b| b.seconds_left.is_none()).count();
+    assert_eq!(
+        (bans.len(), permanent),
+        (4, 1),
+        "players 0, 1 and 2 and the address; only player 1 for good"
+    );
+}
+
+#[test]
+fn ban_by_address_needs_the_right_to_lift_a_ban_to_replace_it_with_one_that_ends_sooner() {
+    use crate::roles::{RoleBook, RoleDef, RoleSet, RoleStore};
+    use crate::sdk::Issuer;
+    let (mut demo, _) = Demo::with_players(0);
+    let role = |name: &str, rights: &[&str]| RoleDef {
+        name: name.into(),
+        rights: rights.iter().map(|r| r.to_string()).collect(),
+        ..RoleDef::default()
+    };
+    demo.h.session.set_roles(RoleBook {
+        set: RoleSet::resolve(vec![
+            role("address", &["demo:ban", "demo:ban_ip"]),
+            role("lifter", &["demo:ban", "demo:ban_ip", "demo:unban"]),
+        ])
+        .expect("roles"),
+        store: RoleStore::in_memory(None),
+    });
+    let mut ban = |line: &str, issuer: &Issuer| {
+        let (answer, _) = demo.h.run_in_dispatch(|h| h.run_console_command(line, issuer));
+        // A refusal is the handler's `false`: an error with what it printed.
+        let text = match answer.expect("held") {
+            Ok(text) => {
+                assert!(!text.contains("refused"), "{text}");
+                text
+            }
+            Err(text) => {
+                assert!(text.contains("refused") || text.starts_with("usage"), "{text}");
+                text
+            }
+        };
+        text.trim_end().to_string()
+    };
+    let operator = |role: &str| Issuer::Operator {
+        name: "mod".into(),
+        roles: vec![role.to_string()],
+    };
+    assert_eq!(ban("ban 203.0.113.9 0", &Issuer::Console), "ban: 203.0.113.9 banned");
+    assert_eq!(ban("ban 2001:db8::1 0", &Issuer::Console), "ban: 2001:db8::1 banned");
+    for spelling in ["203.0.113.9", "::ffff:203.0.113.9", "::FFFF:cb00:7109"] {
+        assert_eq!(
+            ban(&format!("ban {spelling} 1"), &operator("address")),
+            format!("ban: refused: {spelling} is banned for longer, and shortening a ban needs the right demo:unban"),
+            "every spelling of a banned address"
+        );
+    }
+    assert_eq!(
+        ban("ban 2001:0DB8:0:0:0:0:0:1 1", &operator("address")),
+        "ban: refused: 2001:0DB8:0:0:0:0:0:1 is banned for longer, and shortening a ban needs the right demo:unban"
+    );
+    for malformed in [
+        "99999999999999999999.1.1.1",
+        "203.0.113.09",
+        "::ffff:256.1.1.1",
+        "::ffff:1.02.3.4",
+        "1:2:zz::1",
+        "1::2::3",
+        "1:2:3:4:5:6:7:8:9",
+        "12345::1",
+    ] {
+        assert_eq!(
+            ban(&format!("ban {malformed} 1"), &operator("address")),
+            format!("ban: refused: '{malformed}' is not an IP address")
+        );
+    }
+    assert_eq!(
+        ban("ban 198.51.100.7 10", &operator("address")),
+        "ban: 198.51.100.7 banned"
+    );
+    assert_eq!(
+        ban("ban 198.51.100.7 60", &operator("address")),
+        "ban: 198.51.100.7 banned",
+        "a longer ban needs no more"
+    );
+    assert_eq!(
+        ban("ban ::ffff:203.0.113.9 1", &operator("lifter")),
+        "ban: ::ffff:203.0.113.9 banned"
+    );
+    let bans = demo.h.session.api().bans();
+    assert_eq!(
+        bans.iter()
+            .map(|b| (b.ip.to_string(), b.seconds_left))
+            .collect::<Vec<_>>(),
+        [
+            ("198.51.100.7".to_string(), Some(3600)),
+            ("203.0.113.9".to_string(), Some(60)),
+            ("2001:db8::1".to_string(), None),
+        ]
+    );
 }

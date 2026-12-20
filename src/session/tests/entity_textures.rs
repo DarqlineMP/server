@@ -83,6 +83,7 @@ fn car(s: &mut Session, model: u16) -> VehicleId {
         clockwise: false,
         variant: None,
         dirt: None,
+        damage_proof: false,
     };
     s.api().add_vehicle(spec).expect("created").0
 }

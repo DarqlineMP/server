@@ -1,17 +1,21 @@
-//! Console lines in the loop: the local console's from stdin and the remote one's from the control channel run the same
-//! way (`run_console_line`); a remote line also leaves an audit line.
+//! Console lines in the loop: the local console's from stdin, the remote one's from the control channel and a player's
+//! `/rcon` run the same way (`run_console_line`), in the name of their issuer; a remote or in-game line runs only when
+//! its issuer's rights allow it (ADR 0132) and leaves an audit line either way.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
-use dlmp_control::wire::{OperatorOutcome, OperatorReply as WireReply};
+use dlmp_control::wire::{OperatorOutcome, OperatorReply as WireReply, Status};
 use tracing::{info, warn};
 
+use crate::console::audit_command;
 use crate::control::{OperatorCall, Output as ControlOutput};
 use crate::event_dispatch;
 use crate::operator::{self, OperatorStatus};
 use crate::perf::StepKind;
 use crate::resource::{Prepared, PreparedModels, ResourceError, ResourceHost};
+use crate::sdk::Issuer;
+use crate::session::{PlayerConsoleLine, Send};
 
 use super::ServerLoop;
 
@@ -78,6 +82,9 @@ pub(super) enum Asker {
     Tool(tokio::sync::oneshot::Sender<super::ConsoleReply>),
     /// A resource's `dlmp.reload_models` with this ticket: the answer goes to its callback.
     Resource(u64),
+    /// A player's `/rcon`: the answer goes to the player while it is the same connection, and the audit line is written
+    /// with it either way.
+    Player { issuer: Issuer, audit: PlayerAudit },
 }
 
 /// A console answer as a tool in the process gets it.
@@ -97,7 +104,6 @@ enum Read {
 /// A load whose folder was read, for the loop to start.
 pub(super) struct Loaded {
     load: Load,
-    asker: Asker,
     read: Read,
 }
 
@@ -113,7 +119,7 @@ pub(super) struct Audit {
     pub(super) operator: String,
     pub(super) ip: std::net::IpAddr,
     pub(super) command: String,
-    /// The console's outcome, or `None` for a line the operator's list of commands does not allow.
+    /// The console's outcome, or `None` for a line the operator's rights do not allow.
     pub(super) outcome: Option<OperatorStatus>,
 }
 
@@ -127,6 +133,107 @@ impl Audit {
             None => warn!(%operator, %address, ?command, outcome = %"Forbidden", "[AUDIT] remote console"),
         }
     }
+}
+
+/// The most lines of an answer an in-game console line gets; a longer answer ends with a line that tells so.
+pub(super) const PLAYER_ANSWER_LINES: usize = 30;
+
+/// One line of the in-game console's audit trail: the player as it was when it sent the line, the line and how it
+/// ended. Never the text of a password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PlayerAudit {
+    pub(super) name: String,
+    pub(super) id: u32,
+    pub(super) account: Option<String>,
+    pub(super) roles: Vec<String>,
+    pub(super) command: String,
+    /// The console's outcome, or `None` for a line the player's rights do not allow or that does not run from the game.
+    pub(super) outcome: Option<OperatorStatus>,
+}
+
+impl PlayerAudit {
+    pub(super) fn log(&self) {
+        // A name and a command are quoted and escaped, so nothing in them reads as another field or another line.
+        let (player, id, command) = (&self.name, self.id, &self.command);
+        let account = self.account.as_deref().unwrap_or("-");
+        let roles = self.roles.join(",");
+        match self.outcome {
+            Some(outcome) => info!(?player, id, ?account, %roles, ?command, ?outcome, "[AUDIT] game console"),
+            None => warn!(?player, id, ?account, %roles, ?command, outcome = %"Forbidden", "[AUDIT] game console"),
+        }
+    }
+}
+
+/// The absolute forms of the server's folder and of the working directory, longest first: an answer to a player names
+/// the paths below them relative to them.
+pub(super) fn path_roots(resources_dir: &std::path::Path) -> Vec<String> {
+    let server_dir = match resources_dir.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => std::path::Path::new("."),
+    };
+    let mut roots = Vec::new();
+    for dir in [server_dir, std::path::Path::new(".")] {
+        roots.extend(std::path::absolute(dir).ok());
+        roots.extend(dir.canonicalize().ok());
+    }
+    let mut roots: Vec<String> = roots
+        .iter()
+        .flat_map(|root| {
+            let text = root.display().to_string();
+            let text = text.trim_end_matches(['/', '\\']).to_string();
+            // Windows names a canonical path in its verbatim form, which a path in a message may be written without.
+            let plain = text.strip_prefix(r"\\?\").map(str::to_string);
+            std::iter::once(text).chain(plain)
+        })
+        .filter(|root| !root.is_empty())
+        .collect();
+    roots.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    roots.dedup();
+    roots
+}
+
+/// `text` with every path below one of `roots` made relative to it, and a root itself written `.`. A root counts only as
+/// a whole path: it starts the text or follows a space, a quote, an opening bracket or punctuation, and it ends the text,
+/// goes on with a separator or is followed by a space, a quote, a closing bracket or punctuation. Anything else in a
+/// file name, such as `[maps]` or `+`, makes it part of another path.
+pub(super) fn relative_paths(text: &str, roots: &[String]) -> String {
+    let separator = |c: char| matches!(c, '/' | '\\');
+    let opens = |c: char| c.is_whitespace() || "\"'`([{<=,;:".contains(c);
+    let closes = |c: char| c.is_whitespace() || "\"'`)]}>,;:".contains(c);
+    let mut text = text.to_string();
+    for root in roots.iter().filter(|root| !root.is_empty()) {
+        let mut out = String::with_capacity(text.len());
+        let (mut copied, mut from) = (0, 0);
+        while let Some(found) = text[from..].find(root.as_str()) {
+            let (at, end) = (from + found, from + found + root.len());
+            from = at + root.chars().next().map_or(1, char::len_utf8);
+            if !text[..at].chars().next_back().is_none_or(opens) {
+                continue;
+            }
+            let mut after = text[end..].chars();
+            let (next, then) = (after.next(), after.next());
+            let below = match next {
+                Some(c) if separator(c) => then.is_some_and(|c| !closes(c) && !separator(c)),
+                // A `.` right after the root ends a sentence unless more of a name follows it.
+                Some('.') if then.is_none_or(closes) => false,
+                Some(c) if closes(c) => false,
+                None => false,
+                Some(_) => continue,
+            };
+            out.push_str(&text[copied..at]);
+            copied = match next {
+                Some(c) if below => end + c.len_utf8(),
+                _ => {
+                    out.push('.');
+                    end
+                }
+            };
+            from = copied;
+        }
+        out.push_str(&text[copied..]);
+        text = out;
+    }
+    text
 }
 
 /// What a remote console line left behind.
@@ -159,15 +266,6 @@ fn outcome_of(status: OperatorStatus) -> OperatorOutcome {
     }
 }
 
-/// A console line as the audit trail keeps it: whole, except that the text of `password set` is left out.
-pub(super) fn audit_command(line: &str) -> String {
-    let mut words = line.split_whitespace();
-    match (words.next(), words.next(), words.next()) {
-        (Some("password"), Some(verb), Some(_)) => format!("password {verb} <redacted>"),
-        _ => line.to_string(),
-    }
-}
-
 // The folder `name` directly under the resources root; None for a path that leads anywhere else (a separator, `..`, a
 // drive or a root), which a console line, local or remote, must not reach.
 pub(super) fn installed_dir(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
@@ -179,9 +277,31 @@ pub(super) fn installed_dir(root: &std::path::Path, name: &str) -> Option<std::p
 }
 
 impl ServerLoop {
-    // Runs one console line on its plane (`console::plane`): core words never reach a resource; a `password` line
-    // carries the password. None for a blank line. Both the local console and the remote one come through here.
-    pub(super) fn run_console_line(&mut self, line: &str) -> Option<ConsoleAnswer> {
+    // Whether `issuer` may run `line`: the right of its core command and subcommand, or of the resource's console
+    // command that holds its first word (ADR 0132). A line no command answers needs no right.
+    pub(super) fn permits(&mut self, issuer: &Issuer, line: &str) -> bool {
+        let need = crate::console::core_need(line).unwrap_or_else(|| {
+            let name = line.split_whitespace().next().unwrap_or_default();
+            match self.resources.console_command_right(name) {
+                Some(Some(right)) => crate::console::Need::Right(right),
+                Some(None) => crate::console::Need::Everything,
+                None => crate::console::Need::Nothing,
+            }
+        });
+        let Ok(authority) = self.session.api().issuer_authority(issuer) else {
+            return false;
+        };
+        match need {
+            crate::console::Need::Nothing => true,
+            crate::console::Need::Right(right) => authority.has_right(&right),
+            crate::console::Need::Everything => authority.has_every_right(),
+        }
+    }
+
+    // Runs one console line of `issuer` on its plane (`console::plane`): core words never reach a resource; a `password`
+    // line carries the password. None for a blank line. The local console and the remote one come through here; the
+    // caller checked `permits`.
+    pub(super) fn run_console_line(&mut self, line: &str, issuer: &Issuer) -> Option<ConsoleAnswer> {
         line.split_whitespace().next()?;
         let answer = match crate::console::plane(line) {
             crate::console::Plane::Perf => self.perf_command(line),
@@ -227,7 +347,7 @@ impl ServerLoop {
                 }
             }
             crate::console::Plane::ResourceCommand => {
-                match event_dispatch::console_command_answer(&mut self.session, &mut self.resources, line) {
+                match event_dispatch::console_command_answer(&mut self.session, &mut self.resources, line, issuer) {
                     Some((sends, answer)) => {
                         self.deliver(&sends);
                         let (status, text) = match answer {
@@ -239,25 +359,25 @@ impl ServerLoop {
                             ..ConsoleAnswer::new(status, text)
                         }
                     }
-                    None => self.run_operator_line(line)?,
+                    None => self.run_operator_line(line, issuer)?,
                 }
             }
-            crate::console::Plane::Operator => self.run_operator_line(line)?,
+            crate::console::Plane::Operator => self.run_operator_line(line, issuer)?,
         };
         let sends = event_dispatch::lifecycle(&mut self.session, &mut self.resources); // a kick emits a lifecycle event
         self.deliver(&sends);
         Some(answer)
     }
 
-    fn run_operator_line(&mut self, line: &str) -> Option<ConsoleAnswer> {
+    fn run_operator_line(&mut self, line: &str, issuer: &Issuer) -> Option<ConsoleAnswer> {
         // The `ServerApi` borrow ends before the Sends go out, so they are owned.
-        let outcome = operator::dispatch(line, &mut self.session.api())?;
+        let outcome = operator::dispatch(line, &mut self.session.api(), issuer)?;
         self.deliver(&outcome.sends);
         Some(ConsoleAnswer::new(outcome.reply.status, outcome.reply.text))
     }
 
-    // What the control channel left for the loop: an operator's console line to run and answer, or a line it refused.
-    // Either one leaves an audit line.
+    // What the control channel left for the loop: an operator's console line, run and answered when the operator's
+    // rights allow it and refused `Forbidden` otherwise. Either one leaves an audit line.
     pub(super) fn run_remote(&mut self, output: ControlOutput) -> Remote {
         match output {
             ControlOutput::Operator(call) => {
@@ -265,17 +385,36 @@ impl ServerLoop {
                     session,
                     request_id,
                     operator,
+                    roles,
                     ip,
                     line,
                 } = call;
+                let issuer = Issuer::Operator {
+                    name: operator.clone(),
+                    roles: roles.clone(),
+                };
+                if !self.permits(&issuer, &line) {
+                    self.session
+                        .refuse_operator_request(session, request_id, Status::Forbidden);
+                    return Remote {
+                        audit: Some(Audit {
+                            operator,
+                            ip,
+                            command: audit_command(&line),
+                            outcome: None,
+                        }),
+                        shutdown: None,
+                    };
+                }
                 let mut answer = self
-                    .run_console_line(&line)
+                    .run_console_line(&line, &issuer)
                     .unwrap_or_else(|| ConsoleAnswer::new(OperatorStatus::Usage, "an empty line"));
                 if let Some(load) = answer.load.take() {
                     let call = OperatorCall {
                         session,
                         request_id,
                         operator,
+                        roles,
                         ip,
                         line,
                     };
@@ -299,23 +438,98 @@ impl ServerLoop {
                     }),
                 }
             }
-            ControlOutput::Denied { operator, ip, line } => Remote {
-                audit: Some(Audit {
-                    operator,
-                    ip,
-                    command: audit_command(&line),
-                    outcome: None,
-                }),
-                shutdown: None,
-            },
             ControlOutput::Frame { .. } | ControlOutput::Close { .. } | ControlOutput::Auth(_) => Remote::default(),
         }
+    }
+
+    // A player's in-game console line (`/rcon`), run in the player's name when its rights allow it; what to send the
+    // player now. `password` never runs from the game. Every line but an empty one leaves an audit line: now, or when a
+    // load it began ends.
+    pub(super) fn run_player_console(&mut self, request: PlayerConsoleLine) -> Vec<Send> {
+        let PlayerConsoleLine { issuer, line } = request;
+        let Issuer::Player { id, .. } = issuer else {
+            return Vec::new();
+        };
+        let mut audit = {
+            let api = self.session.api();
+            // The player left in the step that sent the line.
+            if !api.issuer_present(&issuer) {
+                return Vec::new();
+            }
+            PlayerAudit {
+                name: api.issuer_name(&issuer),
+                id: id.0,
+                account: api.issuer_account(&issuer),
+                roles: api.player_roles(id).unwrap_or_default(),
+                command: audit_command(&line),
+                outcome: None,
+            }
+        };
+        let Some(word) = line.split_whitespace().next() else {
+            return self.answer_player(&issuer, "usage: /rcon <console command>; /rcon help lists the commands");
+        };
+        let refusal = if word == "password" {
+            Some("rcon: password does not run from the game; set it on the server console".to_string())
+        } else if !self.permits(&issuer, &line) {
+            Some(format!("rcon: your roles do not allow '{word}'"))
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            audit.log();
+            return self.answer_player(&issuer, &refusal);
+        }
+        let mut answer = self
+            .run_console_line(&line, &issuer)
+            .unwrap_or_else(|| ConsoleAnswer::new(OperatorStatus::Usage, "an empty line"));
+        if let Some(load) = answer.load.take() {
+            self.begin_load(load, Asker::Player { issuer, audit });
+            return Vec::new();
+        }
+        if let Some(reason) = answer.shutdown {
+            self.shutdown = Some(format!("{reason} (player '{}')", audit.name));
+        }
+        audit.outcome = Some(answer.status);
+        audit.log();
+        self.answer_player(&issuer, &answer.text)
+    }
+
+    // The answer to an in-game console line as server messages, a line each: at most `PLAYER_ANSWER_LINES`, with the
+    // paths of the server's machine made relative. Nothing once the player who asked has left, even if a new player has
+    // its id.
+    fn answer_player(&mut self, issuer: &Issuer, text: &str) -> Vec<Send> {
+        let Issuer::Player { id, .. } = issuer else {
+            return Vec::new();
+        };
+        let mut api = self.session.api();
+        if !api.issuer_present(issuer) {
+            return Vec::new();
+        }
+        let text = relative_paths(text, &self.path_roots);
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let shown = if lines.len() > PLAYER_ANSWER_LINES {
+            PLAYER_ANSWER_LINES - 1
+        } else {
+            lines.len()
+        };
+        let cut = (shown < lines.len()).then(|| format!("[{} more lines left out]", lines.len() - shown));
+        let mut sends = Vec::new();
+        for line in lines[..shown].iter().copied().chain(cut.as_deref()) {
+            match api.send_message(*id, line) {
+                Ok(send) => sends.push(send),
+                Err(e) => {
+                    warn!(id = id.0, "rcon answer: {e}");
+                    break;
+                }
+            }
+        }
+        sends
     }
 
     /// Reads the load's folder on a blocking thread; the loop starts the resource, or takes its models, when `Loaded`
     /// comes back.
     pub(super) fn begin_load(&mut self, load: Load, asker: Asker) {
-        self.loading.push(load.name.clone());
+        self.loading.push((load.name.clone(), asker));
         let options = self.resources.prepare_options();
         let store = self.resources.client_store();
         let done = self.loaded_tx.clone();
@@ -333,7 +547,7 @@ impl ServerLoop {
                 )),
             };
             // After the loop ended nobody waits for it.
-            let _ = done.send(Loaded { load, asker, read });
+            let _ = done.send(Loaded { load, read });
         });
     }
 
@@ -345,7 +559,7 @@ impl ServerLoop {
                 .resources
                 .resource_id(&name)
                 .and_then(|id| self.resources.resource_dir(id));
-            let refused = if self.loading.contains(&name) {
+            let refused = if self.loading.iter().any(|(n, _)| *n == name) {
                 Some(format!("resource '{name}' is being read already"))
             } else if dir.is_none() {
                 Some(format!("resource '{name}' does not run from a folder"))
@@ -373,8 +587,12 @@ impl ServerLoop {
 
     /// Starts what a load read and answers whoever asked, in one step.
     pub(super) fn loaded(&mut self, loaded: Loaded) {
-        let Loaded { load, asker, read } = loaded;
-        self.loading.retain(|name| *name != load.name);
+        let Loaded { load, read } = loaded;
+        // A load keeps its asker in `loading` until this answers it or `end_loads` does as the loop stops.
+        let Some(at) = self.loading.iter().position(|(name, _)| *name == load.name) else {
+            return;
+        };
+        let (_, asker) = self.loading.remove(at);
         self.step(StepKind::Resource, |s| {
             let (status, text, models) = match read {
                 Read::Resource(result) => {
@@ -403,35 +621,63 @@ impl ServerLoop {
             };
             let sends = event_dispatch::lifecycle(&mut s.session, &mut s.resources);
             s.deliver(&sends);
-            match asker {
-                Asker::Resource(ticket) => {
-                    let result = models.unwrap_or_else(|| Err(text.clone()));
-                    if let Err(e) = &result {
-                        warn!("resource '{}': models not reloaded: {e}", load.name);
-                    }
-                    let sends = event_dispatch::after_model_reload(&mut s.session, &mut s.resources, ticket, result);
-                    s.deliver(&sends);
-                }
-                Asker::Local => log_answer(&ConsoleAnswer::new(status, text)),
-                Asker::Tool(reply) => {
-                    let _ = reply.send(reply_of(status, text));
-                }
-                Asker::Remote(call) => {
-                    s.session.complete_operator_request(
-                        call.session,
-                        call.request_id,
-                        &WireReply::new(outcome_of(status), &text),
-                    );
-                    Audit {
-                        command: audit_command(&call.line),
-                        operator: call.operator,
-                        ip: call.ip,
-                        outcome: Some(status),
-                    }
-                    .log();
-                }
-            }
+            s.answer_load(asker, &load.name, status, text, models);
         });
+    }
+
+    /// Answers the loads the loop has not finished when it stops, without waiting for their reads: none of them starts,
+    /// and an in-game or remote line still leaves its audit line (ADR 0132 §Audit).
+    pub(super) fn end_loads(&mut self) {
+        for (name, asker) in std::mem::take(&mut self.loading) {
+            let text = format!("resource '{name}' was not loaded: the server is stopping");
+            self.answer_load(asker, &name, OperatorStatus::Failed, text, None);
+        }
+    }
+
+    // Answers whoever asked for the load of resource `name`; `models` is what a model reload did, None for any other
+    // load.
+    fn answer_load(
+        &mut self,
+        asker: Asker,
+        name: &str,
+        status: OperatorStatus,
+        text: String,
+        models: Option<Result<Vec<String>, String>>,
+    ) {
+        match asker {
+            Asker::Resource(ticket) => {
+                let result = models.unwrap_or_else(|| Err(text.clone()));
+                if let Err(e) = &result {
+                    warn!("resource '{name}': models not reloaded: {e}");
+                }
+                let sends = event_dispatch::after_model_reload(&mut self.session, &mut self.resources, ticket, result);
+                self.deliver(&sends);
+            }
+            Asker::Local => log_answer(&ConsoleAnswer::new(status, text)),
+            Asker::Tool(reply) => {
+                let _ = reply.send(reply_of(status, text));
+            }
+            Asker::Player { issuer, mut audit } => {
+                let sends = self.answer_player(&issuer, &text);
+                self.deliver(&sends);
+                audit.outcome = Some(status);
+                audit.log();
+            }
+            Asker::Remote(call) => {
+                self.session.complete_operator_request(
+                    call.session,
+                    call.request_id,
+                    &WireReply::new(outcome_of(status), &text),
+                );
+                Audit {
+                    command: audit_command(&call.line),
+                    operator: call.operator,
+                    ip: call.ip,
+                    outcome: Some(status),
+                }
+                .log();
+            }
+        }
     }
 
     // Takes the models a load read in place of the running resource's: the names of those that changed, or why not.
@@ -513,7 +759,7 @@ impl ServerLoop {
         let failed = |text: String| ResourceLine::Done(OperatorStatus::Failed, text);
         let usage = |verb: &str| ResourceLine::Done(OperatorStatus::Usage, format!("usage: resource {verb} <name>"));
         if let (Some("start" | "reload" | "reload_models"), Some(name)) = (verb, name)
-            && self.loading.iter().any(|n| n == name)
+            && self.loading.iter().any(|(n, _)| n == name)
         {
             return failed(format!("resource '{name}' is being read already"));
         }

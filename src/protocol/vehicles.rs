@@ -31,12 +31,21 @@ pub const VEHICLE_FLAG_SEARCHLIGHT: u8 = 0x40;
 /// pose, velocities or driving inputs for the recipient to apply.
 pub const VEHICLE_FLAG_HELD: u8 = 0x80;
 
-/// `TrainState.flags` bits: the train faces along its track (clockwise), is off its rails, and the packet sets its speed.
+/// `VehicleState.gear` (also in `VehicleSync` and `VehicleMovingParts`): the bit set while the landing gear is up or
+/// going up, and the bits of how far up it is, 0 down ..= `VEHICLE_GEAR_POSITION` up.
+pub const VEHICLE_GEAR_UP: u8 = 0x80;
+
+pub const VEHICLE_GEAR_POSITION: u8 = 0x7F;
+
+/// `TrainState.flags` bits: the train faces along its track (clockwise), is off its rails, the packet sets its speed,
+/// and the game does not derail it.
 pub const TRAIN_STATE_CLOCKWISE: u8 = 0x01;
 
 pub const TRAIN_STATE_DERAILED: u8 = 0x02;
 
 pub const TRAIN_STATE_SPEED: u8 = 0x04;
+
+pub const TRAIN_STATE_NO_DERAIL: u8 = 0x08;
 
 /// `VehicleSync.params` / `VehicleParams.params` bits. The lock and the objective marker are the recipient's own.
 pub const VEHICLE_PARAM_ENGINE: u16 = 0x01;
@@ -59,6 +68,9 @@ pub const VEHICLE_PARAM_OBJECTIVE: u16 = 0x80;
 /// The vehicle has a siren the driver switches with the horn (its model's own, or one the gamemode gave it).
 pub const VEHICLE_PARAM_HAS_SIREN: u16 = 0x100;
 
+/// The vehicle is damage-proof: every copy holds it whole (ADR 0134).
+pub const VEHICLE_PARAM_DAMAGE_PROOF: u16 = 0x200;
+
 /// Doors in the `doors` bit masks (bit = index): bonnet, boot, front-left, front-right, rear-left, rear-right.
 pub const VEHICLE_DOOR_COUNT: u8 = 6;
 
@@ -70,8 +82,8 @@ pub const VEHICLE_MAX_EXTRA: u8 = 5;
 
 pub const VEHICLE_NO_EXTRA: u8 = 0xFF;
 
-/// `VehicleTransform.flags` bits: the fields it sets (position, rotation, move speed, turn speed), and the vehicle is
-/// frozen (always with position and rotation, where it is held).
+/// `VehicleTransform.flags` bits: the fields it sets (position, rotation, move speed, turn speed), the vehicle is
+/// frozen (always with position and rotation, where it is held), and a train's place on its track (`rail`, `track`).
 pub const VEHICLE_TRANSFORM_POS: u8 = 0x01;
 
 pub const VEHICLE_TRANSFORM_ROT: u8 = 0x02;
@@ -81,6 +93,8 @@ pub const VEHICLE_TRANSFORM_MOVE: u8 = 0x04;
 pub const VEHICLE_TRANSFORM_TURN: u8 = 0x08;
 
 pub const VEHICLE_TRANSFORM_FROZEN: u8 = 0x10;
+
+pub const VEHICLE_TRANSFORM_RAIL: u8 = 0x20;
 
 /// `VehicleTuning`: one part per kind (index = kind, 0 = none), part ids, the plate length, "not set" for the
 /// paintjob, the most paintjobs a model has and the taxi light bit; and the highest dirt level (`VehicleSync`,
@@ -344,6 +358,9 @@ const VEHICLE_SYNC_FLAG_TRAIN_DERAILED: u8 = 0x08;
 /// `VehicleSync` flags bit: the position is the vehicle's origin as play left it, not its spawn point.
 const VEHICLE_SYNC_FLAG_MOVED: u8 = 0x10;
 
+/// `VehicleSync` flags bit of a train: the game does not derail it.
+const VEHICLE_SYNC_FLAG_TRAIN_NO_DERAIL: u8 = 0x20;
+
 /// `VehicleExplode.cause` / `VehicleDeath.cause`: the vehicle blew up, or it sank and drowned.
 pub const VEHICLE_DEATH_EXPLODED: u8 = 0;
 
@@ -420,6 +437,8 @@ const PKT_VEHICLE_COLORS: u8 = 0x55;
 
 const PKT_VEHICLE_DIRT: u8 = 0xCE;
 
+const PKT_VEHICLE_MOVING_PARTS: u8 = 0xD6;
+
 /// A shot ray: start and end.
 pub type Ray = ([f32; 3], [f32; 3]);
 
@@ -458,20 +477,35 @@ fn write_rays(b: &mut Writer, count: u8, rays: &[Ray; MAX_VEHICLE_SHOT_RAYS]) {
     }
 }
 
+/// Appends a turret's yaw and pitch as `VehicleState` carries them.
+fn write_turret(b: &mut Writer, [yaw, pitch]: [f32; 2]) {
+    b.fixed_i16(yaw, WIDE_SCALE);
+    b.fixed_i16(pitch, WIDE_SCALE);
+}
+
+/// Reads a turret's yaw and pitch, `None` outside the bounds of `vehicle_state_ok`.
+fn read_turret(r: &mut Reader) -> Option<[f32; 2]> {
+    let (yaw, pitch) = (r.fixed_i16(WIDE_SCALE)?, r.fixed_i16(WIDE_SCALE)?);
+    (yaw.abs() <= VEHICLE_MAX_TURRET_YAW && pitch.abs() <= fixed::step_bound(VEHICLE_MAX_TURRET_PITCH, WIDE_SCALE))
+        .then_some([yaw, pitch])
+}
+
 /// High-frequency vehicle state from its controller: position, rotation quaternion `[x, y, z, w]`, move/turn speed
 /// (units per physics step), driving outputs (steer -1..1, wheel angle rad, gas -1..1 (negative = reverse), brake 0..1,
 /// `flags`), health and life `epoch`, door open ratios 0..=255, bike leans, bicycle pedal effort (> 5 = sprint) and hop
 /// charge (0..=25), aircraft controls (-1..1), rotor speed, the moving `part` (the Hydra nozzle, 0 forward ..= 5000
 /// down; the tow truck's and farm tractor's boom, 0 ..= 20000 lowered; the Dumper's bed, Packer's ramp, Dozer's blade,
-/// Forklift's fork and Andromada's cargo door, 0 at rest ..= 2500 fully moved), gear (0 down ..= 255 up), the turret of
-/// a Rhino, Firetruck or SWAT van (yaw and pitch, radians, relative to the vehicle), a train's place on its track
+/// Forklift's fork and Andromada's cargo door, 0 at rest ..= 2500 fully moved), the landing `gear` (`VEHICLE_GEAR_UP`,
+/// `VEHICLE_GEAR_POSITION`), the turret of a Rhino, Firetruck or SWAT van (yaw and pitch, radians, relative to the
+/// vehicle), a train's place on its track
 /// (`rail` distance in meters, `rail_speed` along the track in units per step, `track` 0..=3), the `rope` of a
 /// helicopter's winch (the game's rope length, 0.01 ..= 0.84 deployed), the `nitro` level (1 ready, -1..0 burning, 0..1
 /// refilling) and the `hydraulics` (0 off, 20..=59 on, 60 posed, 500..=504 raised) with the pose axes (-128..=128
 /// left-right and up-down, 0 while the pose control is off). Fields of other classes are 0 (the nitro level 1) and do
-/// not travel. Only `VehicleFrame` carries the controller's echoes: `health_rev`, `siren_rev` and `pose_rev`, the last
-/// gamemode health set, siren switch and transform its copy took, and the `wheels` on the ground (`VEHICLE_WHEELS_MASK`,
-/// `VEHICLE_WHEELS_KNOWN`); a decoded `RemoteVehicleFrame` has them 0. Relayed with the server's health, nitro and
+/// not travel. Only `VehicleFrame` carries the controller's echoes: `health_rev`, `siren_rev`, `pose_rev`, `gear_rev`,
+/// `turret_rev` and `part_rev`, the last gamemode health set, siren switch, transform, landing gear, turret and moving
+/// part command its copy took, and the `wheels` on the ground (`VEHICLE_WHEELS_MASK`, `VEHICLE_WHEELS_KNOWN`); a decoded
+/// `RemoteVehicleFrame` has them 0. Relayed with the server's health, nitro and
 /// hydraulics. The wire is fixed point (`fixed`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VehicleState {
@@ -510,6 +544,9 @@ pub struct VehicleState {
     pub hydraulics: u16,
     pub hydraulic_axes: [i16; 2],
     pub pose_rev: u16,
+    pub gear_rev: u16,
+    pub turret_rev: u16,
+    pub part_rev: u16,
     pub wheels: u8,
 }
 
@@ -534,7 +571,7 @@ impl VehicleState {
     /// Wire size of the core, the part every frame carries.
     pub const CORE_SIZE: usize = 9 + 8 + 6 + 6 + 1 + 2 + 1 + 1 + 1 + 4 + 1 + 2;
     /// Wire size of the controller's echoes, which only `VehicleFrame` carries.
-    pub const ECHO_SIZE: usize = 2 + 2 + 2 + 1;
+    pub const ECHO_SIZE: usize = 2 + 2 + 2 + 2 + 2 + 2 + 1;
 
     /// The blocks that travel with this state.
     fn blocks(&self) -> u16 {
@@ -628,6 +665,9 @@ impl VehicleState {
         b.put(self.health_rev);
         b.put(self.siren_rev);
         b.put(self.pose_rev);
+        b.put(self.gear_rev);
+        b.put(self.turret_rev);
+        b.put(self.part_rev);
         b.u8(self.wheels);
     }
 
@@ -687,6 +727,9 @@ impl VehicleState {
             hydraulics: 0,
             hydraulic_axes: [0; 2],
             pose_rev: 0,
+            gear_rev: 0,
+            turret_rev: 0,
+            part_rev: 0,
             wheels: 0,
         };
         let blocks = r.u16()?;
@@ -742,6 +785,9 @@ impl VehicleState {
         self.health_rev = r.u16()?;
         self.siren_rev = r.u16()?;
         self.pose_rev = r.u16()?;
+        self.gear_rev = r.u16()?;
+        self.turret_rev = r.u16()?;
+        self.part_rev = r.u16()?;
         self.wheels = r.u8()?;
         Some(self)
     }
@@ -1078,9 +1124,15 @@ impl Outbound {
                 lifter,
                 train_clockwise,
                 train_derailed,
+                train_derailable,
                 part,
+                gear,
+                turret,
                 siren_rev,
                 pose_rev,
+                gear_rev,
+                turret_rev,
+                part_rev,
                 variant,
                 dirt,
             } => {
@@ -1105,7 +1157,12 @@ impl Outbound {
                     } else {
                         0
                     }
-                    | if moved { VEHICLE_SYNC_FLAG_MOVED } else { 0 });
+                    | if moved { VEHICLE_SYNC_FLAG_MOVED } else { 0 }
+                    | if train_derailable {
+                        0
+                    } else {
+                        VEHICLE_SYNC_FLAG_TRAIN_NO_DERAIL
+                    });
                 b.u8(epoch);
                 damage.encode_into(&mut b);
                 b.put(params);
@@ -1116,8 +1173,13 @@ impl Outbound {
                 b.put(tractor.unwrap_or(NO_VEHICLE));
                 b.put(lifter.unwrap_or(NO_VEHICLE));
                 b.put(part);
+                b.u8(gear);
+                write_turret(&mut b, turret);
                 b.put(siren_rev);
                 b.put(pose_rev);
+                b.put(gear_rev);
+                b.put(turret_rev);
+                b.put(part_rev);
                 for extra in variant {
                     b.u8(extra.unwrap_or(VEHICLE_NO_EXTRA));
                 }
@@ -1241,6 +1303,7 @@ impl Outbound {
                 vehicle_id,
                 clockwise,
                 derailed,
+                derailable,
                 speed,
             } => {
                 let mut b = Writer::new(PKT_TRAIN_STATE);
@@ -1248,7 +1311,8 @@ impl Outbound {
                 b.put(vehicle_id);
                 b.u8(if clockwise { TRAIN_STATE_CLOCKWISE } else { 0 }
                     | if derailed { TRAIN_STATE_DERAILED } else { 0 }
-                    | if speed.is_some() { TRAIN_STATE_SPEED } else { 0 });
+                    | if speed.is_some() { TRAIN_STATE_SPEED } else { 0 }
+                    | if derailable { 0 } else { TRAIN_STATE_NO_DERAIL });
                 b.put(speed.unwrap_or(0.0));
                 b.finish()
             }
@@ -1278,6 +1342,29 @@ impl Outbound {
                 b.u8(doors);
                 b.u8(doors_set);
                 b.put(siren_rev);
+                b.finish()
+            }
+            Outbound::VehicleMovingParts {
+                event_id,
+                vehicle_id,
+                relay_seq,
+                gear,
+                turret,
+                part,
+                gear_rev,
+                turret_rev,
+                part_rev,
+            } => {
+                let mut b = Writer::new(PKT_VEHICLE_MOVING_PARTS);
+                b.put(event_id);
+                b.put(vehicle_id);
+                b.put(relay_seq);
+                b.u8(gear);
+                write_turret(&mut b, turret);
+                b.put(part);
+                b.put(gear_rev);
+                b.put(turret_rev);
+                b.put(part_rev);
                 b.finish()
             }
             Outbound::VehicleTuning {
@@ -1327,6 +1414,8 @@ impl Outbound {
                 rot,
                 move_speed,
                 turn_speed,
+                rail,
+                track,
             } => {
                 let mut b = Writer::new(PKT_VEHICLE_TRANSFORM);
                 b.put(event_id);
@@ -1341,6 +1430,8 @@ impl Outbound {
                 }
                 b.vec3(&move_speed);
                 b.vec3(&turn_speed);
+                b.put(rail);
+                b.u8(track);
                 b.finish()
             }
             Outbound::VehicleColors {
@@ -1421,9 +1512,15 @@ impl Outbound {
                     lifter: r.vehicle_id()?,
                     train_clockwise: flags & VEHICLE_SYNC_FLAG_TRAIN_CLOCKWISE != 0,
                     train_derailed: flags & VEHICLE_SYNC_FLAG_TRAIN_DERAILED != 0,
-                    part: r.u16()?,
+                    train_derailable: flags & VEHICLE_SYNC_FLAG_TRAIN_NO_DERAIL == 0,
+                    part: r.u16().filter(|&p| p <= VEHICLE_MAX_PART)?,
+                    gear: r.u8()?,
+                    turret: read_turret(&mut r)?,
                     siren_rev: r.u16()?,
                     pose_rev: r.u16()?,
+                    gear_rev: r.u16()?,
+                    turret_rev: r.u16()?,
+                    part_rev: r.u16()?,
                     variant: [r.extra()?, r.extra()?],
                     dirt: r.u8().filter(|&d| d <= MAX_VEHICLE_DIRT)?,
                 };
@@ -1559,7 +1656,7 @@ impl Outbound {
                 let vehicle_id = r.u32()?;
                 let flags = r.u8()?;
                 let speed = r.f32()?;
-                let known = TRAIN_STATE_CLOCKWISE | TRAIN_STATE_DERAILED | TRAIN_STATE_SPEED;
+                let known = TRAIN_STATE_CLOCKWISE | TRAIN_STATE_DERAILED | TRAIN_STATE_SPEED | TRAIN_STATE_NO_DERAIL;
                 if flags & !known != 0 || !speed.is_finite() || (flags & TRAIN_STATE_SPEED == 0 && speed != 0.0) {
                     return None; // unknown bits, NaN/Inf, or a speed that is not set
                 }
@@ -1568,6 +1665,7 @@ impl Outbound {
                     vehicle_id,
                     clockwise: flags & TRAIN_STATE_CLOCKWISE != 0,
                     derailed: flags & TRAIN_STATE_DERAILED != 0,
+                    derailable: flags & TRAIN_STATE_NO_DERAIL == 0,
                     speed: (flags & TRAIN_STATE_SPEED != 0).then_some(speed),
                 };
                 r.finish(packet)
@@ -1603,6 +1701,21 @@ impl Outbound {
                     doors,
                     doors_set,
                     siren_rev,
+                };
+                r.finish(packet)
+            }
+            PKT_VEHICLE_MOVING_PARTS => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::VehicleMovingParts {
+                    event_id: r.u32()?,
+                    vehicle_id: r.u32()?,
+                    relay_seq: r.u32()?,
+                    gear: r.u8()?,
+                    turret: read_turret(&mut r)?,
+                    part: r.u16().filter(|&p| p <= VEHICLE_MAX_PART)?,
+                    gear_rev: r.u16()?,
+                    turret_rev: r.u16()?,
+                    part_rev: r.u16()?,
                 };
                 r.finish(packet)
             }
@@ -1682,8 +1795,13 @@ impl Outbound {
                 let rot = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
                 let move_speed = r.vec3()?;
                 let turn_speed = r.vec3()?;
-                let fields =
-                    VEHICLE_TRANSFORM_POS | VEHICLE_TRANSFORM_ROT | VEHICLE_TRANSFORM_MOVE | VEHICLE_TRANSFORM_TURN;
+                let rail = r.f32()?;
+                let track = r.u8()?;
+                let fields = VEHICLE_TRANSFORM_POS
+                    | VEHICLE_TRANSFORM_ROT
+                    | VEHICLE_TRANSFORM_MOVE
+                    | VEHICLE_TRANSFORM_TURN
+                    | VEHICLE_TRANSFORM_RAIL;
                 if flags & !(fields | VEHICLE_TRANSFORM_FROZEN) != 0 {
                     return None;
                 }
@@ -1692,6 +1810,7 @@ impl Outbound {
                     .chain(&rot)
                     .chain(&move_speed)
                     .chain(&turn_speed)
+                    .chain(std::iter::once(&rail))
                     .all(|v| v.is_finite())
                 {
                     return None;
@@ -1707,6 +1826,8 @@ impl Outbound {
                     rot,
                     move_speed,
                     turn_speed,
+                    rail,
+                    track,
                 };
                 r.finish(packet)
             }

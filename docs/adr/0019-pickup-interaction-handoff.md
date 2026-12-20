@@ -1,6 +1,7 @@
 # The gamemode decides what a pickup does and when it is consumed
 
-Status: Accepted (2026-06-26)
+Status: Accepted (2026-06-26); revised 2026-12-16: a pickup can be shown to one player or hidden per player, and only a
+player who is shown the pickup can touch it.
 
 ## Context
 
@@ -18,15 +19,18 @@ event stream that carries player actions to resources ([ADR 0048](0048-game-even
 
 - **The core owns the lifecycle; the gamemode owns the effect and the decision to consume.** A resource creates a
   pickup with `dlmp.create_pickup(spec)` (model, position, scale, highlight, `behavior` "collectible" or "static",
-  `respawn_ms`, world and interior); the pickup belongs to that resource and is removed when the resource stops. A map
-  loaded with `dlmp.load_map` creates pickups too and hands their attributes to the mode. The core streams the pickup,
+  `respawn_ms`, world and interior, and `player` for a pickup only that player sees); the pickup belongs to that
+  resource and is removed when the resource stops or its only player leaves. `pickup:show(player)` and
+  `pickup:hide(player)` choose who sees it, per player or for everyone. A map loaded with `dlmp.load_map` creates
+  pickups too and hands their attributes to the mode. The core streams the pickup to the players it is shown to,
   validates each [`PickupTouch`](../protocol/world.md#pickuptouch-0x13) (reliable order, spawned and alive player,
-  active pickup streamed to that player, last known position within the radius) and raises
+  active pickup streamed and shown to that player in its world, last known position within the radius) and raises
   `pickup_interact(player, pickup, info)`, where `info` holds `behavior` and `model`. The event is sourced at the
   pickup, so it reaches the owning resource's `dlmp.resource_root` handlers and `dlmp.root` handlers.
 - **The core never consumes a collectible by itself.** The gamemode consumes it with `dlmp.collect_pickup(pickup)`,
   which removes it and schedules its respawn. Until then the client keeps re-touching at a low rate and the event fires
-  again on each accepted touch. A static pickup is never consumed; it fires once per entry per player.
+  again on each accepted touch. A static pickup is never consumed; it fires once per entry per player, and showing it
+  again to a player it was hidden from counts as a new entry.
 - **The core stores no effect.** The gamemode keeps its own map from pickup id to effect and applies the effect with
   named facade verbs: `player:give_weapon(weapon, ammo, set_current)`, `player:add_health(amount, max)`,
   `player:add_armor(amount, max)`. A pickup the gamemode does not know does nothing.

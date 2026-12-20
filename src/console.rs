@@ -55,6 +55,75 @@ pub fn plane(line: &str) -> Plane {
     }
 }
 
+/// The player command the core holds: `/rcon <line>` runs a console line in the player's name (ADR 0132 §The console
+/// from the game).
+pub const PLAYER_CONSOLE: &str = "rcon";
+
+/// The console line of the player command `command` (typed without its slash) when it is `rcon <line>`, trimmed; None
+/// for another command. The name matches without case, as command handlers match by default.
+pub fn player_console_line(command: &str) -> Option<&str> {
+    let command = command.trim_start();
+    let end = command.find(char::is_whitespace).unwrap_or(command.len());
+    command[..end]
+        .eq_ignore_ascii_case(PLAYER_CONSOLE)
+        .then(|| command[end..].trim())
+}
+
+/// A console line as the audit trail keeps it: whole, except for what follows `password` (after its verb) or `login`, in
+/// any case. Only `password set` sets a secret, but another form may still carry one, typed wrong or by habit.
+pub fn audit_command(line: &str) -> String {
+    let mut words = line.split_whitespace();
+    let Some(first) = words.next() else {
+        return line.to_string();
+    };
+    if !first.eq_ignore_ascii_case("password") && !first.eq_ignore_ascii_case("login") {
+        return line.to_string();
+    }
+    match (words.next(), words.next()) {
+        (None, _) | (Some("set" | "clear"), None) => line.to_string(),
+        (Some(verb @ ("set" | "clear")), Some(_)) => format!("{first} {verb} <redacted>"),
+        (Some(_), _) => format!("{first} <redacted>"),
+    }
+}
+
+/// A player command as the log keeps it: an in-game console line as the audit trail keeps it.
+pub fn command_for_log(command: &str) -> String {
+    match player_console_line(command) {
+        Some(line) => format!("{PLAYER_CONSOLE} {}", audit_command(line)),
+        None => command.to_string(),
+    }
+}
+
+/// What a console line needs to run (ADR 0132 §Roles and rights).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Need {
+    /// No right: `help`, a line no command answers, and `role add` and `role remove`, which the delegation check guards.
+    Nothing,
+    /// A right of the server or of a resource.
+    Right(String),
+    /// Every right (`"*"`): a resource's console command that names no right.
+    Everything,
+}
+
+/// The right a line of the core needs, by its command and subcommand; None for a line a resource's console command may
+/// answer. A subcommand the command does not know needs the lighter right of the command, for its usage answer.
+pub fn core_need(line: &str) -> Option<Need> {
+    let mut words = line.split_whitespace();
+    let right = |r: &str| Some(Need::Right(r.to_string()));
+    match (words.next()?, words.next()) {
+        ("help", _) => Some(Need::Nothing),
+        ("status" | "uptime" | "version" | "sver" | "perf", _) => right("info"),
+        ("players", _) => right("players"),
+        ("password", _) => right("password"),
+        ("shutdown", _) => right("shutdown"),
+        ("resource", Some("start" | "stop" | "reload" | "reload_models")) => right("resources_manage"),
+        ("resource", _) => right("resources_view"),
+        ("role", Some("list")) => right("roles_view"),
+        ("role", _) => Some(Need::Nothing),
+        _ => None,
+    }
+}
+
 /// What a console command answers and what the caller must do after it: nothing, or stop the main loop with a reason.
 pub enum ConsoleAction {
     Handled(String),
@@ -124,6 +193,7 @@ pub fn help_text() -> String {
     text.push_str("\n  server: help, status, uptime, version (sver), perf, shutdown [reason]");
     text.push_str(&format!("\n  operator: {operator}"));
     text.push_str("\n  resource: resource list | start <name> | stop <name> | reload <name> | reload_models <name>");
+    text.push_str(&format!("\n  roles: {}", crate::operator::ROLE_USAGE));
     text
 }
 
@@ -179,6 +249,40 @@ mod tests {
         let mut core = CORE_CONSOLE_COMMANDS.to_vec();
         core.sort_unstable();
         assert_eq!(planes, core);
+    }
+
+    #[test]
+    fn the_audit_trail_keeps_a_line_whole_but_never_a_password() {
+        assert_eq!(audit_command("ban 5 10 bad manners"), "ban 5 10 bad manners");
+        assert_eq!(
+            audit_command("password set hunter2 and more"),
+            "password set <redacted>"
+        );
+        assert_eq!(audit_command("password clear"), "password clear");
+        assert_eq!(audit_command("players"), "players");
+        assert_eq!(audit_command("PASSWORD set hunter2"), "PASSWORD set <redacted>");
+        assert_eq!(audit_command("password hunter2"), "password <redacted>");
+        assert_eq!(audit_command("login hunter2"), "login <redacted>");
+        assert_eq!(audit_command("Login"), "Login");
+        assert_eq!(audit_command("loginx hunter2"), "loginx hunter2");
+    }
+
+    #[test]
+    fn rcon_takes_the_rest_of_the_command_as_a_console_line() {
+        assert_eq!(player_console_line("rcon ban 5 10"), Some("ban 5 10"));
+        assert_eq!(player_console_line("RCon   players  "), Some("players"));
+        assert_eq!(player_console_line("rcon"), Some(""));
+        assert_eq!(player_console_line("rconx players"), None);
+        assert_eq!(player_console_line("say rcon"), None);
+        assert_eq!(
+            command_for_log("rcon password set hunter2"),
+            "rcon password set <redacted>"
+        );
+        assert_eq!(
+            command_for_log("password set hunter2"),
+            "password set hunter2",
+            "not a console line"
+        );
     }
 
     #[test]

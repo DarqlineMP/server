@@ -119,6 +119,14 @@ impl Session {
                 offer_id,
                 accept,
             } => ("OfferResponse", self.offer_response(from, event_id, offer_id, accept)),
+            Inbound::RedirectResponse {
+                event_id,
+                redirect_id,
+                accept,
+            } => (
+                "RedirectResponse",
+                self.redirect_response(from, event_id, redirect_id, accept),
+            ),
             Inbound::PlayerWaypoint { event_id, active, pos } => {
                 ("PlayerWaypoint", self.player_waypoint(from, event_id, active, pos))
             }
@@ -136,9 +144,10 @@ impl Session {
                 rev,
                 pos,
                 rot,
+                ref points,
             } => (
                 "EntityEdit",
-                self.entity_edit(from, event_id, action, kind, id, rev, pos, rot),
+                self.entity_edit(from, event_id, action, kind, id, rev, pos, rot, points),
             ),
             Inbound::StudioAction {
                 event_id,

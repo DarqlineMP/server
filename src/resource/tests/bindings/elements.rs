@@ -287,6 +287,104 @@ fn a_world_marker_belongs_to_its_resource_and_raises_events_at_itself() {
 }
 
 #[test]
+fn a_polygon_colshape_reads_back_its_points_and_takes_new_ones() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let (id, log) = h
+        .run_in_dispatch(|h| {
+            start_probed(
+                h,
+                "turf",
+                r#"
+                local function square(x, y, z, half)
+                    return {
+                        kind = "polygon",
+                        points = {
+                            { x = x - half, y = y - half }, { x = x + half, y = y - half },
+                            { x = x + half, y = y + half }, { x = x - half, y = y + half },
+                        },
+                        min_z = z - 5,
+                        max_z = z + 5,
+                    }
+                end
+                function make()
+                    local x, y, z = dlmp.get_player(0):position()
+                    shape = assert(dlmp.create_colshape(square(x, y, z, 5)))
+                    local form = shape:form()
+                    return form.kind == "polygon" and #form.points == 4
+                        and math.abs(form.points[2].x - (x + 5)) < 0.01 and math.abs(form.points[2].y - (y - 5)) < 0.01
+                        and math.abs(form.max_z - (z + 5)) < 0.01
+                end
+                function move_away()
+                    local x, y, z = dlmp.get_player(0):position()
+                    return shape:set_form(square(x + 100, y, z, 5)) == true
+                end
+                function shown()
+                    return shape:show(dlmp.get_player(0)) == true
+                end
+                function too_few()
+                    local c, err = dlmp.create_colshape({
+                        kind = "polygon", points = { { x = 0, y = 0 }, { x = 1, y = 0 } }, min_z = 0, max_z = 1,
+                    })
+                    return c == nil and err ~= nil
+                end
+                function bad_point()
+                    return (pcall(dlmp.create_colshape, {
+                        kind = "polygon", points = { { x = 0 }, { x = 1, y = 0 }, { x = 0, y = 1 } }, min_z = 0, max_z = 1,
+                    }))
+                end
+                function holed()
+                    local form = shape:form()
+                    local p = form.points
+                    p[5] = { x = p[4].x, y = (p[4].y + p[1].y) / 2 }
+                    p[4] = nil
+                    local ok = pcall(shape.set_form, shape, form)
+                    return not ok and #shape:form().points == 4
+                end
+                dlmp.add_event_handler("colshape_enter", dlmp.resource_root, function(c, player)
+                    probe("enter " .. player:id())
+                end)
+                dlmp.add_event_handler("colshape_leave", dlmp.resource_root, function(c, player)
+                    probe("leave " .. player:id())
+                end)
+                "#,
+            )
+        })
+        .0;
+    let call = |h: &mut Harness, f: &str| {
+        let code = format!("return {f}()");
+        h.run_in_dispatch(|h| {
+            h.vm_of(id)
+                .expect("vm")
+                .load(code.as_str())
+                .eval::<bool>()
+                .expect("eval")
+        })
+        .0
+    };
+
+    assert!(call(&mut h, "make"));
+    assert!(call(&mut h, "shown"), "a polygon shows its outline as any form does");
+    assert!(call(&mut h, "too_few"), "two points is nil, err");
+    assert!(!call(&mut h, "bad_point"), "a point without y is a Lua error");
+    assert!(
+        call(&mut h, "holed"),
+        "a hole in the points is a Lua error, not a shorter outline"
+    );
+    crate::event_dispatch::lifecycle(&mut h.session, &mut h.host);
+    assert_eq!(*log.borrow(), vec!["enter 0"]);
+
+    assert!(call(&mut h, "move_away"));
+    crate::event_dispatch::lifecycle(&mut h.session, &mut h.host);
+    assert_eq!(
+        log.borrow().last().map(String::as_str),
+        Some("leave 0"),
+        "new points, no frame needed"
+    );
+}
+
+#[test]
 fn a_colshape_belongs_to_its_resource_and_raises_events_at_itself() {
     let mut h = Harness::new();
     connect(&mut h.session, host_addr(1));
@@ -394,4 +492,89 @@ fn a_colshape_belongs_to_its_resource_and_raises_events_at_itself() {
     h.run_in_dispatch(|h| h.stop_resource(id)).0.expect("stopped");
     assert!(!h.session.api().colshape_exists(survivor));
     assert_eq!(log.borrow().len(), before);
+}
+
+#[test]
+fn labels_blips_markers_and_zones_read_back_what_the_server_keeps() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    connect(&mut h.session, host_addr(2));
+    let (id, _log) = start_with_probe(
+        &mut h,
+        "reads",
+        r#"
+            local p, q
+            local function same(got, want) return table.concat(got, " ") == want end
+            function reads()
+                p, q = dlmp.get_player(0), dlmp.get_player(1)
+                label = assert(dlmp.create_label({ text = "shop", color = 0x00FF00, x = 1, y = 2, z = 3 }))
+                tag = assert(dlmp.create_label({ text = "tag", attach_player = p, z = 1 }))
+                blip = assert(dlmp.create_blip({ x = 1, y = 2, z = 3, icon = 7, color = 0x00FF00 }))
+                follow = assert(dlmp.create_blip({ attach_player = p }))
+                marker = assert(dlmp.create_objective_marker({ x = 1, y = 2, z = 3, text = "Go" }))
+                pointer = assert(dlmp.create_objective_marker({ attach_vehicle = assert(dlmp.create_vehicle({
+                    model = 411, x = 5, y = 0, z = 3 })) }))
+                zone = assert(dlmp.create_gang_zone({ min_x = 1, min_y = 2, max_x = 3, max_y = 4, color = 0x00FF00,
+                    alpha = 64 }))
+                ring = assert(dlmp.create_world_marker({ kind = "ring", x = 1, y = 2, z = 3, size = 2, color = 0xFF0000 }))
+
+                assert(label:set_text("bank") and label:set_color(0xFF0000) and label:set_position(4, 5, 6))
+                assert(label:text() == "bank" and label:color() == 0xFF0000, "label")
+                assert(same({ label:position() }, "4.0 5.0 6.0") and label:attached_to() == nil, "label place")
+                assert(same({ tag:position() }, "0.0 0.0 1.0") and tag:attached_to() == p, "label offset")
+
+                assert(blip:set_color(0x0000FF) and blip:set_position(7, 8, 9) and blip:set_size(2)
+                    and blip:set_pulse(true) and blip:set_short_range(true) and blip:set_draw_distance(150))
+                assert(blip:color() == 0x0000FF and blip:size() == 2 and blip:is_pulsing() == true
+                    and blip:is_short_range() == true and blip:draw_distance() == 150, "blip")
+                assert(same({ blip:position() }, "7.0 8.0 9.0") and blip:attached_to() == nil, "blip place")
+                assert(blip:set_draw_distance(nil) and blip:draw_distance() == nil, "any distance")
+                local x, err = follow:position()
+                assert(x == nil and err == "an attached blip follows its entity", tostring(err))
+                assert(follow:attached_to() == p, "blip entity")
+
+                assert(marker:color() == nil and marker:text() == "Go", "theme color")
+                assert(marker:set_text("Drop") and marker:set_color(0xFF8800) and marker:set_position(1, 1, 1))
+                assert(marker:text() == "Drop" and marker:color() == 0xFF8800, "marker")
+                assert(same({ marker:position() }, "1.0 1.0 1.0") and marker:attached_to() == nil, "marker place")
+                local mx, merr = pointer:position()
+                assert(mx == nil and merr == "an attached marker follows its entity", tostring(merr))
+                assert(tostring(pointer:attached_to()):find("vehicle") ~= nil, "marker entity")
+
+                assert(zone:set_area(-10, -20, 10, 20) and zone:set_color(0x0000FF) and zone:flash(0xFF0000))
+                assert(same({ zone:area() }, "-10.0 -20.0 10.0 20.0"), "area")
+                assert(same({ zone:color() }, "255 64") and zone:flash_color() == 0xFF0000, "zone colors")
+                assert(zone:stop_flash() and zone:flash_color() == nil, "not flashing")
+                assert(zone:hide(q) and zone:is_shown_to(p) == true and zone:is_shown_to(q) == false, "shown")
+                assert(zone:hide() and zone:show(q) and zone:is_shown_to(p) == false and zone:is_shown_to(q) == true)
+
+                assert(ring:set_position(2, 3, 4) and ring:set_size(5) and ring:set_color(0x00FF00, 40)
+                    and ring:set_target(9, 9, 9))
+                assert(same({ ring:position() }, "2.0 3.0 4.0") and ring:size() == 5, "ring place")
+                assert(same({ ring:color() }, "65280 40") and same({ ring:target() }, "9.0 9.0 9.0"), "ring look")
+                return true
+            end
+            function gone()
+                assert(dlmp.destroy_label(label) and dlmp.destroy_blip(blip) and dlmp.destroy_objective_marker(marker)
+                    and dlmp.destroy_gang_zone(zone) and dlmp.destroy_world_marker(ring))
+                local reads = {
+                    { label.text, label, "label" }, { label.position, label, "label" },
+                    { label.attached_to, label, "label" }, { blip.color, blip, "blip" },
+                    { blip.position, blip, "blip" }, { blip.draw_distance, blip, "blip" },
+                    { marker.text, marker, "objective marker" }, { marker.position, marker, "objective marker" },
+                    { zone.area, zone, "gang zone" }, { zone.flash_color, zone, "gang zone" },
+                    { ring.position, ring, "world marker" }, { ring.target, ring, "world marker" },
+                }
+                for i, r in ipairs(reads) do
+                    local v, err = r[1](r[2])
+                    assert(v == nil and err == r[3] .. " " .. r[2]:id() .. " not found", i .. ": " .. tostring(err))
+                end
+                local shown, err = zone:is_shown_to(p)
+                assert(shown == nil and err:find("no such gang zone") ~= nil, tostring(err))
+                return true
+            end
+        "#,
+    );
+    assert!(eval(&mut h, id, "return reads()"));
+    assert!(eval(&mut h, id, "return gone()"));
 }

@@ -714,6 +714,29 @@ fn pickup_bindings_create_collect_destroy() {
 }
 
 #[test]
+fn a_pickup_shows_to_one_player_and_is_shown_or_hidden_per_player() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    connect(&mut h.session, host_addr(2));
+    let script = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                local a, b = dlmp.get_player(0), dlmp.get_player(1)
+                local own = assert(dlmp.create_pickup({ model = 1240, x = 1, y = 2, z = 3, player = b }))
+                local foreign, err = own:show(a)
+                assert(foreign == nil and type(err) == "string", "another player's choice is refused")
+                assert(own:hide(b) == true and own:show(b) == true and own:hide() == true and own:show() == true)
+                local open = assert(dlmp.create_pickup({ model = 1240, x = 4, y = 5, z = 6 }))
+                assert(open:hide(a) == true and open:show(a) == true and open:hide() == true and open:show() == true)
+                assert(not pcall(dlmp.create_pickup, { model = 1240, x = 1, y = 2, z = 3, player = 7 }))
+                assert(not pcall(open.show, open, 7))
+            end)
+        "#;
+    let (result, _sends) =
+        h.run_in_dispatch(|h| h.start_resource("t", vec![("server.lua".into(), script.into())], |_| {}));
+    result.expect("the pickup visibility calls must succeed");
+}
+
+#[test]
 fn a_sea_level_holds_its_scope_until_reset_or_the_stop_of_its_resource() {
     let mut h = Harness::new();
     let scope = crate::world_scope::WorldScope::default();
@@ -1171,4 +1194,209 @@ fn a_draw_distance_set_in_a_callback_reaches_the_client_before_an_object_an_earl
         at(|p| matches!(p, Outbound::ModelDrawDistances { .. }))
             < at(|p| matches!(p, Outbound::ObjectState { active: true, .. }))
     );
+}
+
+#[test]
+fn zone_name_gives_the_district_and_city_or_nil() {
+    let mut h = Harness::new();
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "zones",
+        r#"
+            local district, city = dlmp.zone_name(2495, -1687, 13.5)
+            probe(district .. "/" .. city)
+            probe(tostring(select('#', dlmp.zone_name(5000, 5000, 10))) .. " " .. tostring(dlmp.zone_name(5000, 5000, 10)))
+            probe(tostring(dlmp.zone_name(2997.0001, -2000, 10)))
+        "#,
+    );
+    assert_eq!(*log.borrow(), ["Ganton/Los Santos", "1 nil", "nil"]);
+}
+
+// Spawns peer `n` at `pos` in `interior` with its first frame there, then moves it to virtual world `world`.
+fn place(h: &mut Harness, n: u8, pos: [f32; 3], interior: i32, world: u32) {
+    let a = host_addr(n);
+    let id = connect(&mut h.session, a).id;
+    let at = crate::spawn::SpawnPoint {
+        pos,
+        heading: 0.0,
+        interior,
+    };
+    h.session.api().spawn_player(id, at, 9, 1).expect("arm spawn");
+    h.session.handle(Inbound::RequestSpawn, a);
+    let frame = crate::protocol::Frame {
+        pos,
+        ..Default::default()
+    };
+    h.session.handle(Inbound::PlayerSync { seq: 1, frame }, a);
+    if world != 0 {
+        h.session.api().set_virtual_world(id, world).expect("connected");
+    }
+}
+
+#[test]
+fn distances_and_nearby_queries_keep_to_one_world_and_interior() {
+    let mut h = Harness::new();
+    place(&mut h, 1, [100.0, 200.0, 10.0], 0, 0); // 0
+    place(&mut h, 2, [103.0, 204.0, 10.0], 0, 0); // 1: 5 m away
+    place(&mut h, 3, [140.0, 200.0, 10.0], 0, 0); // 2: 40 m
+    place(&mut h, 4, [101.0, 200.0, 10.0], 0, 7); // 3: another world
+    place(&mut h, 5, [101.0, 200.0, 10.0], 3, 0); // 4: an interior
+    connect(&mut h.session, host_addr(6)); // 5: not spawned yet
+    place(&mut h, 7, [102.0, 200.0, 10.0], 0, 0); // 6: leaves
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "near",
+        r##"
+            local function ids(list, err)
+                if not list then
+                    return "nil, " .. err
+                end
+                local out = {}
+                for _, entity in ipairs(list) do
+                    out[#out + 1] = tostring(entity)
+                end
+                return table.concat(out, " ")
+            end
+            local function said(...)
+                local out = {}
+                for i = 1, select("#", ...) do
+                    out[i] = tostring((select(i, ...)))
+                end
+                return table.concat(out, ", ")
+            end
+            local main = { virtual_world = 0, interior = 0 }
+            dlmp.set_timer(50, 1, function()
+                probe(said(dlmp.distance(0, 0, 0, 3, 4, 12), dlmp.distance_2d(1, 1, 4, 5), dlmp.distance(0, 0, 0, 1e200, 0, 0)))
+                local p0, p1, p3, p4, p5 = dlmp.get_player(0), dlmp.get_player(1), dlmp.get_player(3),
+                    dlmp.get_player(4), dlmp.get_player(5)
+                local car = assert(dlmp.create_vehicle({ model = 411, x = 130, y = 200, z = 10 }))
+                local far = assert(dlmp.create_vehicle({ model = 411, x = 100, y = 200, z = 10, virtual_world = 7 }))
+                probe(ids(dlmp.players_near(100, 200, 10, 40, main)))
+                probe(ids(dlmp.players_near(100, 200, 10, 39.99, p0)))
+                probe(ids(dlmp.players_near(100, 200, 10, 40, p4)))
+                probe(ids(dlmp.players_near(100, 200, 10, 40, far)))
+                probe(ids(dlmp.players_near(100, 200, 10, 40, p5)))
+                probe(ids(dlmp.vehicles_near(100, 200, 10, 30, p0)))
+                probe(ids(dlmp.vehicles_near(100, 200, 10, 30, { virtual_world = 7, interior = 0 })))
+                probe(said(p0:distance_to(p1), p0:distance_to(103, 204, 10), car:distance_to(p0)))
+                probe(said(p3:distance_to(100, 200, 10), far:distance_to(car)))
+                probe(said(p0:distance_to(p4)))
+                probe(said(p5:distance_to(100, 200, 10)))
+                for _, bad in ipairs({
+                    function() return dlmp.players_near(100, 200, 10, 40) end,
+                    function() return dlmp.vehicles_near(100, 200, 10, 40, { virtual_world = 0 }) end,
+                    function() return dlmp.players_near(100, 200, 10, 40, "main") end,
+                    function() return p0:distance_to(100, 200) end,
+                    function() return p0:distance_to(main) end,
+                    function() return p0:distance_to(p1, 1, 2) end,
+                }) do
+                    probe("raises " .. tostring(not pcall(bad)))
+                end
+                left = dlmp.get_player(6)
+            end)
+            dlmp.set_timer(150, 1, function()
+                probe(ids(dlmp.players_near(100, 200, 10, 40, main)))
+                probe(ids(dlmp.players_near(100, 200, 10, 40, left)))
+                probe(said(left:distance_to(100, 200, 10)))
+            end)
+        "##,
+    );
+    let base = h.session.now();
+    h.tick_timers(base + Duration::from_millis(60));
+    h.session.closed(host_addr(7));
+    crate::event_dispatch::after_packet(&mut h.session, &mut h.host);
+    h.tick_timers(base + Duration::from_millis(160));
+    assert_eq!(
+        *log.borrow(),
+        [
+            "13.0, 5.0, 1e+200",
+            "player:0 player:6 player:1 player:2",
+            "player:0 player:6 player:1",
+            "player:4",
+            "player:3",
+            "nil, player id 5 is not spawned yet",
+            "vehicle:1",
+            "vehicle:2",
+            "5.0, 5.0, 30.0, nil",
+            "1.0, nil, vehicle id 2 and vehicle id 1 are in different virtual worlds or interiors",
+            "nil, player id 0 and player id 4 are in different virtual worlds or interiors",
+            "nil, player id 5 is not spawned yet",
+            "raises true",
+            "raises true",
+            "raises true",
+            "raises true",
+            "raises true",
+            "raises true",
+            "player:0 player:1 player:2",
+            "nil, no such player id 4294967295",
+            "nil, no such player id 4294967295",
+        ]
+    );
+}
+
+#[test]
+fn pickups_and_objects_read_back_their_place_movement_and_parent() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    connect(&mut h.session, host_addr(2));
+    let (id, _log) = start_with_probe(
+        &mut h,
+        "reads",
+        r#"
+            local function same(got, want) return table.concat(got, " ") == want end
+            function make()
+                p, q = dlmp.get_player(0), dlmp.get_player(1)
+                pickup = assert(dlmp.create_pickup({ model = 1240, x = 1, y = 2, z = 3 }))
+                crate = assert(dlmp.create_object({ model = 1225, x = 0, y = 0, z = 10, rz = 90 }))
+                base = assert(dlmp.create_object({ model = 1225, x = 5, y = 5, z = 10 }))
+                return true
+            end
+            function pickup_reads()
+                assert(same({ pickup:position() }, "1.0 2.0 3.0"), "created")
+                assert(pickup:set_position(4, 5, 6) and same({ pickup:position() }, "4.0 5.0 6.0"), "moved")
+                assert(pickup:hide(q) and pickup:is_shown_to(p) == true and pickup:is_shown_to(q) == false)
+                assert(pickup:show() and pickup:is_shown_to(q) == true, "shown to everyone")
+                return true
+            end
+            function moving()
+                assert(crate:movement() == nil and crate:attachment() == nil, "stands free")
+                assert(crate:move(30, 0, 10, 2000))
+                local m = assert(crate:movement())
+                return same({ m.x, m.y, m.z, m.rx, m.ry, m.rz, m.speed }, "30.0 0.0 10.0 0.0 0.0 90.0 15.0")
+            end
+            function attached()
+                assert(crate:stop() and crate:movement() == nil, "stopped")
+                assert(crate:attach(base, 0, 0, 1.5, 0, 0, 45))
+                local a = assert(crate:attachment())
+                assert(a.parent == base and a.bone == nil, "on an object")
+                assert(same({ a.x, a.y, a.z, a.rx, a.ry, a.rz }, "0.0 0.0 1.5 0.0 0.0 45.0"), "offset")
+                assert(crate:attach_bone(p, "head", 0.25))
+                a = assert(crate:attachment())
+                assert(a.parent == p and a.bone == "head" and a.x == 0.25, "on a bone")
+                assert(crate:detach() and crate:attachment() == nil, "free again")
+                return true
+            end
+            function gone()
+                assert(dlmp.destroy_pickup(pickup) and dlmp.destroy_object(crate))
+                local reads = {
+                    { pickup.position, pickup, "pickup" },
+                    { crate.movement, crate, "object" },
+                    { crate.attachment, crate, "object" },
+                }
+                for i, r in ipairs(reads) do
+                    local v, err = r[1](r[2])
+                    assert(v == nil and err == r[3] .. " " .. r[2]:id() .. " not found", i .. ": " .. tostring(err))
+                end
+                local shown, err = pickup:is_shown_to(p)
+                assert(shown == nil and err:find("no such pickup") ~= nil, tostring(err))
+                return true
+            end
+        "#,
+    );
+    assert!(eval(&mut h, id, "return make()"));
+    assert!(eval(&mut h, id, "return pickup_reads()"));
+    assert!(eval(&mut h, id, "return moving()"));
+    h.session.advance(Duration::from_millis(500));
+    assert!(eval(&mut h, id, "return attached()"));
+    assert!(eval(&mut h, id, "return gone()"));
 }

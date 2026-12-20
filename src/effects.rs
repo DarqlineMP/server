@@ -192,6 +192,15 @@ impl Effects {
         self.items.iter().find(|e| e.id == id && e.live(now)).map(|e| e.spec)
     }
 
+    /// The live effects of `owner` at `now`, oldest first.
+    pub(crate) fn of(&self, owner: EffectOwner, now: Instant) -> Vec<u32> {
+        self.items
+            .iter()
+            .filter(|e| e.spec.owner == owner && e.live(now))
+            .map(|e| e.id)
+            .collect()
+    }
+
     /// Removes every effect of `owner`. Whether there were any.
     pub(crate) fn remove_owner(&mut self, owner: EffectOwner) -> bool {
         let before = self.items.len();

@@ -856,3 +856,184 @@ fn on_mysql_callbacks_and_tasks_get_the_same_answers() {
         "CREATE TABLE notes (id BIGINT AUTO_INCREMENT PRIMARY KEY, text VARCHAR(100) NOT NULL UNIQUE);",
     );
 }
+
+#[test]
+fn a_sleep_resumes_its_task_in_the_timer_step_its_time_comes() {
+    let mut h = Harness::new();
+    let base = h.session.now();
+    let (_, log) = super::start_with_probe(
+        &mut h,
+        "naps",
+        r##"
+        dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+            dlmp.async(function()
+                probe("slept " .. select("#", dlmp.sleep(200)) .. " at " .. dlmp.uptime_ms() .. " in "
+                    .. tostring(dlmp.event_name))
+                dlmp.sleep(-5)
+                probe("short at " .. dlmp.uptime_ms())
+            end)
+            dlmp.async(function()
+                dlmp.sleep(400)
+                probe("long at " .. dlmp.uptime_ms())
+            end)
+            dlmp.async(function()
+                dlmp.sleep(300)
+                probe("middle at " .. dlmp.uptime_ms())
+            end)
+        end)
+        "##,
+    );
+    assert_eq!(h.host.tasks_waiting(), 3);
+    assert_eq!(h.host.next_timer_deadline(), Some(base + Duration::from_millis(200)));
+    h.tick_timers(base + Duration::from_millis(199));
+    assert!(log.borrow().is_empty(), "not before its time");
+    h.tick_timers(base + Duration::from_millis(200));
+    assert_eq!(*log.borrow(), ["slept 0 at 200 in nil"]);
+    // A wait below the timer floor is raised to it.
+    assert_eq!(h.host.next_timer_deadline(), Some(base + Duration::from_millis(250)));
+    // A stalled loop wakes every task whose time passed, earliest first.
+    h.tick_timers(base + Duration::from_millis(500));
+    assert_eq!(
+        *log.borrow(),
+        ["slept 0 at 200 in nil", "short at 500", "middle at 500", "long at 500"]
+    );
+    assert_eq!(h.host.tasks_waiting(), 0);
+    assert_eq!(h.host.next_timer_deadline(), None);
+}
+
+#[test]
+fn a_stop_drops_a_sleeping_task_and_its_wake() {
+    let mut h = Harness::new();
+    let base = h.session.now();
+    let (id, log) = super::start_with_probe(
+        &mut h,
+        "naps",
+        r#"
+        dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+            dlmp.async(function()
+                dlmp.sleep(100)
+                probe("woke")
+            end)
+        end)
+        "#,
+    );
+    assert_eq!(h.host.tasks_waiting(), 1);
+    h.run_in_dispatch(|h| h.stop_resource(id)).0.expect("stops");
+    assert_eq!(h.host.tasks_waiting(), 0);
+    assert_eq!(h.host.next_timer_deadline(), None, "nothing wakes the loop for it");
+    h.tick_timers(base + Duration::from_millis(100));
+    assert!(log.borrow().is_empty(), "a stopped resource's task never resumes");
+}
+
+#[test]
+fn a_sleep_outside_a_task_raises_and_waits_for_nothing() {
+    let mut h = Harness::new();
+    let (_, log) = super::start_with_probe(
+        &mut h,
+        "naps",
+        r#"
+        local ok, err = pcall(dlmp.sleep, 100)
+        probe(tostring(ok) .. " " .. tostring(err))
+        dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+            local ok, err = pcall(dlmp.sleep, 100)
+            probe(tostring(ok) .. " " .. tostring(err))
+        end)
+        "#,
+    );
+    let raised = "false dlmp.sleep can suspend only inside a dlmp.async task";
+    assert_eq!(log.borrow().len(), 2);
+    assert!(
+        log.borrow().iter().all(|line| line.starts_with(raised)),
+        "{:?}",
+        log.borrow()
+    );
+    assert_eq!(h.host.next_timer_deadline(), None);
+}
+
+#[test]
+fn a_sleeping_sign_in_task_leaves_with_its_connection_and_wakes_nothing() {
+    let dir = TempDir::new("tasks-auth-sleep");
+    let (mut h, _answers, log) = auth_server(
+        &dir.0,
+        r#"
+        dlmp.add_event_handler("player_auth", dlmp.root, function(pending)
+            dlmp.async(function()
+                dlmp.sleep(100)
+                probe("woke " .. tostring(pending:accept()))
+            end)
+        end)
+        "#,
+    );
+    let base = h.session.now();
+    secret_of(&hello(&mut h, addr(1), "quits"));
+    assert_eq!(h.host.tasks_waiting(), 1);
+    closed(&mut h, addr(1));
+    assert_eq!(h.host.tasks_waiting(), 0, "dropped with its connection");
+    assert_eq!(h.host.next_timer_deadline(), None, "its sleep went with it");
+    h.tick_timers(base + Duration::from_millis(100));
+    assert!(log.borrow().is_empty());
+}
+
+#[test]
+fn a_task_that_runs_starts_no_task_past_the_limit() {
+    let dir = TempDir::new("tasks-nested-limit");
+    let (mut h, mut answers) = with_storage(&dir.0);
+    let (_, log) = start_stored(
+        &mut h,
+        "notes",
+        r#"
+        local function wait() dlmp.db.query_await("SELECT 1") end
+        for _ = 1, 255 do assert(dlmp.async(wait)) end
+        assert(dlmp.async(function()
+            local ok, err = dlmp.async(wait)
+            probe(tostring(ok) .. " " .. tostring(err))
+            wait()
+        end))
+        "#,
+    )
+    .expect("starts");
+    assert_eq!(
+        *log.borrow(),
+        ["nil 256 tasks are already waiting"],
+        "the task that starts it waits next and counts already"
+    );
+    assert_eq!(h.host.tasks_waiting(), 256);
+    settle(&mut h, &mut answers);
+}
+
+#[test]
+fn a_task_keeps_the_share_of_its_auth_requests_address_after_a_wait() {
+    let dir = TempDir::new("tasks-address");
+    let (mut h, mut answers) = with_storage(&dir.0);
+    let (secrets, _worker) = crate::secrets::Secrets::new([7; 32]);
+    h.host.set_secrets(secrets);
+    let (id, log) = start_stored(
+        &mut h,
+        "accounts",
+        r#"
+        function sign_in()
+            assert(dlmp.async(function()
+                dlmp.db.query_await("SELECT 1")
+                local ok, err = dlmp.hash_password("correct horse", function() end)
+                probe(tostring(ok) .. " " .. tostring(err))
+            end))
+        end
+        "#,
+    )
+    .expect("starts");
+    // Three sign-ins of one address start while its auth request runs, and hash after their lookup.
+    h.host.registries.borrow_mut().auth_address = Some(std::net::IpAddr::from([10, 0, 0, 9]));
+    for _ in 0..3 {
+        h.host.vm_of(id).expect("vm").load("sign_in()").exec().expect("sign in");
+    }
+    h.host.registries.borrow_mut().auth_address = None;
+    settle(&mut h, &mut answers);
+    assert_eq!(
+        *log.borrow(),
+        [
+            "true nil",
+            "true nil",
+            "nil this address has too many password requests waiting"
+        ]
+    );
+}

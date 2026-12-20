@@ -18,12 +18,31 @@ use crate::protocol::{
 use crate::roster::{euler_of_rotation, rotation_of_euler};
 
 mod body;
+mod elements;
 mod hud;
+mod places;
 mod players;
 mod server;
 mod vehicles;
 mod weapons;
 mod world;
+
+// The id and name of each entry of kind `kind` in the catalog of the SDK docs.
+fn catalog_names(kind: &str) -> Vec<(u32, String)> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/public/catalog/manifest.json");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).expect("the catalog manifest")).expect("JSON");
+    manifest
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter(|e| e["kind"] == kind)
+        .map(|e| {
+            let id = e["id"].as_u64().and_then(|id| u32::try_from(id).ok()).expect("an id");
+            (id, e["name"].as_str().expect("a name").to_string())
+        })
+        .collect()
+}
 
 // A player in a life the server counts: spawned, its first frame of the life taken. Returns its token.
 fn live(s: &mut Session, a: SocketAddr) -> u64 {
@@ -81,5 +100,6 @@ fn vehicle_at(pos: [f32; 3]) -> VehicleSpec {
         clockwise: true,
         variant: None,
         dirt: None,
+        damage_proof: false,
     }
 }

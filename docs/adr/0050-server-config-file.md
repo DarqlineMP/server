@@ -1,6 +1,7 @@
 # Server configuration is a strict `server.toml` with environment overrides
 
-Status: Accepted (2026-11-06)
+Status: Accepted (2026-11-06); revised 2026-12-18: `[resources.settings]` holds the operator's values of resource
+settings, read again at every start of a resource (ADR 0130)
 
 ## Context
 
@@ -16,15 +17,19 @@ typo start the server with parameters the host never meant.
   test checks this). Without a file the defaults apply.
 - **Precedence:** ports given on the command line, then environment variables, then the file, then the defaults.
   Environment names are fixed per key: `DARQLINEMP_<KEY>` for top-level keys and `DARQLINEMP_<TABLE>_<KEY>` for keys of a
-  table (`DARQLINEMP_NETWORK_GAME_PORT`); a list is comma-separated. Structured values (`[[auth.providers]]`) come only
-  from the file.
+  table (`DARQLINEMP_NETWORK_GAME_PORT`); a list is comma-separated. Structured values (`[[auth.providers]]`,
+  `[resources.settings]`) come only from the file.
 - **Strict and fail-closed:** an unknown key, a wrong type, a value out of range, a contradiction between keys (an auth
-  resource that is not in the startup list, auth providers without an auth resource) or an environment variable that does
-  not parse or is not UTF-8 prevents the server from starting, and the error names its source. Nothing silently falls
-  back to a default.
-- **Launch parameters of the host only,** read once at start. The server never writes the file back, and resources do
-  not read it. Gameplay parameters (time, weather, nametags, sync rates) belong to the game mode and the protocol. The
-  password is the one launch value with a runtime counterpart: the operator (`password set` / `password clear`) and
+  resource that is not in the startup list, auth providers without an auth resource), settings for a resource that is
+  not installed or an environment variable that does not parse or is not UTF-8 prevents the server from starting, and
+  the error names its source. Nothing silently falls back to a default. A resource's start checks the values of its
+  settings against what it declares, and a wrong one refuses that start.
+- **Launch parameters of the host, read once at start, and the operator's values of resource settings.** The server
+  never writes the file back. Gameplay parameters (time, weather, nametags, sync rates) belong to the game mode and the
+  protocol; a resource declares the ones an operator may change as settings, and `[resources.settings.<resource>]` holds
+  their values ([ADR 0130](0130-resource-settings.md)). That table is the one part of the file read again: every start
+  of a resource reads its own table, and the resource gets only the values of the settings it declares, never the file.
+  The password is the one launch value with a runtime counterpart: the operator (`password set` / `password clear`) and
   resources (`dlmp.set_server_password`) can change it while the server runs, without touching the file.
 - **A key appears with a consumer.** The keys are those of the `server.toml` template, each explained there and in
   [Configuration](../server/configuration.md); a test checks that the template parses to the defaults.

@@ -20,6 +20,7 @@ fn roster_with_car() -> (Roster, u32, u32) {
         clockwise: false,
         variant: None,
         dirt: None,
+        damage_proof: false,
     };
     let (car, _) = r.add_vehicle(spec, WorldScope::default());
     r.keep_vehicle_streamed(player, car);

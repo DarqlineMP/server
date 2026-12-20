@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use super::registry::StopEvents;
 use super::*;
 use crate::client_files::{ClientFileStore, game_models_named};
 use crate::resource_models::images::{ImageCompiler, ImageFile, ImageKind};
@@ -18,6 +19,7 @@ impl ResourceHost {
             next_generation: 1,
             auth_resource: None,
             image_cache: None,
+            settings_file: None,
             lua_clock: LuaClock::default(),
             storage: None,
         }
@@ -39,11 +41,24 @@ impl ResourceHost {
         self.image_cache = Some(dir);
     }
 
+    /// The server's name and slot count from its config, as `dlmp.server_name` and `dlmp.max_players` report them. Set
+    /// once, before the resources start; without it they are the defaults of `ServerConfig`.
+    pub fn set_server_details(&mut self, name: String, max_players: usize) {
+        self.registries.borrow_mut().server = registry::ServerDetails { name, max_players };
+    }
+
+    /// Reads the operator's values of a resource's settings from `[resources.settings]` of the server config `file` at
+    /// every start of the resource (ADR 0130). Set once, before the resources start; without it they take their defaults.
+    pub fn set_settings_file(&mut self, file: PathBuf) {
+        self.settings_file = Some(file);
+    }
+
     /// What `prepare` needs of this host.
     pub fn prepare_options(&self) -> PrepareOptions {
         PrepareOptions {
             storage_backend: self.storage_backend(),
             image_cache: self.image_cache.clone(),
+            settings_file: self.settings_file.clone(),
         }
     }
 
@@ -131,6 +146,15 @@ impl ResourceHost {
         (result, sends)
     }
 
+    /// Runs `f`, the delivery of an event raised in step `at` (ADR 0048): the issuer of a request it carries counts its
+    /// lifetime from that step, not from the delivery (ADR 0132 §Issuers).
+    pub fn with_event_raised<R>(&mut self, at: std::time::Instant, f: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = self.dispatch.borrow_mut().raised.replace(at);
+        let result = f(self);
+        self.dispatch.borrow_mut().raised = outer;
+        result
+    }
+
     /// Starts a resource from disk. Fail-closed: a manifest, load or `resource_start` error rolls back every registration
     /// and returns the error.
     pub fn start_resource_from_dir(&mut self, dir: &Path) -> Result<ResourceId, ResourceError> {
@@ -162,6 +186,12 @@ impl ResourceHost {
         for script in &manifest.server.scripts {
             scripts.push((script.clone(), read(script)?));
         }
+        let values = match &options.settings_file {
+            Some(file) => crate::config::resource_settings(file, &manifest.name).map_err(ResourceError::Settings)?,
+            None => None,
+        };
+        let settings = settings::resolve(&manifest.settings, values.as_ref())
+            .map_err(|e| ResourceError::Settings(format!("[resources.settings.{}] {e}", manifest.name)))?;
         let client = compile_client(dir, &manifest, options)?;
         let storage = match &manifest.storage {
             None => None,
@@ -187,9 +217,12 @@ impl ResourceHost {
             spec: StartSpec {
                 dependencies: manifest.server.dependencies,
                 exports: manifest.server.exports,
+                events: manifest.server.events,
+                rights: manifest.server.rights,
                 dir: Some(dir.to_path_buf()),
                 client,
                 storage,
+                settings,
             },
         })
     }
@@ -315,10 +348,13 @@ impl ResourceHost {
                 name,
                 dir: spec.dir.clone(),
                 dependencies: spec.dependencies.clone(),
+                events: spec.events.clone(),
+                rights: spec.rights.clone(),
                 registries: self.registries.clone(),
                 dispatch: self.dispatch.clone(),
                 watchdog: watchdog.clone(),
                 storage: namespace,
+                settings: spec.settings,
             },
         )
         .map_err(|e| ResourceError::Script(format!("bindings: {e}")))?;
@@ -411,12 +447,25 @@ impl ResourceHost {
             }
         }
 
+        // A role that lists a right the resource does not declare grants nothing; the operator hears of it at each start.
+        if let Ok(listed) = dispatch::read(&self.dispatch, |api| api.role_resource_rights(name)) {
+            for right in listed.iter().filter(|r| !spec.rights.contains(r)) {
+                warn!(
+                    "resource '{name}': a role lists the right '{name}:{right}', which the resource does not declare in \
+                     [server] rights"
+                );
+            }
+        }
+
         // A resource it depends on may import it from here on: its exports exist, and its `resource_start` handlers can
         // announce it. A failed start takes the entry back with the rest.
-        self.registries
-            .borrow_mut()
-            .dependencies
-            .push((id, name.to_string(), spec.dependencies));
+        self.registries.borrow_mut().running.push(registry::RunningResource {
+            resource: id,
+            name: name.to_string(),
+            dependencies: spec.dependencies,
+            events: spec.events,
+            rights: spec.rights,
+        });
 
         // A broken resource_start fails the start; the rollback removes what it created through the facade, so nothing
         // outlives its owner.
@@ -443,6 +492,16 @@ impl ResourceHost {
         self.registries
             .borrow()
             .mode_text
+            .as_ref()
+            .map(|(_, text)| text.clone())
+            .unwrap_or_default()
+    }
+
+    /// The map text a resource set for the server query; empty when none did.
+    pub fn map_text(&self) -> String {
+        self.registries
+            .borrow()
+            .map_text
             .as_ref()
             .map(|(_, text)| text.clone())
             .unwrap_or_default()
@@ -505,7 +564,13 @@ impl ResourceHost {
             );
         }
         if self.resources[idx].running {
+            // The events it raises in its stop reach their subscribers after it, before anyone is disconnected.
+            self.registries.borrow_mut().stop_events.push(StopEvents::new(id));
             let _ = self.dispatch_event("resource_stop", ElementId::ResourceRoot(id), false);
+            let stop = self.registries.borrow_mut().stop_events.pop();
+            if let Some(stop) = stop {
+                bindings::resource_events::deliver_stop_events(&self.registries, &self.dispatch, stop);
+            }
         }
         // Fail-closed (ADR 0052): with the auth resource gone nothing vouches for anyone, waiting or playing.
         if ends_auth {
@@ -864,51 +929,33 @@ impl ResourceHost {
         })
     }
 
-    /// Earliest pending timer deadline, if any — drives the main-loop sleep.
+    /// Earliest deadline of a running timer or a sleeping task, if any — drives the main-loop sleep.
     pub fn next_timer_deadline(&self) -> Option<Instant> {
-        self.registries
-            .borrow()
-            .timers
-            .iter()
-            .filter(|t| t.control.active.get() && !t.control.cancelled.get())
-            .map(|t| t.control.next_due.get())
-            .min()
+        let reg = self.registries.borrow();
+        let timers = reg.timers.iter().filter_map(|t| t.control.deadline());
+        timers.chain(reg.sleeps.iter().map(|s| s.due)).min()
     }
 
     /// Fires due timers, each at most once per tick; after a stall the next run is `now + interval` (no burst). Errors are
-    /// logged and never cancel a repeating timer.
+    /// logged and never cancel a repeating timer. Then wakes the tasks whose sleep is over, earliest first.
     pub fn tick_timers(&mut self, now: Instant) {
         let due: Vec<(ResourceId, mlua::Function, Vec<mlua::Value>, Rc<registry::TimerControl>)> = {
             let mut reg = self.registries.borrow_mut();
             reg.timers.retain(|t| !t.control.cancelled.get());
-            let mut due = Vec::new();
-            for t in reg.timers.iter_mut() {
-                if t.control.next_due.get() > now {
-                    continue;
-                }
-                due.push((t.resource, t.func.clone(), t.args.clone(), t.control.clone()));
-                match &mut t.remaining {
-                    Some(n) => {
-                        *n -= 1;
-                        if *n == 0 {
-                            t.control.active.set(false);
-                        } else {
-                            t.control.next_due.set(now + t.interval);
-                        }
-                    }
-                    None => t.control.next_due.set(now + t.interval),
-                }
-            }
-            reg.timers.retain(|t| t.control.active.get());
-            due
+            reg.timers
+                .iter()
+                .filter(|t| t.control.is_due(now))
+                .map(|t| (t.resource, t.func.clone(), t.args.clone(), t.control.clone()))
+                .collect()
         };
 
         for (rid, func, args, control) in due {
-            // A callback earlier in this tick may have cancelled a sibling that
-            // was already snapshotted as due — honor the cancel, do not fire it.
-            if control.cancelled.get() {
+            // A callback earlier in this tick may have cancelled, paused or reset a sibling that was due: it runs only if
+            // it still is, and only a run moves its schedule.
+            if !control.is_due(now) {
                 continue;
             }
+            control.count_run(now);
             let Some(entry) = self.entry_of(rid) else { continue };
             set_context(&entry.lua, None, None);
             let guard = entry.watchdog.arm(Call::new(CallKind::Timer, "", &func));
@@ -927,6 +974,25 @@ impl ResourceHost {
             .borrow_mut()
             .timers
             .retain(|t| t.control.active.get() && !t.control.cancelled.get());
+
+        let mut woken: Vec<registry::SleepCall> = {
+            let mut reg = self.registries.borrow_mut();
+            let (woken, sleeping) = std::mem::take(&mut reg.sleeps).into_iter().partition(|s| s.due <= now);
+            reg.sleeps = sleeping;
+            woken
+        };
+        woken.sort_by_key(|s| (s.due, s.ticket));
+        for sleep in woken {
+            self.answer(
+                sleep.resource,
+                sleep.ticket,
+                None,
+                (),
+                |_, ()| Ok(MultiValue::new()),
+                |()| {},
+                "sleep",
+            );
+        }
     }
 
     /// Hands each answer to the task or the callback that waits for it; a stopped resource hears nothing, a failed write
@@ -1173,7 +1239,7 @@ impl ResourceHost {
             .borrow()
             .timers
             .iter()
-            .filter(|t| t.resource == id && t.control.active.get() && !t.control.cancelled.get())
+            .filter(|t| t.resource == id && t.control.alive())
             .count()
     }
 }

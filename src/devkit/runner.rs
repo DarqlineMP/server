@@ -470,6 +470,24 @@ end)
     }
 
     #[test]
+    fn rcon_is_answered_that_the_kit_runs_no_server_console() {
+        let root = broken(
+            r#"dlmp.add_event_handler("player_connect", dlmp.root, function(player)
+    player:spawn({ skin = 0 })
+end)
+"#,
+            r#"test("rcon", function(w)
+    local p = w:join("Alice")
+    p:command("/rcon status")
+    assert_eq(p:last_message(), "rcon: the developer kit runs no server console")
+end)
+"#,
+        );
+        let report = run(&root.0, "broken", None).expect("ran");
+        assert!(report.passed(), "{}", report.text());
+    }
+
+    #[test]
     fn every_method_of_the_stub_exists_and_a_leave_is_a_quit() {
         let stub = include_str!("../../resources/.types/dlmp_test.lua");
         let methods = |class: &str| -> Vec<String> {

@@ -65,12 +65,22 @@ pub fn credential_message(server_key: &[u8; SERVER_KEY_LEN], binding: &[u8; BIND
 /// The first byte of a server query and of its answer; no game packet uses it. docs/protocol/connection.md §Server query.
 pub const QUERY_PACKET_ID: u8 = 0xFF;
 pub const QUERY_MAGIC: [u8; 4] = *b"DQRY";
-pub const QUERY_VERSION: u8 = 1;
+pub const QUERY_VERSION: u8 = 2;
 /// A request is padded to at least this many bytes, so no answer is larger than the request that drew it.
 pub const QUERY_REQUEST_LEN: usize = 512;
+/// A request padded to at least this many bytes gets the answer with the server's listing fields after the rotations.
+pub const QUERY_FIELDS_REQUEST_LEN: usize = 1024;
 pub const QUERY_SIGNATURE_CONTEXT: &[u8] = b"DarqlineMP query\0";
 /// The longest `mode` a query answer carries (`dlmp.set_mode_text`), bytes of UTF-8.
 pub const MODE_TEXT_LEN: usize = 32;
+/// The longest `map` a query answer carries (`dlmp.set_map_text`), bytes of UTF-8.
+pub const MAP_TEXT_LEN: usize = 32;
+/// The longest `language` a query answer carries (`language` in `server.toml`), bytes of UTF-8.
+pub const LANGUAGE_LEN: usize = 48;
+/// The longest `website` link a query answer carries, bytes.
+pub const WEBSITE_LEN: usize = 128;
+/// The longest `discord` invite link a query answer carries, bytes.
+pub const DISCORD_LEN: usize = 64;
 const QUERY_VERSION_TEXT_LEN: usize = 32;
 const QUERY_NAME_LEN: usize = 64;
 /// The newest key rotation statements an answer carries.
@@ -101,6 +111,28 @@ pub struct QueryAnswer<'a> {
     /// Key rotation statements, oldest first, as (previous key, its signature); the answer carries the newest
     /// `QUERY_MAX_ROTATIONS`.
     pub rotations: &'a [([u8; SERVER_KEY_LEN], [u8; SIGNATURE_LEN])],
+    /// The listing fields, for a request of at least `QUERY_FIELDS_REQUEST_LEN` bytes; None ends the answer after the
+    /// rotations.
+    pub fields: Option<QueryFields<'a>>,
+}
+
+/// What the server list shows of a server besides its name, mode and players; empty strings when unset.
+#[derive(Clone, Copy)]
+pub struct QueryFields<'a> {
+    pub map: &'a str,
+    pub language: &'a str,
+    pub website: &'a str,
+    pub discord: &'a str,
+}
+
+// A string cut to `limit` bytes at a character boundary.
+fn put_query_str(body: &mut Writer, text: &str, limit: usize) {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    body.u8(end as u8);
+    body.bytes(&text.as_bytes()[..end]);
 }
 
 /// A query answer before its signature: the head with the server key and the body. The signature goes between them.
@@ -124,12 +156,7 @@ impl UnsignedQueryAnswer {
             (answer.name, QUERY_NAME_LEN),
             (answer.mode, MODE_TEXT_LEN),
         ] {
-            let mut end = text.len().min(limit);
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            body.u8(end as u8);
-            body.bytes(&text.as_bytes()[..end]);
+            put_query_str(&mut body, text, limit);
         }
         body.put(answer.players);
         body.put(answer.max_players);
@@ -140,6 +167,16 @@ impl UnsignedQueryAnswer {
         for (previous, signature) in rotations {
             body.bytes(previous);
             body.bytes(signature);
+        }
+        if let Some(fields) = answer.fields {
+            for (text, limit) in [
+                (fields.map, MAP_TEXT_LEN),
+                (fields.language, LANGUAGE_LEN),
+                (fields.website, WEBSITE_LEN),
+                (fields.discord, DISCORD_LEN),
+            ] {
+                put_query_str(&mut body, text, limit);
+            }
         }
         Self {
             head: head.0,
@@ -181,6 +218,44 @@ const PKT_AUTH_ACCEPTED: u8 = 0xA1;
 const PKT_AUTH_ASSERTION: u8 = 0xA2;
 
 const PKT_JOIN_QUEUED: u8 = 0xC5;
+
+const PKT_REDIRECT_OFFER: u8 = 0xD2;
+
+const PKT_REDIRECT_RESPONSE: u8 = 0xD3;
+
+/// The host field of a `RedirectOffer`: a DNS name or an IPv4 address, at most this many bytes of ASCII.
+pub const REDIRECT_HOST_LEN: usize = 253;
+
+/// A host a `RedirectOffer` may name: ASCII letters, digits, `-` and `.`, labels of 1..=63 bytes that neither start nor
+/// end with `-`. Empty is the address the player joined by.
+pub fn redirect_host_ok(host: &str) -> bool {
+    host.is_empty()
+        || (host.len() <= REDIRECT_HOST_LEN
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }))
+}
+
+/// The text of a NUL-padded field: its bytes before the first NUL, if only NULs follow them.
+fn padded_text(field: &[u8]) -> Option<&str> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    if field[end..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    std::str::from_utf8(&field[..end]).ok()
+}
+
+/// Whether a `RedirectOffer`'s fields are acceptable: a host `redirect_host_ok` takes, a port, and no password or one
+/// `text::password_ok` takes.
+pub fn redirect_offer_ok(host: &[u8; REDIRECT_HOST_LEN], port: u16, password: &[u8; MAX_PASSWORD_BYTES]) -> bool {
+    let host_ok = padded_text(host).is_some_and(redirect_host_ok);
+    let password_ok = padded_text(password).is_some_and(|p| p.is_empty() || crate::text::password_ok(p));
+    host_ok && port != 0 && password_ok
+}
 
 /// A nickname is 3..=32 Unicode scalar values (and at most `NAME_LEN` bytes of UTF-8).
 pub const MIN_NAME_CHARS: usize = 3;
@@ -349,6 +424,15 @@ impl Inbound {
                 let packet = Inbound::ClientPong { nonce: r.u32()? };
                 r.finish(packet)
             }
+            PKT_REDIRECT_RESPONSE => {
+                let mut r = Reader::new(payload);
+                let packet = Inbound::RedirectResponse {
+                    event_id: r.u32()?,
+                    redirect_id: r.u32()?,
+                    accept: r.u8()?,
+                };
+                r.finish(packet)
+            }
             _ => None,
         }
     }
@@ -383,6 +467,17 @@ impl Inbound {
             Inbound::ClientPong { nonce } => {
                 let mut b = Writer::new(PKT_CLIENT_PONG);
                 b.put(nonce);
+                b.finish()
+            }
+            Inbound::RedirectResponse {
+                event_id,
+                redirect_id,
+                accept,
+            } => {
+                let mut b = Writer::new(PKT_REDIRECT_RESPONSE);
+                b.put(event_id);
+                b.put(redirect_id);
+                b.u8(accept);
                 b.finish()
             }
             _ => return None,
@@ -469,6 +564,21 @@ impl Outbound {
                 b.bytes(&reason);
                 b.finish()
             }
+            Outbound::RedirectOffer {
+                event_id,
+                redirect_id,
+                ref host,
+                port,
+                password,
+            } => {
+                let mut b = Writer::new(PKT_REDIRECT_OFFER);
+                b.put(event_id);
+                b.put(redirect_id);
+                b.bytes(&host[..]);
+                b.put(port);
+                b.bytes(&password);
+                b.finish()
+            }
             _ => return None,
         })
     }
@@ -549,6 +659,23 @@ impl Outbound {
                 let mut r = Reader::new(payload);
                 let packet = Outbound::KickNotify { reason: r.reason()? };
                 r.finish(packet)
+            }
+            PKT_REDIRECT_OFFER => {
+                let mut r = Reader::new(payload);
+                let (event_id, redirect_id) = (r.u32()?, r.u32()?);
+                let host: [u8; REDIRECT_HOST_LEN] = r.array()?;
+                let port = r.u16()?;
+                let password: [u8; MAX_PASSWORD_BYTES] = r.array()?;
+                if !redirect_offer_ok(&host, port, &password) {
+                    return None;
+                }
+                r.finish(Outbound::RedirectOffer {
+                    event_id,
+                    redirect_id,
+                    host: Box::new(host),
+                    port,
+                    password,
+                })
             }
             _ => None,
         }

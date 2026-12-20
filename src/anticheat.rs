@@ -296,15 +296,21 @@ impl MoveCheck {
         }
     }
 
-    /// True if `claim` fits without asking what the body stands on: that scan is the expensive part of a check.
+    /// True if `claim` fits what the body may do on its own, without what it stands on.
     pub(crate) fn fits(&self, claim: [f32; 3], limits: &MoveLimits, now: Instant) -> bool {
         if self.warp.is_some() {
             return true;
         }
         let dt = now.saturating_duration_since(self.at).min(STALL_MAX).as_secs_f32();
         let carried = dt.min(self.carry_age(now)) * self.carry_at(now);
-        let reach = self.reach + dt * limits.speed + carried;
-        let rise = self.rise + dt * limits.rise_speed + carried;
+        // A body just put somewhere has its whole burst, as `step` takes it.
+        let (reach, rise) = if self.reach.is_finite() {
+            (self.reach, self.rise)
+        } else {
+            (limits.burst, limits.rise_burst)
+        };
+        let reach = reach + dt * limits.speed + carried;
+        let rise = rise + dt * limits.rise_speed + carried;
         // A throw pays for both ways out of one room, as `step` takes it.
         let past = (horizontal(self.pos, claim) - reach)
             .max(0.0)
@@ -370,6 +376,9 @@ impl MoveCheck {
             self.reach = self.reach.min(limits.burst + most * (limits.speed + extra));
             self.rise = self.rise.min(limits.rise_burst + most * (limits.rise_speed + extra));
         }
+        // The carrier's way pays for this frame's move first, and what it leaves is not kept: a body banks no carrier's
+        // way for a later frame, with or without a stall before.
+        let own = ((self.reach - carried).max(0.0), (self.rise - carried).max(0.0));
         // A throw pays for what the limits do not, out of its path. Its speed points one way, so what it takes across and
         // up are the sides of a right angle, not a sum.
         let room = self.throw_room(now);
@@ -405,6 +414,8 @@ impl MoveCheck {
             self.pos[2] = claim[2];
             self.rise -= climb;
         }
+        self.reach = self.reach.min(own.0);
+        self.rise = self.rise.min(own.1);
         let jump = overrun - self.overrun;
         self.overrun = overrun;
         Moved {
@@ -1133,6 +1144,18 @@ mod tests {
         // Gone after the fade: only the plain limit and the burst left.
         let later = at(base, 500) + CARRY_FADE + Duration::from_secs(1);
         assert!(c.step([500.0, 0.0, 0.0], true, &FOOT, 0.0, later).overrun > 400.0);
+    }
+
+    #[test]
+    fn a_carrier_way_the_body_did_not_take_is_not_kept() {
+        let base = Instant::now();
+        let mut c = MoveCheck::new([0.0; 3], base);
+        // After a stall, one frame names a carrier at 100 m/s but stays put; the next names none and runs off.
+        assert_eq!(c.step([0.0; 3], true, &FOOT, 100.0, at(base, 2000)).overrun, 0.0);
+        c.kick(100.0, at(base, 2000));
+        // The burst, the stall's 2 s on foot and the kick's 20 ms: the carrier's 100 m stayed with it.
+        let moved = c.step([60.0, 0.0, 0.0], true, &FOOT, 0.0, at(base, 2020));
+        assert!(moved.overrun > 20.0, "{}", moved.overrun);
     }
 
     #[test]

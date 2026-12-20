@@ -300,9 +300,10 @@ dlmp.add_console_command("intercept", function(action)
         ok, err = M.start()
     else
         print("usage: intercept [stop]")
-        return
+        return false
     end
     print(ok and "intercept: done" or ("intercept: refused: " .. tostring(err)))
+    return ok == true
 end)
 
 return M

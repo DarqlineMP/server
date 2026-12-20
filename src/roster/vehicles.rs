@@ -2,13 +2,42 @@
 
 use super::*;
 
-const CARRIER_SCAN_INTERVAL: Duration = Duration::from_millis(50);
-
 // A native entry starts a few meters from a door; the rest covers movement since the last states reached the server.
 const VEHICLE_ENTER_DISTANCE: f32 = 15.0;
 /// How much farther a train's carriage seat may be from its position (its engine's): one carriage of length, per
 /// carriage up to the seat's.
 const TRAIN_CARRIAGE_REACH: f32 = 25.0;
+
+// Nothing carries a body faster than the fastest vehicle goes: a train at its top speed.
+const CARRIER_MAX_SPEED: f32 = TRAIN_MAX_SPEED * STEPS_PER_SECOND;
+
+/// A carrier the server took: where it puts the body and how fast it goes, m/s (ADR 0128).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Carried {
+    pub carrier: Carrier,
+    pub pos: [f32; 3],
+    pub speed: f32,
+}
+
+// The offset of a body along a carriage that faces `forward`: right, forward and up of the carriage, as the game's
+// matrix of a car on its rails has them.
+fn along_car(forward: [f32; 3], offset: [f32; 3]) -> [f32; 3] {
+    let flat = forward[0].hypot(forward[1]);
+    if flat <= 0.0 {
+        return offset;
+    }
+    let right = [forward[1] / flat, -forward[0] / flat, 0.0];
+    let up = [
+        right[1] * forward[2] - right[2] * forward[1],
+        right[2] * forward[0] - right[0] * forward[2],
+        right[0] * forward[1] - right[1] * forward[0],
+    ];
+    [0, 1, 2].map(|k| right[k] * offset[0] + forward[k] * offset[1] + up[k] * offset[2])
+}
+
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
 
 /// Below this |dot| of its rotation with the level one at its heading (about half a degree apart) a vehicle is tilted.
 const VEHICLE_LEVEL_DOT: f32 = 0.99999;
@@ -176,6 +205,11 @@ pub(crate) struct Vehicle {
     // and its life (bumped on every respawn; frames and explosions of another life are dropped).
     pub spawn_pos: [f32; 3],
     pub spawn_heading: f32,
+    // Seconds it may stand idle before the core respawns it (0: never), how far that count has come, and whether an
+    // actor sits in it (a use like a player's); all change only through `VehicleTable`.
+    pub respawn_delay: u32,
+    pub(super) idle: Idle,
+    pub(super) actors_aboard: bool,
     // `pos` is the vehicle's origin where a frame or a transform left it, not its spawn point (false until then and
     // after a respawn).
     pub moved: bool,
@@ -203,6 +237,9 @@ pub(crate) struct Vehicle {
     pub has_siren: bool,
     pub siren: bool,
     pub siren_rev: u16,
+    // Damage-proof (ADR 0134): every copy holds it whole, and the server takes no loss from its frames and reports. A
+    // respawn and a model change keep it.
+    pub damage_proof: bool,
     // The serial of its last relayed frame: one order for the relay whoever controls it, as the sources' own counters
     // are unrelated.
     pub relay_seq: u32,
@@ -232,6 +269,7 @@ pub(crate) struct Vehicle {
     // The player driving it remotely (an RC model): its syncer while connected and not paused; the body stays on foot.
     pub remote: Option<u32>,
     // Whether the fire key or a crash blows the RC up (the game's default); off, the RC Tiger fires its minigun instead.
+    // The gamemode's setting: a damage-proof RC does not detonate whatever it is (`rc_detonates`).
     pub rc_detonation: bool,
     // The winch the gamemode gave a helicopter (the game gives none outside the story).
     pub winch: Option<Winch>,
@@ -245,6 +283,14 @@ pub(crate) struct Vehicle {
     pub part: u16,
     pub(super) part_target: u16,
     pub(super) part_slew: Option<PartSlew>,
+    // Its landing gear (`VehicleState.gear`) and turret (yaw, pitch, radians) as relayed and shown, and the revisions of
+    // the gamemode's last landing gear, turret and moving part commands: a controller's frame moves each only once its
+    // copy took the latest command to it, so a frame that crossed a command cannot undo it.
+    pub gear: u8,
+    pub turret: [f32; 2],
+    pub gear_rev: u16,
+    pub turret_rev: u16,
+    pub part_rev: u16,
     // What the gamemode tuned it with; a respawn keeps it (with its nitro charges back to full), and its handling.
     pub tuning: VehicleTuning,
     pub handling: VehicleHandling,
@@ -370,19 +416,34 @@ pub(super) fn enqueue_after_show(
             }
         }
     }
-    // The show stands the copy level at its heading: one on its roof or a slope takes the rest of its rotation.
-    let level = rotation_of_heading(v.heading);
-    let tilted = (0..4).map(|i| v.rot[i] * level[i]).sum::<f32>().abs() < VEHICLE_LEVEL_DOT;
-    if v.frozen || tilted {
-        match reliable.enqueue_critical(now, |event_id| v.transform_event(event_id, VEHICLE_TRANSFORM_ROT)) {
-            Some(pkt) => out.push(Send::one(addr, pkt)),
-            None => warn!(from = %addr, "reliable lane overflowed - vehicle pose not queued, the link is torn down"),
+    let flags = match v.train {
+        // The show puts a train on the track nearest to its position: it goes on to its exact place on the track.
+        Some(t) if !t.derailed => {
+            if t.rail.is_some() {
+                VEHICLE_TRANSFORM_RAIL
+            } else {
+                return;
+            }
         }
+        // The show stands the copy level at its heading: one on its roof or a slope takes the rest of its rotation.
+        _ => {
+            let level = rotation_of_heading(v.heading);
+            let tilted = (0..4).map(|i| v.rot[i] * level[i]).sum::<f32>().abs() < VEHICLE_LEVEL_DOT;
+            if v.frozen || tilted {
+                VEHICLE_TRANSFORM_ROT
+            } else {
+                return;
+            }
+        }
+    };
+    match reliable.enqueue_critical(now, |event_id| v.transform_event(event_id, flags)) {
+        Some(pkt) => out.push(Send::one(addr, pkt)),
+        None => warn!(from = %addr, "reliable lane overflowed - vehicle pose not queued, the link is torn down"),
     }
 }
 
-/// A train's server-owned state: where it faces, whether it is off its rails, and its speed along the track as its
-/// controller reports it.
+/// A train's server-owned state: where it faces, whether it is off its rails and may derail, its speed along the track
+/// and its place on it as its controller reports them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Train {
     pub clockwise: bool,
@@ -393,6 +454,18 @@ pub(crate) struct Train {
     // The gamemode put it back on its rails: until a frame shows the controller's copy on them, a derailed frame sent
     // before it took the change does not derail it again.
     pub rerail_pending: bool,
+    /// Where it is on its track, as its controller last reported it on its rails or the gamemode last set it; None
+    /// before either in this life and off its rails.
+    pub rail: Option<RailPlace>,
+    /// Whether the game may derail it on a curve; the gamemode may forbid it. A respawn keeps it.
+    pub derailable: bool,
+}
+
+/// A place on a track: the distance from the track start (meters, within the track's length) and the track.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RailPlace {
+    pub distance: f32,
+    pub track: u8,
 }
 
 impl Vehicle {
@@ -429,6 +502,16 @@ impl Vehicle {
             (false, true) => flags & !VEHICLE_TRANSFORM_POS,
             (false, false) => flags & !(VEHICLE_TRANSFORM_POS | VEHICLE_TRANSFORM_ROT),
         };
+        // Only a train on its rails has a place on its track.
+        let rail = self
+            .train
+            .filter(|t| !t.derailed && flags & VEHICLE_TRANSFORM_RAIL != 0)
+            .and_then(|t| t.rail);
+        let flags = if rail.is_some() {
+            flags
+        } else {
+            flags & !VEHICLE_TRANSFORM_RAIL
+        };
         let pick = |bit: u8, v: [f32; 3]| if flags & bit != 0 { v } else { [0.0; 3] };
         Outbound::VehicleTransform {
             event_id,
@@ -445,6 +528,8 @@ impl Vehicle {
             },
             move_speed: pick(VEHICLE_TRANSFORM_MOVE, self.move_speed),
             turn_speed: pick(VEHICLE_TRANSFORM_TURN, self.turn_speed),
+            rail: rail.map_or(0.0, |r| r.distance),
+            track: rail.map_or(0, |r| r.track),
         }
     }
 
@@ -461,6 +546,11 @@ impl Vehicle {
     // Its speed as far as its path shows, m/s: a frame's claim alone moves nothing, and a stopped path stands still.
     pub(crate) fn path_speed(&self, now: Instant) -> f32 {
         (self.speed() * STEPS_PER_SECOND).min(self.path.speed(now) + VEHICLE_PATH_MARGIN)
+    }
+
+    /// Whether the fire key or a crash blows the RC up now: its setting, unless it is damage-proof (ADR 0134).
+    pub(crate) fn rc_detonates(&self) -> bool {
+        self.rc_detonation && !self.damage_proof
     }
 
     /// Puts its health at `health` and starts or ends its burning to match.
@@ -485,8 +575,8 @@ impl Vehicle {
             .is_some_and(|t| now.saturating_duration_since(t) >= VEHICLE_MIN_BURN)
     }
 
-    /// The `VEHICLE_PARAM_*` bits of its engine, lights, lock, winch, alarm and siren as player `mine` sees them: its
-    /// own lock in place of the vehicle's, and its objective marker.
+    /// The `VEHICLE_PARAM_*` bits of its engine, lights, lock, winch, alarm, siren and damage-proofing as player `mine`
+    /// sees them: its own lock in place of the vehicle's, and its objective marker.
     pub(super) fn param_bits(&self, mine: Option<&PlayerVehicleParams>) -> u16 {
         let locked = mine.and_then(|p| p.locked).unwrap_or(self.locked);
         (if self.engine { VEHICLE_PARAM_ENGINE } else { 0 })
@@ -505,6 +595,11 @@ impl Vehicle {
                 0
             })
             | (if self.has_siren { VEHICLE_PARAM_HAS_SIREN } else { 0 })
+            | (if self.damage_proof {
+                VEHICLE_PARAM_DAMAGE_PROOF
+            } else {
+                0
+            })
     }
 }
 
@@ -531,26 +626,47 @@ pub(crate) struct AcceptedVehicleFrame {
     pub derailed: bool,
 }
 
-/// Takes the train part of an accepted frame into `t`: the speed along the track while on rails, a derail the game
-/// could make (a fast train; not one the gamemode just put back on rails and the copy has not taken yet). The relayed
-/// derail bit is the server's. Returns whether the frame derailed the train.
-pub(super) fn accept_train_state(t: &mut Train, state: &mut VehicleState, by_driver: bool) -> bool {
-    // Only a driven train derails in the game; an empty one's syncer or a passenger cannot report one.
-    let reported = by_driver && state.flags & VEHICLE_FLAG_DERAILED != 0;
-    if !reported {
+/// Takes the train part of an accepted frame into `t`: the speed along the track and, from a frame whose position the
+/// server took as it came (`placed`), the place on it while on rails; a derail the game could make (a fast train the
+/// gamemode lets derail; not one it just put back on rails and the copy has not taken yet). The relayed derail bit is
+/// the server's, and so is the relayed place when the server held the position. Returns whether the frame derailed the
+/// train.
+pub(super) fn accept_train_state(t: &mut Train, state: &mut VehicleState, by_driver: bool, placed: bool) -> bool {
+    let on_rails = state.flags & VEHICLE_FLAG_DERAILED == 0;
+    if on_rails {
         t.rerail_pending = false;
     }
-    let derail =
-        reported && !t.derailed && !t.rerail_pending && t.speed.abs().max(state.rail_speed.abs()) >= TRAIN_DERAIL_SPEED;
-    // Off its rails a train has no speed along its track.
+    let derail = derail_taken(t, state, by_driver);
+    // Off its rails a train has no speed along its track, nor a place on it.
     if derail {
         t.derailed = true;
         t.speed = 0.0;
+        t.rail = None;
     } else if !t.derailed {
         t.speed = state.rail_speed;
+        // A copy off its rails that the server keeps on them no longer tells where on its track the train is.
+        if on_rails && placed {
+            t.rail = Some(RailPlace {
+                distance: state.rail,
+                track: state.track,
+            });
+        } else if let Some(r) = t.rail {
+            (state.rail, state.track) = (r.distance, r.track);
+        }
     }
     state.flags = (state.flags & !VEHICLE_FLAG_DERAILED) | if t.derailed { VEHICLE_FLAG_DERAILED } else { 0 };
     derail
+}
+
+/// Whether the derailed bit of `state` derails train `t`: only a driven train derails in the game, so an empty one's
+/// syncer or a passenger cannot report one, and only at the speed the game derails one.
+fn derail_taken(t: &Train, state: &VehicleState, by_driver: bool) -> bool {
+    by_driver
+        && state.flags & VEHICLE_FLAG_DERAILED != 0
+        && t.derailable
+        && !t.derailed
+        && !t.rerail_pending
+        && t.speed.abs().max(state.rail_speed.abs()) >= TRAIN_DERAIL_SPEED
 }
 
 /// Why a `VehicleFrame` was dropped.
@@ -592,6 +708,8 @@ pub(crate) enum VehicleExplodeError {
     NotBurnedOut,
     /// A train neither blows up nor drowns: the game keeps it whole.
     Train,
+    /// A damage-proof vehicle does not blow up; it may still drown (ADR 0134).
+    DamageProof,
 }
 
 /// Why a `VehicleDamage` was dropped.
@@ -605,6 +723,8 @@ pub(crate) enum VehicleDamageError {
     Implausible,
     /// Sent before the sender's copy took the gamemode's latest damage set.
     StaleRev,
+    /// A damage-proof vehicle takes no damage (ADR 0134).
+    DamageProof,
 }
 
 /// Why a gamemode change to a vehicle was refused.
@@ -617,14 +737,24 @@ pub(crate) enum VehicleEditError {
     NotTrain,
     /// A model change of a train, or to a train (ADR 0105).
     TrainModel,
-    /// A train off its rails has no speed along its track.
+    /// A train off its rails has no speed along its track, nor a place on it.
     Derailed,
+    /// A place on the track it is on, which no copy has reported yet.
+    TrackUnknown,
     /// A winch on a vehicle that is not a helicopter.
     NotHelicopter,
     /// A siren switch on a vehicle without a siren.
     NoSiren,
     /// A siren given to a model that cannot have one.
     SirenUnsupported,
+    /// A landing gear command to a vehicle whose gear does not retract.
+    NoLandingGear,
+    /// A turret command to a model without a turret.
+    NoTurret,
+    /// A moving part command to a model without a moving part.
+    NoMovingPart,
+    /// A turret or moving part command to a vehicle with a player or an actor in the driver's seat.
+    HasDriver,
     /// A part its model does not take.
     ComponentUnfit(u16),
     /// Taking off a part it does not carry.
@@ -672,14 +802,29 @@ pub(crate) enum VehicleEdit {
     Param(VehicleParam, bool),
     /// A siren its driver switches with the horn, or none (which switches it off); a model's own siren is the default.
     HasSiren(bool),
+    /// The landing gear down (`true`) or up on every copy, its pilot's too (the game moves it there); only on a plane
+    /// whose gear retracts.
+    LandingGear(bool),
+    /// A turret's yaw and pitch (radians, in their wire bounds) on every copy; only on a model with a turret and
+    /// without a driver.
+    Turret([f32; 2]),
+    /// The moving part on every copy, as a share of its travel (0 at rest ..= 1); only on a model with a moving part and
+    /// without a driver.
+    MovingPart(f32),
     /// One handling property (a valid index), or the model's (None); everyone gets the whole handling.
     Handling(usize, Option<f32>),
     /// Every handling property of the vehicle at once: those not set follow its model.
     HandlingProfile(HandlingValues),
     Tuning(TuningEdit),
     Train(TrainEdit),
+    /// A train's place on its track at rest, every copy alike: the distance from the track start (meters, 0 ..=
+    /// `VEHICLE_MAX_RAIL`) on the track given or, without one, the track it is on. Like a move, it drops its
+    /// controller's frames from before. Not on a derailed train.
+    TrainRail(f32, Option<u8>),
     /// A winch on a helicopter, or none; a vehicle it carried falls.
     Winch(Option<Winch>),
+    /// Damage-proof (ADR 0134) or not; turning it on also puts every copy at the server's health and damage.
+    DamageProof(bool),
 }
 
 /// A change of a vehicle's tuning; everyone the vehicle is streamed to gets the whole tuning.
@@ -710,6 +855,8 @@ pub(crate) enum TrainEdit {
     Direction(bool),
     /// Derailed, or back on the nearest point of its track at rest.
     Derailed(bool),
+    /// Whether the game may derail it on a curve.
+    Derailable(bool),
 }
 
 // What the observers of a vehicle get after an edit changed it.
@@ -729,6 +876,12 @@ enum EditShown {
     Train {
         speed: Option<f32>,
     },
+    /// The landing gear, the turret or the moving part.
+    MovingParts,
+    /// Damage-proofing turned on (with the server's health and damage) or off.
+    DamageProof {
+        on: bool,
+    },
 }
 
 // The change of each edit on the vehicle itself; None when nothing anyone sees changed.
@@ -745,6 +898,21 @@ impl Vehicle {
         self.damage = status;
         self.damage_rev = self.damage_rev.wrapping_add(1);
         EditShown::Damage
+    }
+
+    fn edit_damage_proof(&mut self, proof: bool, now: Instant) -> Option<EditShown> {
+        if self.damage_proof == proof {
+            return None;
+        }
+        self.damage_proof = proof;
+        if proof {
+            // The server judges a report by the flag it holds now: what the controlling copy lost before it heard of the
+            // flag goes back on every copy, and its frames of the old health are dropped. A frame may have burned the
+            // health below 0, which `VehicleHealth` does not carry.
+            self.edit_health(self.health.max(0.0), now);
+            self.edit_damage(self.damage);
+        }
+        Some(EditShown::DamageProof { on: proof })
     }
 
     fn edit_colors(&mut self, colors: [u8; 2]) -> Option<EditShown> {
@@ -808,6 +976,53 @@ impl Vehicle {
             }
         }
         Ok(Some(EditShown::Params { doors_set }))
+    }
+
+    fn edit_landing_gear(&mut self, down: bool) -> Result<Option<EditShown>, VehicleEditError> {
+        if !vehicle_models::has_landing_gear(self.model) {
+            return Err(VehicleEditError::NoLandingGear);
+        }
+        if (self.gear & VEHICLE_GEAR_UP == 0) == down {
+            return Ok(None);
+        }
+        // Each copy moves it from where it stands; the frames that follow say how far it got.
+        self.gear ^= VEHICLE_GEAR_UP;
+        self.gear_rev = self.gear_rev.wrapping_add(1);
+        Ok(Some(EditShown::MovingParts))
+    }
+
+    fn edit_turret(&mut self, turret: [f32; 2], driven: bool) -> Result<Option<EditShown>, VehicleEditError> {
+        if !vehicle_models::has_turret(self.model) {
+            return Err(VehicleEditError::NoTurret);
+        }
+        if driven {
+            return Err(VehicleEditError::HasDriver);
+        }
+        if self.turret == turret {
+            return Ok(None);
+        }
+        self.turret = turret;
+        self.turret_rev = self.turret_rev.wrapping_add(1);
+        Ok(Some(EditShown::MovingParts))
+    }
+
+    fn edit_moving_part(&mut self, share: f32, driven: bool) -> Result<Option<EditShown>, VehicleEditError> {
+        let max = vehicle_max_part(self.model);
+        if max == 0 {
+            return Err(VehicleEditError::NoMovingPart);
+        }
+        if driven {
+            return Err(VehicleEditError::HasDriver);
+        }
+        let part = (share * f32::from(max)).round() as u16;
+        if (self.part, self.part_target) == (part, part) {
+            return Ok(None);
+        }
+        // Every copy puts it there at once, as the game's own command does: the speed limit of its pilot's input does
+        // not apply.
+        (self.part, self.part_target) = (part, part);
+        self.part_rev = self.part_rev.wrapping_add(1);
+        Ok(Some(EditShown::MovingParts))
     }
 
     fn edit_has_siren(&mut self, has: bool) -> Result<Option<EditShown>, VehicleEditError> {
@@ -894,6 +1109,14 @@ impl Vehicle {
                 t.derailed = derailed;
                 t.rerail_pending = !derailed;
                 t.speed = 0.0;
+                // Put back, it stands at the nearest point of its track, which its controller reports next.
+                t.rail = None;
+            }
+            TrainEdit::Derailable(derailable) => {
+                if t.derailable == derailable {
+                    return Ok(None);
+                }
+                t.derailable = derailable;
             }
         }
         Ok(Some(EditShown::Train { speed: None }))
@@ -1240,6 +1463,8 @@ pub(crate) enum OccupancyError {
     /// Nor into a train off its rails, as in the game.
     TrainDerailed,
     TooFar,
+    /// Cuffed hands do not drive: a cuffed player gets in as a passenger only.
+    DriverCuffed,
 }
 
 /// The player jacked out (None if the seat was free) and the sends for the seat change.
@@ -1269,6 +1494,8 @@ pub(crate) enum RemoteError {
     Locked,
     /// The player drives an RC already: the key takes another only after it lets go.
     Driving,
+    /// The cuffs keep the player from driving.
+    Cuffed,
     QueueFull,
 }
 
@@ -1313,6 +1540,9 @@ impl Roster {
             syncer: None,
             spawn_pos: spec.pos,
             spawn_heading: spec.heading,
+            respawn_delay: 0,
+            idle: Idle::Untouched,
+            actors_aboard: false,
             moved: false,
             rotated: false,
             health: VEHICLE_FULL_HEALTH,
@@ -1328,6 +1558,7 @@ impl Roster {
             has_siren: vehicle_models::has_siren(base),
             siren: false,
             siren_rev: 0,
+            damage_proof: spec.damage_proof,
             relay_seq: 0,
             health_rev: 0,
             damage_rev: 0,
@@ -1346,6 +1577,8 @@ impl Roster {
                 derailed: false,
                 speed: 0.0,
                 rerail_pending: false,
+                rail: None,
+                derailable: true,
             }),
             remote: None,
             rc_detonation: true,
@@ -1355,6 +1588,11 @@ impl Roster {
             part: 0,
             part_target: 0,
             part_slew: PartSlew::of_model(base, self.now),
+            gear: 0,
+            turret: [0.0; 2],
+            gear_rev: 0,
+            turret_rev: 0,
+            part_rev: 0,
             tuning: VehicleTuning::default(),
             handling: VehicleHandling {
                 values: HandlingValues::default(),
@@ -1387,6 +1625,7 @@ impl Roster {
         self.vehicles.remove(id)?;
         self.vehicle_poses.remove(&id);
         self.actors.forget_vehicle(id);
+        self.world_weapons.forget_vehicle(id);
         self.effects.forget(Attach::Vehicle(id));
         self.world_elements.forget_vehicle(id);
         self.objects.forget_vehicle(id);
@@ -1418,56 +1657,135 @@ impl Roster {
         self.vehicles.iter().map(|v| v.id).collect()
     }
 
+    /// Where each vehicle stands, as (id, position, world scope), oldest first.
+    pub(crate) fn vehicle_positions(&self) -> impl Iterator<Item = (u32, [f32; 3], WorldScope)> + '_ {
+        self.vehicles.iter().map(|v| (v.id, v.pos, v.scope))
+    }
+
     pub(super) fn player_alive(&self, id: u32) -> bool {
         self.clients.by_id(id).is_some_and(|c| c.player.is_alive())
     }
 
-    /// What a frame of the player at `addr` needs from around it: its seat's vehicle, position and speed (m/s); and,
-    /// only if the frame does not fit its limits alone, the speed of what carries it (m/s).
+    /// What a frame of the player at `addr` needs from around it: its seat's vehicle, position and speed (m/s); and the
+    /// carrier it names, if the server takes it (ADR 0128).
     pub(crate) fn movement_context(
-        &mut self,
+        &self,
         addr: SocketAddr,
         seq: u32,
         frame: &Frame,
         now: Instant,
-    ) -> (Option<([f32; 3], f32)>, f32) {
-        // No scan for a frame that will be dropped anyway.
+    ) -> (Option<([f32; 3], f32)>, Option<Carried>) {
         let Some(c) = self
             .clients
             .get(&addr)
             .filter(|c| c.player.is_spawned() && c.player.sync_seq_fresh(seq) && frame_plausible(frame))
         else {
-            return (None, 0.0);
+            return (None, None);
         };
         let seat = self.vehicle_seat_of(c.player.id).and_then(|(id, _)| {
             let v = self.vehicles.get(id)?;
             Some((v.pos, v.path_speed(now)))
         });
-        if seat.is_some() || c.player.frame_fits(frame, now) {
-            return (seat, 0.0);
+        if seat.is_some() {
+            return (seat, None);
         }
-        // A frame stream must not buy a scan of the world per datagram.
-        if let Some((at, speed)) = c.player.carrier_scan
-            && now.saturating_duration_since(at) < CARRIER_SCAN_INTERVAL
-        {
-            return (None, speed);
+        let carried = frame
+            .carrier
+            .filter(|_| frame.alive && c.player.is_alive() && !c.player.frozen)
+            .and_then(|carrier| self.carried(c, frame, carrier, now));
+        (None, carried)
+    }
+
+    /// The carrier player `id` stands on, as its latest frame named it and the server took it (ADR 0128): none while it
+    /// is not in the world on foot, frozen or on its way to a server move, or once that vehicle or object is gone or no
+    /// longer shown to it.
+    pub(crate) fn player_carrier(&self, id: u32) -> Option<Carrier> {
+        let client = self.clients.by_id(id)?;
+        let carrier = client.player.carrier?;
+        let shown = match carrier.kind {
+            CarrierKind::Vehicle { .. } => {
+                self.vehicles.get(carrier.id).is_some() && client.player.streamed_vehicles.contains(&carrier.id)
+            }
+            CarrierKind::Object => self.objects.contains(carrier.id) && client.shown_objects.contains_key(&carrier.id),
+        };
+        let standing = client.player.in_world() && !client.player.frozen && !client.player.held_by_warp();
+        (shown && standing && self.vehicle_seat_of(id).is_none()).then_some(carrier)
+    }
+
+    // Whether player `id` moves `v` itself with nobody at its wheel: it drives it remotely, or syncs it without an active
+    // driver. Its own frames would set the speed it rides at. A train it syncs on its rails stays on them; one off them
+    // goes where its frames take it, like a car.
+    fn moves_itself(&self, v: &Vehicle, id: u32) -> bool {
+        let on_rails = v.train.is_some_and(|t| !t.derailed);
+        v.remote == Some(id) || (!on_rails && controls(v, id, self.driver_inactive(v.id)))
+    }
+
+    // Where `carrier` puts the body of client `c` and how fast it goes, if the server takes it: a carrier in the player's
+    // scope and shown to it that the player does not move itself, the offset within the carrier's model, and the spot it
+    // gives in the world and near the frame's position. A body gets onto a carrier by its own means: the frame that first
+    // names it fits what the body may do without it.
+    fn carried(&self, c: &Client, frame: &Frame, carrier: Carrier, now: Instant) -> Option<Carried> {
+        if !carrier.offset_valid() {
+            return None;
         }
-        // Near the body, not the claim: a claim may not pick what it was carried by from across the map.
-        let body = c.player.last_pos;
-        let vehicle = self
-            .vehicles
-            .iter()
-            .filter(|v| v.scope == c.player.scope && within(v.pos, body, CARRIER_VEHICLE_REACH))
-            .map(|v| v.path_speed(now))
-            .fold(0.0, f32::max);
-        let object = self
-            .objects
-            .moving_speed_near(body, c.player.scope, CARRIER_OBJECT_REACH, now);
-        let speed = vehicle.max(object);
-        if let Some(c) = self.clients.get_mut(&addr) {
-            c.player.carrier_scan = Some((now, speed));
-        }
-        (None, speed)
+        let offset = carrier.offset.iter().map(|o| o * o).sum::<f32>().sqrt();
+        let (pos, speed, reach) = match carrier.kind {
+            CarrierKind::Vehicle { carriage } => {
+                let v = self.vehicles.get(carrier.id)?;
+                if v.scope != c.player.scope
+                    || !c.player.streamed_vehicles.contains(&carrier.id)
+                    || self.moves_itself(v, c.player.id)
+                {
+                    return None;
+                }
+                let (pos, reach) = if carriage == 0 {
+                    (
+                        add(v.pos, rotate(unit_or_none(v.rot), carrier.offset)),
+                        self.vehicle_reach(v),
+                    )
+                } else {
+                    let train = v.train.as_ref().filter(|t| !t.derailed)?;
+                    let rail = train.rail?;
+                    let car = train_tracks::carriage_at(
+                        rail.track,
+                        rail.distance,
+                        v.model,
+                        carriage,
+                        train.spawn_clockwise,
+                        train.clockwise,
+                    )?;
+                    let reach = vehicle_models::reach(car.model)?;
+                    (add(car.pos, along_car(car.forward, carrier.offset)), reach)
+                };
+                (pos, v.path_speed(now), reach)
+            }
+            CarrierKind::Object => {
+                let held = self
+                    .objects
+                    .carrier(carrier.id, offset, now.checked_sub(CARRIER_LAG).unwrap_or(now))?;
+                let mut parents = ObjectParents::default();
+                let mut speed = held.speed;
+                if let Some(id) = held.vehicle {
+                    let v = self.vehicles.get(id).filter(|v| !self.moves_itself(v, c.player.id))?;
+                    parents.vehicles.insert(id, ParentPlace::new(v.pos, v.scope, v.rot));
+                    speed += v.path_speed(now);
+                }
+                let place = self.objects.world_place(carrier.id, &parents, now)?;
+                if place.scope != c.player.scope || !c.shown_objects.contains_key(&carrier.id) {
+                    return None;
+                }
+                let pos = add(place.pos, rotate(place.rot, carrier.offset));
+                (pos, speed, held.reach)
+            }
+        };
+        let speed = speed.min(CARRIER_MAX_SPEED);
+        let slack = CARRIER_SLACK + speed * CARRIER_LAG.as_secs_f32();
+        let fits = offset <= reach + CARRIER_MARGIN && within(pos, frame.pos, slack) && pos_in_world(pos);
+        let boards = c
+            .player
+            .boarded
+            .is_none_or(|b| b.kind != carrier.kind || b.id != carrier.id);
+        (fits && (!boards || c.player.fits_on_its_own(frame, now))).then_some(Carried { carrier, pos, speed })
     }
 
     /// The vehicle and seat player `player_id` occupies, if any.
@@ -1496,14 +1814,18 @@ impl Roster {
 
     /// The vehicle model, its position and the seat of the player at `addr`; None on foot.
     pub(crate) fn seat_at(&self, addr: SocketAddr) -> Option<(u16, [f32; 3], u8)> {
-        let id = self.clients.get(&addr)?.player.id;
-        let (vehicle_id, seat) = self.vehicle_seat_of(id)?;
+        let (vehicle_id, seat) = self.vehicle_seat_at(addr)?;
         let v = self.vehicles.get(vehicle_id)?;
         Some((v.model, v.pos, seat))
     }
 
     pub(crate) fn vehicle_seat_of(&self, player_id: u32) -> Option<(u32, u8)> {
         self.vehicles.seat_of(player_id)
+    }
+
+    /// The vehicle and seat of the player at `addr`; None on foot.
+    pub(crate) fn vehicle_seat_at(&self, addr: SocketAddr) -> Option<(u32, u8)> {
+        self.vehicle_seat_of(self.clients.get(&addr)?.player.id)
     }
 
     /// The wheels of vehicle `vehicle_id` on the ground (bits in `VehicleState.wheels` order) by its controller's latest
@@ -1543,10 +1865,11 @@ impl Roster {
     }
 
     /// Accepts a vehicle state from the driver (seat 0) or, without one, the syncer, for the current life and transform
-    /// and if plausible. Position, rotation and speeds follow it unless the vehicle is frozen; its health only lowers the server's, and only from a copy that took the gamemode's
-    /// latest health set; a train derails from it only at the speed the game derails one. `state` leaves with the
-    /// server's health and derail for the relay. Returns the next relay serial, everyone else it is streamed to and the
-    /// `TrainState` sends of a derail it brought.
+    /// and if plausible. Position, rotation and speeds follow it unless the vehicle is frozen; its health only lowers the
+    /// server's, never of a damage-proof vehicle, and only from a copy that took the gamemode's latest health set; a train
+    /// derails from it only at the speed the game derails one. `state` leaves with the server's health and derail for the
+    /// relay. Returns the next relay serial, everyone else it is streamed to and the `TrainState` sends of a derail it
+    /// brought.
     pub(crate) fn accept_vehicle_frame(
         &mut self,
         player_id: u32,
@@ -1582,6 +1905,15 @@ impl Roster {
         if !vehicle_state_ok(state) {
             return Err(VehicleFrameError::Implausible);
         }
+        // A train on its rails stands where its track puts it for the distance it reports, unless this frame derails it:
+        // a derailed bit the server does not take frees no position from the track.
+        let pilot = v.occupants[0] == Some(player_id) && !driver_inactive;
+        if v.train.is_some_and(|t| !t.derailed && !derail_taken(&t, state, pilot))
+            && !train_tracks::engine_at(state.track, state.rail)
+                .is_some_and(|at| within(at, state.pos, train_tracks::ENGINE_REACH))
+        {
+            return Err(VehicleFrameError::Implausible);
+        }
         let sender = self
             .clients
             .by_id_mut(player_id)
@@ -1597,7 +1929,6 @@ impl Roster {
             .map(|g| g.unwrap_or(DEFAULT_GRAVITY))
             .fold(f32::INFINITY, f32::min);
         let climb = v.climb(known, now);
-        let pilot = v.occupants[0] == Some(player_id) && !driver_inactive;
         let rate = if pilot || v.remote == Some(player_id) {
             VEHICLE_FRAMES_DRIVEN
         } else {
@@ -1631,7 +1962,10 @@ impl Roster {
             .ok_or(VehicleFrameError::NotController)?;
         if v.frames_from != Some(player_id) {
             v.frames_from = Some(player_id);
-            v.mover.place(within_bounds(v.pos, driver_bounds), now);
+            // A train the gamemode just set on its track stays held there for its new controller too.
+            if !v.mover.warping() {
+                v.mover.place(within_bounds(v.pos, driver_bounds), now);
+            }
             v.path.clear();
             v.hit_ledger.reset();
         }
@@ -1714,14 +2048,25 @@ impl Roster {
             (state.yaw, state.pitch, state.roll, state.throttle, state.rotor) = (0.0, 0.0, 0.0, 0.0, 0.0);
         }
         state.flags &= VEHICLE_FLAGS_MASK;
-        // A turret and a water cannon only on the models that have them.
-        if !vehicle_models::has_water_cannon(v.model) {
+        // A turret and a water cannon only on the models that have them; the water cannon is the vehicle's fire.
+        if !vehicle_models::has_water_cannon(v.model) || sender.player.control_disabled(CONTROL_VEHICLE_FIRE) {
             state.flags &= !VEHICLE_FLAG_WATER_CANNON;
         }
-        if !vehicle_models::has_turret(v.model) {
-            state.turret_yaw = 0.0;
-            state.turret_pitch = 0.0;
+        // The turret and the landing gear move under their pilot only (the game moves neither without one), from a copy
+        // that took the gamemode's last command to them: a syncer's frame brings how far a commanded gear got, never where
+        // it goes, nor a turret.
+        if vehicle_models::has_turret(v.model) && pilot && state.turret_rev == v.turret_rev {
+            v.turret = [state.turret_yaw, state.turret_pitch];
         }
+        [state.turret_yaw, state.turret_pitch] = v.turret;
+        if vehicle_models::has_landing_gear(v.model) && state.gear_rev == v.gear_rev {
+            v.gear = if pilot {
+                state.gear
+            } else {
+                v.gear & VEHICLE_GEAR_UP | state.gear & VEHICLE_GEAR_POSITION
+            };
+        }
+        state.gear = v.gear;
         // Before it has moved the server holds a spawn point, not an origin: each copy holds the vehicle where it placed
         // it, so the relay carries no pose to apply, and no input that would drive a copy whose freeze is still on its way.
         if v.frozen && !v.moved {
@@ -1730,9 +2075,10 @@ impl Roster {
             (state.lean, state.lean_angle, state.pedal, state.hop) = (0.0, 0.0, 0.0, 0.0);
             (state.yaw, state.pitch, state.roll, state.throttle) = (0.0, 0.0, 0.0, 0.0);
         }
-        // The part moves under its pilot's input only (a boom also on a hitch made on any controller's copy), a part
-        // with collision no faster than the game moves it: one held back catches up with any later frame, a syncer's too.
-        if pilot || vehicle_models::has_boom(v.model) {
+        // The part moves under its pilot's input only (a boom also on a hitch made on any controller's copy), from a copy
+        // that took the gamemode's last part command, a part with collision no faster than the game moves it: one held
+        // back catches up with any later frame, a syncer's too.
+        if (pilot || vehicle_models::has_boom(v.model)) && state.part_rev == v.part_rev {
             v.part_target = state.part.min(vehicle_max_part(v.model));
         }
         v.part = match v.part_slew.as_mut() {
@@ -1788,7 +2134,7 @@ impl Roster {
             state.hydraulic_axes = [0, 0];
         }
         let derail = match v.train.as_mut() {
-            Some(t) => accept_train_state(t, state, pilot),
+            Some(t) => accept_train_state(t, state, pilot, claimed == (state.pos, state.move_speed)),
             None => {
                 state.flags &= !VEHICLE_FLAG_DERAILED;
                 (state.rail, state.rail_speed, state.track) = (0.0, 0.0, 0);
@@ -1796,7 +2142,8 @@ impl Roster {
             }
         };
         let train_state = v.train;
-        if !v.wrecked && state.health_rev == v.health_rev && state.health < v.health {
+        // A damage-proof vehicle loses nothing (ADR 0134): the relay carries the server's health.
+        if !v.wrecked && !v.damage_proof && state.health_rev == v.health_rev && state.health < v.health {
             v.hit_ledger.lost(v.health - state.health, now);
             v.put_health(state.health, self.now);
         }
@@ -1862,12 +2209,14 @@ impl Roster {
             vehicle_id,
             clockwise: t.clockwise,
             derailed: t.derailed,
+            derailable: t.derailable,
             speed,
         })
     }
 
-    /// A vehicle blew up or drowned (`cause`): accepted once per life from its controller; it becomes a wreck (health 0
-    /// after an explosion, last health after drowning) and everyone it is streamed to gets `VehicleDeath`, the reporter too.
+    /// A vehicle blew up or drowned (`cause`): accepted once per life from its controller, an explosion only while it is
+    /// not damage-proof; it becomes a wreck (health 0 after an explosion, last health after drowning) and everyone it is
+    /// streamed to gets `VehicleDeath`, the reporter too.
     pub(crate) fn accept_vehicle_explode(
         &mut self,
         player_id: u32,
@@ -1883,6 +2232,7 @@ impl Roster {
             return Err(VehicleExplodeError::NotController);
         }
         let driver_inactive = self.driver_inactive(vehicle_id);
+        let vehicle_fire_off = self.player_control_disabled(player_id, CONTROL_VEHICLE_FIRE);
         // It drowned under a sea its client showed.
         let shown = self
             .clients
@@ -1902,6 +2252,9 @@ impl Roster {
         if v.train.is_some() {
             return Err(VehicleExplodeError::Train);
         }
+        if cause == VEHICLE_DEATH_EXPLODED && v.damage_proof {
+            return Err(VehicleExplodeError::DamageProof);
+        }
         if cause == VEHICLE_DEATH_DROWNED
             && !shown.is_some_and(|shown| {
                 shown
@@ -1916,8 +2269,12 @@ impl Roster {
         }
         let (pos, scope, occupants) = (v.pos, v.scope, v.occupants);
         let burning = v.health < VEHICLE_BURN_HEALTH;
-        // An RC its driver blew up (the fire key, an RC Bandit's crash) goes at once and is the driver's kill.
-        let detonated = cause == VEHICLE_DEATH_EXPLODED && v.remote == Some(player_id) && v.rc_detonation;
+        // An RC its driver blew up (the fire key, an RC Bandit's crash) goes at once and is the driver's kill. Without
+        // vehicle fire only an RC Bandit's crash blows one up.
+        let detonated = cause == VEHICLE_DEATH_EXPLODED
+            && v.remote == Some(player_id)
+            && v.rc_detonation
+            && (!vehicle_fire_off || vehicle_models::detonates_on_contact(v.model));
         let now = self.now;
         // Otherwise the reporter cannot name itself: its own copy is the one that blew up.
         let killer = if detonated {
@@ -1958,9 +2315,33 @@ impl Roster {
         let mut sends = self.unhitch_all(vehicle_id);
         sends.extend(self.unlift_all(vehicle_id));
         sends.extend(self.release_remote_vehicle(vehicle_id));
+        self.vehicles.note_wreck(vehicle_id, now);
+        // A client judges the death of the occupants by their protection when the death arrives (ADR 0133): it first gets
+        // the traits of each occupant shown to it that changed since it last got them.
+        let damage_rev = self.damage_rev;
+        let riders: Vec<(u32, u32, PlayerTraits, bool)> = occupants
+            .iter()
+            .flatten()
+            .filter_map(|&id| {
+                let c = self.clients.by_id(id)?;
+                Some((id, c.conn.token, c.player.traits(), c.player.traits_dirty))
+            })
+            .collect();
         for (&addr, c) in self.clients.iter_mut() {
             if !c.player.streamed_vehicles.contains(&vehicle_id) {
                 continue;
+            }
+            for &(id, token, traits, changed) in &riders {
+                if !c.player.streamed_players.contains(id) || !changed && !c.player.owed_traits.contains(id) {
+                    continue;
+                }
+                let group = c.player.damage_group;
+                if let Some(pkt) = c.reliable.enqueue_critical(now, |event_id| {
+                    traits_packet(id, token, traits, group, damage_rev, event_id)
+                }) {
+                    c.player.owed_traits.remove(id);
+                    sends.push(Send::one(addr, pkt));
+                }
             }
             match c.reliable.enqueue_critical(now, |event_id| Outbound::VehicleDeath {
                 event_id,
@@ -1994,10 +2375,12 @@ impl Roster {
             } else if occupants.contains(&Some(c.player.id))
                 && c.player.is_alive()
                 && !same_damage_group(killer_group, c.player.damage_group)
+                && !c.player.damage_proof.refuses(DamageClass::Players)
             {
                 let damage = LastDamage {
                     attacker: Some(killer),
                     actor: None,
+                    world_weapon: None,
                     weapon: WEAPON_EXPLOSION,
                     body_part: 0,
                 };
@@ -2006,15 +2389,23 @@ impl Roster {
         }
     }
 
-    // Those inside a vehicle that blew up die of it, unless friendly fire spares them from its killer.
+    // Those inside a vehicle that blew up die of it, unless friendly fire spares them from its killer or they are protected
+    // from its class: another player's when it has a killer, the environment's otherwise (ADR 0133).
     pub(super) fn doom_occupants(&mut self, occupants: &[Option<u32>], killer: Option<(u32, u32)>, now: Instant) {
         let killer_group = killer
             .and_then(|(id, _)| self.clients.by_id(id))
             .map_or(NO_DAMAGE_GROUP, |c| c.player.damage_group);
         for c in self.clients.values_mut() {
             let id = c.player.id;
+            let by_player = killer.is_some_and(|(k, _)| k != id);
+            let class = if by_player {
+                DamageClass::Players
+            } else {
+                DamageClass::Environment
+            };
             if !occupants.contains(&Some(id))
-                || killer.is_some_and(|(k, _)| k != id) && same_damage_group(killer_group, c.player.damage_group)
+                || by_player && same_damage_group(killer_group, c.player.damage_group)
+                || c.player.damage_proof.refuses(class)
             {
                 continue;
             }
@@ -2047,8 +2438,9 @@ impl Roster {
         }
     }
 
-    /// Damage status from the controlling player, while not a wreck, in range and from a copy that took the gamemode's
-    /// latest damage set: it only adds damage to the stored status (shows carry it), and a change goes to everyone else.
+    /// Damage status from the controlling player, while not a wreck nor damage-proof, in range and from a copy that took
+    /// the gamemode's latest damage set: it only adds damage to the stored status (shows carry it), and a change goes to
+    /// everyone else.
     /// The flag says whether it changed.
     pub(crate) fn accept_vehicle_damage(
         &mut self,
@@ -2074,6 +2466,9 @@ impl Roster {
         }
         if !controls(v, player_id, driver_inactive) {
             return Err(VehicleDamageError::NotController);
+        }
+        if v.damage_proof {
+            return Err(VehicleDamageError::DamageProof);
         }
         if !damage_status_ok(&status) {
             return Err(VehicleDamageError::Implausible);
@@ -2118,10 +2513,13 @@ impl Roster {
             (Some(_), Some(v)) => self.model_handling_layers(v.model),
             _ => Vec::new(),
         };
+        // A player or an actor in the driver's seat.
+        let driven = matches!(edit, VehicleEdit::Turret(_) | VehicleEdit::MovingPart(_)) && self.seat_taken(id, 0);
         let v = self.editable_vehicle(id)?;
         let shown = match edit {
             // These reach the tow links, the occupants and the streaming as well.
             VehicleEdit::Pose(pose) => return self.edit_pose(id, pose),
+            VehicleEdit::TrainRail(distance, track) => return self.edit_train_rail(id, distance, track),
             VehicleEdit::Frozen(frozen) => return self.edit_frozen(id, frozen),
             VehicleEdit::Winch(winch) => return self.edit_winch(id, winch),
             VehicleEdit::Health(health) => Some(v.edit_health(health, now)),
@@ -2131,11 +2529,15 @@ impl Roster {
             VehicleEdit::Dirt(dirt) => v.edit_dirt(dirt),
             VehicleEdit::Param(param, on) => v.edit_param(param, on)?,
             VehicleEdit::HasSiren(has) => v.edit_has_siren(has)?,
+            VehicleEdit::LandingGear(down) => v.edit_landing_gear(down)?,
+            VehicleEdit::Turret(turret) => v.edit_turret(turret, driven)?,
+            VehicleEdit::MovingPart(share) => v.edit_moving_part(share, driven)?,
             VehicleEdit::Handling(..) | VehicleEdit::HandlingProfile(_) => {
                 v.edit_handling(handling.expect("found the vehicle"), &layers, now)?
             }
             VehicleEdit::Tuning(edit) => v.edit_tuning(edit, own.as_deref())?,
             VehicleEdit::Train(edit) => v.edit_train(edit)?,
+            VehicleEdit::DamageProof(proof) => v.edit_damage_proof(proof, now),
         };
         let v = *v;
         Ok(shown.map_or_else(Vec::new, |shown| self.show_edit(&v, shown)))
@@ -2146,6 +2548,21 @@ impl Roster {
         let id = v.id;
         match shown {
             EditShown::Params { doors_set } => self.send_vehicle_params(id, None, doors_set),
+            EditShown::DamageProof { on } => {
+                // The flag first: a copy holds it before it takes the health and damage that come with it.
+                let mut out = self.send_params_noting(id, None, 0, !on);
+                if on {
+                    out.extend(self.show_edit(v, EditShown::Health));
+                    out.extend(self.show_edit(v, EditShown::Damage));
+                }
+                // An RC's detonation follows the flag; a detonation its driver made before it heard of the flag is
+                // refused, and this packet hands the RC back.
+                if let (Some(driver), true) = (v.remote, v.rc_detonation) {
+                    let now = self.now;
+                    self.send_remote(driver, Some(id), v.rc_detonates(), now, &mut out);
+                }
+                out
+            }
             EditShown::Health => {
                 self.enqueue_to_vehicle_observers(id, None, "vehicle health", |event_id| Outbound::VehicleHealth {
                     event_id,
@@ -2189,6 +2606,19 @@ impl Roster {
                 .enqueue_to_vehicle_observers(id, None, "vehicle handling", |event_id| v.handling.event(event_id, id)),
             // As after a model change (ADR 0105): the new copy takes the tuning and handling afresh.
             EditShown::Look => self.show_again(v, true),
+            EditShown::MovingParts => self.enqueue_to_vehicle_observers(id, None, "vehicle moving parts", |event_id| {
+                Outbound::VehicleMovingParts {
+                    event_id,
+                    vehicle_id: id,
+                    relay_seq: v.relay_seq,
+                    gear: v.gear,
+                    turret: v.turret,
+                    part: v.part,
+                    gear_rev: v.gear_rev,
+                    turret_rev: v.turret_rev,
+                    part_rev: v.part_rev,
+                }
+            }),
         }
     }
 
@@ -2262,6 +2692,46 @@ impl Roster {
         if pose.pos.is_some() {
             out.extend(self.reconcile_streaming());
         }
+        Ok(out)
+    }
+
+    // A place on its track, as a move: every copy puts the train there at rest, its controller's too, whose frames from
+    // before its copy took it are dropped (`pose_rev`). The server moves it to where the track puts its engine and, as
+    // for a teleport, holds it there until a frame shows it there; its occupants move with it and its streaming
+    // follows.
+    fn edit_train_rail(&mut self, id: u32, distance: f32, track: Option<u8>) -> Result<Vec<Send>, VehicleEditError> {
+        let now = self.now;
+        let driver_bounds = self.driver_bounds(id);
+        let v = self.edited(id);
+        let t = v.train.as_mut().ok_or(VehicleEditError::NotTrain)?;
+        if t.derailed {
+            return Err(VehicleEditError::Derailed);
+        }
+        let track = track
+            .or(t.rail.map(|r| r.track))
+            .ok_or(VehicleEditError::TrackUnknown)?;
+        let length = train_tracks::length(track).expect("the facade checks the track");
+        let distance = distance.rem_euclid(length);
+        let pos = train_tracks::engine_at(track, distance).expect("the facade checks the track");
+        t.rail = Some(RailPlace { distance, track });
+        t.speed = 0.0;
+        v.pos = pos;
+        v.moved = true;
+        v.mover.warp(within_bounds(pos, driver_bounds), now);
+        v.path.clear();
+        (v.move_speed, v.turn_speed) = ([0.0; 3], [0.0; 3]);
+        v.pose_rev = v.pose_rev.wrapping_add(1);
+        let v = *v;
+        self.restart_vehicle_path(&v);
+        for c in self.clients.values_mut() {
+            if v.occupants.contains(&Some(c.player.id)) {
+                c.player.warp_to(pos, now);
+            }
+        }
+        let mut out = self.enqueue_to_vehicle_observers(id, None, "train place", |event_id| {
+            v.transform_event(event_id, VEHICLE_TRANSFORM_RAIL)
+        });
+        out.extend(self.reconcile_streaming());
         Ok(out)
     }
 
@@ -2370,6 +2840,18 @@ impl Roster {
     /// Queues `VehicleParams` of vehicle `vehicle_id` (whole state; `doors_set` just moved) to everyone it is streamed to,
     /// or to player `only`, each with its own lock and objective marker. Critical, like `enqueue_to_vehicle_observers`.
     pub(super) fn send_vehicle_params(&mut self, vehicle_id: u32, only: Option<u32>, doors_set: u8) -> Vec<Send> {
+        self.send_params_noting(vehicle_id, only, doors_set, false)
+    }
+
+    // `send_vehicle_params`; with `proof_removed`, each recipient notes the event that removed the vehicle's
+    // damage-proofing, for the `vehicle_god_mode` detector (ADR 0134).
+    fn send_params_noting(
+        &mut self,
+        vehicle_id: u32,
+        only: Option<u32>,
+        doors_set: u8,
+        proof_removed: bool,
+    ) -> Vec<Send> {
         let Some(v) = self.vehicle(vehicle_id) else {
             return Vec::new();
         };
@@ -2380,15 +2862,24 @@ impl Roster {
                 continue;
             }
             let params = v.param_bits(c.player.vehicle_params.get(&vehicle_id));
-            match c.reliable.enqueue_critical(now, |event_id| Outbound::VehicleParams {
-                event_id,
-                vehicle_id,
-                params,
-                doors: v.doors_open,
-                doors_set,
-                siren_rev: v.siren_rev,
+            let mut event = 0;
+            match c.reliable.enqueue_critical(now, |event_id| {
+                event = event_id;
+                Outbound::VehicleParams {
+                    event_id,
+                    vehicle_id,
+                    params,
+                    doors: v.doors_open,
+                    doors_set,
+                    siren_rev: v.siren_rev,
+                }
             }) {
-                Some(pkt) => out.push(Send::one(addr, pkt)),
+                Some(pkt) => {
+                    if proof_removed {
+                        c.player.vehicle_proof_removals.note(vehicle_id, event);
+                    }
+                    out.push(Send::one(addr, pkt));
+                }
                 None => {
                     warn!(from = %addr, "reliable lane overflowed - vehicle params not queued, the link is torn down")
                 }
@@ -2452,10 +2943,46 @@ impl Roster {
         out
     }
 
+    /// Respawns every vehicle that has stood idle for its respawn delay, with one streaming pass for all of them.
+    pub(super) fn respawn_idle_vehicles(&mut self) -> Vec<Send> {
+        let mut out = Vec::new();
+        let mut respawned = false;
+        while let Some(id) = self.vehicles.pop_idle_due(self.now) {
+            out.extend(self.respawn_unstreamed(id).unwrap_or_default());
+            respawned = true;
+        }
+        if respawned {
+            out.extend(self.reconcile_streaming());
+        }
+        out
+    }
+
+    /// Gives vehicle `id` a respawn delay of `seconds` (0: none). None if no such id.
+    pub(crate) fn set_vehicle_respawn_delay(&mut self, id: u32, seconds: u32) -> Option<()> {
+        self.vehicles.get(id)?;
+        self.vehicles.set_respawn_delay(id, seconds);
+        Some(())
+    }
+
+    /// Makes `pos` and `heading` where a respawn puts vehicle `id`; the vehicle stays where it is. None if no such id.
+    pub(crate) fn set_vehicle_respawn_point(&mut self, id: u32, pos: [f32; 3], heading: f32) -> Option<()> {
+        let v = self.vehicles.get_mut(id)?;
+        (v.spawn_pos, v.spawn_heading) = (pos, heading);
+        Some(())
+    }
+
     /// Puts vehicle `id` back to its spawn point as a new vehicle — everyone seated is taken out,
     /// health is full, it is no longer a wreck and its epoch moves on — and shows it again to everyone it is streamed
     /// to. None if no such id.
     pub(crate) fn respawn_vehicle(&mut self, id: u32) -> Option<Vec<Send>> {
+        let mut out = self.respawn_unstreamed(id)?;
+        // The spawn point may be out of range for some of them and in range for others.
+        out.extend(self.reconcile_streaming());
+        Some(out)
+    }
+
+    // `respawn_vehicle` without the streaming pass (the caller makes one).
+    fn respawn_unstreamed(&mut self, id: u32) -> Option<Vec<Send>> {
         let seated: Vec<u32> = self.vehicle(id)?.occupants.iter().flatten().copied().collect();
         // A new life starts unhitched and off any winch where it spawned, and nobody drives it remotely.
         let mut out = self.release_remote_vehicle(id);
@@ -2499,23 +3026,29 @@ impl Roster {
         v.part = 0;
         v.part_target = 0;
         v.part_slew = PartSlew::of_model(v.model, self.now);
+        v.gear = 0;
+        v.turret = [0.0; 2];
         v.tuning.nitro = vehicle_tuning::nitro_charges(v.tuning.components[vehicle_tuning::NITRO_KIND]);
         v.nitro_level = 1.0;
         v.nitro_lit = None;
         v.nitro_refilled = None;
         v.hydraulics = 0;
-        // A new train starts on its rails at rest, facing as it spawned.
+        // A new train starts on its rails at rest, facing as it spawned, at the track point nearest its spawn.
         if let Some(t) = v.train.as_mut() {
             *t = Train {
                 clockwise: t.spawn_clockwise,
                 derailed: false,
                 speed: 0.0,
                 rerail_pending: false,
+                rail: None,
                 ..*t
             };
         }
         v.epoch = v.epoch.wrapping_add(1);
-        let v = *v;
+        // Taking its occupants out above started an idle count: the new life starts untouched, or in use while an actor
+        // stays aboard.
+        self.vehicles.note_respawn(id);
+        let v = *self.vehicles.get(id)?;
         // So are the params of a player's own (lock, objective marker).
         for c in self.clients.values_mut() {
             c.player.vehicle_params.remove(&id);
@@ -2523,8 +3056,6 @@ impl Roster {
         // The new copy is created bare; its tuning and freeze (kept by the respawn) follow the show.
         out.extend(self.show_again(&v, false));
         self.events.push(self.now, GameEvent::VehicleRespawn(VehicleId(id)));
-        // The spawn point may be out of range for some of them and in range for others.
-        out.extend(self.reconcile_streaming());
         Some(out)
     }
 
@@ -2603,7 +3134,11 @@ impl Roster {
                 out.extend(exit);
             }
         }
-        self.vehicles.set_occupant(vehicle_id, seat, Some(player_id));
+        self.vehicles.set_occupant(vehicle_id, seat, Some(player_id), self.now);
+        if let Some(c) = self.clients.by_id_mut(player_id) {
+            c.player.take_seat(seat);
+            c.player.input.settle();
+        }
         let v = self.vehicles.get_mut(vehicle_id).expect("checked above");
         if seat == 0 {
             v.last_driver = Some(player_id);
@@ -2700,6 +3235,10 @@ impl Roster {
         if usize::from(seat) >= seats {
             return Err(OccupancyError::InvalidSeat);
         }
+        // Whoever asks, a player's request or the gamemode's warp: cuffed hands do not drive.
+        if seat == 0 && self.player_cuffed(player_id) {
+            return Err(OccupancyError::DriverCuffed);
+        }
         Ok((token, self.vehicle_seat_of(player_id)))
     }
 
@@ -2789,7 +3328,10 @@ impl Roster {
             Some(_) => {}
         }
         let token = self.player_token(victim).unwrap_or(0);
-        self.vehicles.set_occupant(vehicle_id, 0, None);
+        self.vehicles.set_occupant(vehicle_id, 0, None, self.now);
+        if let Some(c) = self.clients.by_id_mut(victim) {
+            c.player.input.settle();
+        }
         let mut out = self.occupancy_to_streamed(vehicle_id, victim, token, 0, OCCUPANCY_JACKED);
         // jack_target ran every check of seat_player but the free seat.
         out.extend(
@@ -2812,7 +3354,10 @@ impl Roster {
     pub(super) fn free_seat(&mut self, player_id: u32) -> Option<Vacated> {
         let (vehicle_id, seat) = self.vehicle_seat_of(player_id)?;
         let token = self.player_token(player_id).unwrap_or(0);
-        self.vehicles.set_occupant(vehicle_id, seat, None);
+        self.vehicles.set_occupant(vehicle_id, seat, None, self.now);
+        if let Some(c) = self.clients.by_id_mut(player_id) {
+            c.player.input.settle();
+        }
         let out = self.occupancy_to_streamed(vehicle_id, player_id, token, seat, OCCUPANCY_EXIT);
         Some((vehicle_id, seat, out))
     }

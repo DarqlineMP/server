@@ -1,7 +1,8 @@
--- Spectating: /spec <id> watches a player, /specveh [id] a vehicle (by default the one the player sits in or spawned),
--- /spec off stops; while watching, the spec_prev and spec_next actions change the target to the next player or vehicle.
--- Streaming in and out is told to the player who sees it.
+-- Spectating: /spec <player> watches a player, /specveh [id] a vehicle (by default the one the player sits in or
+-- spawned), /spec off stops; while watching, the spec_prev and spec_next actions change the target to the next player or
+-- vehicle. Streaming in and out is told to the player who sees it.
 
+local find_player = require("util").find_player
 local own_vehicles = require("own_vehicles")
 
 dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
@@ -22,15 +23,17 @@ local function spectate(player, target, vehicle)
     return ok
 end
 
-dlmp.add_command_handler("spec", function(player, id)
-    if id == "off" then
+dlmp.add_command_handler("spec", function(player, who)
+    if who == "off" then
         player:reset_camera()
         return true
     end
-    local n = tonumber(id)
-    local target = n and dlmp.get_player(math.floor(n))
+    if not who then
+        player:send_message("usage: /spec <player> | /spec off")
+        return true
+    end
+    local target = find_player(player, who)
     if not target then
-        player:send_message("usage: /spec <id> | /spec off")
         return true
     end
     spectate(player, target, false)

@@ -13,8 +13,8 @@ dlmp.add_command_handler("playerlist", function(player, scope)
     return true
 end)
 
--- /nametag hide | show | text <text> | text off | distance <meters> | hidefrom <id> | showto <id> | default <id> sets the
--- caller's nametag.
+-- /nametag hide | show | text <text> | text off | distance <meters> | hidefrom <player> | showto <player> |
+-- default <player> sets the caller's nametag.
 dlmp.add_command_handler("nametag", function(player, what, value, ...)
     local ok, err
     local number = tonumber(value)
@@ -28,20 +28,19 @@ dlmp.add_command_handler("nametag", function(player, what, value, ...)
         ok, err = player:set_nametag_text(text)
     elseif what == "distance" and number then
         ok, err = player:set_nametag_distance(number)
-    elseif what == "hidefrom" or what == "showto" or what == "default" then
-        local viewer = number and dlmp.get_player(math.floor(number))
+    elseif (what == "hidefrom" or what == "showto" or what == "default") and value then
+        local viewer
+        viewer, err = dlmp.find_player(value)
         if viewer then
             local say = nil
             if what ~= "default" then
                 say = what == "showto"
             end
             ok, err = player:set_nametag_visible_for(viewer, say)
-        else
-            err = "no such player"
         end
     else
         err =
-            "usage: /nametag hide | show | text <text> | text off | distance <meters> | hidefrom <id> | showto <id> | default <id>"
+            "usage: /nametag hide | show | text <text> | text off | distance <meters> | hidefrom <player> | showto <player> | default <player>"
     end
     if not ok then
         player:send_message("nametag: " .. tostring(err))

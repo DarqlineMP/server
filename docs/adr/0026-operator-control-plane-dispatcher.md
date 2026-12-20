@@ -1,7 +1,9 @@
 # The operator console is a typed, socket-free dispatcher over the server facade
 
-Status: Accepted (2026-07-07); revised 2026-11-26: operators also reach the console over the control channel
-([ADR 0062](0062-secure-control-channel.md)), and the dispatcher is a private module of the library.
+Status: Accepted (2026-07-07); revised 2026-12-18: operators also reach the console over the control channel
+([ADR 0062](0062-secure-control-channel.md)) and players through `/rcon`, the dispatcher is a private module of the
+library, and a line carries who runs it and needs the right of its command
+([ADR 0132](0132-player-roles-and-rights.md)).
 
 ## Context
 
@@ -16,10 +18,13 @@ but no code for consumers that do not exist yet. It builds on the server facade
 
 ## Decision
 
-- **The dispatcher is synchronous and adapter-agnostic.** `operator::dispatch(line, &mut ServerApi)` returns
+- **The dispatcher is synchronous and adapter-agnostic.** `operator::dispatch(line, issuer, &mut ServerApi)` returns
   `Option<OperatorOutcome>`: a typed reply (`status` and `text`) plus the `Send`s the command produced; `None` is a
-  blank line. It does no socket I/O. The adapter (standard input or the remote console) delivers the sends and logs
-  the reply. The facade borrow ends before any `.await`, as everywhere else in the server.
+  blank line. The issuer is the local console, an operator or a player ([ADR 0132](0132-player-roles-and-rights.md)):
+  the `role` command acts in its name, and a resource's console command reads it with `dlmp.issuer()`. The dispatcher
+  does no socket I/O. The
+  adapter (standard input, the remote console or the in-game console) delivers the sends and logs the reply. The facade
+  borrow ends before any `.await`, as everywhere else in the server.
 - **Commands are a table, not an enum.** A built-in command is a `BuiltinCommand { name, handler }` in a static table;
   the dispatcher looks the name up and calls the handler, which parses its own arguments and owns its usage string.
   Each command is testable on its own, and a second lookup stage (resource-owned commands) adds to the table lookup
@@ -39,10 +44,11 @@ but no code for consumers that do not exist yet. It builds on the server facade
     server-loop context the facade deliberately lacks (ports, uptime, the resource host, the counters, the stop
     signal) and are routed by `src/console.rs`. `shutdown` (like Ctrl-C or SIGTERM) stops every resource, each after
     the ones that depend on it, then exits;
-  - the operator table holds `players` (a read-only listing, including connections still waiting for login) and
-    `password set <text> | clear` (the server password, as in the config);
-  - a resource adds console commands with `dlmp.add_console_command(name, fn)` (one resource per name, removed with the
-    resource's stop); the shipped `demo` resource provides `ban`, `unban` and `bans` this way.
+  - the operator table holds `players` (a read-only listing, including connections still waiting for login),
+    `password set <text> | clear` (the server password, as in the config) and `role list | add | remove` (who holds
+    which role, [ADR 0132](0132-player-roles-and-rights.md));
+  - a resource adds console commands with `dlmp.add_console_command(name, fn, { right })` (one resource per name,
+    removed with the resource's stop); the shipped `demo` resource provides `ban`, `unban` and `bans` this way.
 
   The console tries these planes in that order: the core's words route before any resource command, and
   `dlmp.add_console_command` refuses them. So a `password` line, which carries the password, never reaches a resource.
@@ -54,10 +60,13 @@ but no code for consumers that do not exist yet. It builds on the server facade
   stable.
 - The remote console ([ADR 0062](0062-secure-control-channel.md)) runs its lines through the same router as standard
   input (`ServerLoop::run_console_line`: the planes above, with `operator::dispatch` for the operator table), so it is
-  not a second path into the server state. Its access control, a list of allowed commands per operator, lives in the
-  adapter; commands carry no permission metadata.
-- The game client and the gameplay protocol are not involved. Remote lines and their replies travel over the control
-  channel.
+  not a second path into the server state, and neither is the in-game console (`/rcon`). Every command needs a right
+  ([ADR 0132](0132-player-roles-and-rights.md)): the core's commands, and the subcommands that do something else,
+  by a table of the core, and a resource's command by the right it registers with. The router checks the issuer's
+  rights before a command runs; the local console has them all.
+- Remote lines and their replies travel over the control channel. In-game lines travel as a player command, and their
+  replies come back as server messages ([ADR 0016](0016-player-command-path-and-server-message.md)); the client knows
+  nothing about the console, and the gameplay protocol does not change.
 
 ## Alternatives considered
 

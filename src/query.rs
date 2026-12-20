@@ -7,7 +7,10 @@ use std::net::IpAddr;
 use std::time::Instant;
 
 use crate::identity::{Identity, Rotation};
-use crate::protocol::{MODE_TEXT_LEN, NONCE_LEN, QUERY_MAX_ROTATIONS, QueryAnswer, UnsignedQueryAnswer};
+use crate::protocol::{
+    DISCORD_LEN, NONCE_LEN, QUERY_FIELDS_REQUEST_LEN, QUERY_MAX_ROTATIONS, QueryAnswer, QueryFields,
+    UnsignedQueryAnswer, WEBSITE_LEN,
+};
 use crate::rate_limit::Shares;
 use crate::text::is_format_char;
 
@@ -34,10 +37,12 @@ pub struct QueryInfo<'a> {
     /// How the identity came to its current key, oldest first (`identity::load_rotations`); the answer carries the
     /// newest of them.
     pub rotations: &'a [Rotation],
+    /// The listing fields, which only a request of `QUERY_FIELDS_REQUEST_LEN` bytes or more gets.
+    pub fields: QueryFields<'a>,
 }
 
-/// The signed answer to the query that carried `nonce`.
-pub fn answer(identity: &Identity, nonce: &[u8; NONCE_LEN], info: &QueryInfo<'_>) -> Vec<u8> {
+/// The signed answer to the query of `request_len` bytes that carried `nonce`.
+pub fn answer(identity: &Identity, nonce: &[u8; NONCE_LEN], request_len: usize, info: &QueryInfo<'_>) -> Vec<u8> {
     let newest = &info.rotations[info.rotations.len().saturating_sub(QUERY_MAX_ROTATIONS)..];
     let rotations: Vec<_> = newest.iter().map(|r| (r.previous, r.signature)).collect();
     let unsigned = UnsignedQueryAnswer::new(
@@ -51,15 +56,79 @@ pub fn answer(identity: &Identity, nonce: &[u8; NONCE_LEN], info: &QueryInfo<'_>
             max_players: info.max_players,
             password: info.password,
             rotations: &rotations,
+            fields: (request_len >= QUERY_FIELDS_REQUEST_LEN).then_some(info.fields),
         },
     );
     let signature = identity.sign(&unsigned.signed_message(nonce));
     unsigned.signed(&signature)
 }
 
-/// A mode text the query can carry: empty, or printable UTF-8 within `MODE_TEXT_LEN` without surrounding spaces.
-pub fn valid_mode_text(text: &str) -> bool {
-    text.len() <= MODE_TEXT_LEN && text.trim() == text && text.chars().all(|c| !c.is_control() && !is_format_char(c))
+/// A text field the query can carry (the mode, the map, the language): empty, or printable UTF-8 within `limit` bytes
+/// without surrounding spaces.
+pub fn valid_text(text: &str, limit: usize) -> bool {
+    text.len() <= limit && text.trim() == text && text.chars().all(|c| !c.is_control() && !is_format_char(c))
+}
+
+/// A website link the query can carry: empty, or `https://` and a DNS name, an optional port and path, within
+/// `WEBSITE_LEN` bytes of URL characters. An IP address, credentials and anything a browser would have to guess are
+/// refused: the launcher opens the link as it is.
+pub fn valid_website(url: &str) -> bool {
+    if url.is_empty() {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if url.len() > WEBSITE_LEN {
+        return false;
+    }
+    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let port_ok = port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0) && p.bytes().all(|b| b.is_ascii_digit()));
+    dns_name(host) && port_ok && url_path(path)
+}
+
+/// A Discord invite link the query can carry: empty, or `https://discord.gg/<code>` or
+/// `https://discord.com/invite/<code>` with a code of 2..=32 letters, digits and hyphens.
+pub fn valid_discord(url: &str) -> bool {
+    if url.is_empty() {
+        return true;
+    }
+    let code = url
+        .strip_prefix("https://discord.gg/")
+        .or_else(|| url.strip_prefix("https://discord.com/invite/"));
+    url.len() <= DISCORD_LEN
+        && code
+            .is_some_and(|c| (2..=32).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+// Two or more labels of letters, digits and inner hyphens, the last one of letters: no IP address, nothing local.
+fn dns_name(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    let label_ok = |l: &&str| {
+        (1..=63).contains(&l.len())
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    };
+    host.len() <= 253
+        && labels.len() >= 2
+        && labels.iter().all(label_ok)
+        && labels
+            .last()
+            .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+// A path, a query and a fragment of the bytes RFC 3986 allows there, each `%` starting a `%XX` escape.
+fn url_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.iter().enumerate().all(|(i, &c)| match c {
+        b'%' => b.get(i + 1..i + 3).is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)),
+        _ => c.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=".contains(&c),
+    })
 }
 
 /// How many queries get an answer: per address (an IPv6 /64) and for the whole server. Over either limit a query is
@@ -98,19 +167,37 @@ mod tests {
 
     use super::*;
     use crate::protocol::{
-        PROTOCOL_VERSION, QUERY_MAGIC, QUERY_PACKET_ID, QUERY_REQUEST_LEN, QUERY_SIGNATURE_CONTEXT, QUERY_VERSION,
-        read_query_request as parse_request,
+        LANGUAGE_LEN, MAP_TEXT_LEN, MODE_TEXT_LEN, PROTOCOL_VERSION, QUERY_MAGIC, QUERY_PACKET_ID, QUERY_REQUEST_LEN,
+        QUERY_SIGNATURE_CONTEXT, QUERY_VERSION, read_query_request as parse_request,
     };
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
-    fn request(nonce: [u8; NONCE_LEN]) -> Vec<u8> {
+    fn request_of(nonce: [u8; NONCE_LEN], len: usize) -> Vec<u8> {
         let mut r = vec![QUERY_PACKET_ID];
         r.extend_from_slice(&QUERY_MAGIC);
         r.push(QUERY_VERSION);
         r.extend_from_slice(&nonce);
-        r.resize(QUERY_REQUEST_LEN, 0);
+        r.resize(len, 0);
         r
     }
+
+    fn request(nonce: [u8; NONCE_LEN]) -> Vec<u8> {
+        request_of(nonce, QUERY_REQUEST_LEN)
+    }
+
+    const NO_FIELDS: QueryFields<'static> = QueryFields {
+        map: "",
+        language: "",
+        website: "",
+        discord: "",
+    };
+
+    const FIELDS: QueryFields<'static> = QueryFields {
+        map: "Las Venturas",
+        language: "English, Russian",
+        website: "https://example.org/server",
+        discord: "https://discord.gg/darqline",
+    };
 
     fn info<'a>(name: &'a str, mode: &'a str) -> QueryInfo<'a> {
         QueryInfo {
@@ -122,6 +209,7 @@ mod tests {
             max_players: 100,
             password: false,
             rotations: &[],
+            fields: NO_FIELDS,
         }
     }
 
@@ -142,9 +230,15 @@ mod tests {
             max_players: 2,
             password: true,
             rotations: &rotations,
+            fields: QueryFields {
+                map: &long,
+                language: &long,
+                website: &long,
+                discord: &long,
+            },
         };
         let nonce = [7u8; NONCE_LEN];
-        let answer = answer(&keys[3], &nonce, &info);
+        let answer = answer(&keys[3], &nonce, QUERY_REQUEST_LEN, &info);
         assert!(answer.len() <= QUERY_REQUEST_LEN, "{} bytes", answer.len());
 
         // After `flags`: the count, then for each statement the key before and its signature, oldest first.
@@ -156,7 +250,57 @@ mod tests {
         assert_eq!(tail[129..], rotations[2].signature);
 
         let none = QueryInfo { rotations: &[], ..info };
-        assert_eq!(super::answer(&keys[3], &nonce, &none).last(), Some(&0));
+        assert_eq!(
+            super::answer(&keys[3], &nonce, QUERY_REQUEST_LEN, &none).last(),
+            Some(&0)
+        );
+
+        // The longest answer of all: every field cut to its limit after the two rotations.
+        let long = "x".repeat(200);
+        let full = QueryInfo {
+            fields: QueryFields {
+                map: &long,
+                language: &long,
+                website: &long,
+                discord: &long,
+            },
+            ..info
+        };
+        let with_fields = super::answer(&keys[3], &nonce, QUERY_FIELDS_REQUEST_LEN, &full);
+        assert_eq!(
+            with_fields.len(),
+            answer.len() + 4 + MAP_TEXT_LEN + LANGUAGE_LEN + WEBSITE_LEN + DISCORD_LEN
+        );
+        assert!(
+            with_fields.len() <= QUERY_FIELDS_REQUEST_LEN,
+            "{} bytes",
+            with_fields.len()
+        );
+    }
+
+    #[test]
+    fn only_a_long_request_gets_the_listing_fields_after_the_rotations() {
+        let id = Identity::from_seed([1; 32]);
+        let nonce = [7u8; NONCE_LEN];
+        let filled = QueryInfo {
+            fields: FIELDS,
+            ..info("Friends", "Freeroam")
+        };
+        let short = answer(&id, &nonce, QUERY_FIELDS_REQUEST_LEN - 1, &filled);
+        assert_eq!(short.last(), Some(&0), "ends with the count of no rotations");
+        let long = answer(&id, &nonce, QUERY_FIELDS_REQUEST_LEN, &filled);
+        // The same answer up to the rotations, apart from the signature, which covers the whole body.
+        assert_eq!(long[..38], short[..38]);
+        assert_eq!(long[102..short.len()], short[102..]);
+        let mut tail = &long[short.len()..];
+        for expected in [FIELDS.map, FIELDS.language, FIELDS.website, FIELDS.discord] {
+            let n = tail[0] as usize;
+            assert_eq!(&tail[1..1 + n], expected.as_bytes());
+            tail = &tail[1 + n..];
+        }
+        assert!(tail.is_empty());
+        let empty = answer(&id, &nonce, QUERY_FIELDS_REQUEST_LEN, &info("Friends", "Freeroam"));
+        assert_eq!(empty[short.len()..], [0, 0, 0, 0], "four empty strings");
     }
 
     // The request and its answer the launcher's codec is checked against: seed 0x42..42, nonce 0x5A..5A.
@@ -173,8 +317,37 @@ mod tests {
             max_players: 100,
             password: true,
             rotations: &[],
+            fields: FIELDS,
         };
-        (request(nonce), answer(&Identity::from_seed([0x42; 32]), &nonce, &info))
+        (
+            request(nonce),
+            answer(&Identity::from_seed([0x42; 32]), &nonce, QUERY_REQUEST_LEN, &info),
+        )
+    }
+
+    // The same server asked with a request long enough for its listing fields.
+    fn fields_fixture_pair() -> (Vec<u8>, Vec<u8>) {
+        let nonce = [0x5A; NONCE_LEN];
+        let (_, short) = fixture_pair();
+        let info = QueryInfo {
+            server_version: "0.1.0-alpha.4",
+            minimum_client_version: "",
+            name: "DarqlineMP",
+            mode: "Freeroam",
+            players: 12,
+            max_players: 100,
+            password: true,
+            rotations: &[],
+            fields: FIELDS,
+        };
+        let long = answer(
+            &Identity::from_seed([0x42; 32]),
+            &nonce,
+            QUERY_FIELDS_REQUEST_LEN,
+            &info,
+        );
+        assert_eq!(long[102..short.len()], short[102..]);
+        (request_of(nonce, QUERY_FIELDS_REQUEST_LEN), long)
     }
 
     // The same answer from a server whose identity moved from the keys of seeds 0x40 and 0x41 to the one of 0x42.
@@ -193,8 +366,9 @@ mod tests {
             max_players: 100,
             password: true,
             rotations: &rotations,
+            fields: NO_FIELDS,
         };
-        answer(&keys[2], &[0x5A; NONCE_LEN], &info)
+        answer(&keys[2], &[0x5A; NONCE_LEN], QUERY_REQUEST_LEN, &info)
     }
 
     #[test]
@@ -204,6 +378,9 @@ mod tests {
         std::fs::write(format!("{FIX_DIR}/query_request.bin"), req).unwrap();
         std::fs::write(format!("{FIX_DIR}/query_answer.bin"), ans).unwrap();
         std::fs::write(format!("{FIX_DIR}/query_answer_rotated.bin"), rotated_fixture()).unwrap();
+        let (req, ans) = fields_fixture_pair();
+        std::fs::write(format!("{FIX_DIR}/query_request_fields.bin"), req).unwrap();
+        std::fs::write(format!("{FIX_DIR}/query_answer_fields.bin"), ans).unwrap();
     }
 
     #[test]
@@ -220,6 +397,15 @@ mod tests {
         assert_eq!(
             std::fs::read(format!("{FIX_DIR}/query_answer_rotated.bin")).expect("fixture"),
             rotated_fixture()
+        );
+        let (req, ans) = fields_fixture_pair();
+        assert_eq!(
+            std::fs::read(format!("{FIX_DIR}/query_request_fields.bin")).expect("fixture"),
+            req
+        );
+        assert_eq!(
+            std::fs::read(format!("{FIX_DIR}/query_answer_fields.bin")).expect("fixture"),
+            ans
         );
     }
 
@@ -245,7 +431,7 @@ mod tests {
         let id = Identity::from_seed([1; 32]);
         let nonce = [7u8; NONCE_LEN];
         let long = "N".repeat(200);
-        let ans = answer(&id, &nonce, &info(&long, &"M".repeat(200)));
+        let ans = answer(&id, &nonce, QUERY_REQUEST_LEN, &info(&long, &"M".repeat(200)));
         assert!(ans.len() <= QUERY_REQUEST_LEN, "{} bytes", ans.len());
         assert_eq!(ans[..6], [QUERY_PACKET_ID, b'D', b'Q', b'R', b'Y', QUERY_VERSION]);
         assert_eq!(ans[6..38], id.public_key());
@@ -264,6 +450,7 @@ mod tests {
         let ans = answer(
             &Identity::from_seed([1; 32]),
             &[0; NONCE_LEN],
+            QUERY_REQUEST_LEN,
             &info("Привет", "Freeroam"),
         );
         let body = &ans[102..];
@@ -293,6 +480,7 @@ mod tests {
         let ans = answer(
             &Identity::from_seed([1; 32]),
             &[0; NONCE_LEN],
+            QUERY_REQUEST_LEN,
             &info(&"ж".repeat(40), ""),
         );
         // The body after the signature: protocol_version, then the two version strings.
@@ -302,14 +490,73 @@ mod tests {
     }
 
     #[test]
-    fn mode_text_is_printable_and_short() {
-        assert!(valid_mode_text(""));
-        assert!(valid_mode_text("Freeroam / TDM"));
-        assert!(valid_mode_text(&"ж".repeat(16)));
-        assert!(!valid_mode_text(&"ж".repeat(17)));
-        assert!(!valid_mode_text(" Freeroam"));
-        assert!(!valid_mode_text("Free\nroam"));
-        assert!(!valid_mode_text("Free\u{200B}roam"));
+    fn a_text_field_is_printable_and_short() {
+        assert!(valid_text("", MODE_TEXT_LEN));
+        assert!(valid_text("Freeroam / TDM", MODE_TEXT_LEN));
+        assert!(valid_text(&"ж".repeat(16), MODE_TEXT_LEN));
+        assert!(!valid_text(&"ж".repeat(17), MODE_TEXT_LEN));
+        assert!(!valid_text(" Freeroam", MODE_TEXT_LEN));
+        assert!(!valid_text("Free\nroam", MODE_TEXT_LEN));
+        assert!(!valid_text("Free\u{200B}roam", MODE_TEXT_LEN));
+    }
+
+    #[test]
+    fn a_website_is_an_https_link_to_a_dns_name() {
+        for ok in [
+            "",
+            "https://example.org",
+            "https://www.example.org/",
+            "https://forum.example.co.uk:8443/t/rules?page=2#top",
+            "https://example.org/%D0%BF%D1%80%D0%B8",
+        ] {
+            assert!(valid_website(ok), "{ok}");
+        }
+        let long = format!("https://example.org/{}", "a".repeat(WEBSITE_LEN));
+        for bad in [
+            "example.org",
+            "http://example.org",
+            "https://",
+            "https://localhost",
+            "https://192.168.0.1",
+            "https://user:pass@example.org",
+            "https://example.org:0",
+            "https://example.org:99999",
+            "https://-example.org",
+            "https://exa mple.org",
+            "https://example.org/a b",
+            "https://example.org/<script>",
+            "https://example.org/\"",
+            "https://example.org/%",
+            "https://example.org/%4",
+            "https://example.org/%zz",
+            "https://пример.рф",
+            "javascript:alert(1)",
+            " https://example.org",
+            &long,
+        ] {
+            assert!(!valid_website(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_discord_link_is_an_invite() {
+        for ok in ["", "https://discord.gg/darqline", "https://discord.com/invite/Ab-12"] {
+            assert!(valid_discord(ok), "{ok}");
+        }
+        for bad in [
+            "discord.gg/darqline",
+            "http://discord.gg/darqline",
+            "https://discord.gg/",
+            "https://discord.gg/a",
+            "https://discord.gg/darqline/extra",
+            "https://discord.gg/darqline?x=1",
+            "https://discord.com/channels/1/2",
+            "https://discord.gg.example.org/darqline",
+            "https://example.org/darqline",
+            &format!("https://discord.gg/{}", "a".repeat(33)),
+        ] {
+            assert!(!valid_discord(bad), "{bad}");
+        }
     }
 
     #[test]

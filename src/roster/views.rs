@@ -5,7 +5,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use super::Roster;
+use super::{Roster, Vehicle};
 use crate::client_files::{ClientResource, game_models_named};
 use crate::event::{GameEvent, ViewActionEvent, ViewClosed, ViewReady};
 use crate::ids::{PlayerId, ViewId};
@@ -20,6 +20,15 @@ use crate::protocol::{
 use crate::send::Send;
 use crate::vehicle_models::{self, is_vehicle_model};
 use crate::vehicle_tuning::ModelTuning;
+
+/// A vehicle model of a running resource (ADR 0079): the game model it takes every rule from, its own tuning, how far it
+/// reaches from its origin in meters and the game model it replaces (ADR 0081).
+pub(super) struct ResourceVehicle {
+    base: u16,
+    tuning: Arc<ModelTuning>,
+    reach: f32,
+    replaces: Option<u16>,
+}
 use crate::views::{HudLayer, OpenView, ViewCloseReason, ViewFieldsError, ViewPage, ViewParams, read_fields};
 
 /// A player or an actor by id, with the base of the resource ped model it wears.
@@ -209,12 +218,31 @@ impl Roster {
 
     /// The game vehicle model the running resource vehicle model `model` (ADR 0079) takes every rule from.
     pub(crate) fn resource_vehicle_base(&self, model: u16) -> Option<u16> {
-        self.resource_vehicles.get(&model).map(|&(base, _)| base)
+        self.resource_vehicles.get(&model).map(|r| r.base)
+    }
+
+    /// The number and name of each running resource vehicle model.
+    pub(crate) fn resource_vehicle_models(&self) -> impl Iterator<Item = (u16, &str)> {
+        self.resource_models
+            .iter()
+            .filter(|(_, _, number)| self.resource_vehicles.contains_key(number))
+            .map(|(_, model, number)| (*number, model.as_str()))
     }
 
     /// The own tuning of the running resource vehicle model `model` (ADR 0079): its paintjobs and the frames parts go on.
     pub(crate) fn resource_vehicle_tuning(&self, model: u16) -> Option<&Arc<ModelTuning>> {
-        self.resource_vehicles.get(&model).map(|(_, tuning)| tuning)
+        self.resource_vehicles.get(&model).map(|r| &r.tuning)
+    }
+
+    /// How far vehicle `v` reaches from its origin, in meters: its game model's box, or the larger model a client may show
+    /// for it: its own resource model (ADR 0079) or a running replacement of its game model (ADR 0081).
+    pub(crate) fn vehicle_reach(&self, v: &Vehicle) -> f32 {
+        let game = vehicle_models::reach(v.model).unwrap_or(0.0);
+        self.resource_vehicles
+            .iter()
+            .filter(|&(&number, r)| number == v.look || r.replaces == Some(v.model))
+            .map(|(_, r)| r.reach)
+            .fold(game, f32::max)
     }
 
     /// The extras vehicles of `model` have: a running resource vehicle model's own frames (ADR 0079), else the game
@@ -502,7 +530,15 @@ impl Roster {
             self.resource_models.push((res.name.clone(), m.name.clone(), number));
             if is_vehicle_model(m.base) {
                 let tuning = m.tuning.clone().unwrap_or_default();
-                self.resource_vehicles.insert(number, (m.base, Arc::new(tuning)));
+                self.resource_vehicles.insert(
+                    number,
+                    ResourceVehicle {
+                        base: m.base,
+                        tuning: Arc::new(tuning),
+                        reach: m.reach,
+                        replaces: m.replaces,
+                    },
+                );
             } else if m.base <= MAX_PED_BASE {
                 self.resource_peds.insert(number, m.base);
             } else {
@@ -568,7 +604,9 @@ impl Roster {
             let Some(number) = self.resource_model(&res.name, &m.name) else {
                 continue;
             };
-            if !is_vehicle_model(m.base) && m.base > MAX_PED_BASE {
+            if let Some(own) = self.resource_vehicles.get_mut(&number) {
+                own.reach = m.reach;
+            } else if !is_vehicle_model(m.base) && m.base > MAX_PED_BASE {
                 self.objects.set_resource_model(
                     number,
                     Some(crate::objects::ResourceObjectModel {

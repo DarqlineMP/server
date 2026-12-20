@@ -1,6 +1,6 @@
 [package]
 name = "darqlinemp-server"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 edition = "2024"
 # The toolchain CI builds and tests on; raised on purpose, never guessed lower.
 rust-version = "1.96"
@@ -76,6 +76,12 @@ darqlinemp-voice = { version = "0.1", path = "voice" }
 # A game packet is handed from the socket's reader to the server loop without a copy.
 bytes            = "1"
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
+# Password hashes of other servers' account databases, which `dlmp.verify_legacy_password` checks and nothing makes:
+# bcrypt (Blowfish's expensive key schedule, its hash strings in bcrypt's Base64), Whirlpool and MD5.
+blowfish         = { version = "0.10", features = ["bcrypt"] }
+base64           = { version = "0.22", default-features = false }
+whirlpool        = { version = "0.11", default-features = false }
+md-5             = { version = "0.11", default-features = false }
 ring = "0.17"
 png = "0.18"
 intel_tex_2 = "0.5.0"

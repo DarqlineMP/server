@@ -142,7 +142,7 @@ dlmp.add_event_handler("actor_death", dlmp.resource_root, function(actor, killer
 end)
 
 dlmp.add_event_handler("player_damage", dlmp.root, function(victim, _, weapon, _, amount, actor)
-    if actor then
+    if actor and tostring(actor):find("^actor:") then
         announce(string.format("actor %d shot %s: weapon %d -%.1f", actor:id(), victim:name(), weapon, amount))
     end
 end)

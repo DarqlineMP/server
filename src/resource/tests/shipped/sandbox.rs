@@ -12,8 +12,8 @@ use crate::session::{Send, Session};
 use crate::test_support::{Harness, connect};
 
 // The sandbox's surface: every module's handlers and commands.
-const SANDBOX_EVENT_HANDLERS: usize = 65;
-const SANDBOX_COMMANDS: usize = 162;
+const SANDBOX_EVENT_HANDLERS: usize = 69;
+const SANDBOX_COMMANDS: usize = 181;
 
 #[test]
 fn rmb_removes_buildings_around_the_caller_and_off_brings_them_back() {
@@ -205,6 +205,38 @@ fn set_weapon_skill_rejects_invalid_input_without_a_snapshot() {
         !sends.iter().any(|s| matches!(s.packet, Outbound::PlayerSkills { .. })),
         "an invalid skill index broadcasts nothing"
     );
+}
+
+#[test]
+fn veh_and_weapon_take_a_name() {
+    let (mut h, _token) = world_with("sandbox");
+    let (_, sends) = run_command(&mut h, 0, "veh fire_truck");
+    assert!(reply_text(&sends).unwrap().ends_with("(model 407) spawned"));
+    let (_, sends) = run_command(&mut h, 0, "veh monster");
+    assert!(
+        reply_text(&sends)
+            .unwrap()
+            .starts_with("veh: 'monster' matches 3 vehicle models")
+    );
+    run_command(&mut h, 0, "weapon m4");
+    let (_, held) = run_command(&mut h, 0, "ammo 31");
+    assert!(reply_text(&held).unwrap().contains("weapon 31"));
+    let (_, sends) = run_command(&mut h, 0, "weapon goggles");
+    assert!(reply_text(&sends).unwrap().starts_with("'goggles' matches 2 weapons"));
+    // A name is one argument: a word after it is not taken for the default ammo or color, nor dropped.
+    for command in [
+        "weapon desert eagle 25",
+        "weapon colt 45 25",
+        "setammo desert eagle 25",
+        "takeweapon desert eagle",
+    ] {
+        let (_, sends) = run_command(&mut h, 0, command);
+        assert!(reply_text(&sends).unwrap().starts_with("usage: "), "{command}");
+    }
+    let (_, sends) = run_command(&mut h, 0, "veh baggage trailer");
+    assert!(reply_text(&sends).unwrap().starts_with("usage: /veh"));
+    let (_, sends) = run_command(&mut h, 0, "veh baggage_trailer_(covered)");
+    assert!(reply_text(&sends).unwrap().ends_with("(model 606) spawned"));
 }
 
 #[test]
@@ -569,6 +601,26 @@ fn command_carry_toggles_the_carry_pose() {
 }
 
 #[test]
+fn commands_of_the_items_urinate_and_cuff_toggle_their_special_actions() {
+    let (mut h, _token) = world_with("sandbox");
+    let gamemode_sees = |session: &mut Session| session.api().player(PlayerId(0)).expect("player").special_action;
+    for (command, action) in [
+        ("beer", SpecialAction::Beer),
+        ("smoke", SpecialAction::Smoke),
+        ("wine", SpecialAction::Wine),
+        ("sprunk", SpecialAction::Sprunk),
+        ("urinate", SpecialAction::Urinate),
+        ("cuff", SpecialAction::Cuffed),
+        ("cuff 0", SpecialAction::None),
+        ("cuff P127.0.0", SpecialAction::Cuffed),
+        ("cuff nobody", SpecialAction::Cuffed),
+    ] {
+        run_command(&mut h, 0, command);
+        assert_eq!(gamemode_sees(&mut h.session), action, "/{command}");
+    }
+}
+
+#[test]
 fn command_skin_sets_appearance_and_defaults_variant() {
     let (mut h, _token) = world_with("sandbox");
 
@@ -647,6 +699,33 @@ fn command_time_and_weather_against_the_sender() {
         matches!(sends[0].packet, Outbound::ServerMessage { .. }),
         "missing arg usage reply"
     );
+
+    let (_, sends) = run_command(&mut h, 0, "weather world 3");
+    assert!(sends.is_empty(), "the sender keeps its own weather: {sends:?}");
+    let (_, sends) = run_command(&mut h, 0, "weather reset");
+    assert!(
+        matches!(sends[0].packet, Outbound::SetWeather { weather: 3, .. }),
+        "/weather reset -> the world weather"
+    );
+    let (_, sends) = run_command(&mut h, 0, "time reset");
+    assert!(
+        matches!(
+            sends[0].packet,
+            Outbound::SetTime {
+                hours: 12,
+                minutes: 0,
+                ..
+            }
+        ),
+        "/time reset -> the world clock"
+    );
+    for (command, reply) in [
+        ("weather", "weather 3, world weather 3"),
+        ("time", "time 12:00, world clock 12:00"),
+    ] {
+        let (_, sends) = run_command(&mut h, 0, command);
+        assert_eq!(reply_text(&sends).as_deref(), Some(reply), "/{command}");
+    }
 }
 
 #[test]
@@ -704,6 +783,7 @@ fn mystats_counts_kills_and_deaths_from_the_death_context() {
             player: PlayerId(1),
             killer: Some(PlayerId(0)),
             actor: None,
+            world_weapon: None,
             weapon: 24,
             body_part: 3,
         })

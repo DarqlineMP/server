@@ -3,3 +3,6 @@ type = "gamemode"
 
 [server]
 scripts = ["server.lua"]
+# What roles in server.toml grant as "map_editor:<right>": opening and ending another player's editing session from the
+# console, and editing maps in a session of one's own (`/edit <map>`).
+rights = ["sessions", "edit"]

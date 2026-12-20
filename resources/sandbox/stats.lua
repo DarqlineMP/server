@@ -52,7 +52,9 @@ end)
 dlmp.add_command_handler("where", function(player)
     local x, y, z = player:position()
     if x then
-        player:send_message(string.format("pos: %.1f, %.1f, %.1f", x, y, z))
+        local district, city = dlmp.zone_name(x, y, z)
+        local zone = district and string.format(" (%s, %s)", district, city) or ""
+        player:send_message(string.format("pos: %.1f, %.1f, %.1f%s", x, y, z, zone))
     end
     return true
 end)

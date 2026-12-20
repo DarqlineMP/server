@@ -90,16 +90,18 @@ impl Roster {
     pub(crate) fn is_pickup_streamed(&self, player_id: u32, pickup_id: u32) -> bool {
         self.clients
             .by_id(player_id)
-            .is_some_and(|c| c.player.streamed.contains(&pickup_id))
+            .is_some_and(|c| c.player.streamed.contains_key(&pickup_id))
     }
 
-    /// Live scope check on top of `is_pickup_streamed`: a hide that couldn't be queued leaves a foreign pickup in
-    /// `streamed`, so the scope is re-derived from live state.
-    pub(crate) fn pickup_scope_matches(&self, player_id: u32, pickup_id: u32) -> bool {
+    /// Live check on top of `is_pickup_streamed`: a hide that couldn't be queued leaves a foreign or hidden pickup in
+    /// `streamed`, so the scope and the visibility are re-derived from live state.
+    pub(crate) fn pickup_shown_live(&self, player_id: u32, pickup_id: u32) -> bool {
         let Some(scope) = self.clients.by_id(player_id).map(|c| c.player.scope) else {
             return false;
         };
-        self.pickups.iter().any(|p| p.id == pickup_id && p.scope == scope)
+        self.pickups
+            .iter()
+            .any(|p| p.id == pickup_id && p.shown_to(player_id, scope))
     }
 
     /// Accepts a `ClientCommand`, and `VehicleEnter`/`VehicleExit`: in-order flag, ack and sender id.
@@ -127,7 +129,7 @@ impl Roster {
         // `deliver` (= broadcast PlayerWasted) requires BOTH the next in-order reliable event AND a fresh death
         // commit (ADR 0017; the health ledger can commit a death too, ADR 0045), so a duplicate/spurious report or
         // one for an already-dead player commits nothing and is not re-broadcast. The ack is always returned.
-        let deliver = in_order && c.player.commit_death(now);
+        let deliver = in_order && c.player.commit_reported_death(now);
         Some(DeathDelivery {
             deliver,
             ack,
@@ -162,6 +164,10 @@ impl Roster {
         c.shown_elements.note_sea_acks(|event| c.reliable.acked(event), now);
         c.shown_elements.note_gravity_acks(|event| c.reliable.acked(event), now);
         c.player.vitals.note_acks(|event| c.reliable.acked(event), now);
+        c.player.damage_proof.note_acks(|event| c.reliable.acked(event), now);
+        c.player
+            .vehicle_proof_removals
+            .note_acks(|event| c.reliable.acked(event), now);
         c.player
             .multiplier_delivery
             .note_acks(|event| c.reliable.acked(event), now);

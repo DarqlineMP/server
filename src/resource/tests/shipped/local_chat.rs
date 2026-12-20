@@ -9,9 +9,9 @@ use crate::protocol::{Frame, Inbound, Outbound};
 use crate::sdk::PlayerId;
 use crate::session::Send;
 use crate::spawn::SpawnPoint;
-use crate::test_support::{Harness, connect};
+use crate::test_support::{Harness, TempDir, connect};
 
-// The resource's distances: the default voice distance, a quarter of it and twice it.
+// The resource's distances by default: the default voice distance, a quarter of it and twice it.
 const SAY: f32 = 40.0;
 const WHISPER: f32 = 10.0;
 const SHOUT: f32 = 80.0;
@@ -139,6 +139,37 @@ fn a_whisper_carries_less_a_shout_more_and_global_chat_reaches_everyone() {
         (peers(&[1, 2, 3, 4, 5, 6, 7]), Some("[global] anyone".into()))
     );
     assert!(bubbles(&sends).is_empty(), "global chat shows no bubble");
+}
+
+#[test]
+fn the_operator_s_say_distance_sets_every_distance_from_the_next_start() {
+    let mut h = crowd();
+    let root = TempDir::new("local-chat-settings");
+    std::fs::create_dir_all(&root.0).expect("dir");
+    let config = root.0.join("server.toml");
+    std::fs::write(&config, "[resources.settings.local_chat]\nsay_distance = 24\n").expect("config");
+    h.host.set_settings_file(config);
+    let id = h.host.resource_id("local_chat").expect("running");
+    let (reloaded, _) = h.run_in_dispatch(|h| h.reload_resource(id));
+    reloaded.expect("reloads with the operator's distance");
+
+    // 24 m reaches the player at 5 m, not the one at 30; a whisper 6 m, a shout 48 m.
+    for (line, heard, distance) in [
+        ("hello", &[1, 2][..], 24.0),
+        ("/w psst", &[1, 2], 6.0),
+        ("/s hey", &[1, 2, 3], 48.0),
+    ] {
+        let (_, sends) = match line.strip_prefix('/') {
+            Some(command) => run_command(&mut h, 0, command),
+            None => run_chat(&mut h, 0, line),
+        };
+        assert_eq!(chat_lines(&sends).0, peers(heard), "{line}");
+        let shown = bubbles(&sends);
+        assert!(
+            !shown.is_empty() && shown.iter().all(|(_, d, _)| *d == distance),
+            "{line}: {shown:?}"
+        );
+    }
 }
 
 #[test]

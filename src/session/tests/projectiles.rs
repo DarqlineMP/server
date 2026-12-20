@@ -464,6 +464,269 @@ fn a_server_explosion_in_another_world_credits_nobody_here() {
     );
 }
 
+// --- server projectiles --------------------------------------------------------------------------------
+
+fn gamemode_launch(weapon: u32, pos: [f32; 3], direction: Option<[f32; 3]>, speed: Option<f32>) -> ProjectileSpec {
+    ProjectileSpec {
+        weapon,
+        pos,
+        direction,
+        speed,
+        target: None,
+    }
+}
+
+type Launched = (
+    SocketAddr,
+    u8,
+    [f32; 3],
+    [f32; 3],
+    Option<(u32, u32)>,
+    Option<(u32, u8)>,
+);
+
+// Recipient, weapon, velocity, orientation, creator and target of each CreateProjectile in `sends`.
+fn launched(sends: &[Send]) -> Vec<Launched> {
+    sends
+        .iter()
+        .filter_map(|s| match s.packet {
+            Outbound::CreateProjectile {
+                weapon,
+                velocity,
+                forward,
+                creator,
+                target,
+                ..
+            } => Some((s.to[0], weapon, velocity, forward, creator, target)),
+            _ => None,
+        })
+        .collect()
+}
+
+// A vehicle at `pos`, in the main world.
+fn vehicle_at(s: &mut Session, pos: [f32; 3]) -> VehicleId {
+    s.api()
+        .add_vehicle(crate::vehicles::VehicleSpec {
+            model: 411,
+            pos,
+            heading: 0.0,
+            colors: [1, 1],
+            clockwise: true,
+            variant: None,
+            dirt: None,
+            damage_proof: false,
+        })
+        .expect("valid vehicle")
+        .0
+}
+
+#[test]
+fn a_server_projectile_reaches_the_spawned_players_of_its_world_as_launched() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    let tok1 = join(&mut s, addr(2)).token; // id 1
+    s.api().set_virtual_world(PlayerId(1), 1).expect("move id 1 away");
+    // A rocket starts at the game's launch speed, 20 m/s, along its unit direction.
+    let rocket = gamemode_launch(19, [1.0, 2.0, 30.0], Some([0.0, 3.0, 0.0]), None);
+    let sends = s
+        .api()
+        .create_projectile(rocket, EffectScope::default(), None)
+        .expect("launch");
+    assert_eq!(
+        launched(&sends),
+        vec![(addr(1), 19, [0.0, 0.4, 0.0], [0.0, 1.0, 0.0], None, None)]
+    );
+    // A grenade with no direction or speed drops where it is, and only a rocket is oriented.
+    let grenade = gamemode_launch(16, [1.0, 2.0, 30.0], None, None);
+    let sends = s
+        .api()
+        .create_projectile(grenade, EffectScope::default(), None)
+        .expect("drop");
+    assert_eq!(launched(&sends), vec![(addr(1), 16, [0.0; 3], [0.0; 3], None, None)]);
+    let thrown = gamemode_launch(18, [1.0, 2.0, 30.0], Some([0.0, 0.0, -2.0]), Some(10.0));
+    let sends = s
+        .api()
+        .create_projectile(thrown, EffectScope::default(), None)
+        .expect("throw");
+    assert_eq!(
+        launched(&sends),
+        vec![(addr(1), 18, [0.0, 0.0, -0.2], [0.0; 3], None, None)]
+    );
+    // A creator's projectile is in its world unless told otherwise.
+    let sends = s
+        .api()
+        .create_projectile(grenade, EffectScope::default(), Some(PlayerId(1)))
+        .expect("the creator's world");
+    assert_eq!(
+        launched(&sends),
+        vec![(addr(2), 16, [0.0; 3], [0.0; 3], Some((1, gen_of(tok1))), None)]
+    );
+}
+
+#[test]
+fn a_server_projectile_is_refused_unless_the_game_launches_it_so() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    join(&mut s, addr(2)); // id 1
+    let none = EffectScope::default();
+    let pos = [1.0, 2.0, 30.0];
+    let up = Some([0.0, 0.0, 1.0]);
+    let car = vehicle_at(&mut s, pos);
+    let mut api = s.api();
+    assert_eq!(
+        api.create_projectile(gamemode_launch(39, pos, None, None), none, None),
+        Err(ApiError::InvalidProjectileType(39)),
+        "a satchel goes off by its thrower's detonator only"
+    );
+    assert_eq!(
+        api.create_projectile(gamemode_launch(24, pos, None, None), none, None),
+        Err(ApiError::InvalidProjectileType(24))
+    );
+    assert_eq!(
+        api.create_projectile(gamemode_launch(19, pos, None, None), none, None),
+        Err(ApiError::InvalidProjectileDirection),
+        "a rocket needs a direction"
+    );
+    assert_eq!(
+        api.create_projectile(gamemode_launch(16, pos, Some([0.0; 3]), None), none, None),
+        Err(ApiError::InvalidProjectileDirection)
+    );
+    assert_eq!(
+        api.create_projectile(gamemode_launch(19, pos, up, Some(251.0)), none, None),
+        Err(ApiError::InvalidProjectileSpeed(251.0))
+    );
+    assert_eq!(
+        api.create_projectile(gamemode_launch(19, pos, up, Some(-1.0)), none, None),
+        Err(ApiError::InvalidProjectileSpeed(-1.0))
+    );
+    assert_eq!(
+        api.create_projectile(gamemode_launch(16, [f32::NAN, 0.0, 0.0], None, None), none, None),
+        Err(ApiError::InvalidProjectilePosition)
+    );
+    let homing = |weapon, target| ProjectileSpec {
+        target: Some(target),
+        ..gamemode_launch(weapon, pos, up, None)
+    };
+    assert_eq!(
+        api.create_projectile(homing(19, car), none, None),
+        Err(ApiError::ProjectileTargetNotHoming(19))
+    );
+    assert_eq!(
+        api.create_projectile(homing(20, VehicleId(999)), none, None),
+        Err(ApiError::VehicleNotFound(VehicleId(999)))
+    );
+    let other = WorldScope {
+        virtual_world: 1,
+        interior: 0,
+    };
+    assert_eq!(
+        api.create_projectile(homing(20, car), other.into(), None),
+        Err(ApiError::TargetInOtherWorld(car))
+    );
+    assert!(api.create_projectile(homing(20, car), none, None).is_ok());
+    assert_eq!(
+        api.create_projectile(gamemode_launch(16, pos, None, None), other.into(), Some(PlayerId(0))),
+        Err(ApiError::PlayerInOtherWorld(PlayerId(0)))
+    );
+}
+
+#[test]
+fn a_server_projectile_credits_its_creator_with_what_it_blows_up_near_its_flight() {
+    let mut s = session();
+    let (atk, _) = area_pair(&mut s, 16, 1); // both at [1, 2, 3]
+    // Nobody is credited with a projectile that has no creator: its damage is environmental.
+    s.api()
+        .create_projectile(
+            gamemode_launch(16, [3.0, 2.0, 3.0], None, None),
+            EffectScope::default(),
+            None,
+        )
+        .expect("nobody's grenade");
+    assert!(!area_report(&mut s, gen_of(atk), 1, 51));
+    s.handle(env_report(2, 51), addr(2));
+    assert_eq!(s.last_damage_seq(&addr(2)), 2, "environmental damage");
+    // A grenade dropped 100 m away never reaches the victim.
+    s.api()
+        .create_projectile(
+            gamemode_launch(16, [101.0, 2.0, 3.0], None, None),
+            EffectScope::default(),
+            Some(PlayerId(0)),
+        )
+        .expect("far grenade");
+    assert!(!area_report(&mut s, gen_of(atk), 3, 51));
+    // A rocket from 400 m at 250 m/s flies to it within its fuse.
+    let rocket = gamemode_launch(19, [401.0, 2.0, 3.0], Some([-1.0, 0.0, 0.0]), Some(250.0));
+    s.api()
+        .create_projectile(rocket, EffectScope::default(), Some(PlayerId(0)))
+        .expect("fast rocket");
+    assert!(area_report(&mut s, gen_of(atk), 4, 51));
+    assert!(area_report(&mut s, gen_of(atk), 5, 37), "its fire");
+    let damages = drain!(s, Damage);
+    let credited: Vec<_> = damages.iter().map(|d| (d.attacker, d.weapon)).collect();
+    assert_eq!(
+        credited,
+        vec![(None, 51), (Some(PlayerId(0)), 19), (Some(PlayerId(0)), 19)],
+        "the projectile's own weapon, the environment's cause without a creator"
+    );
+}
+
+#[test]
+fn a_server_heat_seeking_rocket_credits_its_creator_near_its_target_wherever_it_flew() {
+    let mut s = session();
+    let (atk, _) = area_pair(&mut s, 16, 1);
+    let car = vehicle_at(&mut s, test_frame().pos);
+    let spec = ProjectileSpec {
+        target: Some(car),
+        ..gamemode_launch(20, [1001.0, 2.0, 3.0], Some([-1.0, 0.0, 0.0]), None)
+    };
+    s.api()
+        .create_projectile(spec, EffectScope::default(), Some(PlayerId(0)))
+        .expect("lock-on");
+    assert!(area_report(&mut s, gen_of(atk), 1, 51));
+    assert_eq!(drain!(s, Damage)[0].weapon, 20);
+}
+
+#[test]
+fn a_server_bomb_credits_its_creator_in_the_column_below_its_launch() {
+    let mut s = session();
+    let (atk, _) = area_pair(&mut s, 16, 1);
+    s.api()
+        .create_projectile(
+            gamemode_launch(21, [201.0, 2.0, 800.0], None, None),
+            EffectScope::default(),
+            Some(PlayerId(0)),
+        )
+        .expect("a bomb beside the victim");
+    assert!(!area_report(&mut s, gen_of(atk), 1, 51));
+    s.api()
+        .create_projectile(
+            gamemode_launch(21, [1.0, 2.0, 800.0], None, None),
+            EffectScope::default(),
+            Some(PlayerId(0)),
+        )
+        .expect("a bomb above the victim");
+    s.advance(Duration::from_secs(10));
+    assert!(area_report(&mut s, gen_of(atk), 2, 51), "it falls for long");
+    assert_eq!(drain!(s, Damage)[0].weapon, 21);
+}
+
+#[test]
+fn a_server_projectile_that_does_not_hurt_leaves_no_cause() {
+    let mut s = session();
+    let (atk, _) = area_pair(&mut s, 16, 1);
+    for weapon in [17, 58] {
+        s.api()
+            .create_projectile(
+                gamemode_launch(weapon, [3.0, 2.0, 3.0], None, None),
+                EffectScope::default(),
+                Some(PlayerId(0)),
+            )
+            .expect("launch");
+    }
+    assert!(!area_report(&mut s, gen_of(atk), 1, 51));
+    assert!(!area_report(&mut s, gen_of(atk), 2, 37));
+}
+
 #[test]
 fn a_server_fire_reaches_the_spawned_players_of_its_world_only() {
     let mut s = session();
@@ -1318,6 +1581,24 @@ fn a_held_continuous_weapon_runs_dry_even_with_a_frozen_counter() {
     }
     assert_eq!(total(&mut s), 0);
     assert_eq!(relayed_frame(&sends).keys & KEY_FIRE, 0);
+}
+
+#[test]
+fn a_cuffed_player_fires_no_continuous_weapon() {
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    s.api().give_weapon(PlayerId(0), 37, 20, true).expect("give"); // rev 1
+    s.api()
+        .set_special_action(PlayerId(0), SpecialAction::Cuffed)
+        .expect("cuffed");
+    let mut f = test_frame();
+    (f.weapon, f.clip, f.total, f.weapon_rev, f.keys) = (37, 20, 20, 1, KEY_FIRE);
+    for seq in 1..=5 {
+        s.handle(Inbound::PlayerSync { seq, frame: f }, addr(1));
+        s.advance(Duration::from_millis(250));
+    }
+    let total = s.api().player(PlayerId(0)).unwrap().weapon(37).unwrap().total_ammo;
+    assert_eq!(total, 20, "no fire is spent or credited");
 }
 
 #[test]

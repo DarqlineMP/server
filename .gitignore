@@ -1,7 +1,9 @@
 /target/
-# Written next to resources/ at run time: the ban list, the server's key files and the resource storage.
+# Written next to resources/ at run time: the ban list, the role list, the server's key files and the resource storage.
 /bans.toml
 /bans.toml.tmp
+/roles.toml
+/roles.toml.tmp
 /server_identity.key
 /server_identity.key.tmp
 /server_identity.key.old

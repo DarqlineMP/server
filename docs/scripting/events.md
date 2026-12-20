@@ -15,7 +15,7 @@ dlmp.remove_event_handler(event, element, fn)    -- true | nil, err
 
 | Argument | Contract |
 |---|---|
-| `event` | A built-in event name. The names and the arguments of each event are listed at `dlmp.add_event_handler` in [`dlmp.lua`](../../resources/.types/dlmp.lua). An unknown name returns `nil, err`. Resources cannot declare events of their own; they talk to each other through [exports](resources.md#calling-other-resources). |
+| `event` | A built-in event name, or `"<resource>:<event>"` for an [event between resources](#events-between-resources). The built-in names and the arguments of each event are listed at `dlmp.add_event_handler` in [`dlmp.lua`](../../resources/.types/dlmp.lua). An unknown name returns `nil, err`. |
 | `element` | An `Element`: `dlmp.root`, `dlmp.resource`, `dlmp.resource_root`, or a `dlmp.source` kept from an earlier event. Any other value, a `Player` or `Vehicle` handle included, raises an error. |
 | `fn` | The handler. The same `event`, `element` and `fn` registered twice by one resource returns `nil, err`, and so does removing a handler that is not registered. |
 | `opts.propagate` | `true` by default: the handler also fires for events whose source lies below `element` in the [element tree](elements.md#the-element-tree). `false`: only for events sourced at `element` itself. |
@@ -40,6 +40,7 @@ Every event has a source element; the source decides which handlers hear it.
 | the voice channel | `voice_channel_join`, `voice_channel_leave` |
 | the object | `object_move_end` |
 | the edited element, or the editing resource's `resource_root` | `entity_select`, `entity_edit`, `edit_end` of an edit session |
+| the raising resource's `resource_root` | [events between resources](#events-between-resources) |
 
 Players hang under the root, created elements under their resource's `dlmp.resource_root`. So `dlmp.root` hears
 everything, `dlmp.resource_root` hears the events of the resource's own elements and its own `resource_start` and
@@ -128,6 +129,61 @@ end)
 
 The return value of every other event is ignored.
 
+### Events between resources
+
+A resource announces its own news, such as a player signing in, with events that any resource depending on it can
+handle; the raising resource does not know who listens ([ADR 0129](../adr/0129-events-between-resources.md)). A
+resource that needs an answer calls an [export](resources.md#calling-other-resources) instead.
+
+```toml
+# accounts/resource.toml
+[server]
+scripts = ["server.lua"]
+events = ["login", "logout"]
+```
+
+```lua
+-- accounts/server.lua
+dlmp.trigger_event("login", player:id(), account)
+```
+
+```lua
+-- a resource with dependencies = ["accounts"]
+dlmp.add_event_handler("accounts:login", dlmp.root, function(player_id, account)
+    print(("player %d signed in as account %d"):format(player_id, account))
+end)
+```
+
+- `[server] events` lists the events a resource raises. `dlmp.trigger_event(event, ...)` raises one of them by its
+  short name; a name the resource does not list raises an error. No other resource can raise them.
+- The full name is `"<resource>:<event>"`. A resource subscribes to its own events and to those of the resources in its
+  `[server] dependencies`; any other name returns `nil, err`, and so does an event the running publisher does not list.
+  While the publisher is not running, only the form of the name is checked.
+- The source is the raising resource's `dlmp.resource_root`, so `dlmp.root` handlers hear it. A handler on a
+  subscriber's own `dlmp.resource_root` does not.
+- The handlers run inside `dlmp.trigger_event`, before it returns, by priority and then in registration order across
+  all resources. `dlmp.event_name` is the full name and `dlmp.this_resource` the resource whose handler runs.
+- Arguments are copied to each handler as plain data, by the rules of
+  [exports](resources.md#calling-other-resources): a player crosses as its `id()`. A function, a handle or a cyclic table
+  raises an error in the raising resource, and no handler runs.
+- Return values are ignored and nothing can refuse the event; `dlmp.trigger_event` returns nothing.
+- An error or a timeout in a handler is logged, and the other handlers still run. The handlers' time counts against the
+  raising callback's [time limit](errors-and-sandbox.md#time-limit): once that runs out, `dlmp.trigger_event` raises
+  the time-limit error and the remaining handlers do not run.
+- While the handlers of the raising resource's `resource_stop` run (its own, and other resources' handlers on
+  `dlmp.root`, which may call its exports), `dlmp.trigger_event` only queues the event: the handlers run after the last
+  of them returns, each on its own time limit, before the resource's entities are removed and before
+  the players of a stopping auth resource are disconnected. So a resource that announces a logout for each player when
+  it stops reaches every subscriber. A stop queues at most 4096 events with 64 MiB of arguments together.
+- Events raised from handlers and export calls nest at most 16 deep together; past that, `dlmp.trigger_event` raises
+  an error.
+- A subscription belongs to the subscriber and goes with its stop or reload. It names the event, not a run of the
+  publisher, so it hears the publisher again after the publisher's reload. Nothing is kept for later while the
+  publisher is down. A handler on the publisher's `dlmp.resource_root`, kept from `dlmp.source`, hears only that run
+  of the publisher: a reload gives it a new resource root.
+- These events are not part of the game's [event stream](#delivery-order): what the handlers cause in the game is
+  raised after the current game event, as always.
+
 ## Commands
 
 ### Player commands
@@ -150,6 +206,12 @@ dlmp.remove_command_handler(name, fn)     -- true | nil, err
   returns `true` consumes the command and the rest do not run. A handler that returns anything else, or raises an error
   (logged), lets the next one run.
 - A command no handler consumes gets the answer `Unknown command: /<name>`. A bare `/` is ignored.
+- The server holds `rcon`: `/rcon <line>` runs a console line in the player's name
+  ([The console from the game](../server/roles.md#the-console-from-the-game)). No handler sees it, and registering
+  `rcon` in any case returns `nil, err`.
+- A command is a request of the player: in each handler, and in the tasks it starts, `dlmp.issuer()` returns the player
+  ([Issuers](../server/roles.md#issuers)). Answers to dialogs and menus, actions of views and HUD pages and
+  `player_action` are requests too.
 
 ```lua
 dlmp.add_command_handler("heal", function(player, amount)
@@ -164,17 +226,26 @@ end)
 ### Console commands
 
 ```lua
-dlmp.add_console_command(name, fn) -- true | nil, err
+dlmp.add_console_command(name, fn, opts) -- true | nil, err
 ```
 
-A console command is a line of the server console, for what only the operator may do.
+A console command is a line of the server console, for the local console, the operators of the
+[remote console](../server/remote-console.md) and players who run it from the game with
+[`/rcon`](../server/roles.md#the-console-from-the-game).
 
 - `name` follows the rules of player commands and matches exactly. One resource holds a name: a name that any resource
   already holds returns `nil, err`.
 - The server's own console commands are `resource`, `perf`, `help`, `status`, `uptime`, `version`, `sver`, `shutdown`,
-  `players` and `password`. Registering one of these names returns `nil, err`, and no resource sees their lines.
+  `players`, `password` and `role`. Registering one of these names returns `nil, err`, and no resource sees their lines.
+- `opts.right` names the right, one of the resource's `[server] rights`, that lets an operator or a player run the
+  command; a right the resource does not declare returns `nil, err`. A command without a right runs only for the local console and for
+  holders of `"*"` ([Roles and rights](../server/roles.md#in-resources)).
 - The handler gets the words after the name, each a string, and no player. `print` writes its answer to the server
-  log. An error is logged.
+  log, and to the remote operator or the player who sent the line. An error is logged.
+- `dlmp.issuer()` returns the issuer of the line, the local console, the operator or the player, in the handler and in
+  the tasks the handler starts, for 60 seconds after the line; `nil` anywhere else. Its `has_right` lets a command check finer
+  rights for some of its arguments, such as a permanent ban. Kept anywhere else, such as in a table a timer reads
+  later, the issuer raises an error on every call ([Issuers](../server/roles.md#issuers)).
 - A line that neither the server nor a resource holds is logged as an unknown command.
 - There is no remove function: a console command goes with its resource's stop.
 
@@ -215,7 +286,7 @@ end)
   it, so the same handler serves the login form and a signed-in player's account settings.
 - Answer with `request:reply(ok, fields)`: up to 8 strings of up to 512 bytes. A reply after the page cancelled, after
   the time limit or after the connection left returns `nil, err`.
-- `dlmp.hash_password` and `dlmp.verify_password` call back later. By then the connection may have left and another
+- `dlmp.hash_password`, `dlmp.verify_password` and `dlmp.verify_legacy_password` call back later. By then the connection may have left and another
   one may hold its id: change your own state only after `request:reply` succeeded, or check that the state you
   captured is still the one stored under that id.
 
@@ -224,6 +295,7 @@ The server gives the resource what it needs to keep logins safe:
 | Function | Purpose |
 |---|---|
 | `dlmp.hash_password(password, callback)`, `dlmp.verify_password(password, hash, callback)` | Store an Argon2id hash with its own salt, never the password. Both run off the server loop and answer through the callback. |
+| `dlmp.verify_legacy_password(password, legacy, callback)` | Check a password against the hash another server stored, to move its accounts without a password reset: [Move accounts from another server](../guides/storage.md#move-accounts-from-another-server). |
 | `dlmp.totp_secret()`, `dlmp.totp_verify(secret, code, after_step)` | Codes of an authenticator app. Store the returned step and pass it back, and each code works once. |
 | `dlmp.seal(text)`, `dlmp.unseal(sealed)` | Encrypt what the storage holds, such as an authenticator secret, with a key that stays in `server_secrets.key`. |
 | `dlmp.random_token(bytes)` | Recovery codes and other values nobody may guess. Delete a recovery code when it is used. |
@@ -238,6 +310,11 @@ step, and recovery codes.
 local timer = dlmp.set_timer(delay_ms, repeats, fn, ...)
 timer:cancel()
 timer:is_active()
+timer:remaining_ms()
+timer:pause()
+timer:resume()
+timer:is_paused()
+timer:reset()
 ```
 
 - `delay_ms` is raised to at least 50. `repeats` is the number of runs; `0` repeats until cancelled.
@@ -246,8 +323,11 @@ timer:is_active()
   resource started in. It runs from the server's main loop. A timer that fell behind runs once and is next due one
   `delay_ms` after that run: missed runs are not made up.
 - An error in `fn` is logged; a repeating timer keeps running.
+- `pause()` stops the countdown and keeps the time left; `resume()` counts it down again from the current step. A
+  paused timer stays active, and `remaining_ms()` returns the time it has left. `reset()` starts the countdown again
+  from the full `delay_ms`, also on a paused timer, which stays paused; the runs left stay as they were.
 - After its last run, after `cancel()` and after its resource's stop, `is_active()` is `false` and the timer never runs
-  again. `cancel()` on such a timer does nothing.
+  again. `cancel()` on such a timer does nothing; `pause()`, `resume()` and `reset()` return `nil, err`.
 - A timer is not an element: it raises no events, and while it runs `dlmp.event_name` and `dlmp.source` are `nil`.
 
 ```lua
@@ -259,6 +339,24 @@ timer = dlmp.set_timer(1000, 0, function()
     if countdown == 0 then
         timer:cancel()
     end
+end)
+```
+
+### Waiting in a task
+
+Inside a [`dlmp.async`](../../resources/.types/dlmp.lua#dlmp.async) task,
+[`dlmp.sleep(ms)`](../../resources/.types/dlmp.lua#dlmp.sleep) suspends the task for `ms` milliseconds, at least 50,
+counted from the current step, so a sequence of steps reads top to bottom instead of as a chain of timers. The server
+resumes the task when the time comes, as a callback of its own: the world may have changed meanwhile, so check again
+what the task relies on. The stop of the resource drops the task. Outside a task `dlmp.sleep` raises.
+
+```lua
+dlmp.async(function()
+    for n = 3, 1, -1 do
+        dlmp.show_announcement(dlmp.root, { title = tostring(n), duration_ms = 900 })
+        dlmp.sleep(1000)
+    end
+    dlmp.show_announcement(dlmp.root, { title = "Go!", duration_ms = 1500 })
 end)
 ```
 

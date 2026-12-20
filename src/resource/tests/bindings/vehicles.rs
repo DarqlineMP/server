@@ -113,6 +113,59 @@ fn a_dirt_level_is_given_set_and_read_from_lua() {
 }
 
 #[test]
+fn damage_proofing_is_given_set_and_read_from_lua() {
+    let mut h = Harness::new();
+    let script = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                local v = assert(dlmp.create_vehicle({ model = 414, x = 1.0, y = 2.0, z = 3.0, damage_proof = true }))
+                assert(v:is_damage_proof() == true)
+                local plain = assert(dlmp.create_vehicle({ model = 414, x = 1.0, y = 2.0, z = 3.0 }))
+                assert(plain:is_damage_proof() == false)
+                assert(dlmp.set_vehicle_damage_proof(v, false))
+                assert(v:is_damage_proof() == false)
+                assert(dlmp.set_vehicle_damage_proof(plain, true))
+                assert(plain:is_damage_proof() == true)
+                probe("ok")
+            end)
+        "#;
+    let (_id, log) = start_with_probe(&mut h, "damage_proof", script);
+    assert_eq!(*log.borrow(), vec!["ok"]);
+}
+
+#[test]
+fn a_respawn_delay_and_point_are_given_set_and_read_from_lua() {
+    let mut h = Harness::new();
+    let script = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                local v = assert(dlmp.create_vehicle({ model = 414, x = 1.0, y = 2.0, z = 3.0, heading = 90,
+                    respawn_delay = 30 }))
+                assert(v:respawn_delay() == 30 and v:respawn_in() == nil)
+                local x, y, z, heading = v:respawn_point()
+                assert(x == 1 and y == 2 and z == 3 and heading == 90)
+                assert(dlmp.set_vehicle_respawn_point(v, 10.0, 20.0, 30.0))
+                x, y, z, heading = v:respawn_point()
+                assert(x == 10 and y == 20 and z == 30 and heading == 0)
+                assert(v:position() == 1, "the vehicle stays where it is")
+                assert(dlmp.set_vehicle_respawn_delay(v, 0))
+                assert(v:respawn_delay() == 0)
+                local plain = assert(dlmp.create_vehicle({ model = 414, x = 1.0, y = 2.0, z = 3.0 }))
+                assert(plain:respawn_delay() == 0)
+                local no, why = dlmp.set_vehicle_respawn_delay(v, 86401)
+                assert(no == nil and why:find("respawn delay 86401"), why)
+                local count = #dlmp.vehicles()
+                no, why = dlmp.create_vehicle({ model = 414, x = 1.0, y = 2.0, z = 3.0, respawn_delay = 86401 })
+                assert(no == nil and why:find("respawn delay 86401"), why)
+                assert(#dlmp.vehicles() == count, "a refused vehicle is not created")
+                no, why = dlmp.set_vehicle_respawn_point(v, 0 / 0, 0, 0)
+                assert(no == nil and why:find("position"), why)
+                probe("ok")
+            end)
+        "#;
+    let (_id, log) = start_with_probe(&mut h, "respawn", script);
+    assert_eq!(*log.borrow(), vec!["ok"]);
+}
+
+#[test]
 fn nitro_burning_reads_false_until_a_frame_burns_it() {
     let mut h = Harness::new();
     let script = r#"
@@ -286,6 +339,7 @@ fn a_model_profile_of_a_stopped_resource_gives_way_to_the_one_before() {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("vehicle")
         .0;
@@ -327,6 +381,7 @@ fn model_profiles_changed_in_one_callback_reach_a_client_once_a_vehicle() {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("vehicle")
         .0;
@@ -1011,6 +1066,52 @@ fn a_train_is_created_driven_turned_and_derailed_from_lua() {
 }
 
 #[test]
+fn a_train_is_placed_on_its_track_and_kept_on_its_rails_from_lua() {
+    let mut h = Harness::new();
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            dlmp.set_timer(50, 1, function()
+                local train = assert(dlmp.create_vehicle({ model = 537, x = 0.0, y = 0.0, z = 3.0 }))
+                local car = assert(dlmp.create_vehicle({ model = 411, x = 0.0, y = 10.0, z = 3.0 }))
+                probe("new " .. tostring(train:train_position()) .. " " .. tostring(train:train_track()) .. " "
+                    .. tostring(train:is_derailable()))
+                local _, unknown = dlmp.set_train_position(train, 100)
+                probe("unknown " .. tostring(unknown ~= nil))
+                probe("place " .. tostring(dlmp.set_train_position(train, 1200.5, 3)) .. " " .. train:train_position()
+                    .. " " .. train:train_track())
+                probe("same track " .. tostring(dlmp.set_train_position(train, 30)) .. " " .. train:train_track())
+                local _, far = dlmp.set_train_position(train, -1, 0)
+                local _, track = dlmp.set_train_position(train, 10, 4)
+                probe("bad " .. tostring(far ~= nil) .. " " .. tostring(track ~= nil))
+                probe("kept " .. tostring(dlmp.set_train_derailable(train, false)) .. " "
+                    .. tostring(train:is_derailable()))
+                local _, car_err = car:train_position()
+                local _, set_err = dlmp.set_train_derailable(car, false)
+                probe("car " .. tostring(car_err ~= nil) .. " " .. tostring(set_err ~= nil))
+            end)
+            "#,
+    );
+    {
+        let at = h.session.now() + Duration::from_millis(60);
+        h.tick_timers(at);
+    }
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            "new nil nil true",
+            "unknown true",
+            "place true 1200.5 3",
+            "same track true 3",
+            "bad true true",
+            "kept true false",
+            "car true true",
+        ]
+    );
+}
+
+#[test]
 fn trailers_are_hitched_and_read_from_lua_and_a_players_hitch_can_be_refused() {
     // attach_trailer / detach_trailer change what trailer() / tractor() read; a trailer_attach handler returning
     // false refuses a player's hitch; trailer_detach names both vehicles and the player.
@@ -1226,6 +1327,9 @@ fn wheels_on_ground_read_the_drivers_latest_report() {
         hydraulics: 0,
         hydraulic_axes: [0, 0],
         pose_rev: 0,
+        gear_rev: 0,
+        turret_rev: 0,
+        part_rev: 0,
         wheels: 0b1001 | crate::protocol::VEHICLE_WHEELS_KNOWN,
     };
     h.session.handle(
@@ -1243,4 +1347,63 @@ fn wheels_on_ground_read_the_drivers_latest_report() {
         id,
         "local w, err = car:wheels_on_ground() return w == nil and err:find('not found') ~= nil"
     ));
+}
+
+#[test]
+fn vehicle_model_info_and_find_vehicle_model_from_lua() {
+    let mut h = Harness::new();
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            local function info(model)
+                local i = dlmp.vehicle_model_info(model)
+                local text = i and string.format("%s %s %d", i.name, i.type, i.seats) or "nil"
+                probe(string.format("[%s] %s", tostring(model), text))
+            end
+            local function find(text)
+                local model, err = dlmp.find_vehicle_model(text)
+                probe(string.format("[%s] %s", tostring(text), model or err))
+            end
+            for _, model in ipairs({ 411, 522, 435, 569, -1, 70000 }) do
+                info(model)
+            end
+            for _, text in ipairs({ "infernus", "Fire Truck", "nrg", 411, "411", "569", -5, "monster", "xyz", "  " }) do
+                find(text)
+            end
+            find(nil)
+            probe("[true] raises " .. tostring(not pcall(dlmp.find_vehicle_model, true)))
+            -- Inside a handler or timer the server's state answers, resource models included.
+            dlmp.set_timer(50, 1, function()
+                info(522)
+                find("sultan")
+            end)
+        "#,
+    );
+    h.tick_timers(h.session.now() + Duration::from_millis(60));
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            "[411] Infernus car 2",
+            "[522] NRG-500 bike 2",
+            "[435] Trailer 1 trailer 0",
+            "[569] nil",
+            "[-1] nil",
+            "[70000] nil",
+            "[infernus] 411",
+            "[Fire Truck] 407",
+            "[nrg] 522",
+            "[411] 411",
+            "[411] 411",
+            "[569] no such vehicle model 569",
+            "[-5] no such vehicle model -5",
+            "[monster] 'monster' matches 3 vehicle models: Monster 1 (444), Monster 2 (556), Monster 3 (557)",
+            "[xyz] no vehicle model name matches 'xyz'",
+            "[  ] no vehicle model number or name given",
+            "[nil] no vehicle model number or name given",
+            "[true] raises true",
+            "[522] NRG-500 bike 2",
+            "[sultan] 560",
+        ]
+    );
 }

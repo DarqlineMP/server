@@ -59,8 +59,8 @@ coordinator.
   dependent's manifest can change on its reload, which is why that direction is checked on every call.
 - **Gating cross-resource calls with an access-control list instead of declared dependencies.** Rejected for now: the
   declared dependency is the minimal contract between two resources, and the server has no access-control model.
-- **Custom events between resources for the reverse direction.** Rejected: an event carries no answer, so the
-  coordinator could not learn at once that a mode refused a player and why, and events reach every listener instead of
-  one declared partner.
+- **Events between resources ([ADR 0129](0129-events-between-resources.md)) for the reverse direction.** Rejected: an
+  event carries no answer, so the coordinator could not learn at once that a mode refused a player and why, and events
+  reach every listener instead of one declared partner.
 - **Having the coordinator poll its plug-ins for players to hand back.** Rejected: the coordinator would still have to
   list every plug-in as its dependency, and a removed plug-in would fail its start.

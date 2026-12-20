@@ -168,10 +168,9 @@ function M.stats(player, callback)
     end
 end
 
-local function load(player)
+local function load(player, account)
     local id = player:id()
     bests[id] = nil
-    local account = M.account(player)
     if not account then
         return
     end
@@ -189,14 +188,21 @@ end
 
 dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
     for _, player in ipairs(dlmp.players()) do
-        load(player)
+        load(player, M.account(player))
     end
 end)
 
 dlmp.add_event_handler("player_connect", dlmp.root, function(player)
     last_visit = last_visit + 1
     visits[player:id()] = last_visit
-    load(player)
+end)
+
+-- After this resource's `player_connect` handler: the visit is counted when the account arrives.
+dlmp.add_event_handler("accounts:login", dlmp.root, function(player_id, account)
+    local player = dlmp.get_player(player_id)
+    if player then
+        load(player, account)
+    end
 end)
 
 dlmp.add_event_handler("player_disconnect", dlmp.root, function(player)

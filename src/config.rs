@@ -7,12 +7,15 @@ mod storage;
 pub use storage::StorageBackend;
 
 use crate::control::Operator;
+use crate::roles::{RoleDef, RoleSet};
 use crate::web_auth::{MAX_PROVIDERS, Provider};
+use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
 use serde::Deserialize;
 
 use crate::handshake::{CONNECTION_ATTEMPTS_PER_MINUTE, MAX_CONNECTION_ATTEMPTS_PER_MINUTE};
+use crate::protocol::{LANGUAGE_LEN, WEBSITE_LEN};
 use crate::roster::{MAX_CONNECTIONS_PER_IP, MAX_PLAYERS};
 use crate::text::{is_format_char, password_ok};
 
@@ -28,6 +31,9 @@ const MAX_NAME_BYTES: usize = 64;
 const ENV_NAME: &str = "DARQLINEMP_NAME";
 const ENV_MAX_PLAYERS: &str = "DARQLINEMP_MAX_PLAYERS";
 const ENV_PASSWORD: &str = "DARQLINEMP_PASSWORD";
+const ENV_LANGUAGE: &str = "DARQLINEMP_LANGUAGE";
+const ENV_WEBSITE: &str = "DARQLINEMP_WEBSITE";
+const ENV_DISCORD: &str = "DARQLINEMP_DISCORD";
 const ENV_GAME_PORT: &str = "DARQLINEMP_NETWORK_GAME_PORT";
 const ENV_CLIENT_FILES_PORT: &str = "DARQLINEMP_NETWORK_CLIENT_FILES_PORT";
 const ENV_CONTROL_PORT: &str = "DARQLINEMP_NETWORK_CONTROL_PORT";
@@ -72,14 +78,22 @@ pub struct ServerConfig {
     pub max_players: usize,
     /// What a new connection must prove it knows; None (an empty value) lets everyone in.
     pub password: Option<String>,
+    /// The languages spoken on the server, for the server list; empty when unset.
+    pub language: String,
+    /// The server's website, an `https://` link for the server list; empty when unset.
+    pub website: String,
+    /// The server's Discord invite link for the server list; empty when unset.
+    pub discord: String,
     /// The UDP port of the game.
     pub game_port: u16,
     /// The TCP port of the resource client files; None serves them on the game's port number.
     pub client_files_port: Option<u16>,
     /// The TCP port of the secure control channel; None serves it on the game's port number.
     pub control_port: Option<u16>,
-    /// Who may run console commands over the control channel, and which ones.
+    /// Who may run console commands over the control channel, with their roles.
     pub operators: Vec<Operator>,
+    /// The roles players and operators hold (ADR 0132), with what `includes` adds.
+    pub roles: RoleSet,
     /// Connections one address may hold, `1..=MAX_PLAYERS`; loopback is exempt unless `limit_local_connections`.
     pub max_connections_per_ip: usize,
     /// New connections one address may try per minute after the first few, `1..=6000`; loopback is exempt unless
@@ -90,6 +104,9 @@ pub struct ServerConfig {
     pub limit_local_connections: bool,
     /// Resources started at boot; the order among them follows their dependencies.
     pub startup_resources: Vec<String>,
+    /// The resources `[resources.settings]` gives values of their settings to; each start of one reads its table again
+    /// (`resource_settings`, ADR 0130).
+    pub resources_with_settings: Vec<String>,
     /// The resource that decides who gets in, one of `startup_resources`; None lets everyone in as a guest (ADR 0052).
     pub auth_resource: Option<String>,
     /// Seconds a connection may wait for the auth resource's decision.
@@ -130,14 +147,19 @@ impl Default for ServerConfig {
             name: "DarqlineMP server".into(),
             max_players: MAX_PLAYERS,
             password: None,
+            language: String::new(),
+            website: String::new(),
+            discord: String::new(),
             game_port: DEFAULT_GAME_PORT,
             client_files_port: None,
             control_port: None,
             operators: Vec::new(),
+            roles: RoleSet::default(),
             max_connections_per_ip: MAX_CONNECTIONS_PER_IP,
             connection_attempts_per_minute: CONNECTION_ATTEMPTS_PER_MINUTE,
             limit_local_connections: false,
             startup_resources: vec!["accounts".into(), "demo".into()],
+            resources_with_settings: Vec::new(),
             auth_resource: None,
             auth_timeout_seconds: DEFAULT_AUTH_TIMEOUT_SECONDS,
             auth_providers: Vec::new(),
@@ -173,6 +195,9 @@ struct File {
     max_players: Option<usize>,
     #[serde(default, deserialize_with = "secret")]
     password: Option<String>,
+    language: Option<String>,
+    website: Option<String>,
+    discord: Option<String>,
     #[serde(default)]
     network: NetworkTable,
     #[serde(default)]
@@ -185,6 +210,8 @@ struct File {
     metrics: MetricsTable,
     #[serde(default)]
     operators: Vec<OperatorTable>,
+    #[serde(default)]
+    roles: BTreeMap<String, RoleTable>,
     #[serde(default)]
     storage: storage::StorageTable,
 }
@@ -203,7 +230,24 @@ struct VoiceTable {
 struct OperatorTable {
     name: String,
     token_sha256: String,
-    allow: Vec<String>,
+    #[serde(default)]
+    roles: Vec<String>,
+    // Replaced by `roles`; read only to name the replacement.
+    allow: Option<toml::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleTable {
+    rank: Option<i64>,
+    #[serde(default)]
+    rights: Vec<String>,
+    #[serde(default)]
+    includes: Vec<String>,
+    #[serde(default)]
+    grants: Vec<String>,
+    #[serde(default)]
+    confirm: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -228,6 +272,46 @@ struct NetworkTable {
 #[serde(deny_unknown_fields)]
 struct ResourcesTable {
     startup: Option<Vec<String>>,
+    /// The operator's values of resource settings, a table per resource; the resource checks them when it starts.
+    #[serde(default)]
+    settings: BTreeMap<String, toml::Table>,
+}
+
+// What a resource's start reads of the file again: its own table of `[resources.settings]`, so a change elsewhere, other
+// resources' tables included, still waits for the next server start or for their own starts.
+#[derive(Deserialize)]
+struct SettingsFile {
+    #[serde(default)]
+    resources: SettingsResources,
+}
+
+#[derive(Deserialize, Default)]
+struct SettingsResources {
+    #[serde(default)]
+    settings: toml::Table,
+}
+
+/// The operator's values of the settings of resource `resource` (ADR 0130): its `[resources.settings.<resource>]` table of
+/// the config file at `path`, read again at every start of the resource, so `resource reload` applies a change without a
+/// server restart. The rest of the file, other resources' tables included, is not checked here. A missing file or table
+/// is no values.
+pub fn resource_settings(path: &Path, resource: &str) -> Result<Option<toml::Table>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let mut file: SettingsFile =
+        toml::from_str(&text).map_err(|e| format!("{}: {}", path.display(), parse_error(&text, &e)))?;
+    match file.resources.settings.remove(resource) {
+        None => Ok(None),
+        Some(toml::Value::Table(values)) => Ok(Some(values)),
+        Some(other) => Err(format!(
+            "{}: resources.settings.{resource} must be a table, not {}",
+            path.display(),
+            other.type_str()
+        )),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -346,6 +430,15 @@ fn apply_file(config: &mut ServerConfig, text: &str) -> Result<storage::StorageT
     if let Some(password) = file.password {
         config.password = check_password(password).map_err(|e| format!("password: {e}"))?;
     }
+    if let Some(language) = file.language {
+        config.language = check_language(language).map_err(|e| format!("language: {e}"))?;
+    }
+    if let Some(website) = file.website {
+        config.website = check_website(website).map_err(|e| format!("website: {e}"))?;
+    }
+    if let Some(discord) = file.discord {
+        config.discord = check_discord(discord).map_err(|e| format!("discord: {e}"))?;
+    }
     if let Some(port) = file.network.game_port {
         config.game_port = check_port(port).map_err(|e| format!("network.game_port: {e}"))?;
     }
@@ -369,6 +462,10 @@ fn apply_file(config: &mut ServerConfig, text: &str) -> Result<storage::StorageT
     if let Some(startup) = file.resources.startup {
         config.startup_resources = check_startup(startup).map_err(|e| format!("resources.startup: {e}"))?;
     }
+    for name in file.resources.settings.keys() {
+        check_resource_name(name).map_err(|e| format!("resources.settings: {e}"))?;
+    }
+    config.resources_with_settings = file.resources.settings.into_keys().collect();
     if let Some(name) = file.auth.resource {
         config.auth_resource = check_auth_resource(name).map_err(|e| format!("auth.resource: {e}"))?;
     }
@@ -376,7 +473,20 @@ fn apply_file(config: &mut ServerConfig, text: &str) -> Result<storage::StorageT
         config.auth_timeout_seconds = check_auth_timeout(seconds).map_err(|e| format!("auth.timeout_seconds: {e}"))?;
     }
     config.auth_providers = check_providers(file.auth.providers).map_err(|e| format!("auth.providers: {e}"))?;
-    config.operators = check_operators(file.operators).map_err(|e| format!("operators: {e}"))?;
+    let roles = file
+        .roles
+        .into_iter()
+        .map(|(name, t)| RoleDef {
+            name,
+            rank: t.rank,
+            rights: t.rights,
+            includes: t.includes,
+            grants: t.grants,
+            confirm: t.confirm,
+        })
+        .collect();
+    config.roles = RoleSet::resolve(roles).map_err(|e| format!("roles: {e}"))?;
+    config.operators = check_operators(file.operators, &config.roles).map_err(|e| format!("operators: {e}"))?;
     if let Some(enabled) = file.voice.enabled {
         config.voice_enabled = enabled;
     }
@@ -419,7 +529,7 @@ fn check_providers(tables: Vec<ProviderTable>) -> Result<Vec<Provider>, String> 
     Ok(providers)
 }
 
-fn check_operators(tables: Vec<OperatorTable>) -> Result<Vec<Operator>, String> {
+fn check_operators(tables: Vec<OperatorTable>, roles: &RoleSet) -> Result<Vec<Operator>, String> {
     if tables.len() > MAX_OPERATORS {
         return Err(format!("at most {MAX_OPERATORS} operators"));
     }
@@ -433,17 +543,38 @@ fn check_operators(tables: Vec<OperatorTable>) -> Result<Vec<Operator>, String> 
         }
         let token_hash =
             hex32(&t.token_sha256).ok_or_else(|| format!("'{}': token_sha256 must be 64 hex digits", t.name))?;
-        let word = |w: &String| w == "*" || dlmp_control::wire::auth_action_ok(w);
-        if t.allow.is_empty() || !t.allow.iter().all(word) {
+        if t.allow.is_some() {
             return Err(format!(
-                "'{}': allow must list console command names or \"*\" for all of them",
+                "'{}': allow is no longer read; name the operator's roles from [roles] in roles",
                 t.name
             ));
+        }
+        if t.roles.is_empty() {
+            return Err(format!("'{}': roles must name at least one role from [roles]", t.name));
+        }
+        for (i, role) in t.roles.iter().enumerate() {
+            if roles.get(role).is_none() {
+                return Err(format!(
+                    "'{}': roles names '{role}', which [roles] does not define",
+                    t.name
+                ));
+            }
+            if t.roles[..i].contains(role) {
+                return Err(format!("'{}': roles lists '{role}' twice", t.name));
+            }
+        }
+        if t.roles
+            .iter()
+            .filter(|r| roles.get(r).is_some_and(|r| r.rank.is_some()))
+            .count()
+            > 1
+        {
+            return Err(format!("'{}': roles names more than one role with a rank", t.name));
         }
         operators.push(Operator {
             name: t.name,
             token_hash,
-            allow: t.allow,
+            roles: t.roles,
         });
     }
     Ok(operators)
@@ -470,6 +601,15 @@ fn apply_env(config: &mut ServerConfig, env: &dyn Fn(&str) -> Result<Option<Stri
     }
     if let Some(value) = env(ENV_PASSWORD)? {
         config.password = check_password(value).map_err(|e| format!("{ENV_PASSWORD}: {e}"))?;
+    }
+    if let Some(value) = env(ENV_LANGUAGE)? {
+        config.language = check_language(value).map_err(|e| format!("{ENV_LANGUAGE}: {e}"))?;
+    }
+    if let Some(value) = env(ENV_WEBSITE)? {
+        config.website = check_website(value).map_err(|e| format!("{ENV_WEBSITE}: {e}"))?;
+    }
+    if let Some(value) = env(ENV_DISCORD)? {
+        config.discord = check_discord(value).map_err(|e| format!("{ENV_DISCORD}: {e}"))?;
     }
     if let Some(value) = env(ENV_GAME_PORT)? {
         let port = parse(&value).map_err(|e| format!("{ENV_GAME_PORT}: {e}"))?;
@@ -566,6 +706,32 @@ fn check_password(password: String) -> Result<Option<String>, String> {
     Ok(Some(password))
 }
 
+fn check_language(language: String) -> Result<String, String> {
+    if !crate::query::valid_text(&language, LANGUAGE_LEN) {
+        return Err(format!(
+            "must be at most {LANGUAGE_LEN} bytes of printable text without surrounding spaces"
+        ));
+    }
+    Ok(language)
+}
+
+// The error never repeats the value: a broken link may be long or carry anything.
+fn check_website(website: String) -> Result<String, String> {
+    if !crate::query::valid_website(&website) {
+        return Err(format!(
+            "must be empty or an https:// link to a domain name, at most {WEBSITE_LEN} bytes, such as https://example.org/forum"
+        ));
+    }
+    Ok(website)
+}
+
+fn check_discord(discord: String) -> Result<String, String> {
+    if !crate::query::valid_discord(&discord) {
+        return Err("must be empty or a Discord invite link, such as https://discord.gg/abc123".into());
+    }
+    Ok(discord)
+}
+
 fn check_max_players(max: usize) -> Result<usize, String> {
     if !(1..=MAX_PLAYERS).contains(&max) {
         return Err(format!("must be 1..{MAX_PLAYERS}, got {max}"));
@@ -643,16 +809,20 @@ fn check_slow_lua_call(ms: u32) -> Result<u32, String> {
     Ok(ms)
 }
 
+fn check_resource_name(name: &str) -> Result<(), String> {
+    // A name is one directory under `resources/`, never a path out of it: `join` drops the root for a Windows drive prefix
+    // (`C:demo`), so a colon is refused on every OS.
+    let mut parts = Path::new(name).components();
+    let single = matches!((parts.next(), parts.next()), (Some(Component::Normal(part)), None) if part == name);
+    if !single || name.contains(['/', '\\', ':']) {
+        return Err(format!("'{name}' is not a resource directory name"));
+    }
+    Ok(())
+}
+
 fn check_startup(names: Vec<String>) -> Result<Vec<String>, String> {
     for (i, name) in names.iter().enumerate() {
-        // A name is one directory under `resources/`, never a path out of it: `join` drops the root for a Windows drive
-        // prefix (`C:demo`), so a colon is refused on every OS.
-        let mut parts = Path::new(name).components();
-        let single =
-            matches!((parts.next(), parts.next()), (Some(Component::Normal(part)), None) if part == name.as_str());
-        if !single || name.contains(['/', '\\', ':']) {
-            return Err(format!("'{name}' is not a resource directory name"));
-        }
+        check_resource_name(name)?;
         if names[..i].contains(name) {
             return Err(format!("'{name}' is listed twice"));
         }
@@ -684,6 +854,34 @@ mod tests {
     fn shipped_template_states_the_defaults() {
         let template = include_str!("../server.toml");
         assert_eq!(from_file(template), Ok(ServerConfig::default()));
+    }
+
+    #[test]
+    fn listing_fields_are_checked_and_an_invalid_link_stops_the_start() {
+        let c = from_file(
+            "language = \"English, Russian\"\nwebsite = \"https://example.org/forum\"\n\
+             discord = \"https://discord.gg/abc123\"\n",
+        )
+        .expect("valid");
+        assert_eq!(
+            (c.language.as_str(), c.website.as_str(), c.discord.as_str()),
+            (
+                "English, Russian",
+                "https://example.org/forum",
+                "https://discord.gg/abc123"
+            )
+        );
+        assert_eq!(
+            with("", &[(ENV_WEBSITE, "https://example.org")], Overrides::default()).map(|c| c.website),
+            Ok("https://example.org".into())
+        );
+        let err = from_file("website = \"http://example.org\"\n").expect_err("plain http");
+        assert!(err.contains("website: "), "{err}");
+        assert!(from_file("website = \"https://192.168.0.1\"\n").is_err());
+        assert!(from_file("discord = \"https://example.org/abc\"\n").is_err());
+        assert!(with("", &[(ENV_DISCORD, "discord.gg/abc")], Overrides::default()).is_err());
+        assert!(from_file(&format!("language = \"{}\"\n", "a".repeat(LANGUAGE_LEN + 1))).is_err());
+        assert!(from_file("language = \" English\"\n").is_err());
     }
 
     #[test]
@@ -889,7 +1087,7 @@ sslmode = \"x\"
     #[test]
     fn file_sets_every_key() {
         let config = from_file(
-            "name = \"Test\"\nmax_players = 32\n[network]\ngame_port = 7790\nclient_files_port = 7795\ncontrol_port = 7796\nmax_connections_per_ip = 12\nconnection_attempts_per_minute = 90\nlimit_local_connections = true\n[resources]\nstartup = [\"demo\"]\n[voice]\nenabled = true\ndistance = 25\nocclusion = false\nocclusion_strength = 55\n",
+            "name = \"Test\"\nmax_players = 32\n[network]\ngame_port = 7790\nclient_files_port = 7795\ncontrol_port = 7796\nmax_connections_per_ip = 12\nconnection_attempts_per_minute = 90\nlimit_local_connections = true\n[resources]\nstartup = [\"demo\"]\n[resources.settings.demo]\ncity = \"ls\"\n[voice]\nenabled = true\ndistance = 25\nocclusion = false\nocclusion_strength = 55\n",
         )
         .expect("valid");
         assert_eq!(
@@ -898,14 +1096,19 @@ sslmode = \"x\"
                 name: "Test".into(),
                 max_players: 32,
                 password: None,
+                language: String::new(),
+                website: String::new(),
+                discord: String::new(),
                 game_port: 7790,
                 client_files_port: Some(7795),
                 control_port: Some(7796),
                 operators: Vec::new(),
+                roles: RoleSet::default(),
                 max_connections_per_ip: 12,
                 connection_attempts_per_minute: 90,
                 limit_local_connections: true,
                 startup_resources: vec!["demo".into()],
+                resources_with_settings: vec!["demo".into()],
                 auth_resource: None,
                 auth_timeout_seconds: DEFAULT_AUTH_TIMEOUT_SECONDS,
                 auth_providers: Vec::new(),
@@ -939,46 +1142,123 @@ sslmode = \"x\"
         assert!(from_file("[network]\ncontrol_port = 0\n").is_err());
     }
 
+    const ROLES: &str = "[roles.admin]\nrank = 30\nrights = [\"*\"]\n[roles.mod]\nrank = 20\nrights = [\"players\"]\n\
+                         [roles.builder]\nrights = [\"map_editor:edit\"]\n";
+
     #[test]
-    fn operators_are_named_once_with_a_token_hash_and_what_they_may_run() {
+    fn operators_are_named_once_with_a_token_hash_and_their_roles() {
         let hash = "ab".repeat(32);
-        let entry = |name: &str, hash: &str, allow: &str| {
-            format!("[[operators]]\nname = \"{name}\"\ntoken_sha256 = \"{hash}\"\nallow = {allow}\n")
+        let entry = |name: &str, hash: &str, roles: &str| {
+            format!("[[operators]]\nname = \"{name}\"\ntoken_sha256 = \"{hash}\"\nroles = {roles}\n")
         };
-        let config = from_file(&entry("night-shift", &hash, "[\"players\", \"ban\"]")).expect("valid");
+        let with_roles = |entries: &str| from_file(&format!("{ROLES}{entries}"));
+        let config = with_roles(&entry("night-shift", &hash, "[\"mod\", \"builder\"]")).expect("valid");
         assert_eq!(
             config.operators,
             vec![Operator {
                 name: "night-shift".into(),
                 token_hash: [0xAB; 32],
-                allow: vec!["players".into(), "ban".into()],
+                roles: vec!["mod".into(), "builder".into()],
             }]
         );
-        assert!(from_file(&entry("admin", &hash, "[\"*\"]")).is_ok());
+        assert!(with_roles(&entry("admin", &hash, "[\"admin\"]")).is_ok());
         assert!(
-            from_file(&entry("Admin", &hash, "[\"*\"]")).is_err(),
+            with_roles(&entry("Admin", &hash, "[\"admin\"]")).is_err(),
             "a name outside [a-z0-9_-]"
         );
-        assert!(from_file(&entry("admin", "abc", "[\"*\"]")).is_err(), "a short hash");
         assert!(
-            from_file(&entry("admin", &"zz".repeat(32), "[\"*\"]")).is_err(),
+            with_roles(&entry("admin", "abc", "[\"admin\"]")).is_err(),
+            "a short hash"
+        );
+        assert!(
+            with_roles(&entry("admin", &"zz".repeat(32), "[\"admin\"]")).is_err(),
             "not hex"
         );
-        assert!(from_file(&entry("admin", &hash, "[]")).is_err(), "nothing allowed");
+        assert!(with_roles(&entry("admin", &hash, "[]")).is_err(), "no role");
         assert!(
-            from_file(&entry("admin", &hash, "[\"ban 5\"]")).is_err(),
-            "not a command name"
+            with_roles(&entry("admin", &hash, "[\"owner\"]")).is_err(),
+            "an undefined role"
         );
-        let twice = entry("admin", &hash, "[\"*\"]").repeat(2);
-        assert!(from_file(&twice).is_err(), "one name twice");
-        let many = (0..=MAX_OPERATORS)
-            .map(|i| entry(&format!("op{i}"), &hash, "[\"*\"]"))
-            .collect::<String>();
-        assert!(from_file(&many).is_err(), "too many");
         assert!(
-            from_file("[[operators]]\nname = \"a\"\ntoken = \"x\"\nallow = [\"*\"]\n").is_err(),
+            with_roles(&entry("admin", &hash, "[\"admin\", \"mod\"]")).is_err(),
+            "two roles with a rank"
+        );
+        assert!(
+            with_roles(&entry("admin", &hash, "[\"builder\", \"builder\"]")).is_err(),
+            "one role twice"
+        );
+        let twice = entry("admin", &hash, "[\"admin\"]").repeat(2);
+        assert!(with_roles(&twice).is_err(), "one name twice");
+        let many = (0..=MAX_OPERATORS)
+            .map(|i| entry(&format!("op{i}"), &hash, "[\"admin\"]"))
+            .collect::<String>();
+        assert!(with_roles(&many).is_err(), "too many");
+        assert!(
+            with_roles("[[operators]]\nname = \"a\"\ntoken = \"x\"\nroles = [\"admin\"]\n").is_err(),
             "a token in clear"
         );
+        let allow = from_file(&format!(
+            "[[operators]]\nname = \"a\"\ntoken_sha256 = \"{hash}\"\nallow = [\"*\"]\n"
+        ))
+        .expect_err("allow is gone");
+        assert!(allow.contains("roles"), "the error names the replacement: {allow}");
+    }
+
+    #[test]
+    fn roles_include_others_by_rank_without_cycles() {
+        let config = from_file(
+            "[roles.helper]\nrank = 10\nrights = [\"players\", \"demo:kick\"]\n\
+             [roles.moderator]\nrank = 20\nincludes = [\"helper\"]\nrights = [\"demo:ban\"]\ngrants = [\"helper\"]\n\
+             [roles.admin]\nrank = 30\nincludes = [\"moderator\", \"builder\"]\ngrants = [\"*\"]\nconfirm = true\n\
+             [roles.builder]\nrights = [\"map_editor:edit\"]\nconfirm = true\n",
+        )
+        .expect("valid");
+        let admin = config.roles.get("admin").expect("admin");
+        assert_eq!(
+            admin.rights.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["demo:ban", "demo:kick", "map_editor:edit", "players"],
+            "includes adds the rights of the included roles and of the roles they include"
+        );
+        assert_eq!(
+            admin.grants.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["*", "helper"]
+        );
+        assert!(admin.confirm);
+        assert_eq!(admin.rank, Some(30));
+        assert!(!config.roles.get("moderator").expect("moderator").confirm);
+        let bad = [
+            (
+                "[roles.a]\nincludes = [\"b\"]\n[roles.b]\nincludes = [\"a\"]\n",
+                "a cycle",
+            ),
+            ("[roles.a]\nincludes = [\"a\"]\n", "includes itself"),
+            (
+                "[roles.a]\nrank = 20\n[roles.b]\nrank = 20\nincludes = [\"a\"]\n",
+                "an equal rank",
+            ),
+            (
+                "[roles.a]\nrank = 20\n[roles.b]\nincludes = [\"a\"]\n",
+                "a rank under no rank",
+            ),
+            ("[roles.a]\nincludes = [\"nobody\"]\n", "an undefined include"),
+            ("[roles.a]\ngrants = [\"nobody\"]\n", "an undefined grant"),
+            ("[roles.Admin]\n", "a name outside [a-z0-9_-]"),
+            (&format!("[roles.{}]\n", "a".repeat(33)), "a long name"),
+            ("[roles.a]\nrank = 0\n", "rank 0"),
+            ("[roles.a]\nrank = 101\n", "rank 101"),
+            ("[roles.a]\nrights = [\"kick\"]\n", "an unknown right of the server"),
+            ("[roles.a]\nrights = [\"demo:Kick\"]\n", "a malformed resource right"),
+            ("[roles.a]\nrights = [\"de mo:kick\"]\n", "a malformed resource name"),
+            ("[roles.a]\nrights = [\"resource list\"]\n", "a command, not a right"),
+            ("[roles.a]\nlevel = 3\n", "an unknown key"),
+        ];
+        for (text, what) in bad {
+            assert!(from_file(text).is_err(), "{what}");
+        }
+        let many = (0..=crate::roles::MAX_ROLES)
+            .map(|i| format!("[roles.r{i}]\n"))
+            .collect::<String>();
+        assert!(from_file(&many).is_err(), "too many roles");
     }
 
     #[test]
@@ -1301,6 +1581,57 @@ unknown = 1
             );
         }
         assert!(with("", &[(ENV_STARTUP, "demo,,sandbox")], Overrides::default()).is_err());
+    }
+
+    #[test]
+    fn resource_settings_name_their_resources_and_take_any_values() {
+        let c = from_file(
+            "[resources.settings.local_chat]\nsay_distance = 25\n[resources.settings.demo]\ncity = \"ls\"\nlaps = [1, 2]\n",
+        )
+        .expect("valid");
+        assert_eq!(c.resources_with_settings, ["demo", "local_chat"]);
+        assert!(from_file("").expect("valid").resources_with_settings.is_empty());
+        for name in ["\"..\"", "\"a/b\"", "\"C:demo\"", "\"\""] {
+            let text = format!("[resources.settings.{name}]\nx = 1\n");
+            assert!(
+                from_file(&text).expect_err(name).contains("resources.settings"),
+                "{name}"
+            );
+        }
+        assert!(
+            from_file("[resources.settings]\nlocal_chat = 5\n").is_err(),
+            "a table per resource"
+        );
+        assert!(from_file("[resources]\nsettings = []\n").is_err());
+    }
+
+    #[test]
+    fn a_resource_start_reads_its_settings_again_and_nothing_else() {
+        let dir = crate::test_support::TempDir::new("config-settings");
+        std::fs::create_dir_all(&dir.0).expect("dir");
+        let file = dir.0.join(CONFIG_FILE);
+        assert_eq!(resource_settings(&file, "local_chat"), Ok(None), "no file is no values");
+
+        // Keys the server checks at its own start, and other resources' tables, are not this read's business: they apply at
+        // the next server start or at those resources' own starts.
+        std::fs::write(
+            &file,
+            "max_players = 0\nunknown = 1\n[resources]\nstartup = [\"demo\"]\n\
+             [resources.settings]\ndemo = 5\n[resources.settings.local_chat]\nsay_distance = 25\n",
+        )
+        .expect("write");
+        let values = resource_settings(&file, "local_chat").expect("read").expect("a table");
+        assert_eq!(values.get("say_distance"), Some(&toml::Value::Integer(25)));
+        assert_eq!(resource_settings(&file, "sandbox"), Ok(None), "no table is no values");
+        let e = resource_settings(&file, "demo").expect_err("not a table");
+        assert!(
+            e.ends_with("resources.settings.demo must be a table, not integer"),
+            "{e}"
+        );
+
+        std::fs::write(&file, "password = \"hunter2\"\n[resources.settings.local_chat\n").expect("write");
+        let e = resource_settings(&file, "local_chat").expect_err("broken");
+        assert!(e.contains("line 2") && !e.contains("hunter2"), "{e}");
     }
 
     #[test]

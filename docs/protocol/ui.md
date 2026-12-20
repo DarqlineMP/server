@@ -107,13 +107,17 @@ The server never relays a command. It dispatches the command to the resources' c
 (`dlmp.add_command_handler`), which parse `text` and act. Any reply comes back as a separate
 [ServerMessage](#servermessage-0x1a); an unknown command gets `Unknown command: /<name>`.
 
+The server takes a command whose first word is `rcon`, in any case, before any handler: the rest of `text` runs as a
+server console line within the rights of the sender's roles, and the answer comes back to the sender alone as
+`ServerMessage`s, one per line, up to 30 ([ADR 0132](../adr/0132-player-roles-and-rights.md)).
+
 Example: [`client_command.bin`](../fixtures/protocol/client_command.bin).
 
 ### ServerMessage (0x1A)
 
-Server → Client, reliable event lane: a text line from the server to one player (a command reply, `Unknown command…`
-and the like). It shares the per-recipient stream with `ChatMessage`; the client shows `text` in the chat log without a
-player attribution.
+Server → Client, reliable event lane: a text line from the server to this recipient (a command reply, `Unknown command…`,
+a notice sent to a list of players or to everyone). It shares the per-recipient stream with `ChatMessage`; the client
+shows `text` in the chat log without a player attribution.
 
 ```
 [u8  packet_id = 0x1A]
@@ -129,8 +133,9 @@ color).
 
 The client rejects the packet when `segment_count` > 16, the ends do not strictly increase, an end lies beyond the text
 or inside a UTF-8 character, the last end is not the text length, or a color is invalid. The server builds the runs
-itself: empty runs are not counted, and more than 16 runs or an invalid color fail `send_message` with `nil, err`. When
-the text is cut to 1024 bytes, runs past the cut are dropped.
+itself: it removes control and format characters from each run, as from a chat line, so the text has no NUL before
+its end; empty runs are not counted, and more than 16 runs or an invalid color fail `send_message` with `nil, err`.
+When the text is cut to 1024 bytes, runs past the cut are dropped.
 
 Example: [`server_message.bin`](../fixtures/protocol/server_message.bin).
 

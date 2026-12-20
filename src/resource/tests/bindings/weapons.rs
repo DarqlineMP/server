@@ -265,3 +265,163 @@ fn damage_multiplier_is_set_and_read_from_lua() {
         ]
     );
 }
+
+#[test]
+fn projectiles_from_lua() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            dlmp.set_timer(50, 1, function()
+                local p = dlmp.get_player(0)
+                local x, y, z = p:position()
+                probe("rocket " .. tostring(dlmp.create_projectile({
+                    type = 19, x = x, y = y, z = z + 30, dx = 0, dy = 0, dz = -1, creator = p,
+                })))
+                probe("bomb " .. tostring(dlmp.create_projectile({ type = 21, x = x, y = y, z = z + 300 })))
+                local ok, err = dlmp.create_projectile({ type = 19, x = x, y = y, z = z })
+                probe("aimless " .. tostring(ok) .. " " .. tostring(err:find("needs one") ~= nil))
+                ok, err = dlmp.create_projectile({ type = 39, x = x, y = y, z = z })
+                probe("satchel " .. tostring(ok) .. " " .. tostring(err:find("not one the server launches") ~= nil))
+                probe("half " .. tostring(pcall(dlmp.create_projectile, { type = 16, x = x, y = y, z = z, dx = 1 })))
+            end)
+            "#,
+    );
+    let base = h.session.now();
+    let sends = h.tick_timers(base + Duration::from_millis(60));
+    assert!(sends.iter().any(|s| matches!(
+        s.packet,
+        Outbound::CreateProjectile {
+            weapon: 19,
+            creator: Some((0, _)),
+            forward,
+            ..
+        } if forward == [0.0, 0.0, -1.0]
+    )));
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            "rocket true",
+            "bomb true",
+            "aimless nil true",
+            "satchel nil true",
+            "half false"
+        ]
+    );
+}
+
+#[test]
+fn a_world_weapon_belongs_to_its_resource_and_names_itself_in_the_damage_it_deals() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let script = r#"
+            dlmp.add_event_handler("player_damage", dlmp.root, function(victim, attacker, weapon, part, amount, shooter)
+                probe("shot " .. tostring(attacker) .. " " .. tostring(shooter))
+            end)
+            function make()
+                local p = dlmp.get_player(0)
+                local x, y, z = p:position()
+                w = assert(dlmp.create_weapon({ weapon = 31, x = x, y = y + 10, z = z, rz = 180 }))
+                assert(tostring(w) == "weapon:" .. w:id())
+                assert(w:weapon() == 31)
+                assert(select(3, w:rotation()) == 180)
+                assert(w:aim_target() == nil)
+                assert(w:aim_at(p) and w:aim_target() == p)
+                assert(w:aim_at(x, y, z) and select(2, w:aim_target()) == y)
+                assert(w:stop_aiming() and w:aim_target() == nil)
+                assert(not w:is_firing() and w:set_firing(true) and w:is_firing())
+                assert(w:fire())
+                assert(w:set_fire_interval(500) and w:fire_interval() == 500)
+                local bad, err = w:set_fire_interval(1)
+                assert(bad == nil and err ~= nil)
+                assert(w:set_fire_interval(nil) and w:fire_interval() ~= 500)
+                local launcher, why = dlmp.create_weapon({ weapon = 35, x = x, y = y, z = z })
+                assert(launcher == nil and why:find("cannot stand in the world"), why)
+                return true
+            end
+            function destroy()
+                assert(dlmp.destroy_weapon(w))
+                local gone, reason = w:position()
+                assert(gone == nil and reason ~= nil)
+                return true
+            end
+        "#;
+    let (owner, owner_log) = start_with_probe(&mut h, "owner", script);
+    let (_other, other_log) = start_with_probe(&mut h, "other", script);
+    let eval = |h: &mut Harness, code: &str| {
+        h.run_in_dispatch(|h| h.vm_of(owner).expect("vm").load(code).eval::<bool>().expect("eval"))
+            .0
+    };
+    assert!(eval(&mut h, "return make()"));
+    let weapon = h.host.registries.borrow().owned.every::<crate::sdk::WorldWeaponId>()[0];
+    h.run_in_dispatch(|h| {
+        h.dispatch_player_damage(&crate::event::PlayerDamage {
+            victim: PlayerId(0),
+            attacker: None,
+            actor: None,
+            world_weapon: Some(weapon),
+            weapon: 31,
+            body_part: 3,
+            amount: 10.0,
+        });
+    });
+    assert_eq!(*owner_log.borrow(), vec![format!("shot nil weapon:{}", weapon.0)]);
+    assert_eq!(*other_log.borrow(), vec!["shot nil nil"]);
+    assert!(eval(&mut h, "return destroy()"));
+    assert!(h.session.api().world_weapon(weapon).is_none());
+
+    // A stop takes the rest back.
+    assert!(eval(&mut h, "return make()"));
+    let survivor = h.host.registries.borrow().owned.every::<crate::sdk::WorldWeaponId>()[0];
+    h.run_in_dispatch(|h| h.stop_resource(owner)).0.expect("stopped");
+    assert!(h.session.api().world_weapon(survivor).is_none());
+}
+
+#[test]
+fn weapon_info_and_find_weapon_from_lua() {
+    let mut h = Harness::new();
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            local function info(weapon)
+                local i = dlmp.weapon_info(weapon)
+                probe(string.format("[%s] %s", weapon, i and i.name .. " " .. tostring(i.slot) or "nil"))
+            end
+            local function find(text)
+                local weapon, err = dlmp.find_weapon(text)
+                probe(string.format("[%s] %s", tostring(text), weapon or err))
+            end
+            for _, weapon in ipairs({ 31, 0, 51, 47, -1 }) do
+                info(weapon)
+            end
+            for _, text in ipairs({ "m4", "Desert", "pistol", 22, "19", "goggles" }) do
+                find(text)
+            end
+            find(nil)
+            probe("[1.5] raises " .. tostring(not pcall(dlmp.find_weapon, 1.5)))
+        "#,
+    );
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            "[31] M4 5",
+            "[0] Fist nil",
+            "[51] Explosion nil",
+            "[47] nil",
+            "[-1] nil",
+            "[m4] 31",
+            "[Desert] 24",
+            "[pistol] 23",
+            "[22] 22",
+            "[19] no such weapon 19",
+            "[goggles] 'goggles' matches 2 weapons: Night Vision Goggles (44), Thermal Goggles (45)",
+            "[nil] no weapon number or name given",
+            "[1.5] raises true",
+        ]
+    );
+}

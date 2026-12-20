@@ -297,6 +297,7 @@ fn an_attached_label_is_measured_from_itself_and_a_vehicle_blip_starts_at_the_ve
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid");
     let (_, sends) = s
@@ -342,6 +343,7 @@ fn a_label_on_a_vehicle_is_shown_only_while_the_vehicle_is_streamed() {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid");
     let (_, sends) = s
@@ -381,6 +383,7 @@ fn a_blip_is_filtered_by_scope_not_distance_and_goes_with_its_vehicle() {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid");
     let (id, sends) = s
@@ -600,6 +603,7 @@ fn a_blip_on_a_vehicle_outside_the_world_stays_where_the_client_accepts_it() {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid");
     // No API puts it there; the blip must hold even so.
@@ -856,6 +860,7 @@ fn a_vehicle_removal_takes_what_it_carries() {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid");
     let (carried, _) = s
@@ -1315,7 +1320,7 @@ fn a_map_with_no_room_for_a_later_family_queues_nothing() {
     };
     let mut last = None;
     for _ in 0..crate::world_elements::MAX_ELEMENTS {
-        last = Some(s.api().add_colshape(form, WorldScope::default()).expect("room"));
+        last = Some(s.api().add_colshape(form.clone(), WorldScope::default()).expect("room"));
     }
     let document = MapDocument {
         gang_zones: vec![MapGangZone {

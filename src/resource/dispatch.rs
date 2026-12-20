@@ -93,21 +93,24 @@ pub(crate) fn memory_limit() -> usize {
 /// enough to leave always-on, frequent enough to catch a busy loop within ~ms.
 pub(crate) const WATCHDOG_STRIDE: u32 = 10_000;
 
-/// Export nesting cap: stops `a -> b -> a` recursion before it blows the native stack (the watchdog would be too late).
-pub(crate) const MAX_EXPORT_DEPTH: u32 = 16;
+/// Cap on nested calls between resources, export calls and raised events together: stops `a -> b -> a` recursion before
+/// it blows the native stack (the watchdog would be too late).
+pub(crate) const MAX_NESTING: u32 = 16;
 
 pub(crate) struct DispatchCtx {
     /// Type-erased `*mut ServerApi<'_>`; `Some` only inside `ResourceHost::with_api`.
     api: Option<NonNull<()>>,
     pub(crate) sends: Vec<Send>,
-    /// Current cross-VM export call nesting; guarded by `enter_export`. A `Cell`
-    /// so it is touched through short shared borrows, never held across the call.
-    export_depth: Cell<u32>,
+    /// Current nesting of calls between resources; guarded by `enter_nested`. A `Cell` so it is touched through short
+    /// shared borrows, never held across the call.
+    nesting: Cell<u32>,
     /// Liveness shared by the player handles of each connected player id, by id.
     pub(crate) player_lives: HashMap<u32, Rc<Cell<bool>>>,
     /// The step time of the latest `with_api` (ADR 0046). Kept through `suspend`, so a timer armed by a top-level chunk
     /// counts from the step that started its resource; `None` before the first step.
     pub(crate) now: Option<Instant>,
+    /// The step the event being delivered was raised in; `None` outside the delivery of an event.
+    pub(crate) raised: Option<Instant>,
     /// What `print` wrote while a console command ran: the command's answer for a remote console. `None` outside one.
     pub(crate) console_output: Option<String>,
 }
@@ -121,9 +124,10 @@ pub(crate) fn new_shared() -> SharedDispatch {
     Rc::new(RefCell::new(DispatchCtx {
         api: None,
         sends: Vec::new(),
-        export_depth: Cell::new(0),
+        nesting: Cell::new(0),
         player_lives: HashMap::new(),
         now: None,
+        raised: None,
         console_output: None,
     }))
 }
@@ -229,32 +233,28 @@ fn run<R>(
     Ok(result)
 }
 
-/// Enters a cross-VM export call: bumps the nesting counter (Lua error past MAX_EXPORT_DEPTH) and returns a guard that
-/// decrements on drop. No `DispatchCtx` borrow is held while the nested Lua runs.
-pub(crate) fn enter_export(ctx: &SharedDispatch) -> mlua::Result<ExportDepthGuard> {
-    let depth = {
-        let c = ctx.borrow();
-        let d = c.export_depth.get() + 1;
-        if d > MAX_EXPORT_DEPTH {
-            return Err(mlua::Error::RuntimeError(format!(
-                "export call nesting exceeded {MAX_EXPORT_DEPTH} (recursion?)"
-            )));
-        }
-        c.export_depth.set(d);
-        d
-    };
-    let _ = depth;
-    Ok(ExportDepthGuard { ctx: ctx.clone() })
+/// Enters a call into other resources, an export call or a raised event: bumps the nesting counter (Lua error past
+/// MAX_NESTING) and returns a guard that decrements on drop. No `DispatchCtx` borrow is held while the nested Lua runs.
+pub(crate) fn enter_nested(ctx: &SharedDispatch) -> mlua::Result<NestingGuard> {
+    let c = ctx.borrow();
+    let depth = c.nesting.get() + 1;
+    if depth > MAX_NESTING {
+        return Err(mlua::Error::RuntimeError(format!(
+            "nesting exceeded {MAX_NESTING} export calls and events between resources (recursion?)"
+        )));
+    }
+    c.nesting.set(depth);
+    Ok(NestingGuard { ctx: ctx.clone() })
 }
 
-pub(crate) struct ExportDepthGuard {
+pub(crate) struct NestingGuard {
     ctx: SharedDispatch,
 }
 
-impl Drop for ExportDepthGuard {
+impl Drop for NestingGuard {
     fn drop(&mut self) {
         let c = self.ctx.borrow();
-        c.export_depth.set(c.export_depth.get().saturating_sub(1));
+        c.nesting.set(c.nesting.get().saturating_sub(1));
     }
 }
 

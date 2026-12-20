@@ -1093,6 +1093,7 @@ fn lock_pair(s: &mut Session) -> (u64, u64, u32) {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0
@@ -1202,6 +1203,7 @@ fn aircraft_ordnance_names_its_aircraft_and_the_locks_life() {
             clockwise: true,
             variant: None,
             dirt: None,
+            damage_proof: false,
         })
         .expect("valid vehicle")
         .0
@@ -1246,6 +1248,7 @@ fn a_vehicle_rocket_reaches_as_far_as_its_launch_speed_carries_it() {
                 clockwise: true,
                 variant: None,
                 dirt: None,
+                damage_proof: false,
             })
             .expect("valid vehicle")
             .0

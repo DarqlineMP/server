@@ -1,5 +1,7 @@
 -- The map editor: builds map documents in-game with the public SDK. Not started by default: `resource start map_editor`,
--- then on the server console `editor <player id> <map name>` hands one player a session. `editor_end <player id>` takes it back.
+-- then on the server console `editor <player id or name> <map name>` hands one player a session and
+-- `editor_end <player id or name>` takes it back. A player with the right map_editor:edit opens a session with
+-- `/edit <map name>`; it lasts while the player holds the right.
 -- The session's workspace, the Studio, is drawn by the client from what this resource sends (`dlmp.studio_*`).
 -- A mode loads what it makes with `dlmp.load_map` after the file is copied to its own `maps/` folder.
 
@@ -121,6 +123,7 @@ local PICKUP_EXTENT = 4095 -- the client holds a pickup's place in an int16 of 1
 local SIRENS = { "the model's own", "yes", "no" }
 local APPEARS = { "at load", "by a rule" }
 local MAX_MAP_NAME = 64
+local EDIT_RIGHT = "map_editor:edit"
 local NAME_LEN = 48 -- bytes of a row's name, an entity's own among them
 local WORLD_EXTENT = 6650
 local WORLD_MIN_Z = -200
@@ -146,6 +149,9 @@ local locks = {}
 
 -- Sends the Studio what changed. See the Studio's part below.
 local push_studio
+-- Whether the session may still edit: one the player opened with /edit ends here once the player no longer holds the
+-- right.
+local holds_right
 -- The map's scenario: its rules, variables and timers (scenario.lua).
 local logic = require("scenario")
 
@@ -159,7 +165,12 @@ local function show_dialog(session, spec, callback)
     local ok, err = dlmp.show_dialog(session.player, spec, function(...)
         session.dialog_shown = false
         -- A question asked before a play is not answered during it: "Save and exit" would end the session.
-        if sessions[session.id] == session and not session.playing and not session.returning then
+        if
+            sessions[session.id] == session
+            and not session.playing
+            and not session.returning
+            and holds_right(session)
+        then
             callback(...)
             push_studio(session)
         end
@@ -2036,6 +2047,16 @@ local function end_session(session)
         local x, y, z = player:position()
         player:teleport({ x = x, y = y, z = z, interior = session.previous_interior })
     end
+end
+
+holds_right = function(session)
+    local player = session.player
+    if not session.by_right or player:has_right(EDIT_RIGHT) then
+        return true
+    end
+    end_session(session)
+    player:send_message("[editor] the session ended: editing maps needs the right " .. EDIT_RIGHT)
+    return false
 end
 
 -- Adding ----------------------------------------------------------------------------------------------------------
@@ -4304,7 +4325,8 @@ function studio.start(session)
     end
 end
 
-local function open_session(player, map)
+-- `by_right`: the player opened the session with /edit, and it lasts while the player holds the right.
+local function open_session(player, map, by_right)
     if sessions[player:id()] then
         return nil, "already in a session"
     end
@@ -4327,6 +4349,7 @@ local function open_session(player, map)
         id = player:id(),
         player = player,
         map = map,
+        by_right = by_right,
         world = FIRST_WORLD + player:id(),
         previous_world = player:virtual_world(),
         previous_interior = player:interior(),
@@ -4363,25 +4386,61 @@ local function open_session(player, map)
     return true
 end
 
-dlmp.add_console_command("editor", function(id, map)
-    local player = dlmp.get_player(tonumber(id) or -1)
-    if not player or not map then
-        print("usage: editor <player id> <map name>; the player must be connected")
-        return
+-- `sessions` opens another player's session; a staff member's own is `/edit`, with its right, and ends with it.
+dlmp.add_console_command("editor", function(who, map)
+    if not who or not map then
+        print("usage: editor <player id or name> <map name>")
+        return false
     end
-    local ok, err = open_session(player, map)
+    local player, err = dlmp.find_player(who)
+    if not player then
+        print("editor: " .. tostring(err))
+        return false
+    end
+    local own = dlmp.issuer():player()
+    if own and own:id() == player:id() then
+        print("editor: refused: your own session is /edit, which needs the right " .. EDIT_RIGHT)
+        return false
+    end
+    local ok, err = open_session(player, map, false)
     print(ok and ("editor: " .. player:name() .. " edits " .. map) or ("editor: refused: " .. tostring(err)))
+    return ok == true
+end, { right = "sessions" })
+
+dlmp.add_command_handler("edit", function(player, map)
+    if not player:has_right(EDIT_RIGHT) then
+        player:send_message("[editor] /edit needs the right " .. EDIT_RIGHT)
+        return true
+    end
+    if not map then
+        player:send_message("[editor] usage: /edit <map name>")
+        return true
+    end
+    local ok, err = open_session(player, map, true)
+    if not ok then
+        player:send_message("[editor] refused: " .. tostring(err))
+    end
+    return true
 end)
 
-dlmp.add_console_command("editor_end", function(id)
-    local session = sessions[tonumber(id) or -1]
+dlmp.add_console_command("editor_end", function(who)
+    if not who then
+        print("usage: editor_end <player id or name>")
+        return false
+    end
+    local player, err = dlmp.find_player(who)
+    if not player then
+        print("editor_end: " .. tostring(err))
+        return false
+    end
+    local session = sessions[player:id()]
     if not session then
-        print("usage: editor_end <player id>; that player must be in a session")
-        return
+        print("editor_end: " .. tostring(player:name()) .. " is not in a session")
+        return false
     end
     end_session(session)
     print("editor: ended")
-end)
+end, { right = "sessions" })
 
 -- The session's events ---------------------------------------------------------------------------------------------
 
@@ -4389,10 +4448,11 @@ end)
 -- collection open: the next event rolls it back first, so the map is as it was and its own step goes to the undo.
 local function session_for(player)
     local session = sessions[player:id()]
-    if session then
-        roll_back_collected(session)
+    if not session then
+        return nil
     end
-    return session
+    roll_back_collected(session)
+    return holds_right(session) and session or nil
 end
 
 dlmp.add_event_handler("entity_select", dlmp.resource_root, function(player, entity, mode)
@@ -4435,7 +4495,10 @@ end)
 
 dlmp.add_event_handler("entity_edit", dlmp.resource_root, function(player, entity, x, y, z, rx, ry, rz)
     local session = session_for(player)
-    local record = session and session.by_handle[tostring(entity)]
+    if not session then
+        return
+    end
+    local record = session.by_handle[tostring(entity)]
     if not record or tostring(entity) ~= tostring(record.handle) then
         return
     end
@@ -4523,6 +4586,14 @@ dlmp.add_event_handler("player_disconnect", dlmp.root, function(player)
     local session = sessions[player:id()]
     if session then
         close_session(session)
+    end
+end)
+
+-- Whichever role gave the right, its loss ends a session opened with /edit.
+dlmp.add_event_handler("player_role_change", dlmp.root, function(player)
+    local session = sessions[player:id()]
+    if session then
+        holds_right(session)
     end
 end)
 

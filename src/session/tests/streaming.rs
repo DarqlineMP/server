@@ -499,6 +499,7 @@ fn a_show_carries_the_traits_set_while_the_player_was_hidden_and_goes_first() {
         headless: false,
         damage_group: 0,
         gravity: 0.004,
+        damage_proof: 0,
     };
     for seq in [2, 4] {
         let sends = walk(&mut s, addr(2), seq, near);
@@ -1100,6 +1101,7 @@ fn a_respawn_returns_the_player_from_an_interior_to_the_main_world() {
     s.api().set_virtual_world(PlayerId(1), 3).expect("B in world 3");
     let pos = s.api().spawn_point().pos;
     s.api().teleport(PlayerId(0), pos, 0.0, 4).expect("into the interior");
+    s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(1)); // a respawn waits for the teleport's ack
     s.api().set_virtual_world(PlayerId(0), 3).expect("own world");
     kill(&mut s, addr(1));
     s.advance(MIN_RESPAWN_TIME);
@@ -1284,6 +1286,7 @@ fn a_nearer_occupied_vehicle_at_the_cap_waits_for_the_farthest_to_go() {
         clockwise: false,
         variant: None,
         dirt: None,
+        damage_proof: false,
     };
     // As many as a client holds, the farthest last.
     let ids: Vec<VehicleId> = (0..1000)

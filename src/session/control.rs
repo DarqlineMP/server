@@ -106,6 +106,12 @@ impl Session {
         self.control.out.extend(out);
     }
 
+    /// Ends an operator's line the console will not run, with the reason as its status.
+    pub fn refuse_operator_request(&mut self, session: SessionKey, request_id: u32, status: Status) {
+        let out = self.control.plane.fail(session, request_id, status);
+        self.control.out.extend(out);
+    }
+
     /// Ends an auth request the auth resource will not answer, with the reason as its status.
     pub fn refuse_auth_request(&mut self, id: PlayerId, token: u32, request_id: u32, status: Status) {
         let key = SessionKey::Player { id: id.0, token };

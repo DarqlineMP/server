@@ -1,22 +1,57 @@
 //! Handles of labels, blips, objective markers, world markers, gang zones, building removals, checkpoints and colshapes.
 
-use mlua::{AnyUserData, MetaMethod, Table, UserData, UserDataMethods, Value};
+use mlua::{AnyUserData, IntoLua, IntoLuaMulti, Lua, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value};
 
 use crate::resource::actions;
 use crate::resource::args;
 use crate::resource::dispatch::{self, SharedDispatch};
 use crate::sdk::{
-    BlipId, BuildingRemovalId, CheckpointId, ColshapeId, GangZoneId, LabelId, MarkerId, SeaLevelId, WorldGravityId,
-    WorldMarkerId, WorldMarkerParams,
+    Attach, BlipId, BlipParams, BuildingRemovalId, CheckpointId, ColshapeId, GangZoneId, GangZoneView, LabelId,
+    LabelParams, MarkerId, MarkerParams, PlayerId, SeaLevelId, VehicleId, WorldGravityId, WorldMarkerId,
+    WorldMarkerParams,
 };
 
 use super::players::{LuaPlayer, player_arg};
+use super::read_live;
 use super::vehicles::LuaVehicle;
 
-/// `label:id()`, `label:set_text(text)`, `label:set_color(rgb)`, `label:set_position(x, y, z)`; `nil, err` once gone.
+/// The handle of the player or vehicle a label, blip or objective marker follows; nil for one at a point.
+struct AttachedTo(Attach, SharedDispatch);
+
+impl IntoLua for AttachedTo {
+    fn into_lua(self, lua: &Lua) -> mlua::Result<Value> {
+        match self.0 {
+            Attach::None => Ok(Value::Nil),
+            Attach::Player(id) => LuaPlayer::new(PlayerId(id), &self.1).into_lua(lua),
+            Attach::Vehicle(id) => LuaVehicle {
+                id: VehicleId(id),
+                ctx: self.1,
+            }
+            .into_lua(lua),
+        }
+    }
+}
+
+/// The point of a blip or objective marker, or `nil, err` for an attached one, which follows its entity.
+fn point_of(lua: &Lua, (kind, attach, pos): (&str, Attach, [f32; 3])) -> mlua::Result<MultiValue> {
+    if attach == Attach::None {
+        (pos[0], pos[1], pos[2]).into_lua_multi(lua)
+    } else {
+        (Value::Nil, format!("an attached {kind} follows its entity")).into_lua_multi(lua)
+    }
+}
+
+/// `label:id()`, `label:text()`, `label:color()`, `label:position()` (the offset when attached), `label:attached_to()`,
+/// `label:set_text(text)`, `label:set_color(rgb)`, `label:set_position(x, y, z)`; `nil, err` once gone.
 pub(crate) struct LuaLabel {
     pub id: LabelId,
     pub ctx: SharedDispatch,
+}
+
+impl LuaLabel {
+    fn read<R: IntoLuaMulti>(&self, lua: &Lua, get: impl FnOnce(LabelParams) -> R) -> mlua::Result<MultiValue> {
+        read_live(lua, &self.ctx, ("label", self.id.0), |api| api.label(self.id), get)
+    }
 }
 
 impl UserData for LuaLabel {
@@ -26,6 +61,14 @@ impl UserData for LuaLabel {
         });
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(format!("label:{}", this.id.0)));
         methods.add_method("id", |_, this, ()| Ok(this.id.0));
+        methods.add_method("text", |lua, this, ()| this.read(lua, |l| l.text));
+        methods.add_method("color", |lua, this, ()| this.read(lua, |l| l.color));
+        methods.add_method("position", |lua, this, ()| {
+            this.read(lua, |l| (l.pos[0], l.pos[1], l.pos[2]))
+        });
+        methods.add_method("attached_to", |lua, this, ()| {
+            this.read(lua, |l| AttachedTo(l.attach, this.ctx.clone()))
+        });
         methods.add_method("set_text", |lua, this, text: String| {
             actions::act(lua, &this.ctx, |api| api.set_label_text(this.id, &text))
         });
@@ -58,11 +101,18 @@ impl UserData for LuaBuildingRemoval {
     }
 }
 
-/// `blip:id()`, `blip:set_color(rgb)`, `blip:set_position(x, y, z)`, `blip:set_size(size)`, `blip:set_pulse(on)`,
-/// `blip:set_short_range(on)`, `blip:set_draw_distance(meters?)`; `nil, err` once gone.
+/// `blip:id()`, `blip:color()`, `blip:position()`, `blip:size()`, `blip:is_pulsing()`, `blip:is_short_range()`,
+/// `blip:draw_distance()`, `blip:attached_to()`, `blip:set_color(rgb)`, `blip:set_position(x, y, z)`, `blip:set_size(size)`,
+/// `blip:set_pulse(on)`, `blip:set_short_range(on)`, `blip:set_draw_distance(meters?)`; `nil, err` once gone.
 pub(crate) struct LuaBlip {
     pub id: BlipId,
     pub ctx: SharedDispatch,
+}
+
+impl LuaBlip {
+    fn read<R: IntoLuaMulti>(&self, lua: &Lua, get: impl FnOnce(BlipParams) -> R) -> mlua::Result<MultiValue> {
+        read_live(lua, &self.ctx, ("blip", self.id.0), |api| api.blip(self.id), get)
+    }
 }
 
 impl UserData for LuaBlip {
@@ -72,6 +122,20 @@ impl UserData for LuaBlip {
         });
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(format!("blip:{}", this.id.0)));
         methods.add_method("id", |_, this, ()| Ok(this.id.0));
+        methods.add_method("color", |lua, this, ()| this.read(lua, |b| b.color));
+        methods.add_method("position", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.blip(this.id))? {
+                Some(b) => point_of(lua, ("blip", b.attach, b.pos)),
+                None => (Value::Nil, format!("blip {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("size", |lua, this, ()| this.read(lua, |b| b.size));
+        methods.add_method("is_pulsing", |lua, this, ()| this.read(lua, |b| b.pulse));
+        methods.add_method("is_short_range", |lua, this, ()| this.read(lua, |b| b.short_range));
+        methods.add_method("draw_distance", |lua, this, ()| this.read(lua, |b| b.draw_distance));
+        methods.add_method("attached_to", |lua, this, ()| {
+            this.read(lua, |b| AttachedTo(b.attach, this.ctx.clone()))
+        });
         methods.add_method("set_color", |lua, this, color: u32| {
             actions::act(lua, &this.ctx, |api| api.set_blip_color(this.id, color))
         });
@@ -93,10 +157,23 @@ impl UserData for LuaBlip {
     }
 }
 
-/// `objective_marker:id()`, `:set_text(text)`, `:set_color(rgb?)`, `:set_position(x, y, z)`; `nil, err` once gone.
+/// `objective_marker:id()`, `:text()`, `:color()`, `:position()`, `:attached_to()`, `:set_text(text)`, `:set_color(rgb?)`,
+/// `:set_position(x, y, z)`; `nil, err` once gone.
 pub(crate) struct LuaMarker {
     pub id: MarkerId,
     pub ctx: SharedDispatch,
+}
+
+impl LuaMarker {
+    fn read<R: IntoLuaMulti>(&self, lua: &Lua, get: impl FnOnce(MarkerParams) -> R) -> mlua::Result<MultiValue> {
+        read_live(
+            lua,
+            &self.ctx,
+            ("objective marker", self.id.0),
+            |api| api.marker(self.id),
+            get,
+        )
+    }
 }
 
 impl UserData for LuaMarker {
@@ -108,6 +185,17 @@ impl UserData for LuaMarker {
             Ok(format!("objective_marker:{}", this.id.0))
         });
         methods.add_method("id", |_, this, ()| Ok(this.id.0));
+        methods.add_method("text", |lua, this, ()| this.read(lua, |m| m.text));
+        methods.add_method("color", |lua, this, ()| this.read(lua, |m| m.color));
+        methods.add_method("position", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.marker(this.id))? {
+                Some(m) => point_of(lua, ("marker", m.attach, m.pos)),
+                None => (Value::Nil, format!("objective marker {} not found", this.id.0)).into_lua_multi(lua),
+            }
+        });
+        methods.add_method("attached_to", |lua, this, ()| {
+            this.read(lua, |m| AttachedTo(m.attach, this.ctx.clone()))
+        });
         methods.add_method("set_text", |lua, this, text: String| {
             actions::act(lua, &this.ctx, |api| api.set_marker_text(this.id, &text))
         });
@@ -120,14 +208,25 @@ impl UserData for LuaMarker {
     }
 }
 
-/// `zone:id()`, `zone:set_area(min_x, min_y, max_x, max_y)`, `zone:set_color(rgb, alpha?)`, `zone:flash(rgb)`,
-/// `zone:stop_flash()`, `zone:show(player?)`, `zone:hide(player?)`; `nil, err` once gone.
+/// `zone:id()`, `zone:area()`, `zone:color()`, `zone:flash_color()`, `zone:is_shown_to(player)`,
+/// `zone:set_area(min_x, min_y, max_x, max_y)`, `zone:set_color(rgb, alpha?)`, `zone:flash(rgb)`, `zone:stop_flash()`,
+/// `zone:show(player?)`, `zone:hide(player?)`; `nil, err` once gone.
 pub(crate) struct LuaGangZone {
     pub id: GangZoneId,
     pub ctx: SharedDispatch,
 }
 
 impl LuaGangZone {
+    fn read<R: IntoLuaMulti>(&self, lua: &Lua, get: impl FnOnce(GangZoneView) -> R) -> mlua::Result<MultiValue> {
+        read_live(
+            lua,
+            &self.ctx,
+            ("gang zone", self.id.0),
+            |api| api.gang_zone(self.id),
+            get,
+        )
+    }
+
     pub(super) fn set_visible(
         &self,
         lua: &mlua::Lua,
@@ -150,6 +249,18 @@ impl UserData for LuaGangZone {
             Ok(format!("gang_zone:{}", this.id.0))
         });
         methods.add_method("id", |_, this, ()| Ok(this.id.0));
+        methods.add_method("area", |lua, this, ()| {
+            this.read(lua, |z| (z.min[0], z.min[1], z.max[0], z.max[1]))
+        });
+        methods.add_method("color", |lua, this, ()| this.read(lua, |z| (z.color, z.alpha)));
+        methods.add_method("flash_color", |lua, this, ()| this.read(lua, |z| z.flash_color));
+        methods.add_method("is_shown_to", |lua, this, player: AnyUserData| {
+            let player = player_arg(&player)?;
+            match dispatch::read(&this.ctx, |api| api.gang_zone_shown(this.id, player))? {
+                Ok(shown) => shown.into_lua_multi(lua),
+                Err(e) => (Value::Nil, e.to_string()).into_lua_multi(lua),
+            }
+        });
         methods.add_method(
             "set_area",
             |lua, this, (min_x, min_y, max_x, max_y): (f32, f32, f32, f32)| {
@@ -211,14 +322,24 @@ impl UserData for LuaCheckpoint {
     }
 }
 
-/// `world_marker:id()`, `:kind()`, `:players()`, `:set_position(x, y, z)`, `:set_size(size)`, `:set_color(rgb, alpha?)`,
-/// `:set_target(x, y, z)`; reads and writes are `nil, err` once gone.
+/// `world_marker:id()`, `:kind()`, `:players()`, `:position()`, `:size()`, `:color()`, `:target()`, `:set_position(x, y, z)`,
+/// `:set_size(size)`, `:set_color(rgb, alpha?)`, `:set_target(x, y, z)`; reads and writes are `nil, err` once gone.
 pub(crate) struct LuaWorldMarker {
     pub id: WorldMarkerId,
     pub ctx: SharedDispatch,
 }
 
 impl LuaWorldMarker {
+    fn read<R: IntoLuaMulti>(&self, lua: &Lua, get: impl FnOnce(WorldMarkerParams) -> R) -> mlua::Result<MultiValue> {
+        read_live(
+            lua,
+            &self.ctx,
+            ("world marker", self.id.0),
+            |api| api.world_marker(self.id),
+            get,
+        )
+    }
+
     fn edit(&self, lua: &mlua::Lua, edit: impl FnOnce(&mut WorldMarkerParams)) -> mlua::Result<(Value, Value)> {
         actions::act(lua, &self.ctx, |api| api.edit_world_marker(self.id, edit))
     }
@@ -256,6 +377,14 @@ impl UserData for LuaWorldMarker {
                 }
                 None => actions::fail(lua, &format!("world marker {} not found", this.id.0)),
             }
+        });
+        methods.add_method("position", |lua, this, ()| {
+            this.read(lua, |m| (m.pos[0], m.pos[1], m.pos[2]))
+        });
+        methods.add_method("size", |lua, this, ()| this.read(lua, |m| m.size));
+        methods.add_method("color", |lua, this, ()| this.read(lua, |m| (m.color, m.alpha)));
+        methods.add_method("target", |lua, this, ()| {
+            this.read(lua, |m| (m.target[0], m.target[1], m.target[2]))
         });
         methods.add_method("set_position", |lua, this, (x, y, z): (f32, f32, f32)| {
             this.edit(lua, |m| m.pos = [x, y, z])
@@ -323,7 +452,7 @@ impl UserData for LuaColshape {
         });
         methods.add_method("form", |lua, this, ()| {
             match dispatch::read(&this.ctx, |api| api.colshape_form(this.id))? {
-                Some(form) => Ok((Value::Table(args::colshape_form_table(lua, form)?), Value::Nil)),
+                Some(form) => Ok((Value::Table(args::colshape_form_table(lua, &form)?), Value::Nil)),
                 None => actions::fail(lua, &format!("colshape {} not found", this.id.0)),
             }
         });

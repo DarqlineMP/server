@@ -59,7 +59,7 @@ pub const CHECKPOINT_KINDS: [(&str, u8); 5] = [
 const DEFAULT_CHECKPOINT_RADIUS: f32 = 3.0;
 const DEFAULT_CHECKPOINT_COLOR: u32 = 0xFF_0000;
 const WHITE: u32 = 0xFF_FFFF;
-const MAX_RESPAWN_DELAY: i64 = 86_400;
+const MAX_RESPAWN_DELAY: i64 = crate::sdk::MAX_VEHICLE_RESPAWN_DELAY as i64;
 // Far above what the entity limits produce: it only keeps a stray file out of memory.
 const MAX_MAP_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_NAME_LEN: usize = 64;
@@ -119,7 +119,7 @@ pub struct MapPoint {
     pub attrs: toml::Table,
 }
 
-/// A vehicle as the map starts it. `respawn_delay` and `attrs` are the mode's to read; the core applies the rest.
+/// A vehicle as the map starts it. `attrs` are the mode's to read; the core applies the rest.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapVehicle {
     pub id: String,
@@ -1288,7 +1288,7 @@ fn write(dir: &Path, name: &str, autosave: bool, document: &toml::Table, replace
         file.sync_all()?;
         drop(file);
         if replace {
-            return std::fs::rename(&temporary, &target);
+            return crate::file_replace::replace(&temporary, &target, crate::file_replace::GAME_LOOP_WAIT);
         }
         // A link fails when the name exists, so a map saved after any earlier check survives.
         std::fs::hard_link(&temporary, &target)?;
@@ -1986,7 +1986,7 @@ max = [4.0, 5.0, 6.0]",
         ]
         .concat();
         let doc = parse_document(&document(&body)).expect("valid");
-        let forms: Vec<ColshapeForm> = doc.colshapes.iter().map(|c| c.form).collect();
+        let forms: Vec<ColshapeForm> = doc.colshapes.iter().map(|c| c.form.clone()).collect();
         assert_eq!(
             forms,
             [

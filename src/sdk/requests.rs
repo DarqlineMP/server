@@ -7,7 +7,7 @@ use tracing::info;
 use super::ServerApi;
 use crate::event::GameEvent;
 use crate::ids::PlayerId;
-use crate::protocol::OCCUPANCY_ENTER;
+use crate::protocol::{CONTROL_ENTER_EXIT, CONTROL_FIRE, OCCUPANCY_ENTER};
 use crate::sdk::{
     PlayerVehicleChange, RemoteEnterRequest, SatchelDetonateRequest, StealthKillRequest, TrailerHitchRequest,
     VehicleEnterRequest, WinchLiftRequest,
@@ -18,7 +18,10 @@ impl ServerApi<'_> {
     /// Hands over an `allowed` RC request that still holds; a refused one changes nothing (the client stops waiting).
     pub(crate) fn resolve_remote_enter(&mut self, request: RemoteEnterRequest, allowed: bool) -> Vec<Send> {
         let RemoteEnterRequest { player, vehicle } = request;
-        let result = if allowed {
+        // Its enter / exit may have been disabled while the request waited.
+        let result = if allowed && self.roster.player_control_disabled(player.0, CONTROL_ENTER_EXIT) {
+            Err("entering is disabled".to_string())
+        } else if allowed {
             self.roster
                 .check_remote_enter(player.0, vehicle.0)
                 .and_then(|()| self.roster.give_remote(player.0, vehicle.0))
@@ -67,6 +70,10 @@ impl ServerApi<'_> {
         }
         if !self.player(id).is_some_and(|p| p.alive) {
             info!("[SATCHEL] detonation of player {} dropped: no longer alive", id.0);
+            return Vec::new();
+        }
+        if self.roster.player_control_disabled(id.0, CONTROL_FIRE) {
+            info!("[SATCHEL] detonation of player {} dropped: its fire is disabled", id.0);
             return Vec::new();
         }
         match self.detonate_satchels(id) {
@@ -163,11 +170,14 @@ impl ServerApi<'_> {
             jacked,
             epoch,
         } = request;
-        // A handler may have respawned the vehicle or switched jacking off meanwhile.
+        // A handler may have respawned the vehicle, switched jacking off or disabled the player's enter / exit meanwhile.
         let respawned = self.roster.vehicle(vehicle.0).is_some_and(|v| v.epoch != epoch);
         let result = match (allowed, jacked) {
             (false, _) => Err("refused by a handler".to_string()),
             _ if respawned => Err("the vehicle respawned".to_string()),
+            _ if self.roster.player_control_disabled(player.0, CONTROL_ENTER_EXIT) => {
+                Err("entering is disabled".to_string())
+            }
             (true, Some(_)) if !self.roster.vehicle_jacking() => Err("jacking is off".to_string()),
             (true, Some(victim)) => self
                 .roster

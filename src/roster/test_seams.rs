@@ -174,6 +174,22 @@ impl Roster {
         self.clients[addr].reliable.sent()
     }
 
+    /// The text of every `ServerMessage` the client at `addr` has not acked yet, oldest first.
+    #[cfg(test)]
+    pub(crate) fn unacked_messages(&self, addr: &SocketAddr) -> Vec<String> {
+        self.clients[addr]
+            .reliable
+            .unacked()
+            .filter_map(|packet| match packet {
+                Outbound::ServerMessage { text, .. } => {
+                    let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+                    Some(String::from_utf8_lossy(&text[..end]).into_owned())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Fills a player's reliable tx queue to `MAX_PENDING_RELIABLE` so a test can exercise the queue-full path
     /// (a stream-out that cannot be enqueued leaves a stale `streamed` entry). The filler payloads are
     /// never sent — they only occupy the queue so the next `enqueue` refuses.
@@ -192,8 +208,9 @@ impl Roster {
     /// Test-only: leaves `pickup_id` in the player's streamed set, as a hide that found no room in the queue does.
     #[cfg(test)]
     pub(crate) fn keep_pickup_streamed(&mut self, player_id: u32, pickup_id: u32) {
+        let rev = self.pickups.iter().find(|p| p.id == pickup_id).map_or(0, |p| p.rev);
         if let Some(c) = self.clients.by_id_mut(player_id) {
-            c.player.streamed.insert(pickup_id);
+            c.player.streamed.entry(pickup_id).or_insert(Some(rev));
         }
     }
 

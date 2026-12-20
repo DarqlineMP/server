@@ -8,8 +8,8 @@ use crate::anticheat::SuspicionClass;
 use crate::colshapes::ColshapeForm;
 use crate::dialogs::{FormAnswer, OfferAnswer};
 use crate::ids::{
-    ActorId, CheckpointId, ColshapeId, DialogId, GangZoneId, MenuId, ObjectId, OfferId, PickupId, PlayerId, VehicleId,
-    ViewId, VoiceChannelId, WorldMarkerId,
+    ActorId, CheckpointId, ColshapeId, DialogId, GangZoneId, MenuId, ObjectId, OfferId, PickupId, PlayerId, RedirectId,
+    VehicleId, ViewId, VoiceChannelId, WorldMarkerId, WorldWeaponId,
 };
 use crate::pickups::PickupBehavior;
 use crate::players::PlayerLifeState;
@@ -42,6 +42,7 @@ pub enum GameEvent {
     Edit(EditEvent),
     Studio(Box<StudioEvent>),
     Offer(OfferEvent),
+    Redirect(RedirectEvent),
     PickupTouch(PickupInteracted),
     Damage(PlayerDamage),
     Death(PlayerDeath),
@@ -60,6 +61,7 @@ pub enum GameEvent {
     Suspicion(PlayerSuspicion),
     StateChange(PlayerStateChange),
     InteriorChange(PlayerInteriorChange),
+    RoleChange(PlayerRoleChange),
     StealthKill(StealthKillRequest),
     SatchelDetonation(SatchelDetonateRequest),
     VehicleEnter(VehicleEnterRequest),
@@ -84,6 +86,8 @@ pub enum GameEvent {
     ViewReady(ViewReady),
     ViewClosed(ViewClosed),
     ViewAction(ViewActionEvent),
+    /// A role change or a resource's entry for the trail of staff actions, for every resource (ADR 0132 §Audit).
+    Audit(Box<AuditEntry>),
 }
 
 impl GameEvent {
@@ -94,6 +98,7 @@ impl GameEvent {
         match self {
             GameEvent::ActionInput(input) => input.player == player,
             GameEvent::Offer(offer) => offer.player == player,
+            GameEvent::Redirect(redirect) => redirect.player == player,
             GameEvent::PlayerStream(change) => change.player == player || change.for_player == player,
             GameEvent::Checkpoint(crossing) => crossing.player == player,
             GameEvent::WorldMarker(crossing) => crossing.player == player,
@@ -102,6 +107,7 @@ impl GameEvent {
             GameEvent::ViewReady(view) => view.player == player,
             GameEvent::ViewClosed(view) => view.player == player,
             GameEvent::ViewAction(action) => action.player == player,
+            GameEvent::RoleChange(change) => change.player == player,
             _ => false,
         }
     }
@@ -118,12 +124,12 @@ impl EventStream {
         self.events.push_back((at, event));
     }
 
+    #[cfg(test)]
     pub(crate) fn pop(&mut self) -> Option<GameEvent> {
         self.events.pop_front().map(|(_, event)| event)
     }
 
-    /// The oldest event with the step it was raised in, for a caller that puts some back (`push_back`).
-    #[cfg(test)]
+    /// The oldest event with the step it was raised in.
     pub(crate) fn pop_entry(&mut self) -> Option<(Instant, GameEvent)> {
         self.events.pop_front()
     }
@@ -291,7 +297,7 @@ pub struct MenuEvent {
 }
 
 /// What a player of an edit session did, as the core accepted it. The session's resource decides what it means.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum EditEventKind {
     Select(EditEntity),
     Deselect,
@@ -345,7 +351,7 @@ pub struct StudioEvent {
     pub action: StudioAction,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EditEvent {
     pub player: PlayerId,
     pub kind: EditEventKind,
@@ -379,6 +385,14 @@ pub struct OfferEvent {
     pub player: PlayerId,
     pub offer: OfferId,
     pub answer: OfferAnswer,
+}
+
+/// The player's answer to a move to another server, for the resource that offered it (ADR 0125).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RedirectEvent {
+    pub player: PlayerId,
+    pub redirect: RedirectId,
+    pub accepted: bool,
 }
 
 /// A player entered or left its checkpoint, as the server tracks its position.
@@ -490,12 +504,94 @@ pub struct PlayerInteriorChange {
     pub current: i32,
 }
 
+/// A role of a connected player's account changed, or started to act in the player's session (ADR 0132).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayerRoleChange {
+    pub player: PlayerId,
+    pub role: String,
+    /// Whether the account holds the role after the change.
+    pub held: bool,
+    pub reason: RoleChangeReason,
+}
+
+/// One entry of the trail of staff actions (ADR 0132 §Audit): what the server logs as `[AUDIT]` and passes to `audit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEntry {
+    /// The calendar of the step, in unix seconds.
+    pub time: u64,
+    /// `role_add`, `role_remove`, `role_expire` or `"<resource>:<action>"`.
+    pub action: String,
+    pub issuer: AuditIssuer,
+    pub target: Option<AuditTarget>,
+    /// Empty when none was given.
+    pub reason: String,
+    /// The change, for a role entry.
+    pub role: Option<AuditRole>,
+    /// A resource entry's data, as JSON.
+    pub data: Option<String>,
+}
+
+/// Who acted, as an audit entry names them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditIssuer {
+    /// `"console"`, `"operator"`, `"player"`, `"server"` (a role's end) or `"resource"` (an entry without an issuer).
+    pub kind: &'static str,
+    /// `console`, the operator's or the player's name, `server`, or the resource's name.
+    pub name: String,
+    pub account: Option<String>,
+    pub player: Option<PlayerId>,
+}
+
+/// Whom an audit entry is about: an account, and the player when the action named a connected one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditTarget {
+    pub account: Option<String>,
+    pub name: Option<String>,
+    pub player: Option<PlayerId>,
+}
+
+/// The role change an audit entry records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRole {
+    pub role: String,
+    /// The end in unix seconds, None for good; for a removal, the end the role had.
+    pub ends_at: Option<u64>,
+    /// The account's roles before and after the change, the one with a rank first.
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+}
+
+/// Why a player's role changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleChangeReason {
+    Granted,
+    Revoked,
+    Expired,
+    /// The auth resource confirmed the session, and the role with `confirm` acts in it now.
+    Confirmed,
+}
+
+impl RoleChangeReason {
+    /// The name `player_role_change` passes.
+    pub fn name(self) -> &'static str {
+        match self {
+            RoleChangeReason::Granted => "granted",
+            RoleChangeReason::Revoked => "revoked",
+            RoleChangeReason::Expired => "expired",
+            RoleChangeReason::Confirmed => "confirmed",
+        }
+    }
+}
+
 /// A player's key of a declared input action went down or up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayerActionInput {
     pub player: PlayerId,
     pub name: String,
     pub pressed: bool,
+    /// Whether the player's client sent it; false for the release the server raises when it takes a held action back,
+    /// which is not a request of the player.
+    pub from_client: bool,
 }
 
 /// A player slash command (leading `/` stripped, e.g. `"give 24 100"`); never broadcast, handed to the gamemode.
@@ -532,6 +628,8 @@ pub struct PlayerDeath {
     pub killer: Option<PlayerId>,
     /// The static actor whose shot killed; `killer` is then `None`.
     pub actor: Option<ActorId>,
+    /// The world weapon whose shot killed; `killer` is then `None`.
+    pub world_weapon: Option<WorldWeaponId>,
     pub weapon: u32,
     pub body_part: u32,
 }
@@ -611,8 +709,9 @@ pub struct PlayerWeaponSwitch {
 }
 
 /// A vehicle that died: its controlling player's accepted `VehicleExplode`, once per life of the
-/// vehicle. The core never respawns it; the gamemode decides (`respawn_vehicle`). `killer`: the player credited with an
-/// explosion, also the killer of everyone who died inside.
+/// vehicle. The gamemode respawns it (`respawn_vehicle`), or the core does once it has stood unused for its respawn delay
+/// (`set_vehicle_respawn_delay`). `killer`: the player credited with an explosion, also the killer of everyone who died
+/// inside.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VehicleDeath {
     pub vehicle: VehicleId,
@@ -789,6 +888,8 @@ pub struct PlayerDamage {
     pub attacker: Option<PlayerId>,
     /// The static actor whose shot it was; `attacker` is then `None`.
     pub actor: Option<ActorId>,
+    /// The world weapon whose shot it was; `attacker` is then `None`.
+    pub world_weapon: Option<WorldWeaponId>,
     pub weapon: u32,
     pub body_part: u32,
     pub amount: f32,

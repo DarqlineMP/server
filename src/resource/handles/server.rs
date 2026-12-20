@@ -78,10 +78,17 @@ impl UserData for LuaPending {
         methods.add_method("ip", |lua, this, ()| this.read(lua, |v| v.ip.to_string()));
         // The opaque server-scoped credential id, nil without one: the pending handle is the only place it shows.
         methods.add_method("credential", |lua, this, ()| this.read(lua, |v| v.credential));
-        methods.add_method("accept", |lua, this, ()| {
-            let answer = actions::act_deferred(lua, &this.ctx, |api| api.accept_pending(this.id, this.token))?;
+        // `accept(account)`: the player's account key (ADR 0132), a guest without one.
+        methods.add_method("accept", |lua, this, account: Option<String>| {
+            let answer = actions::act_deferred(lua, &this.ctx, |api| {
+                api.accept_pending(this.id, this.token, account.as_deref())
+            })?;
             this.decided(&answer);
             Ok(answer)
+        });
+        // The session's roles with `confirm` act from the accept on; confirming again changes nothing.
+        methods.add_method("confirm_roles", |lua, this, ()| {
+            actions::act(lua, &this.ctx, |api| api.confirm_pending_roles(this.id, this.token))
         });
         methods.add_method("reject", |lua, this, reason: Option<String>| {
             let reason = reason.unwrap_or_default();

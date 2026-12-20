@@ -1,16 +1,18 @@
 //! World elements: labels, blips, objective markers, world markers, gang zones, building removals, checkpoints and
 //! colshapes.
 
-use crate::colshapes::ColshapeForm;
+use std::collections::HashSet;
+
+use crate::colshapes::{ColshapeForm, MAX_POLYGON_POINTS};
 use crate::ids::{
     BlipId, BuildingRemovalId, CheckpointId, ColshapeId, GangZoneId, LabelId, MarkerId, PlayerId, SeaLevelId,
     VehicleId, WorldGravityId, WorldMarkerId,
 };
 use crate::object_models::is_object_model;
 use crate::protocol::{
-    ATTACH_NONE, ATTACH_PLAYER, ATTACH_VEHICLE, LABEL_TEXT_LEN, MARKER_TEXT_LEN, MAX_BLIP_SIZE, MIN_BLIP_SIZE,
-    UI_COLOR_MAX, blip_ok, building_removal_ok, checkpoint_ok, gang_zone_ok, gravity_ok, label_ok, marker_ok,
-    sea_level_ok, world_marker_ok,
+    ATTACH_NONE, ATTACH_PLAYER, ATTACH_VEHICLE, HUD_COLOR_THEME, LABEL_TEXT_LEN, MARKER_TEXT_LEN, MAX_BLIP_SIZE,
+    MIN_BLIP_SIZE, UI_COLOR_MAX, blip_ok, building_removal_ok, checkpoint_ok, gang_zone_ok, gravity_ok, label_ok,
+    marker_ok, sea_level_ok, world_marker_ok,
 };
 use crate::protocol::{gang_zone_area_ok, pos_in_world};
 use crate::send::Send;
@@ -21,7 +23,7 @@ use crate::world_scope::WorldScope;
 
 use super::error::ApiError;
 use super::hud::{hud_color, hud_text};
-use super::{ServerApi, text_field};
+use super::{ServerApi, field_text, text_field};
 
 /// A label's draw distance when its script names none.
 pub const DEFAULT_LABEL_DRAW_DISTANCE: f32 = 20.0;
@@ -80,6 +82,17 @@ pub struct GangZoneParams {
     pub color: u32,
     pub alpha: u8,
     pub visible: bool,
+    pub scope: WorldScope,
+}
+
+/// A gang zone as it is now: `flash_color` is the color it pulses to while it flashes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GangZoneView {
+    pub min: [f32; 2],
+    pub max: [f32; 2],
+    pub color: u32,
+    pub alpha: u8,
+    pub flash_color: Option<u32>,
     pub scope: WorldScope,
 }
 
@@ -169,6 +182,22 @@ fn label_text_field(text: &str) -> Result<[u8; LABEL_TEXT_LEN], ApiError> {
     text_field(text).ok_or(ApiError::InvalidPrimitive("label text too long"))
 }
 
+// The polygon message names the limit.
+const _: () = assert!(MAX_POLYGON_POINTS == 256);
+
+fn check_colshape_form(form: &ColshapeForm) -> Result<(), ApiError> {
+    if form.is_valid() {
+        return Ok(());
+    }
+    Err(ApiError::InvalidPrimitive(match form {
+        ColshapeForm::Polygon { .. } => {
+            "a polygon colshape needs 3 to 256 points in the world, edges that neither cross nor touch, and max_z above \
+             min_z"
+        }
+        _ => "a colshape needs a position in the world and a size above 0 on every axis",
+    }))
+}
+
 impl ServerApi<'_> {
     /// Creates a 3D text label; visible to whoever is in its scope within its draw distance.
     pub fn add_label(&mut self, params: LabelParams) -> Result<(LabelId, Vec<Send>), ApiError> {
@@ -224,6 +253,19 @@ impl ServerApi<'_> {
         self.roster
             .edit_label(id.0, |l| l.pos = pos)
             .ok_or(ApiError::LabelNotFound(id))
+    }
+
+    /// The label as it is now, or `None` if it is gone; `pos` is the offset of an attached one.
+    pub fn label(&self, id: LabelId) -> Option<LabelParams> {
+        self.roster.label_spec(id.0).map(|s| LabelParams {
+            text: field_text(&s.text),
+            color: s.color,
+            pos: s.pos,
+            draw_distance: s.draw_distance,
+            attach: s.attach,
+            viewer: s.viewer.map(PlayerId),
+            scope: s.scope,
+        })
     }
 
     /// Creates a map blip, visible to whoever is in its scope.
@@ -315,6 +357,23 @@ impl ServerApi<'_> {
             .ok_or(ApiError::BlipNotFound(id))
     }
 
+    /// The blip as it is now, or `None` if it is gone. An attached one's `pos` is where its entity was at the last
+    /// refresh.
+    pub fn blip(&self, id: BlipId) -> Option<BlipParams> {
+        self.roster.blip_spec(id.0).map(|s| BlipParams {
+            sprite: s.sprite,
+            color: s.color,
+            pos: s.pos,
+            attach: s.attach,
+            viewer: s.viewer.map(PlayerId),
+            scope: s.scope,
+            size: s.size,
+            pulse: s.pulse,
+            short_range: s.short_range,
+            draw_distance: s.draw_distance,
+        })
+    }
+
     /// Creates an on-screen marker, shown at any distance to whoever is in its scope.
     pub fn add_marker(&mut self, params: MarkerParams) -> Result<(MarkerId, Vec<Send>), ApiError> {
         let (attach_kind, _) = attach_wire(params.attach);
@@ -372,6 +431,20 @@ impl ServerApi<'_> {
         self.roster
             .edit_marker(id.0, |m| m.pos = pos)
             .ok_or(ApiError::MarkerNotFound(id))
+    }
+
+    /// The marker as it is now, or `None` if it is gone: `color` None for the theme's, the text as `set_marker_text`
+    /// cleaned it, and for an attached one `pos` where its entity was at the last refresh.
+    pub fn marker(&self, id: MarkerId) -> Option<MarkerParams> {
+        self.roster.marker_spec(id.0).map(|s| MarkerParams {
+            icon: s.icon,
+            color: (s.color != HUD_COLOR_THEME).then_some(s.color),
+            text: field_text(&s.text),
+            pos: s.pos,
+            attach: s.attach,
+            viewer: s.viewer.map(PlayerId),
+            scope: s.scope,
+        })
     }
 
     /// Creates a gang zone, drawn on the radar and map of whoever sees it in its scope.
@@ -501,6 +574,10 @@ impl ServerApi<'_> {
             .ok_or(ApiError::BuildingRemovalNotFound(id))
     }
 
+    pub fn building_removal_exists(&self, id: BuildingRemovalId) -> bool {
+        self.roster.building_removal_exists(id.0)
+    }
+
     pub fn remove_gang_zone(&mut self, id: GangZoneId) -> Result<Vec<Send>, ApiError> {
         self.roster.remove_gang_zone(id.0).ok_or(ApiError::GangZoneNotFound(id))
     }
@@ -557,6 +634,27 @@ impl ServerApi<'_> {
             .ok_or(ApiError::GangZoneNotFound(id))
     }
 
+    /// The zone as it is now, or `None` if it is gone.
+    pub fn gang_zone(&self, id: GangZoneId) -> Option<GangZoneView> {
+        self.roster.gang_zone_spec(id.0).map(|s| GangZoneView {
+            min: s.min,
+            max: s.max,
+            color: s.color,
+            alpha: s.alpha,
+            flash_color: s.flash_color,
+            scope: s.scope,
+        })
+    }
+
+    /// Whether the zone's show and hide choices show it to `player`; it is drawn only while the player is in its scope
+    /// too.
+    pub fn gang_zone_shown(&self, id: GangZoneId, player: PlayerId) -> Result<bool, ApiError> {
+        self.viewer_exists(Some(player))?;
+        self.roster
+            .gang_zone_shows(id.0, player.0)
+            .ok_or(ApiError::GangZoneNotFound(id))
+    }
+
     /// Shows or hides the zone for one player, or for everyone, which drops the per-player choices. A per-player
     /// choice is dropped when that player leaves.
     pub fn set_gang_zone_visible(
@@ -610,6 +708,13 @@ impl ServerApi<'_> {
     /// The player a checkpoint belongs to, or `None` if it is gone.
     pub fn checkpoint_player(&self, id: CheckpointId) -> Option<PlayerId> {
         self.roster.checkpoint_player(id.0).map(PlayerId)
+    }
+
+    /// The checkpoints of `ids` that still exist, in order, found in one pass over every player's checkpoints rather than
+    /// one pass per id.
+    pub fn live_checkpoints(&self, ids: Vec<CheckpointId>) -> Vec<CheckpointId> {
+        let live: HashSet<u32> = self.roster.checkpoint_ids().collect();
+        ids.into_iter().filter(|id| live.contains(&id.0)).collect()
     }
 
     /// Creates a world marker. Entering and leaving it surface as `WorldMarkerEvent`.
@@ -685,11 +790,7 @@ impl ServerApi<'_> {
 
     /// Creates a colshape. Crossing it surfaces as `ColshapeEvent`; a dead player and a wreck count as outside.
     pub fn add_colshape(&mut self, form: ColshapeForm, scope: WorldScope) -> Result<ColshapeId, ApiError> {
-        if !form.is_valid() {
-            return Err(ApiError::InvalidPrimitive(
-                "a colshape needs a position in the world and a size above 0 on every axis",
-            ));
-        }
+        check_colshape_form(&form)?;
         self.roster
             .add_colshape(form, scope)
             .map(ColshapeId)
@@ -709,11 +810,7 @@ impl ServerApi<'_> {
     /// budget of each player it moves in or out, as a new colshape does. Applying an edit session's proposal hands that to
     /// the editing player: give a session its own world. The same form again sends nothing.
     pub fn set_colshape_form(&mut self, id: ColshapeId, form: ColshapeForm) -> Result<Vec<Send>, ApiError> {
-        if !form.is_valid() {
-            return Err(ApiError::InvalidPrimitive(
-                "a colshape needs a position in the world and a size above 0 on every axis",
-            ));
-        }
+        check_colshape_form(&form)?;
         match self.roster.colshape_form(id.0) {
             None => Err(ApiError::ColshapeNotFound(id)),
             Some(now) if now == form => Ok(Vec::new()),

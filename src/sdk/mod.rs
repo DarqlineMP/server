@@ -18,6 +18,7 @@ use crate::send::Send;
 use crate::spawn::SpawnPolicy;
 
 mod animations;
+mod audit;
 mod body;
 mod camera;
 mod clothing;
@@ -29,8 +30,11 @@ mod entity_textures;
 mod error;
 mod hud;
 mod input;
+mod lookup;
+mod places;
 mod players;
 mod requests;
+mod roles;
 mod server;
 mod sounds;
 mod surface_effects;
@@ -42,6 +46,7 @@ mod vehicles;
 mod voice;
 mod weapons;
 mod world;
+mod world_weapons;
 
 pub use body::{
     AnimationParams, MAX_ANIM_TIME_MS, PlayerAnimation, PlayerStat, SpecialAction, WorldBounds,
@@ -57,31 +62,42 @@ pub use editing::{EditParams, LoadedMap};
 pub use effects::EffectParams;
 pub use elements::{
     BLIP_DRAW_DISTANCES, BlipParams, BuildingRemovalParams, CheckpointParams, DEFAULT_GANG_ZONE_ALPHA,
-    DEFAULT_LABEL_DRAW_DISTANCE, GangZoneParams, LabelParams, MarkerParams, SeaLevelParams, WorldGravityParams,
-    WorldMarkerParams,
+    DEFAULT_LABEL_DRAW_DISTANCE, GangZoneParams, GangZoneView, LabelParams, MarkerParams, SeaLevelParams,
+    WorldGravityParams, WorldMarkerParams,
 };
 pub use error::ApiError;
 pub use hud::{
     AnnouncementParams, GaugeParams, NotificationParams, ProgressParams, SpeedometerParams, StatusLineParams,
 };
-pub use players::{ChatRecipients, PLAYER_KEY_NAMES, PlayerView, TeamView};
+pub use lookup::{FindError, FindTarget};
+pub use places::{NearScope, WorldEntity};
+pub use players::{ChatRecipients, FindPlayerError, PLAYER_KEY_NAMES, PlayerCarrier, PlayerView, TeamView};
 pub(crate) use players::{is_ped_base, is_retexturable_skin};
-pub use server::PendingPlayerView;
+pub use roles::{Issuer, RoleChange, RoleTarget};
+pub use server::{PendingPlayerView, RedirectParams};
 pub use sounds::{SoundParams, StreamSource};
 pub use surface_effects::EffectPatch;
+pub(crate) use vehicles::check_respawn_delay;
 pub use vehicles::{
-    HandlingKind, HandlingOwner, HandlingProfile, MAX_VEHICLE_MODEL, MAX_VEHICLE_TURN_VELOCITY, MAX_VEHICLE_VELOCITY,
-    MIN_VEHICLE_MODEL, TRAIN_MAX_SPEED_KMH, TrainView, VEHICLE_DRIVE_TYPES, VehicleDamage, VehicleView, WheelsOnGround,
-    vehicle_compatible_components, vehicle_component_slot, vehicle_handling_kind, vehicle_handling_properties,
-    vehicle_handling_property, vehicle_paintjobs,
+    HandlingKind, HandlingOwner, HandlingProfile, MAX_VEHICLE_MODEL, MAX_VEHICLE_RESPAWN_DELAY,
+    MAX_VEHICLE_TURN_VELOCITY, MAX_VEHICLE_VELOCITY, MIN_VEHICLE_MODEL, TRAIN_MAX_SPEED_KMH, TrainView,
+    VEHICLE_DRIVE_TYPES, VehicleDamage, VehicleModelInfo, VehicleView, WheelsOnGround, find_game_vehicle_model,
+    game_vehicle_model_info, vehicle_compatible_components, vehicle_component_slot, vehicle_handling_kind,
+    vehicle_handling_properties, vehicle_handling_property, vehicle_paintjobs,
 };
 pub use voice::VoiceChannelView;
 pub use weapons::{
-    DEFAULT_EXTINGUISH_RADIUS, DEFAULT_FIRE_SIZE, EffectScope, weapon_property_index, weapon_property_names,
+    DEFAULT_EXTINGUISH_RADIUS, DEFAULT_FIRE_SIZE, EffectScope, MAX_PROJECTILE_START_SPEED, ProjectileSpec, WeaponInfo,
+    default_projectile_speed, find_weapon, weapon_info, weapon_property_index, weapon_property_names,
 };
 pub use world::{
     ActorAimTarget, ActorAnimation, ActorParams, ActorVitals, DEFAULT_OBJECT_STREAM_DISTANCE, HoursOwner,
-    MAX_OBJECT_STREAM_DISTANCE, MaterialLook, ObjectParams, ObjectParentId, PICKUP_SCALES, PhysicsOwner, SurfaceOwner,
+    MAX_OBJECT_STREAM_DISTANCE, MaterialLook, ObjectAttachment, ObjectParams, ObjectParentId, PICKUP_SCALES,
+    PhysicsOwner, SurfaceOwner,
+};
+pub use world_weapons::{
+    MAX_SHOWN_WORLD_WEAPONS, MAX_WORLD_WEAPONS, WORLD_WEAPON_STREAM_DISTANCE, WorldWeaponAimTarget, WorldWeaponParams,
+    WorldWeaponView, default_world_weapon_interval,
 };
 
 // Types of the facade's surface defined by the modules that own the state, so `roster` and `event` never import
@@ -90,32 +106,33 @@ pub use world::{
 pub use crate::actors::{ACTOR_STREAM_DISTANCE, MAX_ACTORS, MAX_SHOWN_ACTORS};
 pub use crate::anticheat::SuspicionClass;
 pub use crate::client_files::{ClientFile, ClientResource};
-pub use crate::colshapes::ColshapeForm;
+pub use crate::colshapes::{ColshapeForm, MAX_POLYGON_POINTS};
 pub use crate::dialogs::{FormAnswer, FormValue, OfferAnswer};
 pub use crate::effects::{
     EFFECT_STREAM_DISTANCE, EffectKind, EffectLimit, EffectOwner, MAX_EFFECTS, MAX_EFFECTS_PER_ENTITY,
     MAX_EFFECTS_PER_OWNER, MAX_SHOWN_EFFECTS,
 };
 pub use crate::event::{
-    AuthIdentityEvent, AuthRequestEvent, CheckpointEvent, ColshapeEntity, ColshapeEvent, DialogResponse,
-    DisconnectReason, EditEntity, EditEvent, EditEventKind, GameEvent, MenuEvent, MenuEventKind, OfferEvent,
-    PendingAuthEvent, PendingDisconnect, PendingEnd, PickupInteracted, PlayerActionInput, PlayerChat, PlayerCommand,
-    PlayerDamage, PlayerDeath, PlayerInteriorChange, PlayerKeyChange, PlayerPause, PlayerProjectileCreate,
-    PlayerRemoteExit, PlayerStateChange, PlayerStreamChange, PlayerSuspicion, PlayerVehicleChange, PlayerVoice,
-    PlayerWaypoint, PlayerWeaponFire, PlayerWeaponReload, PlayerWeaponSwitch, RemoteEnterRequest, RemoteExitReason,
-    SatchelDetonateRequest, ServerEvent, ShotTarget, SpectateLoss, SpectateTarget, StealthKillRequest, StudioAction,
-    StudioEvent, StudioValueArg, TrailerHitchRequest, TrailerUnhitch, VehicleControlRequest, VehicleDamageChange,
-    VehicleDeath, VehicleDeathCause, VehicleEnterRequest, VehicleJackRequest, VehicleSyncerChange, ViewActionEvent,
-    ViewClosed, ViewReady, VoiceChannelChange, WinchLiftRequest, WinchRelease, WorldMarkerEvent,
+    AuditEntry, AuditIssuer, AuditRole, AuditTarget, AuthIdentityEvent, AuthRequestEvent, CheckpointEvent,
+    ColshapeEntity, ColshapeEvent, DialogResponse, DisconnectReason, EditEntity, EditEvent, EditEventKind, GameEvent,
+    MenuEvent, MenuEventKind, OfferEvent, PendingAuthEvent, PendingDisconnect, PendingEnd, PickupInteracted,
+    PlayerActionInput, PlayerChat, PlayerCommand, PlayerDamage, PlayerDeath, PlayerInteriorChange, PlayerKeyChange,
+    PlayerPause, PlayerProjectileCreate, PlayerRemoteExit, PlayerRoleChange, PlayerStateChange, PlayerStreamChange,
+    PlayerSuspicion, PlayerVehicleChange, PlayerVoice, PlayerWaypoint, PlayerWeaponFire, PlayerWeaponReload,
+    PlayerWeaponSwitch, RedirectEvent, RemoteEnterRequest, RemoteExitReason, RoleChangeReason, SatchelDetonateRequest,
+    ServerEvent, ShotTarget, SpectateLoss, SpectateTarget, StealthKillRequest, StudioAction, StudioEvent,
+    StudioValueArg, TrailerHitchRequest, TrailerUnhitch, VehicleControlRequest, VehicleDamageChange, VehicleDeath,
+    VehicleDeathCause, VehicleEnterRequest, VehicleJackRequest, VehicleSyncerChange, ViewActionEvent, ViewClosed,
+    ViewReady, VoiceChannelChange, WinchLiftRequest, WinchRelease, WorldMarkerEvent,
 };
 pub use crate::hud::{HudOwner, HudTarget};
 pub use crate::ids::{
     ActorId, BlipId, BuildingRemovalId, CheckpointId, ColshapeId, DialogId, EffectId, GangZoneId, LabelId, MarkerId,
-    MenuId, ObjectId, OfferId, PickupId, PlayerId, SeaLevelId, SoundId, TeamId, VehicleId, ViewId, VoiceChannelId,
-    WorldGravityId, WorldMarkerId,
+    MenuId, ObjectId, OfferId, PickupId, PlayerId, RedirectId, SeaLevelId, SoundId, TeamId, VehicleId, ViewId,
+    VoiceChannelId, WorldGravityId, WorldMarkerId, WorldWeaponId,
 };
 pub use crate::input_actions::PlatformAction;
-pub use crate::objects::PedBone;
+pub use crate::objects::{ObjectMovement, PedBone};
 pub use crate::pickups::{PickupBehavior, PickupSpec};
 pub use crate::players::{PlayerLifeState, PlayerListScope};
 pub use crate::protocol::MAX_CAMERA_COORD;
@@ -123,6 +140,7 @@ pub use crate::protocol::{MODEL_PHYSICS_PROPERTIES, ModelPhysics, SurfacePropert
 pub use crate::roster::screens::ScreenCamera;
 pub use crate::sounds::{MAX_SHOWN_SOUNDS, MAX_SOUNDS, MAX_SOUNDS_PER_ENTITY, SoundEntity, SoundLimit, SoundPlace};
 pub use crate::spawn::SpawnPoint;
+pub use crate::vehicle_models::VehicleKind;
 pub use crate::vehicles::{
     NitroMode, PlayerVehicleParams, VehicleDoor, VehicleParam, VehicleSpec, VehicleVariant, Winch,
 };
@@ -142,6 +160,7 @@ pub struct ServerApi<'a> {
     spawn: &'a mut SpawnPolicy,
     clock: &'a mut ClockPolicy,
     bans: &'a mut BanList,
+    roles: &'a mut crate::roles::RoleBook,
     control: &'a mut crate::control::Channel,
     voice: &'a mut crate::voice::Voice,
 }
@@ -187,6 +206,7 @@ impl<'a> ServerApi<'a> {
         spawn: &'a mut SpawnPolicy,
         clock: &'a mut ClockPolicy,
         bans: &'a mut BanList,
+        roles: &'a mut crate::roles::RoleBook,
         control: &'a mut crate::control::Channel,
         voice: &'a mut crate::voice::Voice,
     ) -> Self {
@@ -195,6 +215,7 @@ impl<'a> ServerApi<'a> {
             spawn,
             clock,
             bans,
+            roles,
             control,
             voice,
         }
@@ -238,6 +259,12 @@ fn text_field<const N: usize>(text: &str) -> Option<[u8; N]> {
     let mut field = [0u8; N];
     field[..text.len()].copy_from_slice(text.as_bytes());
     Some(field)
+}
+
+/// The text of a field `text_field` filled.
+fn field_text(field: &[u8]) -> String {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
 }
 
 fn has_control(text: &str) -> bool {

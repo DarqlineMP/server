@@ -7,10 +7,12 @@ use super::*;
 pub(crate) const PICKUP_TOUCH_RADIUS: f32 = 6.0;
 // How often a running clock is resynced to every client: the tick (1 s) is finer, so it fires on the first tick past it.
 pub(super) const CLOCK_RESYNC_INTERVAL: Duration = Duration::from_secs(45);
+// The world weather until a resource sets one: id 1, clear.
+pub(crate) const DEFAULT_WEATHER: u8 = 1;
 
 /// One server-owned world pickup. The server is the authority for which pickups exist; the
 /// client mirrors this as a native pickup it creates/removes (native auto-creation is off on the client).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Pickup {
     pub id: u32,
     pub model: u32,
@@ -26,9 +28,20 @@ pub(crate) struct Pickup {
     pub active: bool,
     pub respawn_at: Option<Instant>,
     // The scope this pickup lives in. Server-only (never on the wire): the client mirrors whatever
-    // PickupSync it is sent, and the server decides — via this scope plus distance — who gets that PickupSync.
-    // Default scope (main world) for ordinary creation; scoped creation (`add_pickup_scoped`) sets it explicitly.
+    // PickupSync it is sent, and the server decides — via this scope, `viewer`, `visibility` and distance — who gets
+    // that PickupSync. Default scope (main world) for ordinary creation; `add_pickup_scoped` sets it explicitly.
     pub scope: WorldScope,
+    // The only player it is shown to (None = everyone); the pickup goes with that player.
+    pub viewer: Option<u32>,
+    // Who among those `viewer` allows it is shown to; a touch needs it shown.
+    pub visibility: PlayerVisibility,
+}
+
+impl Pickup {
+    /// Whether player `player` in `scope` may hold it now; distance aside.
+    pub(crate) fn shown_to(&self, player: u32, scope: WorldScope) -> bool {
+        self.active && self.scope == scope && self.viewer.is_none_or(|v| v == player) && self.visibility.shows(player)
+    }
 }
 
 /// Outcome of an accepted touch, handed to the gamemode as `PickupInteracted`. The core does NOT consume here: the
@@ -57,6 +70,8 @@ impl Roster {
             active: true,
             respawn_at: None,
             scope,
+            viewer: spec.viewer.map(|v| v.0),
+            visibility: PlayerVisibility::all(true),
         };
         self.pickups.push(p);
         // Stream the new pickup to whoever shares its scope and is in range now — one reconcile pass.
@@ -66,18 +81,19 @@ impl Roster {
     /// Classifies an accepted touch (order and proximity already validated) for the gamemode; never consumes. Collectible:
     /// reported on every touch while active. Static: once per entry. None for no active pickup or a latched static re-touch.
     pub(crate) fn apply_pickup_touch(&mut self, id: u32, player_id: u32) -> Option<TouchOutcome> {
-        let p = *self.pickups.iter().find(|p| p.id == id && p.active)?;
+        let p = self.pickups.iter().find(|p| p.id == id && p.active)?;
+        let model = p.model;
         match p.behavior {
             PickupBehavior::Static => {
                 // While the player stays in range the client keeps re-sending; the latch makes repeats no-ops until it leaves.
                 if self.static_inside.entry(id).or_default().insert(player_id) {
-                    Some(TouchOutcome::Static { model: p.model })
+                    Some(TouchOutcome::Static { model })
                 } else {
                     None
                 }
             }
             // Reported on every accepted touch while active; the gamemode consumes (or declines) via consume_pickup.
-            PickupBehavior::Collectible => Some(TouchOutcome::Collectible { model: p.model }),
+            PickupBehavior::Collectible => Some(TouchOutcome::Collectible { model }),
         }
     }
 
@@ -88,8 +104,7 @@ impl Roster {
             .pickups
             .iter()
             .position(|p| p.id == id && p.active && p.behavior == PickupBehavior::Collectible)?;
-        let p = self.pickups[idx];
-        if let Some(delay) = p.respawn {
+        if let Some(delay) = self.pickups[idx].respawn {
             self.pickups[idx].active = false;
             self.pickups[idx].respawn_at = Some(self.now + delay);
         } else {
@@ -144,17 +159,19 @@ impl Roster {
         let p = self.pickups.iter_mut().find(|p| p.id == id)?;
         p.pos = pos;
         p.rev = p.rev.wrapping_add(1);
-        let p = *p;
+        let p = &*p;
         let now = self.now;
         let mut out = Vec::new();
         // As in `resend_pickup_pose`; the reconcile below shows and hides the rest.
-        let shown = |c: &Client| p.active && c.player.streamed.contains(&id) && p.scope == c.player.scope;
-        // Critical: a show lost here is never retried, as nothing marks the copy stale; past the hard cap the link drops.
+        let shown = |c: &Client| c.player.streamed.contains_key(&id) && p.shown_to(c.player.id, c.player.scope);
+        // Critical, so it is not refused at the soft cap; past the hard cap the link drops. A copy skipped here keeps
+        // its old revision in `streamed`, so the stream shows it again once it is shown to that player.
         for (&addr, c) in self.clients.iter_mut().filter(|(_, c)| shown(c)) {
             if let Some(packet) = c
                 .reliable
                 .enqueue_critical(now, |event_id| pickup_event(event_id, p, true))
             {
+                c.player.streamed.insert(id, Some(p.rev));
                 out.push(Send::one(addr, packet));
             }
         }
@@ -170,6 +187,46 @@ impl Roster {
         self.static_inside.remove(&id); // drop any enter-latch (no-op for collectibles)
         // The pickup is gone, so the reconcile streams it OUT of every player that had it shown.
         Some(self.reconcile_streaming())
+    }
+
+    pub(crate) fn pickup(&self, id: u32) -> Option<&Pickup> {
+        self.pickups.iter().find(|p| p.id == id)
+    }
+
+    /// The only player pickup `id` is shown to, `Some(None)` for everyone; None for no such pickup.
+    pub(crate) fn pickup_viewer(&self, id: u32) -> Option<Option<u32>> {
+        self.pickups.iter().find(|p| p.id == id).map(|p| p.viewer)
+    }
+
+    /// Shows or hides pickup `id` for one player, or for everyone, which drops the per-player choices; the stream
+    /// follows at once. None for no such pickup.
+    pub(crate) fn set_pickup_visible(&mut self, id: u32, player: Option<u32>, visible: bool) -> Option<Vec<Send>> {
+        let p = self.pickups.iter_mut().find(|p| p.id == id)?;
+        match player {
+            Some(player) => p.visibility.set_for(player, visible),
+            None => p.visibility = PlayerVisibility::all(visible),
+        }
+        // The pickup left the players it is hidden from: shown again, it is a new entry even to one who never moved.
+        if let Some(inside) = self.static_inside.get_mut(&id) {
+            inside.retain(|&player| p.visibility.shows(player));
+        }
+        Some(self.reconcile_streaming())
+    }
+
+    /// Removes the pickups shown only to a departed player and its choices on the others. No client holds them but its
+    /// own, which is gone, so nothing is sent.
+    pub(super) fn forget_player_pickups(&mut self, player: u32) {
+        let static_inside = &mut self.static_inside;
+        self.pickups.retain(|p| {
+            let keep = p.viewer != Some(player);
+            if !keep {
+                static_inside.remove(&p.id);
+            }
+            keep
+        });
+        for p in &mut self.pickups {
+            p.visibility.forget(player);
+        }
     }
 
     pub(crate) fn add_label(&mut self, spec: LabelSpec) -> Option<(u32, Vec<Send>)> {
@@ -236,6 +293,10 @@ impl Roster {
         self.world_elements
             .remove_building_removal(id)
             .then(|| self.reconcile_streaming())
+    }
+
+    pub(crate) fn building_removal_exists(&self, id: u32) -> bool {
+        self.world_elements.building_removal_exists(id)
     }
 
     pub(crate) fn add_sea_level(&mut self, level: f32, scope: WorldScope) -> Option<(u32, Vec<Send>)> {
@@ -396,11 +457,49 @@ impl Roster {
     }
 
     pub(crate) fn remove_actor(&mut self, id: u32) -> Option<Vec<Send>> {
-        self.actors.remove(id).then(|| self.reconcile_streaming())
+        let seat = self.actors.spec(id)?.seat;
+        if !self.actors.remove(id) {
+            return None;
+        }
+        if let Some(s) = seat {
+            self.note_actors_aboard(s.vehicle);
+        }
+        Some(self.reconcile_streaming())
     }
 
     pub(crate) fn actor_spec(&self, id: u32) -> Option<ActorSpec> {
         self.actors.spec(id)
+    }
+
+    pub(crate) fn add_world_weapon(&mut self, spec: WorldWeaponSpec) -> Option<(u32, Vec<Send>)> {
+        let id = self.world_weapons.add(spec)?;
+        Some((id, self.reconcile_streaming()))
+    }
+
+    pub(crate) fn remove_world_weapon(&mut self, id: u32) -> Option<Vec<Send>> {
+        self.world_weapons.remove(id).then(|| self.reconcile_streaming())
+    }
+
+    pub(crate) fn world_weapon_spec(&self, id: u32) -> Option<WorldWeaponSpec> {
+        self.world_weapons.spec(id)
+    }
+
+    /// Changes world weapon `id` under a new revision. None for no such weapon.
+    pub(crate) fn edit_world_weapon(
+        &mut self,
+        id: u32,
+        change: impl FnOnce(&mut WorldWeaponSpec),
+    ) -> Option<Vec<Send>> {
+        let now = self.now;
+        self.world_weapons
+            .edit(id, change, now)
+            .then(|| self.reconcile_streaming())
+    }
+
+    /// Fires one single shot of world weapon `id` on the copies of the players it is shown to. None for no such weapon.
+    pub(crate) fn fire_world_weapon(&mut self, id: u32) -> Option<Vec<Send>> {
+        let now = self.now;
+        self.world_weapons.fire(id, now).then(|| self.reconcile_streaming())
     }
 
     /// Creates an effect and plays it for whoever shares its scope and is in range. An attached one needs its entity.
@@ -493,7 +592,16 @@ impl Roster {
             return Ok(Vec::new());
         }
         self.actors.edit(id, |spec| spec.seat = seat);
+        for vehicle in [current, seat].into_iter().flatten() {
+            self.note_actors_aboard(vehicle.vehicle);
+        }
         Ok(self.reconcile_streaming())
+    }
+
+    // Follows a change of the actors seated in vehicle `vehicle_id` for its idle count.
+    pub(super) fn note_actors_aboard(&mut self, vehicle_id: u32) {
+        let aboard = self.actors.any_in(vehicle_id);
+        self.vehicles.set_actors_aboard(vehicle_id, aboard, self.now);
     }
 
     pub(crate) fn actor_life(&self, id: u32) -> Option<ActorLife> {
@@ -626,6 +734,11 @@ impl Roster {
         self.world_elements.room()
     }
 
+    /// The live effects of `owner`, oldest first.
+    pub(crate) fn effects_of(&self, owner: EffectOwner) -> Vec<u32> {
+        self.effects.of(owner, self.now)
+    }
+
     pub(crate) fn effect_room(&self, owner: EffectOwner) -> usize {
         self.effects.room(owner)
     }
@@ -653,6 +766,11 @@ impl Roster {
 
     pub(crate) fn object_pose(&self, id: u32) -> Option<([f32; 3], [f32; 3])> {
         self.objects.pose(id, self.now)
+    }
+
+    /// The running movement; Some(None) while object `id` stands, None if it is gone.
+    pub(crate) fn object_movement(&self, id: u32) -> Option<Option<ObjectMovement>> {
+        self.objects.movement(id)
     }
 
     pub(crate) fn object_moving(&self, id: u32) -> Option<bool> {
@@ -956,6 +1074,19 @@ impl Roster {
         self.world_elements.blip(id)
     }
 
+    pub(crate) fn label_spec(&self, id: u32) -> Option<LabelSpec> {
+        self.world_elements.label(id)
+    }
+
+    pub(crate) fn gang_zone_spec(&self, id: u32) -> Option<GangZoneSpec> {
+        self.world_elements.gang_zone(id).cloned()
+    }
+
+    /// Whether the gang zone's show and hide choices show it to `player`, its scope aside; None if it is gone.
+    pub(crate) fn gang_zone_shows(&self, id: u32, player: u32) -> Option<bool> {
+        self.world_elements.gang_zone_shows(id, player)
+    }
+
     pub(crate) fn edit_label(&mut self, id: u32, edit: impl FnOnce(&mut LabelSpec)) -> Option<Vec<Send>> {
         self.world_elements
             .edit_label(id, edit)
@@ -986,6 +1117,10 @@ impl Roster {
 
     pub(crate) fn checkpoint_player(&self, id: u32) -> Option<u32> {
         self.world_elements.checkpoint_player(id)
+    }
+
+    pub(crate) fn checkpoint_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.world_elements.checkpoint_ids()
     }
 
     /// Creates a colshape; what is already inside gets its enter in the next pass.

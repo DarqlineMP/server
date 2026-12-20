@@ -1,7 +1,8 @@
 # Login is decided in PreAuth by one auth resource named in the config
 
-Status: Accepted (2026-11-08); a waiting connection also ends when a rejoin of the same device replaces it
-([ADR 0111](0111-rejoin-replaces-the-session-of-the-same-device.md))
+Status: Accepted (2026-11-08); revised 2026-12-18: a waiting connection also ends when a rejoin of the same device
+replaces it ([ADR 0111](0111-rejoin-replaces-the-session-of-the-same-device.md)), and the auth resource names the
+player's account and confirms the roles that wait for it ([ADR 0132](0132-player-roles-and-rights.md))
 
 ## Context
 
@@ -46,7 +47,8 @@ Meanwhile, gameplay resources must not see a player whose login is not decided.
   [server query](../protocol/connection.md#server-query) counts taken slots, waiting ones included.
 - The pending handle grows only with the login features that need it (the credential of
   [ADR 0053](0053-server-scoped-credential-proof.md), the login screen and web login of
-  [ADR 0055](0055-web-auth-assertion.md)).
+  [ADR 0055](0055-web-auth-assertion.md), the account and the confirmation of roles in
+  [ADR 0132](0132-player-roles-and-rights.md)).
 
 ## Alternatives considered
 

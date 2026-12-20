@@ -40,8 +40,14 @@ fn canon_frame() -> Frame {
         jet_stop: false,
         jet_strafe: 0.25,
         jet_angle: -0.5,
+        special_uses: 3,
         aim_target: 0x0102,
         physics_rev: 0x0403,
+        carrier: Some(Carrier {
+            kind: CarrierKind::Vehicle { carriage: 2 },
+            id: 0x0E0D_0C0B,
+            offset: [-0.5, 7.25, 3.125],
+        }),
         vital_rev: 0x0605,
         damage_seq: 0x0A09_0807,
     }
@@ -101,6 +107,9 @@ fn canon_vehicle_state() -> VehicleState {
         hydraulics: 502,
         hydraulic_axes: [-128, 128],
         pose_rev: 0x0D0E,
+        gear_rev: 0x1011,
+        turret_rev: 0x1213,
+        part_rev: 0x1415,
         wheels: 0x8B,
     }
 }
@@ -111,6 +120,9 @@ fn canon_relayed_vehicle_state() -> VehicleState {
         health_rev: 0,
         siren_rev: 0,
         pose_rev: 0,
+        gear_rev: 0,
+        turret_rev: 0,
+        part_rev: 0,
         wheels: 0,
         ..canon_vehicle_state()
     }
@@ -404,6 +416,14 @@ fn inbound_fixtures() -> Vec<(&'static str, Inbound)> {
             },
         ),
         (
+            "redirect_response",
+            Inbound::RedirectResponse {
+                event_id: 42,
+                redirect_id: 3,
+                accept: 1,
+            },
+        ),
+        (
             "entity_edit",
             Inbound::EntityEdit {
                 event_id: 7,
@@ -413,6 +433,20 @@ fn inbound_fixtures() -> Vec<(&'static str, Inbound)> {
                 rev: 3,
                 pos: [1.0, 2.0, 3.0],
                 rot: [10.0, 20.0, 30.0],
+                points: EditPoints::default(),
+            },
+        ),
+        (
+            "entity_edit_polygon",
+            Inbound::EntityEdit {
+                event_id: 8,
+                action: EDIT_COMMIT,
+                kind: EDIT_KIND_COLSHAPE,
+                id: 9,
+                rev: 3,
+                pos: [0.0, 0.0, 5.0],
+                rot: [0.0, 0.0, 15.0],
+                points: EditPoints::new(130, 128, &[[10.0, -20.0], [30.0, -20.5]]).expect("a last part"),
             },
         ),
         (
@@ -1161,6 +1195,7 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                     headless: true,
                     damage_group: 7,
                     gravity: 0.004,
+                    damage_proof: 1, // from players
                 },
                 relation: Relation { rev: 9, teammate: true },
             },
@@ -1269,6 +1304,7 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 spawn: [1.5, -2.5, 3.5],
                 heading: 1.25,
                 area: 18,
+                life: 3,
             },
         ),
         (
@@ -1319,9 +1355,15 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 lifter: Some(11),
                 train_clockwise: false,
                 train_derailed: false,
+                train_derailable: false,
                 part: 0x09C4,
+                gear: VEHICLE_GEAR_UP | 0x30,
+                turret: [-1.25, 0.125],
                 siren_rev: 0x0C0D,
                 pose_rev: 0x0F10,
+                gear_rev: 0x1112,
+                turret_rev: 0x1314,
+                part_rev: 0x1516,
                 variant: [Some(2), None],
                 dirt: 9,
             },
@@ -1409,6 +1451,7 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 vehicle_id: 7,
                 clockwise: true,
                 derailed: false,
+                derailable: false,
                 speed: Some(0.625),
             },
         ),
@@ -1425,10 +1468,28 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
             Outbound::VehicleParams {
                 event_id: 42,
                 vehicle_id: 7,
-                params: VEHICLE_PARAM_ENGINE | VEHICLE_PARAM_LIGHTS | VEHICLE_PARAM_ALARM | VEHICLE_PARAM_HAS_SIREN,
+                params: VEHICLE_PARAM_ENGINE
+                    | VEHICLE_PARAM_LIGHTS
+                    | VEHICLE_PARAM_ALARM
+                    | VEHICLE_PARAM_HAS_SIREN
+                    | VEHICLE_PARAM_DAMAGE_PROOF,
                 doors: 0b00_0011,
                 doors_set: 0b00_0010,
                 siren_rev: 0x0E0F,
+            },
+        ),
+        (
+            "vehicle_moving_parts",
+            Outbound::VehicleMovingParts {
+                event_id: 42,
+                vehicle_id: 7,
+                relay_seq: 0x0102_0304,
+                gear: VEHICLE_GEAR_UP | 0x30,
+                turret: [-1.25, 0.125],
+                part: 0x09C4,
+                gear_rev: 0x1112,
+                turret_rev: 0x1314,
+                part_rev: 0x1516,
             },
         ),
         ("connect_reject", golden_connect_reject()),
@@ -1437,6 +1498,16 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
             "kick_notify",
             Outbound::KickNotify {
                 reason: reason("kicked by operator"),
+            },
+        ),
+        (
+            "redirect_offer",
+            Outbound::RedirectOffer {
+                event_id: 42,
+                redirect_id: 3,
+                host: Box::new(fixed("play.example.net")),
+                port: 7778,
+                password: fixed("hunter2"),
             },
         ),
         (
@@ -1625,6 +1696,25 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 rot: [0.0, 0.0, 0.5, 0.75],
                 move_speed: [0.0; 3],
                 turn_speed: [0.0; 3],
+                rail: 0.0,
+                track: 0,
+            },
+        ),
+        (
+            "vehicle_transform_rail",
+            Outbound::VehicleTransform {
+                event_id: 42,
+                vehicle_id: 7,
+                epoch: 2,
+                relay_seq: 0x55667788,
+                pose_rev: 0x0F10,
+                flags: VEHICLE_TRANSFORM_RAIL,
+                pos: [0.0; 3],
+                rot: [0.0; 4],
+                move_speed: [0.0; 3],
+                turn_speed: [0.0; 3],
+                rail: 1234.5,
+                track: 2,
             },
         ),
         (
@@ -1737,6 +1827,20 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
             Outbound::SetHeadless {
                 event_id: 42,
                 headless: true,
+            },
+        ),
+        (
+            "set_damage_proof",
+            Outbound::SetDamageProof {
+                event_id: 42,
+                classes: 3, // players and environment
+            },
+        ),
+        (
+            "set_disabled_controls",
+            Outbound::SetDisabledControls {
+                event_id: 42,
+                controls: CONTROL_FIRE | CONTROL_AIM | CONTROL_ENTER_EXIT,
             },
         ),
         (
@@ -1966,6 +2070,19 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 pos: [1.5, -2.25, 3.0],
                 kind: 2,
                 creator: Some((7, 0xDEAD_BEEF)),
+                relation: Relation { rev: 9, teammate: true },
+            },
+        ),
+        (
+            "create_projectile",
+            Outbound::CreateProjectile {
+                event_id: 42,
+                weapon: 20,
+                origin: [1.5, -2.25, 30.0],
+                velocity: [0.0, 0.2, 0.0],
+                forward: [0.0, 1.0, 0.0],
+                creator: Some((7, 0xDEAD_BEEF)),
+                target: Some((12, 3)),
                 relation: Relation { rev: 9, teammate: true },
             },
         ),
@@ -2244,6 +2361,26 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
             },
         ),
         (
+            "world_weapon_state",
+            Outbound::WorldWeaponState {
+                event_id: 5,
+                weapon_id: 9,
+                active: true,
+                weapon: 38,
+                pos: [2490.0, -1690.0, 18.5],
+                rot: [0.0, 0.0, 90.0],
+                interior: 3,
+                rev: 4,
+                aim: WorldWeaponAim::Player {
+                    id: 3,
+                    token: 0xDEAD_BEEF,
+                },
+                firing: true,
+                shots: 2,
+                interval_ms: 18,
+            },
+        ),
+        (
             "edit_state",
             Outbound::EditState {
                 event_id: 5,
@@ -2504,6 +2641,24 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 a: [10.0, -20.0, 3.0],
                 b: [4.0, 6.0, 0.0],
                 rev: 3,
+                points: 0,
+                first: 0,
+                part: Vec::new(),
+            },
+        ),
+        (
+            "colshape_shape_polygon",
+            Outbound::ColshapeShape {
+                event_id: 6,
+                colshape_id: 9,
+                active: true,
+                form: COLSHAPE_POLYGON,
+                a: [0.0, 0.0, 5.0],
+                b: [0.0, 0.0, 15.0],
+                rev: 4,
+                points: 3,
+                first: 0,
+                part: vec![[10.0, -20.0], [30.0, -20.0], [20.0, 0.5]],
             },
         ),
         (
@@ -3008,6 +3163,109 @@ fn an_effect_decodes_only_with_a_known_preset_a_place_and_a_duration_in_range() 
 }
 
 #[test]
+fn a_projectile_decodes_only_as_the_gamemode_launches_it() {
+    let launch =
+        |weapon: u8, velocity: [f32; 3], forward: [f32; 3], target: Option<(u32, u8)>| Outbound::CreateProjectile {
+            event_id: 1,
+            weapon,
+            origin: [2000.0, -1500.0, 13.0],
+            velocity,
+            forward,
+            creator: None,
+            target,
+            relation: Relation::default(),
+        };
+    let decodes = |p: Outbound| Outbound::decode(&p.encode()).is_some();
+    let up = [0.0, 0.0, 1.0];
+    for weapon in [16, 17, 18, 21, 58] {
+        assert!(decodes(launch(weapon, [0.0; 3], [0.0; 3], None)), "{weapon}");
+    }
+    assert!(decodes(launch(19, [0.0, 0.0, 0.4], up, None)));
+    assert!(decodes(launch(20, [0.0, 0.0, 0.2], up, Some((4, 1)))));
+    assert!(
+        !decodes(launch(39, [0.0; 3], [0.0; 3], None)),
+        "a satchel is the thrower's"
+    );
+    assert!(
+        !decodes(launch(22, [0.0; 3], [0.0; 3], None)),
+        "a bullet is no projectile"
+    );
+    assert!(!decodes(launch(16, [0.0; 3], up, None)), "only a rocket is oriented");
+    assert!(
+        !decodes(launch(19, [0.0; 3], [0.0, 0.0, 2.0], None)),
+        "an orientation is of unit length"
+    );
+    assert!(!decodes(launch(19, [0.0, 0.0, MAX_PROJECTILE_SPEED + 0.1], up, None)));
+    assert!(!decodes(launch(19, [f32::NAN, 0.0, 0.0], up, None)));
+    assert!(
+        !decodes(launch(19, [0.0; 3], up, Some((4, 1)))),
+        "only a heat-seeking rocket homes"
+    );
+}
+
+#[test]
+fn a_world_weapon_decodes_only_with_a_hitscan_weapon_a_place_and_a_known_aim() {
+    let state = |weapon: u8, pos: [f32; 3], aim: WorldWeaponAim, interval_ms: u16| Outbound::WorldWeaponState {
+        event_id: 1,
+        weapon_id: 2,
+        active: true,
+        weapon,
+        pos,
+        rot: [0.0, 0.0, 45.0],
+        interior: 0,
+        rev: 1,
+        aim,
+        firing: true,
+        shots: 0,
+        interval_ms,
+    };
+    let decodes = |p: Outbound| Outbound::decode(&p.encode()).is_some();
+    let world = [2000.0, -1500.0, 13.0];
+    let none = WorldWeaponAim::None;
+    assert!(decodes(state(31, world, none, 100)));
+    assert!(decodes(state(
+        38,
+        world,
+        WorldWeaponAim::Point(world),
+        MIN_WORLD_WEAPON_INTERVAL_MS
+    )));
+    assert!(decodes(state(
+        24,
+        world,
+        WorldWeaponAim::Vehicle { id: 3, epoch: 255 },
+        MAX_WORLD_WEAPON_INTERVAL_MS
+    )));
+    assert!(
+        !decodes(state(35, world, none, 100)),
+        "a launcher fires no hitscan shot"
+    );
+    assert!(!decodes(state(31, [7000.0, 0.0, 0.0], none, 100)));
+    assert!(!decodes(state(
+        31,
+        world,
+        WorldWeaponAim::Point([7000.0, 0.0, 0.0]),
+        100
+    )));
+    assert!(!decodes(state(31, world, none, MIN_WORLD_WEAPON_INTERVAL_MS - 1)));
+    // A hide carries only its id.
+    let hide = Outbound::WorldWeaponState {
+        event_id: 1,
+        weapon_id: 2,
+        active: false,
+        weapon: 0,
+        pos: [0.0; 3],
+        rot: [0.0; 3],
+        interior: 0,
+        rev: 0,
+        aim: none,
+        firing: false,
+        shots: 0,
+        interval_ms: 0,
+    };
+    assert!(decodes(hide));
+}
+
+#[test]
 fn an_object_scale_decodes_only_in_range() {
     let state = |scale: f32| Outbound::ObjectState {
         event_id: 1,
@@ -3039,6 +3297,16 @@ fn an_object_scale_decodes_only_in_range() {
     assert!(!decodes(state(-1.0)));
     assert!(!decodes(state(f32::NAN)));
     assert!(!decodes(state(f32::INFINITY)));
+}
+
+#[test]
+fn disabled_controls_decode_only_with_known_controls() {
+    let decodes =
+        |controls: u16| Outbound::decode(&Outbound::SetDisabledControls { event_id: 1, controls }.encode()).is_some();
+    assert!(decodes(0));
+    assert!(decodes(CONTROLS_ALL));
+    assert!(!decodes(CONTROLS_ALL + 1));
+    assert!(!decodes(0x8000));
 }
 
 #[test]
@@ -3633,7 +3901,7 @@ fn a_boolean_byte_other_than_0_or_1_drops_the_packet() {
         ("player_sync", 5 + jet_stop),
         ("remote_player_sync", 13 + relayed_jet_stop),
         ("vehicle_control", 10),
-        ("player_traits", -14), // headless
+        ("player_traits", -15), // headless
         ("player_traits", -1),  // the relation's teammate
         ("set_headless", 5),
         ("set_frozen", 5),
@@ -3734,6 +4002,7 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             MenuInput,
             PlayerListShown,
             OfferResponse,
+            RedirectResponse,
             DeathReport,
             ViewStatus,
             ViewAction,
@@ -3782,9 +4051,11 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             TrainState,
             VehicleRemote,
             VehicleParams,
+            VehicleMovingParts,
             ConnectReject,
             AuthAccepted,
             KickNotify,
+            RedirectOffer,
             TeleportPlayer,
             GiveWeapon,
             GiveHealth,
@@ -3834,6 +4105,7 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             ObjectState,
             ActorState,
             EffectState,
+            WorldWeaponState,
             EditState,
             StudioState,
             StudioRows,
@@ -3891,6 +4163,8 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             SetFightingStyle,
             PlayerClothes,
             SetHeadless,
+            SetDamageProof,
+            SetDisabledControls,
             PlayerNametag,
             PlayerChatBubble,
             PlayerListEntry,
@@ -3909,6 +4183,7 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             AudioStreamStop,
             SoundState,
             CreateExplosion,
+            CreateProjectile,
             DetonateSatchels,
             DestroySatchels,
             ScopeChanged,

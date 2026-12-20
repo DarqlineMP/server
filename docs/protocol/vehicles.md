@@ -21,10 +21,10 @@ and relays them.
 [u8  color1][u8 color2] // primary / secondary color index, 0..=127
 [f32 health]            // vehicle health
 [u8  flags]             // bit0 = wrecked, bit1 = drowned (only with bit0); trains: bit2 = faces along the track
-                        // (clockwise), bit3 = derailed; bit4 = moved
+                        // (clockwise), bit3 = derailed, bit5 = the game does not derail it; bit4 = moved
 [u8  epoch]             // the vehicle's generation (life)
 [VehicleDamageStatus damage] // 18 bytes, see VehicleDamage
-[u16 params]            // bit0 engine, bit1 lights, bit2 locked, bit3 magnet, bit4 small magnet, bit5..8 as in
+[u16 params]            // bit0 engine, bit1 lights, bit2 locked, bit3 magnet, bit4 small magnet, bit5..9 as in
                         // VehicleParams
 [u8  doors]             // doors open by the last command: bit = bonnet, boot, LF, RF, LR, RR
 [u32 relay_seq]         // the vehicle's relay serial at the time of the show; 0 on a hide
@@ -33,13 +33,19 @@ and relays them.
 [u32 tractor_id]        // the vehicle towing this one; 0xFFFFFFFF = not hitched
 [u32 lifter_id]         // the helicopter whose winch carries this one; 0xFFFFFFFF = none
 [u16 part]              // the moving part at relay_seq, as VehicleState.part; 0 on a hide
+[u8  gear]              // the landing gear, as VehicleState.gear; 0 on a hide
+[i16 turret_yaw]        // the turret, as VehicleState.turret_yaw and turret_pitch; 0 on a hide
+[i16 turret_pitch]
 [u16 siren_rev]         // revision of the last gamemode siren switch, as VehicleParams.siren_rev
 [u16 pose_rev]          // revision of the last gamemode transform, as VehicleTransform.pose_rev
+[u16 gear_rev]          // revisions of the last gamemode landing gear, turret and moving part commands, as
+[u16 turret_rev]        // VehicleMovingParts carries them
+[u16 part_rev]
 [u8  extra1][u8 extra2] // the extras it shows, 0..=5, 0xFF = none
 [u8  dirt]              // dirt level, 0 (clean) ..= 15
 ```
 
-Total: 82 bytes. **Authority:** the server owns a vehicle's existence, model, spawn position, heading, colors, extras, dirt
+Total: 93 bytes. **Authority:** the server owns a vehicle's existence, model, spawn position, heading, colors, extras, dirt
 level and world scope. The gamemode creates and destroys vehicles (`dlmp.create_vehicle` / `destroy_vehicle`); a resource is the
 cleanup owner of its vehicles, and stopping it removes them. A `model` outside 400..=611 is a resource vehicle model
 announced in [ResourceModels (0xB4)](resources.md#resourcemodels-0xb4) before the show; the server applies every rule
@@ -62,8 +68,9 @@ wrong length or with NaN/Inf in the position, heading or health is dropped.
 **Life.** A show carries the vehicle's current life: `health` (the last value accepted from the controlling player, 0 for
 a wreck), the wrecked flag and `epoch`. A wreck appears as a burnt-out hulk at once, without fire or an explosion. A
 show whose `epoch` differs from the recipient's existing copy is a respawn: the client removes the old vehicle (after
-the local player has left it) and creates the new one. A respawn (`dlmp.respawn_vehicle`) sends such a show to everyone
-the vehicle is streamed to, after a `VehicleOccupancy` `exit` for everyone who sat in it. A recipient whose queue has
+the local player has left it) and creates the new one. A respawn (`dlmp.respawn_vehicle`, or the server's own once the
+vehicle has stood idle for its respawn delay) sends such a show to everyone the vehicle is streamed to, after a
+`VehicleOccupancy` `exit` for everyone who sat in it. A recipient whose queue has
 no room keeps the old life until a later pass shows the new one or hides it. A show also carries the
 damage: the vehicle appears dented, without parts flying off; a respawn clears the damage.
 
@@ -97,17 +104,22 @@ show was assembled; a respawn does not reset it. The recipient raises the vehicl
 whose serial is not newer than the show (already cached or delayed in the network) is not applied over the shown state;
 a frame newer than the show that arrived before it stays. A copy created from a show counts as having taken its
 `health_rev` and `damage_rev` (see [`VehicleHealth`](#vehiclehealth-0x41),
-[`RemoteVehicleDamage`](#remotevehicledamage-0x40)) and its `pose_rev` (see
-[`VehicleTransform`](#vehicletransform-0x54)); a copy kept across a hide and a show takes the new `pose_rev`.
+[`RemoteVehicleDamage`](#remotevehicledamage-0x40)), its `pose_rev` (see
+[`VehicleTransform`](#vehicletransform-0x54)) and its `gear_rev`, `turret_rev` and `part_rev` (see
+[`VehicleMovingParts`](#vehiclemovingparts-0xd6)); a copy kept across a hide and a show takes the new `pose_rev`, and a
+command whose revision differs from the one it took.
 
 **Attached state.**
 
 - `tractor_id` (see [`VehicleTrailer`](#vehicletrailer-0x4a)): the recipient hitches the copies as soon as it has both.
 - `lifter_id` (see [`VehicleLift`](#vehiclelift-0x50)): the recipient hangs the copy on the magnet of the helicopter's
   copy as soon as it has both and the helicopter has lowered its rope.
-- `part` (see [`VehicleFrame`](#vehicleframe-0x3a)) is the last moving-part position the server accepted; a respawn
-  resets it. The recipient sets it on the copy once per show (later frames move the part) and the part's collision as
-  soon as the copy can take it.
+- `part` (see [`VehicleFrame`](#vehicleframe-0x3a)) is the last moving-part position the server accepted or a command
+  set; a respawn resets it. The recipient sets it on the copy once per show (later frames move the part) and the part's
+  collision as soon as the copy can take it.
+- `gear` and the turret (see [`VehicleFrame`](#vehicleframe-0x3a)) are the last landing gear and turret the server
+  accepted or a command set; a respawn and a model change put the gear down and the turret straight ahead. A new copy
+  takes the turret, and the gear at its position, going on toward up or down as bit7 says.
 - `params` carries the recipient's own lock and objective marker (see [`VehicleParams`](#vehicleparams-0x42)).
 - **Position.** Without `moved` (bit4) the vehicle has not moved since its spawn or respawn, and `x, y, z` is its spawn
   point: the recipient puts the lowest point of the vehicle's collision at `z`, and a vehicle on wheels other than a
@@ -124,8 +136,10 @@ a frame newer than the show that arrived before it stays. A copy created from a 
 train with three 570 carriages, 449 a tram without carriages; the carriage models (569, 570, 590) are never spawned on
 their own. The recipient creates the train on the track nearest to `x, y, z`, the locomotive at the nearest point of
 that track, without a driver or passengers. A train ignores `heading`; it faces along the track or against it
-(`flags` bit2). A derailed train (bit3) is created on the track and derails at once. The server treats a train as one
-vehicle: seats, frames, streaming and hiding belong to the locomotive. Seats: 0 is the driver, 1..5 the locomotive's
+(`flags` bit2). A derailed train (bit3) is created on the track and derails at once. A train with bit5 takes every curve
+on its rails at any speed (see [`TrainState`](#trainstate-0x4b)). When the server knows the place of a train on its
+rails, the show is followed, critical, by a [`VehicleTransform`](#vehicletransform-0x54) that puts the train exactly
+there. The server treats a train as one vehicle: seats, frames, streaming and hiding belong to the locomotive. Seats: 0 is the driver, 1..5 the locomotive's
 passengers, then 5 passenger seats per carriage in order (537 and 538 have 21 seats, 449 has 6). Each recipient's
 carriages follow the locomotive on their own.
 
@@ -144,7 +158,10 @@ Total: 10 bytes. A seat request. The server accepts it if all of these hold:
 
 - the vehicle is streamed to the sender and is now in the sender's virtual world and interior (the streamed set may lag
   behind a scope change);
-- the sender is alive, spawned and not frozen ([`SetFrozen`](player.md#setfrozen-0x72));
+- the sender is alive, spawned and not frozen ([`SetFrozen`](player.md#setfrozen-0x72)), and has enter / exit
+  ([SetDisabledControls](player.md#setdisabledcontrols-0xd8));
+- a cuffed sender ([special action](player.md#playersync-0x03) 13) asks for a passenger seat only: the driver's seat, a
+  jack included, is denied;
 - the sender's last position is within 15 m of the vehicle's server position (a train carriage's seat: plus 25 m for
   every carriage up to and including the seat's);
 - the seat exists on the model (the server holds a per-model seat table; the RC models 441, 464, 465, 501, 564 and 594
@@ -157,8 +174,8 @@ Total: 10 bytes. A seat request. The server accepts it if all of these hold:
 The answer is a [`VehicleOccupancy`](#vehicleoccupancy-0x39): `enter` to everyone the vehicle is streamed to, or `deny`
 to the sender only. A request that passes the checks waits for the resource event
 `vehicle_start_enter(vehicle, player, seat, jacked)`: `false` from a handler is a `deny`; otherwise the server checks
-everything again and seats the player (a seat taken in the meantime, a respawn of the vehicle or jacking switched off is a
-`deny`). An accepted entry raises `player_enter_vehicle(player, vehicle, seat)` for resources.
+everything again and seats the player (a seat taken in the meantime, a respawn of the vehicle, jacking switched off or
+the player's enter / exit disabled is a `deny`). An accepted entry raises `player_enter_vehicle(player, vehicle, seat)` for resources.
 
 **Jacking.** `seat = 0` of a vehicle another player drives is a jack request. If jacking is off
 (`dlmp.set_vehicle_jacking(false)`) or a check fails, the answer is an immediate `deny`. Otherwise the answer waits for the
@@ -231,6 +248,9 @@ Example: [`vehicle_occupancy.bin`](../fixtures/protocol/vehicle_occupancy.bin).
 [u16 health_rev]       // ─┐ echoes: revision of the last gamemode health command the sender's copy took
 [u16 siren_rev]        //  │ revision of the last gamemode siren switch the sender's copy took
 [u16 pose_rev]         //  │ revision of the last gamemode transform the sender's copy took
+[u16 gear_rev]         //  │ revisions of the last gamemode landing gear, turret and moving part commands the
+[u16 turret_rev]       //  │ sender's copy took (VehicleMovingParts)
+[u16 part_rev]         //  │
 [u8  wheels]           // ─┘ wheels on the ground, bit i = wheel i in VehicleDamageStatus.wheels order: front-left,
                        //    rear-left, front-right, rear-right; a bike's bit0 front, bit1 rear; bit7 known: the
                        //    sender's physics found the wheels in the current epoch and pose_rev; bits 4..6 are 0
@@ -273,7 +293,8 @@ defaults.
 [i16 roll]             //   roll,
 [i16 throttle]         //   throttle
 [u16 rotor]            //   helicopter rotor / plane propeller speed, 1/32768
-[u8  gear]             //   plane landing gear: 0 down ..= 255 up
+[u8  gear]             //   plane landing gear: bits 0..6 how far up it is, 0 down ..= 127 up; bit7 set while it is up
+                       //   or going up
                        // 4 part:
 [u16 part]             //   moving part: Hydra 520 thrust nozzle 0 forward ..= 5000 down; tow truck 525 and tractor 531
                        //   boom 0 raised ..= 20000 lowered; Dumper 406 bed, Packer 443 ramp, Dozer 486 blade,
@@ -295,11 +316,11 @@ defaults.
 [i16 hydraulic_ud]     //   front-back; 0 while the pose control is off
 ```
 
-Total: 58 bytes for a car (`VehicleState` 42, the echoes 7), up to 106 with every block. **The vehicle's state from
+Total: 64 bytes for a car (`VehicleState` 42, the echoes 13), up to 112 with every block. **The vehicle's state from
 its driver or syncer.** Unreliable, like
 [`PlayerSync`](player.md#playersync-0x03). The driver sends it at a fixed rate (~30 Hz) while it sits at the wheel of a
 server-owned vehicle. The syncer of a vehicle without a driver sends its frames every ~100 ms while it moves, its health
-changes or a door moves, for another ~300 ms after that, and right after it is made the syncer.
+changes or a door or its landing gear moves, for another ~300 ms after that, and right after it is made the syncer.
 
 **Acceptance.** The server accepts a frame only if all of these hold:
 
@@ -353,9 +374,9 @@ streaming, a show to a new recipient and Lua `vehicle:position()` / `heading()` 
 `turn_velocity()`. A frozen vehicle's frame does not change them: the relay carries the frozen position and rotation and
 zero velocities. A frozen vehicle that has not moved has no origin on the server yet, so its relay sets `flags` bit7
 (held) instead, with the driving inputs zeroed (`raw_steer`, `steer`, `gas`, `brake`, the handbrake and hop bits, `lean`,
-`lean_angle`, `pedal`, `hop` and the flight controls); see [`RemoteVehicleFrame`](#remotevehicleframe-0x3b). A frame only lowers the vehicle's health (`vehicle:health()`), only while the vehicle is not wrecked,
-and only if its `health_rev` equals the server's current revision: a frame sent before a gamemode command does not undo
-it, and a frame cannot repair the vehicle.
+`lean_angle`, `pedal`, `hop` and the flight controls); see [`RemoteVehicleFrame`](#remotevehicleframe-0x3b). A frame only lowers the vehicle's health (`vehicle:health()`), only while the vehicle is neither
+wrecked nor damage-proof ([`VehicleParams`](#vehicleparams-0x42) bit9), and only if its `health_rev` equals the server's
+current revision: a frame sent before a gamemode command does not undo it, and a frame cannot repair the vehicle.
 
 **Wheels on the ground.** A wheel is on the ground when the sender's physics found it touching something in its last
 step (a helicopter's skids and a plane's landing gear count as wheels). The server keeps `wheels` of a vehicle that has
@@ -372,24 +393,41 @@ controls the vehicle. Lua reads it as `vehicle:wheels_on_ground()`. The relay do
 **Field rules.** The server rewrites fields before the relay:
 
 - `flags` bits outside the defined ones are cleared. The water cannon bit is cleared on a model without a water cannon
-  (other than Firetruck 407 and SWAT 601); the turret is zeroed on a model without a turret (other than Rhino 432 and
-  those two).
+  (other than Firetruck 407 and SWAT 601) and in the frame of a sender without vehicle fire
+  ([SetDisabledControls](player.md#setdisabledcontrols-0xd8)).
+- The turret is zeroed on a model without a turret (other than Rhino 432 and those two). On those three the server keeps
+  the turret of a frame from its live pilot (seat 0, not paused) whose `turret_rev` equals the current turret revision
+  ([`VehicleMovingParts`](#vehiclemovingparts-0xd6)); otherwise, a syncer's frame among them, the frame carries the
+  server's turret (the game does not turn a turret without a driver).
+- `gear` is 0 on a model whose landing gear does not retract (any model but the Rustler 476, Shamal 519, Hydra 520,
+  Nevada 553, AT-400 577 and Andromada 592). On those six the server keeps the gear of a frame from its live pilot
+  whose `gear_rev` equals the current landing gear revision; of such a frame from the syncer it keeps only how far up
+  the gear is (bits 0..6), and bit7 stays the server's: without a pilot only a command moves the gear. Otherwise the
+  frame carries the server's gear.
 - `part` is clamped per model: Hydra ≤ 5000; tow truck and tractor ≤ 20000; Dumper, Packer, Dozer, Forklift and
   Andromada ≤ 2500; every other model 0. Only a live pilot (seat 0, not paused) moves the part; the boom of the tow truck
-  and the tractor moves for any controlling player (the game also sets it on a hitch without a driver). Otherwise the
-  frame carries the server's part. The server moves the part of Dumper, Packer, Dozer and Andromada toward the pilot's
+  and the tractor moves for any controlling player (the game also sets it on a hitch without a driver). A frame moves it
+  only with a `part_rev` equal to the current moving part revision. Otherwise the frame carries the server's part. The server moves the part of Dumper, Packer, Dozer and Andromada toward the pilot's
   value at no more than 500 per second, and the Forklift's forks at 500 up and 1000 down (the game's rates), with half a
   second of margin; a part that lags behind catches up with the pilot's value in later frames, the syncer's included.
   The server keeps the part it relayed, and a `VehicleSync` show carries it.
 - The searchlight bit is cleared on a model other than 497. Only a live pilot (seat 0, not paused) switches it; a
   syncer's frame carries the server's value: the last of a paused pilot, off without a pilot.
 - `rope` is 0 on a vehicle without a winch, otherwise clamped to at most 0.84.
-- On a model that is not a train, `rail`, `rail_speed`, `track` and the derailed bit are zeroed. On a train the server
-  takes the speed from the frame while the train is on its rails. The derailed bit derails the train only if the frame is
-  from the driver (not from the syncer of an empty train, and not while the driver is paused), the speed of this or the
-  previous accepted frame is ≥ 0.9 (the game derails only a driven train faster than 1.0 on a curve), and the gamemode
-  has not put the train back on its rails since the last frame without the bit. A frame cannot put a train back on its
-  rails. The relay carries the server's derailed bit.
+- On a model that is not a train, `rail`, `rail_speed`, `track` and the derailed bit are zeroed. A frame of a train on
+  its rails is dropped unless its position lies within 25 m of where the track puts the locomotive for `rail` on
+  `track` (the server holds the game's track geometry), or the frame derails the train by the rules below: a derailed
+  bit the server refuses does not free the position from the track. On a train the server takes the speed
+  from the frame while the train is on its rails, and its place on the track (`rail`, `track`) from a frame without the
+  derailed bit whose position it took as sent; when the server held the position, the relay carries the server's
+  place. The derailed bit derails the train only if the frame is from the driver (not from the
+  syncer of an empty train, and not while the driver is paused), the speed of this or the previous accepted frame is
+  ≥ 0.9 (the game derails only a driven train faster than 1.0 on a curve), the gamemode lets the train derail
+  (`dlmp.set_train_derailable`), and the gamemode has not put the train back on its rails since the last frame without
+  the bit. A frame cannot put a train back on its rails. The relay carries the server's derailed bit.
+- After the gamemode sets a train's place on its track ([`VehicleTransform`](#vehicletransform-0x54) bit5), the server
+  holds the train at the point of that place, as for a teleported player: frames elsewhere carry it there, until one
+  within 25 m of it (or 30 s) ends the hold.
 
 **Siren.** Only a live pilot switches the siren bit (bit2), and only on a vehicle that has a siren (`VehicleParams`
 bit8); on a vehicle without one the bit is cleared, and a syncer's frame carries the server's value. A gamemode command
@@ -505,8 +543,9 @@ the bullet rays, the Rhino cannon sends the aim ray the shell explodes on. The m
 
 The server accepts a salvo if all of these hold:
 
-- the sender is the spawned, live driver (seat 0) of this vehicle and the vehicle is not wrecked; for an RC, the player
-  who drives it ([`VehicleRemote`](#vehicleremote-0x4c)); for RC Tiger, only while detonation is off;
+- the sender is the spawned, live, uncuffed driver (seat 0) of this vehicle and the vehicle is not wrecked; for an RC,
+  the player who drives it ([`VehicleRemote`](#vehicleremote-0x4c)); for RC Tiger, only while its `detonation` is 0;
+- the sender has vehicle fire ([SetDisabledControls](player.md#setdisabledcontrols-0xd8));
 - the model has a weapon and `count` equals its ray count;
 - every ray starts within 25 of the vehicle by its last accepted frame;
 - every ray's length is within the weapon's limit: machine guns as a `WeaponShot` of their hit weapon at the std skill
@@ -681,20 +720,23 @@ Example: [`vehicle_lift.bin`](../fixtures/protocol/vehicle_lift.bin).
 [u8  packet_id = 0x4B]
 [u32 event_id]         // position in the Server → Client reliable stream
 [u32 vehicle_id]       // the locomotive
-[u8  flags]            // bit0 = faces along the track (clockwise), bit1 = derailed, bit2 = the packet sets the speed
+[u8  flags]            // bit0 = faces along the track (clockwise), bit1 = derailed, bit2 = the packet sets the speed,
+                       // bit3 = the game does not derail it
 [f32 speed]            // speed along the track, units per step, + = distance grows; only with bit2, otherwise 0
 ```
 
-Total: 14 bytes. **A train's direction and derailment; authority: the server.** Sent to everyone the train is streamed
-to (critical, like `VehicleOccupancy`) on every change: a derailment the controlling player reported (see
-[`VehicleFrame`](#vehicleframe-0x3a)), and the gamemode commands `dlmp.set_train_direction` / `set_train_derailed` /
-`set_train_speed`. The recipient holds its copy at the server's direction and derailment. A reversal turns every
-carriage around (the carriages keep their places on the track, and the reversed locomotive pushes them); a derailment
-releases every carriage into physics; a return puts the locomotive, stationary, at the nearest point of its track. The
-driver's copy keeps its own derailment until it is confirmed and returns to the rails only on the server's return. Every
-copy of the same generation, including one created later, takes the speed (bit2) once, and the controlling player's
-frames continue from it; a train without a driver brakes to a stop, as an empty train does in the game. Unknown bits,
-NaN/Inf, `|speed|` > 4, and a speed without bit2 drop the packet.
+Total: 14 bytes. **A train's direction, derailment and derail protection; authority: the server.** Sent to everyone the
+train is streamed to (critical, like `VehicleOccupancy`) on every change: a derailment the controlling player reported
+(see [`VehicleFrame`](#vehicleframe-0x3a)), and the gamemode commands `dlmp.set_train_direction` / `set_train_derailed`
+/ `set_train_speed` / `set_train_derailable`. The recipient holds its copy at the server's direction and derailment. A
+reversal turns every carriage around (the carriages keep their places on the track, and the reversed locomotive pushes
+them); a derailment releases every carriage into physics; a return puts the locomotive, stationary, at the nearest point
+of its track. The driver's copy keeps its own derailment until it is confirmed and returns to the rails only on the
+server's return. With bit3 every copy takes every curve on its rails at any speed, and a driver's copy that derailed
+before it took bit3 returns to the rails, since the server refuses that derailment; the gamemode's derailment (bit1)
+still applies. A respawn keeps bit3. Every copy of the same generation, including one created later, takes the speed
+(bit2) once, and the controlling player's frames continue from it; a train without a driver brakes to a stop, as an
+empty train does in the game. Unknown bits, NaN/Inf, `|speed|` > 4, and a speed without bit2 drop the packet.
 
 Example: [`train_state.bin`](../fixtures/protocol/train_state.bin).
 
@@ -716,10 +758,11 @@ and with `0xFFFFFFFF` when the RC is released: an exit by key ([`VehicleRemoteEx
 farther than `dlmp.rc_range()` from the body by the RC's frame (150 m by default, at most 180), death, a world scope
 change, getting into a vehicle, the RC's explosion, respawn or removal, or `dlmp.remove_remote_vehicle`. The RC's engine
 is an ordinary parameter (see [`VehicleParams`](#vehicleparams-0x42)) that the gamemode switches on: an RC has no seated
-driver to send `VehicleControl`. Detonation: see [`VehicleExplode`](#vehicleexplode-0x3d). A client that has blown up an
-RC does not take it again until the next `VehicleRemote`: a detonation under a `detonation` value the server has already
-changed is refused, and the packet with the new value returns the RC. `detonation` above 1, or non-zero with
-`0xFFFFFFFF`, drops the packet.
+driver to send `VehicleControl`. `detonation` is the gamemode's setting, and 0 while the RC is damage-proof
+([`VehicleParams`](#vehicleparams-0x42) bit9). Detonation: see [`VehicleExplode`](#vehicleexplode-0x3d). A client that
+has blown up an RC does not take it again until the next `VehicleRemote`: a detonation under a `detonation` value the
+server has already changed is refused, and the packet with the new value returns the RC. `detonation` above 1, or
+non-zero with `0xFFFFFFFF`, drops the packet.
 
 Example: [`vehicle_remote.bin`](../fixtures/protocol/vehicle_remote.bin).
 
@@ -748,8 +791,9 @@ Example: [`vehicle_remote_exit.bin`](../fixtures/protocol/vehicle_remote_exit.bi
 
 Total: 9 bytes. **Taking an RC by key.** The F key on foot near an RC: nobody boards an RC, so this is how a player
 takes it again after an exit. The server checks the same as for a gamemode grant ([`VehicleRemote`](#vehicleremote-0x4c):
-alive, on foot, the same world scope, the RC streamed, not wrecked, nobody driving it), plus the RC's lock, that the
-sender drives no RC (exit first), that the sender is not frozen, and that the RC is within 10 m of the sender's position;
+alive, on foot, not cuffed, the same world scope, the RC streamed, not wrecked, nobody driving it), plus the RC's lock, that the
+sender drives no RC (exit first), that the sender is not frozen and has enter / exit
+([SetDisabledControls](player.md#setdisabledcontrols-0xd8)), and that the RC is within 10 m of the sender's position;
 the rate limit is shared with `VehicleEnter`. A request that passes goes to resources as
 `player_remote_enter(player, vehicle)`: `false` from a handler refuses; otherwise the server checks again and grants the
 RC (`VehicleRemote`). A refusal is only a `ServerAck`; there is no other answer.
@@ -809,15 +853,20 @@ from ramming) is accepted after the burning.
 The server accepts the first explosion of the current `epoch` from a live player who controls the vehicle now, if the
 server's health of the vehicle allows it: the vehicle has been burning (health below 250) for at least 4 s, or, for a
 plane or helicopter, it burns and either moved faster than 0.2 per step in its last frame or the explosion has a credited
-killer (below). A train neither explodes nor drowns: its `VehicleExplode` is refused. The vehicle then becomes a wreck
+killer (below). A train neither explodes nor drowns: its `VehicleExplode` is refused. A damage-proof vehicle
+([`VehicleParams`](#vehicleparams-0x42) bit9) does not explode: its explosion is refused, an RC's detonation too, and its
+drowning is accepted. The vehicle then becomes a wreck
 (health 0); entering it is refused (`VehicleOccupancy` `deny`; `dlmp.put_player_in_vehicle` returns an error); resources
 get `vehicle_death(vehicle, cause, killer)` (`cause` is `"explosion"` or `"water"`, `killer` a player or `nil`). Another
 player's, a repeated or a stale explosion is dropped silently. The occupants die in their own clients
-([`DeathReport`](player.md#deathreport-0x1b) as usual).
+([`DeathReport`](player.md#deathreport-0x1b) as usual), except those protected from the explosion's class, which survive
+it ([Damage protection](combat.md#damage-protection)).
 
 **RC detonation.** An RC explosion from the player who drives it ([`VehicleRemote`](#vehicleremote-0x4c)) with detonation
 on is accepted at once, without burning, and credited to that player (`killer` is the sender; the attacker in the packet
-does not matter); the RC is released.
+does not matter); the RC is released. A player without vehicle fire
+([SetDisabledControls](player.md#setdisabledcontrols-0xd8)) detonates only an RC Bandit, which a crash also blows up;
+any other RC of theirs explodes by the usual rules.
 
 **The vehicle's killer.** The attacker is whoever the game recorded as the last to damage the copy, if that is a player:
 a shot, an explosion or fire; if it is a vehicle, its driver (an aircraft rocket, ramming). Damage from the world gives no
@@ -831,6 +880,8 @@ accepted action:
 | [`ProjectileCreate`](combat.md#projectilecreate-0x30) 16 (grenade), [`SatchelDetonate`](combat.md#satcheldetonate-0x32) | 20 s | 60 / — |
 | `ProjectileCreate` 18 (molotov), flamethrower, a credited explosion of another vehicle, [`CreateExplosion`](combat.md#createexplosion-0x5a) with this creator | 85 s | 80 |
 | `ProjectileCreate` 19 / 20 (rocket) | 85 s | 200 (fired from a vehicle: plus the rocket's flight path, see `ProjectileCreate`); a rocket 20 at any distance for its target vehicle of this `epoch` |
+| [`CreateProjectile`](combat.md#createprojectile-0xd4) with this creator: 16, 18, 19 / 20 as the rows above | as above | as above, plus its flight |
+| `CreateProjectile` 21 (freefall bomb) with this creator | 50 s | 60 across, plus its flight, at any height below its start |
 
 The windows with fire cover the fire the cause leaves behind (65 s) and the burning of a vehicle it set alight. A
 credited killer goes into `VehicleDeath` and `vehicle_death(vehicle, cause, killer)`. Everyone alive in the vehicle gets
@@ -838,7 +889,8 @@ that killer for 5 s: a `DeathReport` in that window raises `player_death` with t
 accepted damage or that player's `VehicleExit` came first (a dead client sends no exit). The vehicle's explosion and fire
 become the killer's cause for [`DamageReport`](combat.md#damagereport-0x0b) 51 / 37. Explosion damage occurs for everyone,
 the controlling player included, only after the accepted explosion: the copies blow up on `VehicleDeath`. An uncredited
-attacker means no killer. The core never respawns a vehicle; that is the gamemode's choice (`dlmp.respawn_vehicle`).
+attacker means no killer. The server respawns a wreck nobody sits in only after its respawn delay
+(`dlmp.set_vehicle_respawn_delay`); otherwise that is the gamemode's choice (`dlmp.respawn_vehicle`).
 Covered: cars (including the quad bike), motorbikes, boats, helicopters and planes.
 
 **Drowning (`cause = 1`).** The controlling player sends it when its copy has sunk so far that the engine dies and the
@@ -864,9 +916,12 @@ Example: [`vehicle_explode.bin`](../fixtures/protocol/vehicle_explode.bin).
 
 Total: 20 bytes. An accepted `VehicleExplode`, sent to everyone the vehicle is streamed to, the sender included. The
 recipient blows up its copy of this `epoch` (fire, explosion, death of the occupants) if it is not yet wrecked; a copy of
-another `epoch` is left alone. The killer becomes the author of this explosion and fire on the recipient, so their damage
-arrives in `DamageReport` with that killer. A drowned vehicle (`cause = 1`) is left alone: it stays as it is and never
-explodes for anyone; a show of such a vehicle (`VehicleSync` bit1) creates it looking intact, not as a silent hulk.
+another `epoch` is left alone. It spares the occupants protected from the explosion's class by the protection it held
+when the packet arrived; the server sends the changed [`PlayerTraits`](player.md#playertraits-0xc7) of the occupants
+shown to the recipient before it ([Damage protection](combat.md#damage-protection)). The killer becomes the author of
+this explosion and fire on the recipient, so their damage arrives in `DamageReport` with that killer. A drowned vehicle
+(`cause = 1`) is left alone: it stays as it is and never explodes for anyone; a show of such a vehicle (`VehicleSync`
+bit1) creates it looking intact, not as a silent hulk.
 
 Example: [`vehicle_death.bin`](../fixtures/protocol/vehicle_death.bin).
 
@@ -898,7 +953,7 @@ door in the status is only 0, 2 or 4 (the server accepts ≤ 4 and clears the op
 
 **The vehicle's damage.** The controlling player (the driver, without a driver the syncer) sends it when its copy's status
 changes, at most ~10 times a second (the latest wins). The server accepts a status of the current `epoch` from a live
-player who controls the vehicle now, while the vehicle is not wrecked, if the values are in range (seven panels each
+player who controls the vehicle now, while the vehicle is neither wrecked nor damage-proof, if the values are in range (seven panels each
 ≤ 3 with the top nibble clear, doors ≤ 4, wheels ≤ 2) and `damage_rev` equals the server's current revision; otherwise
 it drops the report silently. A report only adds damage: the server takes the per-component maximum with the stored
 status (lights: the union within the mask); only the gamemode and a respawn repair. The stored status (shown to late
@@ -923,7 +978,8 @@ earlier do not; where the status is less damaged than the copy, the copy is repa
 control is checked against the last status once a second, so its local damage does not stay. The windscreen (panel 4) is
 drawn cracked at 1 or 2 and knocked out at 3.
 
-A status the gamemode sets (`set_vehicle_damage_status` / `repair_vehicle`) goes to everyone the vehicle is streamed to,
+A status the gamemode sets (`set_vehicle_damage_status` / `repair_vehicle`, and the stored one when it makes the vehicle
+damage-proof) goes to everyone the vehicle is streamed to,
 **including** the controlling player, with a new `damage_rev` (the relay of a report does not change the revision). The
 controlling player brings its copy to it (with parts flying off) and from then on sends `VehicleDamage` with that
 revision; the server drops its report sent before the command.
@@ -942,8 +998,8 @@ Example: [`remote_vehicle_damage.bin`](../fixtures/protocol/remote_vehicle_damag
 ```
 
 Total: 16 bytes. **The vehicle's health from the gamemode.** The server sends it to everyone the vehicle is streamed to,
-including the controlling player, when the gamemode sets the health (`set_vehicle_health`, `repair_vehicle`); never for a
-wreck. Every recipient sets this health on its copy of this `epoch` (below 250 the vehicle burns and blows up as usual, at
+including the controlling player, when the gamemode sets the health (`set_vehicle_health`, `repair_vehicle`) or makes the
+vehicle damage-proof (with the health the server holds, 0 if it is below); never for a wreck. Every recipient sets this health on its copy of this `epoch` (below 250 the vehicle burns and blows up as usual, at
 the controlling player). A non-controlling recipient holds it until a frame with a new health arrives. A copy that set
 this health echoes `health_rev` in `VehicleState` from that moment; a frame with an older health revision does not change
 the health. Revisions are `u16`: a copy lags behind by fewer than 512 commands (beyond that the reliable lane disconnects
@@ -960,7 +1016,7 @@ Example: [`vehicle_health.bin`](../fixtures/protocol/vehicle_health.bin).
 [u32 vehicle_id]
 [u16 params]           // bit0 engine, bit1 lights, bit2 locked for the recipient, bit3 magnet, bit4 small magnet
                        // (the helicopter's winch, at most one of the two), bit5 alarm, bit6 siren, bit7 objective marker
-                       // for the recipient, bit8 has a siren
+                       // for the recipient, bit8 has a siren, bit9 damage-proof
 [u8  doors]            // doors open by the last command (bit = bonnet, boot, LF, RF, LR, RR)
 [u8  doors_set]        // doors this command opened or closed
 [u16 siren_rev]        // revision of the last gamemode siren switch; the driver's copy echoes it in its frames
@@ -968,8 +1024,8 @@ Example: [`vehicle_health.bin`](../fixtures/protocol/vehicle_health.bin).
 
 Total: 15 bytes. **Vehicle parameters; authority: the server.** They change by a gamemode command
 (`dlmp.set_vehicle_engine`, `set_vehicle_lights`, `set_vehicle_locked`, `set_vehicle_door`, the helicopter winch
-`set_vehicle_winch`, `set_vehicle_alarm`, `set_vehicle_siren`, `set_vehicle_has_siren`, `set_vehicle_locked_for`,
-`set_vehicle_objective`) or by a driver's `VehicleControl` the gamemode lets through. The server sends the packet to
+`set_vehicle_winch`, `set_vehicle_alarm`, `set_vehicle_siren`, `set_vehicle_has_siren`, `set_vehicle_damage_proof`,
+`set_vehicle_locked_for`, `set_vehicle_objective`) or by a driver's `VehicleControl` the gamemode lets through. The server sends the packet to
 everyone the vehicle is streamed to when a parameter changes (a door command always); a parameter of one player goes to
 that player only. `params` and `doors` are the full state, and a `VehicleSync` show carries the same. The lock (bit2) is
 the recipient's own if the gamemode set one, otherwise the vehicle's; the objective marker (bit7) is only the recipient's
@@ -981,7 +1037,7 @@ Predator boat 430). A siren can be given only to cars, motorbikes, bicycles and 
 trailers and RCs it is mute. The core never starts an engine on its own. A respawn is a new life with default parameters:
 the engine, lights, alarm and siren are off, the doors closed, and the lock, the winch and the per-player parameters are
 removed (a gamemode that needs a permanent lock or winch sets them after `dlmp.respawn_vehicle`); a given or removed
-siren (bit8) stays. A player leaving also removes that player's parameters.
+siren (bit8) and damage-proofing (bit9, off unless the vehicle was created with it) stay. A player leaving also removes that player's parameters.
 
 The recipient:
 
@@ -996,13 +1052,77 @@ The recipient:
   running), and a cleared bit silences it; it is heard on cars and motorbikes;
 - sets the siren (bit6) and its presence (bit8) on a change: a vehicle with a given siren switches it on with a short
   press of the driver's horn and sounds without flashing lights; a vehicle whose siren was removed only sounds its horn;
-- sets the objective marker (bit7), an arrow above the vehicle without a radar icon, on a change.
+- sets the objective marker (bit7), an arrow above the vehicle without a radar icon, on a change;
+- holds its copy damage-proof (bit9) every frame, except a wreck the server confirmed.
+
+**Damage-proofing (bit9).** Every copy of a damage-proof vehicle, not only the controlling player's, keeps it whole: no
+health lost to bullets, blows, ramming, crashes, falls, lying on its roof, fire or explosions; no new visible damage
+(a cracked windscreen included); no burst tyres; no fire and no explosion. It still drowns in deep water, a ram or a blast
+still pushes it, and the rider of a motorbike, bicycle or quad bike is not thrown off in a crash. The server takes no
+loss from it: a frame does not lower its health ([`VehicleFrame`](#vehicleframe-0x3a)), a
+[`VehicleDamage`](#vehicledamage-0x3f) is dropped and an explosion is refused ([`VehicleExplode`](#vehicleexplode-0x3d)).
+Turning it on is followed, on the same lane, by a [`VehicleHealth`](#vehiclehealth-0x41) and a
+[`RemoteVehicleDamage`](#remotevehicledamage-0x40) with the health (0 if it is below) and status the server holds and new
+revisions, to everyone the vehicle is streamed to, the controlling player included: damage the controlling copy took
+before it held the flag goes back, and its frames of the old health are dropped. The controlling player sends no
+`VehicleDamage` for a damage-proof vehicle and keeps its copy at the server's status, as the other copies do. An RC's
+driver gets [`VehicleRemote`](#vehicleremote-0x4c) with `detonation` 0 while the RC is damage-proof. A vehicle already
+burning (health below 250) burns on without exploding until the gamemode raises its health. A wreck takes no change of
+the flag. See [ADR 0134](../adr/0134-damage-proof-vehicles.md).
 
 The server does not seat a player in a locked vehicle on a `VehicleEnter` (`VehicleOccupancy` `deny`), and the clients
 show the attempt to open a locked door; `dlmp.put_player_in_vehicle` does not check the lock; getting out is always
 possible.
 
 Example: [`vehicle_params.bin`](../fixtures/protocol/vehicle_params.bin).
+
+### VehicleMovingParts (0xD6)
+
+```
+[u8  packet_id = 0xD6]
+[u32 event_id]         // position in the Server → Client reliable stream
+[u32 vehicle_id]
+[u32 relay_seq]        // the vehicle's relay serial at the time of the command (see RemoteVehicleFrame)
+[u8  gear]             // landing gear, as VehicleState.gear
+[i16 turret_yaw]       // turret, as VehicleState.turret_yaw and turret_pitch
+[i16 turret_pitch]
+[u16 part]             // moving part, as VehicleState.part
+[u16 gear_rev]         // revision of the last gamemode landing gear command
+[u16 turret_rev]       // revision of the last gamemode turret command
+[u16 part_rev]         // revision of the last gamemode moving part command
+```
+
+Total: 26 bytes. **The gamemode's landing gear, turret and moving part commands; authority: the controlling player,
+with the server's command on top.** A command (`dlmp.set_vehicle_landing_gear_down`, `set_vehicle_turret`,
+`set_vehicle_moving_part`) raises the revision of what it moves, and the server sends the packet with the full state it
+holds to everyone the vehicle is streamed to, its controller included. A command that changes nothing sends nothing; a
+wreck takes none.
+
+- **Landing gear:** only on a plane whose gear retracts (Rustler 476, Shamal 519, Hydra 520, Nevada 553, AT-400 577,
+  Andromada 592), with or without a pilot. The command sets or clears bit7 and keeps the position the server holds.
+- **Turret:** Rhino 432, Firetruck 407 and SWAT 601, only with seat 0 empty (no player or actor in it): a driver's aim
+  turns the turret back on its next step. The yaw is within −π..π, the pitch within ±π/2.
+- **Moving part:** the models `VehicleState.part` lists, only with seat 0 empty; the part goes to `part` at once, past
+  the pace the server allows a pilot's input.
+
+A respawn puts the gear down, the turret straight ahead and the part at rest, and keeps the revisions. A model change
+resets them too and raises the revision of each one the old model has, so a copy of the old model still waiting for the
+new one resets them as after a command. A `RemoteVehicleFrame` whose serial is not newer than `relay_seq` (cached or
+delayed in the network) does not set the part over the command; unlike a show, the packet carries no pose, so such a
+frame still moves the copy and does not raise the vehicle's mark. The recipient takes each command once, when its
+revision differs from the one its copy took:
+
+- the landing gear goes on from where it stands toward up or down as bit7 says, as the gear key moves it (the whole way
+  in 1 s); the position bits are not applied;
+- the turret takes the yaw and pitch, also on a copy whose remote driver is still getting out;
+- the part takes `part`, with its collision, unless a `RemoteVehicleFrame` newer than `relay_seq` has already arrived
+  (it carries the part the server holds since); the controller's own copy always takes it.
+
+The controller echoes the revisions in its [`VehicleFrame`](#vehicleframe-0x3a), and the server takes the gear, turret or
+part of a frame only with the current revision, so a frame sent before a command does not undo it. The client decoder
+rejects a `part` above 20000 and a turret outside the bounds of `VehicleState`.
+
+Example: [`vehicle_moving_parts.bin`](../fixtures/protocol/vehicle_moving_parts.bin).
 
 ### VehicleControl (0x43)
 
@@ -1138,14 +1258,17 @@ Example: [`vehicle_handling.bin`](../fixtures/protocol/vehicle_handling.bin).
 [u32 relay_seq]         // the vehicle's relay serial at the time of the command (see RemoteVehicleFrame)
 [u16 pose_rev]          // the new transform revision
 [u8  flags]             // bit0 position, bit1 rotation, bit2 velocity, bit3 angular velocity; bit4 frozen;
-                        // bits 5..7 are 0
+                        // bit5 a train's place on its track; bits 6..7 are 0
 [f32 pos[3]]            // world position
 [f32 rot[4]]            // unit quaternion x, y, z, w, as VehicleState.rot
 [f32 move_speed[3]]     // velocity, game units per physics step
 [f32 turn_speed[3]]     // angular velocity, radians per physics step
+[f32 rail]              // bit5: distance along the track, meters from the track start, as VehicleState.rail
+[u8  track]             // bit5: the track, 0..=3
 ```
 
-Total: 69 bytes. **Position, rotation, velocities and freezing of a vehicle by the gamemode.** The controlling player
+Total: 74 bytes. **Position, rotation, velocities and freezing of a vehicle, and a train's place on its track, by the
+gamemode.** The controlling player
 drives the vehicle's position and velocities; a gamemode command (`dlmp.set_vehicle_position` /
 `set_vehicle_rotation` / `set_vehicle_velocity` / `set_vehicle_turn_velocity` / `set_vehicle_frozen`) is the server's,
 with a revision. The server sends the packet, critical, to everyone the vehicle is streamed to, the controlling player
@@ -1182,14 +1305,27 @@ bit when the server's rotation of the vehicle is not level at its heading (a sho
 vehicle is never taken by a hitch ([`VehicleTow`](#vehicletow-0x49), `dlmp.attach_trailer`) or a winch
 ([`VehicleWinch`](#vehiclewinch-0x4f)), including as a tractor or a helicopter.
 
+**A train's place on its track (bit5).** A train takes no other field: `dlmp.set_train_position` puts it at rest `rail`
+meters along `track` (the server wraps a distance past the track's end around it), every carriage behind it, on every
+copy of this `epoch`, the controlling player's included, with the revision and `relay_seq` rules above; a copy still off
+its rails goes back on them first. The server moves the train itself to where the track puts the locomotive: its
+position, its occupants and its streaming follow in the same response. A copy
+sends no frame of the train until its next step has placed the train there, so the first frame with the new revision
+carries the new position (see [`VehicleFrame`](#vehicleframe-0x3a)). The packet also follows a show of a train whose
+place the server knows (see [`VehicleSync`](#vehiclesync-0x36)). The gamemode command is refused for a derailed train,
+and without a track before any copy has reported the one the train is on.
+
 **Server checks.** The position is inside the world (as in `VehicleFrame`), the velocity ≤ 200 m/s, the angular velocity
-≤ 25 rad/s (on the wire per step, divided by 50), all finite; the vehicle is not a train and not a wreck. A new
+≤ 25 rad/s (on the wire per step, divided by 50), all finite; the vehicle is not a train and not a wreck. A train's
+place: 0 ≤ `rail` ≤ 100000, finite, `track` ≤ 3. A new
 position, rotation or freeze first releases the vehicle from any hitch and winch (both ends, `VehicleTrailer` /
 `VehicleLift`); a new position carries the occupants along (their server position is the vehicle's until their next
 frame), and streaming follows it in the same response. The client decoder rejects an unknown bit, NaN/Inf, a set field outside the vehicle frame bounds (position inside the world,
-|rotation norm − 1| ≤ 0.1, velocity ≤ 5, angular velocity ≤ 1 per step), and a non-zero field that is not set.
+|rotation norm − 1| ≤ 0.1, velocity ≤ 5, angular velocity ≤ 1 per step, `rail` 0..=100000, `track` ≤ 3), and a non-zero
+field that is not set.
 
-Example: [`vehicle_transform.bin`](../fixtures/protocol/vehicle_transform.bin).
+Examples: [`vehicle_transform.bin`](../fixtures/protocol/vehicle_transform.bin),
+[`vehicle_transform_rail.bin`](../fixtures/protocol/vehicle_transform_rail.bin).
 
 ### VehicleColors (0x55)
 

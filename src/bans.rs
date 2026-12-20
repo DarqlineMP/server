@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::file_replace::{GAME_LOOP_WAIT, replace};
 use crate::text::reject_text;
 
 /// The ban file's name, next to the `resources` directory.
@@ -169,7 +170,7 @@ impl BanList {
         // On the disk before the name moves: an empty file after a power cut would read as no bans.
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, path)
+        replace(&tmp, path, GAME_LOOP_WAIT)
     }
 }
 
@@ -241,6 +242,23 @@ mod tests {
         list.ban(ip(1), "flood", None, NOW).unwrap();
         let mode = std::fs::metadata(&file.0).expect("the file").permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_ban_the_file_cannot_take_changes_nothing() {
+        let file = TempFile::new();
+        let mut list = BanList::load(&file.0).expect("a missing file is an empty list");
+        list.ban(ip(1), "flood", None, NOW).unwrap();
+        let held = crate::file_replace::hold_open(&file.0);
+        assert!(list.ban(ip(2), "flood", None, NOW).is_err());
+        assert!(list.unban(ip(1), NOW).is_err());
+        assert!(list.active(ip(2), NOW).is_none());
+        assert!(list.active(ip(1), NOW).is_some());
+        drop(held);
+        list.ban(ip(2), "flood", None, NOW)
+            .expect("saved once the file is let go");
+        assert_eq!(BanList::load(&file.0).expect("loads").list(NOW).len(), 2);
     }
 
     #[test]

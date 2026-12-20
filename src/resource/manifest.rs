@@ -57,6 +57,9 @@ pub(crate) struct Manifest {
     /// Effects surfaces draw over their look (ADR 0107), by name.
     #[serde(default)]
     pub effects: BTreeMap<String, EffectSection>,
+    /// Settings the operator may set in `server.toml` (ADR 0130), by name.
+    #[serde(default)]
+    pub settings: BTreeMap<String, super::settings::Declared>,
 }
 
 /// One model: a glTF binary mesh, an optional COL3 collision file, and the game's object model it behaves as. A vehicle
@@ -284,6 +287,23 @@ pub(crate) struct ServerSection {
     /// dependency fails the dependent explicitly.
     #[serde(default)]
     pub dependencies: Vec<String>,
+    /// Events this resource raises for others, by their short names (ADR 0129).
+    #[serde(default)]
+    pub events: Vec<String>,
+    /// Rights the resource checks, by their short names; roles name them `"<resource>:<right>"` (ADR 0132).
+    #[serde(default)]
+    pub rights: Vec<String>,
+}
+
+/// The longest short name of an event a resource declares.
+pub(crate) const MAX_EVENT_NAME: usize = 32;
+
+/// Whether `name` is the short name of a declared event: `[a-z0-9_]`, 1..=MAX_EVENT_NAME bytes.
+pub(crate) fn event_name_ok(name: &str) -> bool {
+    (1..=MAX_EVENT_NAME).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// Parses and validates manifest text. Directory-name agreement is checked by `load`.
@@ -627,6 +647,43 @@ pub(crate) fn parse(text: &str) -> Result<Manifest, ResourceError> {
             )));
         }
     }
+    for (i, event) in manifest.server.events.iter().enumerate() {
+        if !event_name_ok(event) {
+            return Err(ResourceError::Manifest(format!(
+                "event '{event}' needs a name of [a-z0-9_], 1..{MAX_EVENT_NAME} bytes"
+            )));
+        }
+        if manifest.server.events[..i].contains(event) {
+            return Err(ResourceError::Manifest(format!(
+                "event '{event}' is declared more than once"
+            )));
+        }
+    }
+    if !manifest.server.rights.is_empty() && !resource_name_str_ok(&manifest.name) {
+        return Err(ResourceError::Manifest(format!(
+            "a resource with [server] rights needs a name of [a-z0-9_-], 1..31 bytes, not '{}'",
+            manifest.name
+        )));
+    }
+    if manifest.server.rights.len() > crate::roles::MAX_RESOURCE_RIGHTS {
+        return Err(ResourceError::Manifest(format!(
+            "at most {} rights",
+            crate::roles::MAX_RESOURCE_RIGHTS
+        )));
+    }
+    for (i, right) in manifest.server.rights.iter().enumerate() {
+        if !crate::roles::right_name_ok(right) {
+            return Err(ResourceError::Manifest(format!(
+                "right '{right}' needs a name of [a-z0-9_], 1..32 bytes"
+            )));
+        }
+        if manifest.server.rights[..i].contains(right) {
+            return Err(ResourceError::Manifest(format!(
+                "right '{right}' is declared more than once"
+            )));
+        }
+    }
+    super::settings::check(&manifest.settings).map_err(ResourceError::Manifest)?;
     if let Some(storage) = &manifest.storage {
         // The name is the namespace's file name.
         if !resource_name_str_ok(&manifest.name) {

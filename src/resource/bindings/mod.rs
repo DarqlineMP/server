@@ -9,10 +9,14 @@ mod elements;
 mod http;
 mod hud;
 mod input;
+mod lists;
 mod players;
+pub(crate) mod resource_events;
+pub(crate) mod roles;
 mod scenario;
 mod secrets;
 mod server;
+mod settings;
 mod storage;
 mod vehicles;
 mod views;
@@ -42,7 +46,7 @@ use super::elements::{ElementId, LuaElement};
 use super::handles::{
     LuaActor, LuaBlip, LuaBuildingRemoval, LuaCheckpoint, LuaColshape, LuaEffect, LuaGangZone, LuaLabel, LuaMarker,
     LuaObject, LuaPickup, LuaPlayer, LuaSeaLevel, LuaSound, LuaTeam, LuaVehicle, LuaVoiceChannel, LuaWorldGravity,
-    LuaWorldMarker, PLAYER_TWINS,
+    LuaWorldMarker, LuaWorldWeapon, PLAYER_TWINS,
 };
 use super::lua_time::{Call, CallKind};
 use super::marshal;
@@ -50,8 +54,9 @@ use super::ownership::{Owned, OwnedKind};
 use super::registry::DialogEntry;
 use super::registry::MenuEntry;
 use super::registry::OfferEntry;
+use super::registry::RedirectEntry;
 use super::registry::{
-    CommandHandler, ConsoleCommand, EventHandler, LuaTimer, MIN_TIMER_DELAY_MS, Priority, SharedRegistries,
+    CommandHandler, ConsoleCommand, EventHandler, LuaTimer, MIN_TIMER_DELAY_MS, Priority, SharedRegistries, SleepCall,
     TimerControl, TimerEntry,
 };
 use super::{args, handles, tasks};
@@ -70,8 +75,8 @@ pub(crate) const REFUSABLE_EVENTS: [&str; 10] = [
     "player_connecting",
 ];
 
-/// Accepted built-in event names. Custom resource events are a separate feature.
-pub(crate) const BUILTIN_EVENTS: [&str; 60] = [
+/// Accepted built-in event names. Events between resources are named `<resource>:<event>` (ADR 0129).
+pub(crate) const BUILTIN_EVENTS: [&str; 62] = [
     "resource_start",
     "resource_stop",
     "player_auth",
@@ -91,6 +96,8 @@ pub(crate) const BUILTIN_EVENTS: [&str; 60] = [
     "player_key_change",
     "player_state_change",
     "player_interior_change",
+    "player_role_change",
+    "audit",
     "player_stealth_kill",
     "player_death",
     "pickup_interact",
@@ -155,6 +162,38 @@ fn weapon_skill_arg(name: Option<&str>) -> Option<u8> {
     }
 }
 
+/// `dlmp.find_vehicle_model` and `dlmp.find_weapon`: the number `find` takes from a command argument, or `nil, err`.
+/// A missing argument (nil) names nothing, like empty text, and an integer is always a number. Taken as a `Value`
+/// because mlua's string conversion would turn any number, `1.5` or `-1` too, into name text.
+fn find_by_name(
+    lua: &Lua,
+    text: Value,
+    target: crate::sdk::FindTarget,
+    find: impl FnOnce(&str) -> mlua::Result<Result<u32, crate::sdk::FindError>>,
+) -> mlua::Result<actions::LuaPair> {
+    let text = match text {
+        Value::Nil => String::new(),
+        Value::String(s) => s.to_str()?.to_string(),
+        Value::Integer(n) if n >= 0 => n.to_string(),
+        Value::Integer(n) => {
+            return fail(
+                lua,
+                &crate::sdk::FindError::NoSuchNumber(target, n.to_string()).to_string(),
+            );
+        }
+        other => {
+            return Err(mlua::Error::runtime(format!(
+                "expected a number or a name, got {}",
+                other.type_name()
+            )));
+        }
+    };
+    match find(&text)? {
+        Ok(number) => Ok((Value::Integer(i64::from(number)), Value::Nil)),
+        Err(e) => fail(lua, &e.to_string()),
+    }
+}
+
 fn parse_priority(opts: Option<&Table>) -> mlua::Result<Priority> {
     let Some(opts) = opts else { return Ok(Priority::Normal) };
     match opts.get::<Option<String>>("priority")? {
@@ -171,11 +210,17 @@ pub(crate) struct InstallCtx<'a> {
     pub name: &'a str,
     pub dir: Option<PathBuf>,
     pub dependencies: Vec<String>,
+    /// The short names of the events it raises (ADR 0129).
+    pub events: Vec<String>,
+    /// The short names of the rights it checks (ADR 0132).
+    pub rights: Vec<String>,
     pub registries: SharedRegistries,
     pub dispatch: SharedDispatch,
     pub watchdog: Watchdog,
     /// The namespace of a resource with `[storage]`; `dlmp.db` exists only then.
     pub storage: Option<Rc<crate::storage::Namespace>>,
+    /// The values its settings take in this run (ADR 0130).
+    pub settings: std::collections::BTreeMap<String, super::settings::Value>,
 }
 
 pub(crate) use http::reply_args as http_reply_args;
@@ -239,10 +284,13 @@ pub(crate) fn install(lua: &Lua, ctx: InstallCtx<'_>) -> mlua::Result<()> {
         name,
         dir,
         dependencies,
+        events,
+        rights,
         registries,
         dispatch,
         watchdog,
         storage,
+        settings,
     } = ctx;
     let globals = lua.globals();
 
@@ -324,12 +372,22 @@ pub(crate) fn install(lua: &Lua, ctx: InstallCtx<'_>) -> mlua::Result<()> {
     dlmp.set("resource", LuaElement(ElementId::Resource(id)))?;
     dlmp.set("resource_root", LuaElement(ElementId::ResourceRoot(id)))?;
 
-    install_registration(lua, &dlmp, id, &registries, &dispatch)?;
+    let subscriber = Subscriber {
+        id,
+        name: name.to_string(),
+        dependencies: dependencies.clone(),
+        events: events.clone(),
+        rights,
+    };
+    install_registration(lua, &dlmp, subscriber, &registries, &dispatch)?;
+    resource_events::install(lua, &dlmp, id, name, events, &registries, &dispatch, &watchdog)?;
     install_sdk(lua, &dlmp, id, &registries, &dispatch)?;
+    roles::install(lua, &dlmp, id, name, &registries, &dispatch)?;
     views::install(lua, &dlmp, id, name, &registries, &dispatch)?;
     install_import(lua, &dlmp, name, dependencies, &registries, &dispatch, &watchdog)?;
     install_models(lua, &dlmp, id, name, &registries, &dispatch)?;
     editing::install(lua, &dlmp, id, dir.clone(), &registries, &dispatch)?;
+    super::files::install(lua, &dlmp, dir.clone())?;
     install_require(lua, dir, &dispatch, &watchdog)?;
     let task_owner = tasks::Owner {
         resource: id,
@@ -343,11 +401,13 @@ pub(crate) fn install(lua: &Lua, ctx: InstallCtx<'_>) -> mlua::Result<()> {
         storage::install(lua, &dlmp, namespace, &task_owner, &awaiting)?;
     }
     http::install(lua, &dlmp, &task_owner, &awaiting)?;
+    install_sleep(lua, &dlmp, &task_owner, &awaiting)?;
     super::json::install(lua, &dlmp)?;
     super::encoding::install(lua, &dlmp)?;
     secrets::install(lua, &dlmp, id, name, &registries, &dispatch)?;
+    settings::install(lua, &dlmp, name, settings)?;
 
-    super::install_context(lua, id, name, &dlmp)?;
+    super::install_context(lua, id, name, &dlmp, &watchdog)?;
     globals.set("dlmp", dlmp)?;
     Ok(())
 }
@@ -892,15 +952,15 @@ fn call_export(
     })?;
 
     // Bound recursion; the guard decrements on drop.
-    let _depth = dispatch::enter_export(dispatch)?;
+    let _nesting = dispatch::enter_nested(dispatch)?;
 
     let target_args = marshal::into_multi(&target.lua, &owned_args)?;
 
-    // Present the callee's own resource as `dlmp.this_resource` for its duration;
-    // restore whatever was there (the caller may itself be the target mid-event).
-    let ctx_guard = ExportContext::enter(&target.lua, target.resource)?;
+    // Present the callee's own resource as `dlmp.this_resource` for its duration, with no event: an export call is not
+    // an event dispatch. Whatever was there comes back after (the caller may itself be the target mid-event).
+    let ctx_guard = super::NestedContext::enter(&target.lua, None, None)?;
     let wd = target.watchdog.arm(Call::new(CallKind::Export, func, &target.func));
-    let result = target.func.call::<MultiValue>(target_args);
+    let result = without_issuer(registries, || target.func.call::<MultiValue>(target_args));
     drop(wd);
     drop(ctx_guard);
     // The callee had a budget of its own, so the caller's ran on meanwhile, unchecked: its hook counts the caller's
@@ -915,49 +975,35 @@ fn call_export(
     marshal::into_multi(caller, &owned_ret)
 }
 
-/// Saves the target VM's dispatch context, sets `this_resource` to the callee (event/source cleared) and restores on drop:
-/// an export call is not an event dispatch.
-struct ExportContext {
-    dlmp: Table,
-    event_name: Value,
-    source: Value,
-    this_resource: Value,
+/// Runs `f`, an export or a handler of an event a resource raised, outside the request being handled: the issuer stays
+/// with the handler of its request (ADR 0132 §Issuers), even when `f` runs in the same resource.
+fn without_issuer<R>(registries: &SharedRegistries, f: impl FnOnce() -> R) -> R {
+    let outer = registries.borrow_mut().issuer_binding.take();
+    let result = f();
+    registries.borrow_mut().issuer_binding = outer;
+    result
 }
 
-impl ExportContext {
-    // Raw, on the table the bindings installed: this runs outside the callee's time limit, where no code of the
-    // resource may run.
-    fn enter(lua: &Lua, resource: ResourceId) -> mlua::Result<ExportContext> {
-        let dlmp = super::context_table(lua)?;
-        let saved = ExportContext {
-            event_name: dlmp.raw_get("event_name")?,
-            source: dlmp.raw_get("source")?,
-            this_resource: dlmp.raw_get("this_resource")?,
-            dlmp: dlmp.clone(),
-        };
-        dlmp.raw_set("event_name", Value::Nil)?;
-        dlmp.raw_set("source", Value::Nil)?;
-        dlmp.raw_set("this_resource", LuaElement(ElementId::Resource(resource)))?;
-        Ok(saved)
-    }
-}
-
-impl Drop for ExportContext {
-    fn drop(&mut self) {
-        let _ = self.dlmp.raw_set("event_name", self.event_name.clone());
-        let _ = self.dlmp.raw_set("source", self.source.clone());
-        let _ = self.dlmp.raw_set("this_resource", self.this_resource.clone());
-    }
+/// What decides which events a resource may subscribe to: its own declared events and its dependencies' (ADR 0129).
+struct Subscriber {
+    id: ResourceId,
+    name: String,
+    dependencies: Vec<String>,
+    events: Vec<String>,
+    /// The short names of the rights it checks (ADR 0132).
+    rights: Vec<String>,
 }
 
 /// Event/command registration and timers.
 fn install_registration(
     lua: &Lua,
     dlmp: &Table,
-    id: ResourceId,
+    subscriber: Subscriber,
     registries: &SharedRegistries,
     dispatch: &SharedDispatch,
 ) -> mlua::Result<()> {
+    let id = subscriber.id;
+    let (resource_name, rights) = (subscriber.name.clone(), subscriber.rights.clone());
     // dlmp.add_event_handler(name, element, fn, [opts {propagate=true, priority="normal"}])
     let reg = registries.clone();
     dlmp.set(
@@ -965,7 +1011,19 @@ fn install_registration(
         lua.create_function(
             move |lua, (event, element, func, opts): (String, AnyUserData, Function, Option<Table>)| {
                 let element = element.borrow::<LuaElement>()?.0;
-                if !BUILTIN_EVENTS.contains(&event.as_str()) {
+                if let Some((publisher, short)) = resource_events::split(&event) {
+                    let Subscriber {
+                        name,
+                        dependencies,
+                        events,
+                        ..
+                    } = &subscriber;
+                    if let Some(why) =
+                        resource_events::subscription_refusal(&reg, name, dependencies, events, publisher, short)
+                    {
+                        return fail(lua, &why);
+                    }
+                } else if !BUILTIN_EVENTS.contains(&event.as_str()) {
                     return fail(lua, &format!("unknown event '{event}'"));
                 }
                 let propagate = match &opts {
@@ -1024,6 +1082,9 @@ fn install_registration(
             if name.is_empty() || name.len() > MAX_COMMAND_NAME || name.chars().any(char::is_whitespace) {
                 return fail(lua, "command name must be non-empty, short and without whitespace");
             }
+            if name.eq_ignore_ascii_case(crate::console::PLAYER_CONSOLE) {
+                return fail(lua, "the server core holds this command");
+            }
             let case_sensitive = match &opts {
                 Some(o) => o.get::<Option<bool>>("case_sensitive")?.unwrap_or(false),
                 None => false,
@@ -1052,16 +1113,29 @@ fn install_registration(
         })?,
     )?;
 
-    // dlmp.add_console_command(name, fn): a line of the server console, for what only the operator may do.
+    // dlmp.add_console_command(name, fn, [opts {right}]): a line of the server console. `right`, one of the resource's
+    // `[server] rights`, lets an issuer run it; without one only the local console and holders of "*" do (ADR 0132).
     let reg = registries.clone();
     dlmp.set(
         "add_console_command",
-        lua.create_function(move |lua, (name, func): (String, Function)| {
+        lua.create_function(move |lua, (name, func, opts): (String, Function, Option<Table>)| {
             if name.is_empty() || name.len() > MAX_COMMAND_NAME || name.chars().any(char::is_whitespace) {
                 return fail(lua, "command name must be non-empty, short and without whitespace");
             }
             if crate::event_dispatch::CORE_CONSOLE_COMMANDS.contains(&name.as_str()) {
                 return fail(lua, "the server core holds this console command");
+            }
+            let right = match &opts {
+                Some(o) => o.get::<Option<String>>("right")?,
+                None => None,
+            };
+            if let Some(right) = &right
+                && !rights.contains(right)
+            {
+                return fail(
+                    lua,
+                    &format!("'{right}' is not among the rights the resource declares in [server] rights"),
+                );
             }
             let mut reg = reg.borrow_mut();
             if reg.console_commands.iter().any(|c| c.name == name) {
@@ -1071,6 +1145,7 @@ fn install_registration(
                 resource: id,
                 name,
                 func,
+                right: right.map(|r| format!("{resource_name}:{r}")),
             });
             Ok(ok_true())
         })?,
@@ -1106,12 +1181,10 @@ fn install_registration(
                     .borrow()
                     .now
                     .ok_or_else(|| mlua::Error::RuntimeError("dlmp.set_timer before the first server step".into()))?;
-                let control = Rc::new(TimerControl::new(now + delay));
+                let control = Rc::new(TimerControl::new(now, delay, (repeats != 0).then_some(repeats)));
                 let mut reg = reg.borrow_mut();
                 reg.timers.push(TimerEntry {
                     resource: id,
-                    interval: delay,
-                    remaining: if repeats == 0 { None } else { Some(repeats) },
                     func,
                     args: args.into_iter().collect(),
                     control: control.clone(),
@@ -1125,6 +1198,34 @@ fn install_registration(
     )?;
 
     Ok(())
+}
+
+// dlmp.sleep(ms): suspends the task until the step time is `ms` later, at least the timer floor; the timer step of that
+// time resumes it (ADR 0068).
+fn install_sleep(lua: &Lua, dlmp: &Table, owner: &tasks::Owner, awaiting: &Function) -> mlua::Result<()> {
+    let o = owner.clone();
+    let submit = lua.create_function(move |_, ms: i64| {
+        // As before any other wait: a task past its deadline fails here, where its stack still shows why.
+        if o.watchdog.expired() {
+            return Err(mlua::Error::RuntimeError(dispatch::TIME_LIMIT_ERROR.into()));
+        }
+        let now = o
+            .dispatch
+            .borrow()
+            .now
+            .ok_or_else(|| mlua::Error::RuntimeError("dlmp.sleep before the first server step".into()))?;
+        let wait = Duration::from_millis((ms.max(0) as u64).max(MIN_TIMER_DELAY_MS));
+        let mut reg = o.registries.borrow_mut();
+        reg.next_ticket += 1;
+        let ticket = reg.next_ticket;
+        reg.sleeps.push(SleepCall {
+            ticket,
+            resource: o.resource,
+            due: now + wait,
+        });
+        Ok((Value::Integer(ticket as i64), Value::Nil))
+    })?;
+    dlmp.set("sleep", awaiting.call::<Function>(("dlmp.sleep", submit))?)
 }
 
 /// Lookups + the facade verbs. Each verb is a thin wrapper —
@@ -1160,6 +1261,7 @@ fn install_sdk(
     elements::install(lua, dlmp, id, registries, dispatch)?;
     hud::install(lua, dlmp, id, registries, dispatch)?;
     input::install(lua, dlmp, id, registries, dispatch)?;
+    lists::install(lua, dlmp, id, registries, dispatch)?;
     server::install(lua, dlmp, id, registries, dispatch)?;
     vehicles::install(lua, dlmp, id, registries, dispatch)?;
     voice::install(lua, dlmp, id, registries, dispatch)?;

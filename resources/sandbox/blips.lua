@@ -1,6 +1,9 @@
 -- /blip [icon] marks where the caller stands for everyone, /blipme marks the caller for the others, /blipcar puts a small
 -- grey dot on the caller's vehicle, /blipstyle <size> [pulse 0|1] [short range 0|1] [draw distance] restyles the caller's
 -- blips, /blip off takes the caller's back.
+
+local find_player = require("util").find_player
+
 local player_blips = {}
 local function clear_blips(id)
     for _, blip in ipairs(player_blips[id] or {}) do
@@ -76,7 +79,8 @@ dlmp.add_command_handler("blipstyle", function(player, size, pulse, short, dista
     return true
 end)
 
--- /tpwp stands the caller on the ground at its waypoint, /sharewp <id> puts the caller's waypoint on that player's map.
+-- /tpwp stands the caller on the ground at its waypoint, /sharewp <player> puts the caller's waypoint on that player's
+-- map.
 dlmp.add_command_handler("tpwp", function(player)
     local x, y = player:waypoint()
     if not (x and y) then
@@ -89,11 +93,14 @@ dlmp.add_command_handler("tpwp", function(player)
     end
     return true
 end)
-dlmp.add_command_handler("sharewp", function(player, id)
+dlmp.add_command_handler("sharewp", function(player, who)
     local x, y = player:waypoint()
-    local other = dlmp.get_player(math.floor(tonumber(id) or -1))
-    if not (x and y and other) then
-        player:send_message("usage: /sharewp <player id>, with a waypoint on your map")
+    if not (x and y and who) then
+        player:send_message("usage: /sharewp <player>, with a waypoint on your map")
+        return true
+    end
+    local other = find_player(player, who)
+    if not other then
         return true
     end
     local ok, err = other:set_waypoint(x, y)

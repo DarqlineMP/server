@@ -1,7 +1,8 @@
 # A TLS control channel next to the game's UDP, pinned to the server identity
 
-Status: Accepted (2026-11-16); revised 2026-12-11: the game connection is encrypted too
-([ADR 0066](0066-encrypted-game-connection.md)), so `ServerHello` and the session secret travel inside it.
+Status: Accepted (2026-11-16); revised 2026-12-18: the game connection is encrypted too
+([ADR 0066](0066-encrypted-game-connection.md)), so `ServerHello` and the session secret travel inside it, and an
+operator holds roles ([ADR 0132](0132-player-roles-and-rights.md)) instead of a list of commands.
 
 ## Context
 
@@ -54,9 +55,10 @@ that carries small requests and their answers.
   reaches the auth resource through the event stream ([ADR 0048](0048-game-event-stream.md)), in order with the
   game's events.
 - **The remote console is an adapter, not a second console.** An operator's line runs through the same function as a
-  line typed on standard input and gets the same answer. Each operator has a list of command names it may run; a
-  token is stored only as its SHA-256. Every remote line, run or refused, is written to the log with the operator and
-  the address, and the text of `password set` is left out.
+  line typed on standard input and gets the same answer. Each operator holds roles from `[roles]`, whose rights decide
+  the commands it may run ([ADR 0132](0132-player-roles-and-rights.md)); a token is stored only as its SHA-256. Every
+  remote line, run or refused, is written to the log with the operator and the address, and the text of `password set`
+  is left out.
 
 ## Consequences
 
