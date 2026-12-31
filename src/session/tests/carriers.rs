@@ -572,3 +572,39 @@ fn a_teleport_another_world_or_a_freeze_ends_the_carrier_at_once() {
         assert_eq!(s.api().player_carrier(PlayerId(0)), None, "{how}");
     }
 }
+
+#[test]
+fn a_fast_object_carries_a_body_through_a_slow_world() {
+    let (mut s, _, _) = strict_pair(ORIGIN);
+    set_speed(&mut s, 0.1);
+    // 60 m in 1 s of real time: 600 m a game second.
+    let id = sliding_plate(&mut s, [100.0, 100.0, 18.5]);
+    s.api().move_object(id, [160.0, 100.0, 18.5], None, 1000).expect("move");
+    let start = s.now();
+    let mut off = 0.0_f32;
+    for seq in 1..=60u32 {
+        s.advance(Duration::from_millis(20));
+        let x = 100.0 + 60.0 * s.now().duration_since(start).as_secs_f32().min(1.0);
+        // The plate ran on for a second after it carried the body, which jumped off at its end.
+        let carrier = (seq <= 50)
+            .then(|| on(CarrierKind::Object, id.0, [0.0, 0.0, 1.5]))
+            .flatten();
+        let pos = [x + (seq.saturating_sub(50) as f32) * 1.2, 100.0, 20.0];
+        send_frame(
+            &mut s,
+            addr(1),
+            seq,
+            Frame {
+                carrier,
+                ..frame_at(pos)
+            },
+        );
+        let at = s.api().player(PlayerId(0)).unwrap().pos;
+        off = (0..3).map(|k| (at[k] - pos[k]).abs()).fold(off, f32::max);
+        if seq % 10 == 0 {
+            s.tick();
+        }
+    }
+    assert!(off < 5.0, "{off}");
+    assert!(suspicions(&mut s).is_empty());
+}

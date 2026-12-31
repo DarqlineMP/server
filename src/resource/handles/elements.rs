@@ -7,8 +7,8 @@ use crate::resource::args;
 use crate::resource::dispatch::{self, SharedDispatch};
 use crate::sdk::{
     Attach, BlipId, BlipParams, BuildingRemovalId, CheckpointId, ColshapeId, GangZoneId, GangZoneView, LabelId,
-    LabelParams, MarkerId, MarkerParams, PlayerId, SeaLevelId, VehicleId, WorldGravityId, WorldMarkerId,
-    WorldMarkerParams,
+    LabelParams, MarkerId, MarkerParams, PlayerId, SeaLevelId, TrafficLightsId, VehicleId, WorldCeilingsId,
+    WorldGameSpeedId, WorldGravityId, WorldMarkerId, WorldMarkerParams, WorldPropertiesId,
 };
 
 use super::players::{LuaPlayer, player_arg};
@@ -145,10 +145,10 @@ impl UserData for LuaBlip {
         methods.add_method("set_size", |lua, this, size: f32| {
             actions::act(lua, &this.ctx, |api| api.set_blip_size(this.id, size))
         });
-        methods.add_method("set_pulse", |lua, this, pulse: bool| {
+        methods.add_method("set_pulse", |lua, this, args::Flag(pulse): args::Flag| {
             actions::act(lua, &this.ctx, |api| api.set_blip_pulse(this.id, pulse))
         });
-        methods.add_method("set_short_range", |lua, this, short_range: bool| {
+        methods.add_method("set_short_range", |lua, this, args::Flag(short_range): args::Flag| {
             actions::act(lua, &this.ctx, |api| api.set_blip_short_range(this.id, short_range))
         });
         methods.add_method("set_draw_distance", |lua, this, draw_distance: Option<f32>| {
@@ -540,6 +540,110 @@ pub(crate) fn world_gravity_arg(ud: &AnyUserData) -> mlua::Result<WorldGravityId
     ud.borrow::<LuaWorldGravity>()
         .map(|g| g.id)
         .map_err(|_| mlua::Error::RuntimeError("expected a world gravity handle".into()))
+}
+
+/// `world_properties:id()`. Destroyed by `dlmp.reset_world_properties`.
+pub(crate) struct LuaWorldProperties {
+    pub id: WorldPropertiesId,
+}
+
+impl UserData for LuaWorldProperties {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other
+                .borrow::<LuaWorldProperties>()
+                .map(|o| o.id == this.id)
+                .unwrap_or(false))
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("world_properties:{}", this.id.0))
+        });
+        methods.add_method("id", |_, this, ()| Ok(this.id.0));
+    }
+}
+
+pub(crate) fn world_properties_arg(ud: &AnyUserData) -> mlua::Result<WorldPropertiesId> {
+    ud.borrow::<LuaWorldProperties>()
+        .map(|p| p.id)
+        .map_err(|_| mlua::Error::RuntimeError("expected a world properties handle".into()))
+}
+
+/// `world_ceilings:id()`. Destroyed by `dlmp.reset_world_ceilings`.
+pub(crate) struct LuaWorldCeilings {
+    pub id: WorldCeilingsId,
+}
+
+impl UserData for LuaWorldCeilings {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other
+                .borrow::<LuaWorldCeilings>()
+                .map(|o| o.id == this.id)
+                .unwrap_or(false))
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("world_ceilings:{}", this.id.0))
+        });
+        methods.add_method("id", |_, this, ()| Ok(this.id.0));
+    }
+}
+
+pub(crate) fn world_ceilings_arg(ud: &AnyUserData) -> mlua::Result<WorldCeilingsId> {
+    ud.borrow::<LuaWorldCeilings>()
+        .map(|c| c.id)
+        .map_err(|_| mlua::Error::RuntimeError("expected a world ceilings handle".into()))
+}
+
+/// `world_game_speed:id()`. Destroyed by `dlmp.reset_world_game_speed`.
+pub(crate) struct LuaWorldGameSpeed {
+    pub id: WorldGameSpeedId,
+}
+
+impl UserData for LuaWorldGameSpeed {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other
+                .borrow::<LuaWorldGameSpeed>()
+                .map(|o| o.id == this.id)
+                .unwrap_or(false))
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("world_game_speed:{}", this.id.0))
+        });
+        methods.add_method("id", |_, this, ()| Ok(this.id.0));
+    }
+}
+
+pub(crate) fn world_game_speed_arg(ud: &AnyUserData) -> mlua::Result<WorldGameSpeedId> {
+    ud.borrow::<LuaWorldGameSpeed>()
+        .map(|g| g.id)
+        .map_err(|_| mlua::Error::RuntimeError("expected a world game speed handle".into()))
+}
+
+/// `traffic_lights:id()`. Destroyed by `dlmp.reset_traffic_lights`.
+pub(crate) struct LuaTrafficLights {
+    pub id: TrafficLightsId,
+}
+
+impl UserData for LuaTrafficLights {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other
+                .borrow::<LuaTrafficLights>()
+                .map(|o| o.id == this.id)
+                .unwrap_or(false))
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("traffic_lights:{}", this.id.0))
+        });
+        methods.add_method("id", |_, this, ()| Ok(this.id.0));
+    }
+}
+
+pub(crate) fn traffic_lights_arg(ud: &AnyUserData) -> mlua::Result<TrafficLightsId> {
+    ud.borrow::<LuaTrafficLights>()
+        .map(|l| l.id)
+        .map_err(|_| mlua::Error::RuntimeError("expected a traffic lights handle".into()))
 }
 
 pub(crate) fn building_removal_arg(ud: &AnyUserData) -> mlua::Result<BuildingRemovalId> {

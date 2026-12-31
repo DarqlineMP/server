@@ -635,6 +635,7 @@ impl Session {
             sends.extend(self.leave_sends(id, token));
         }
         sends.extend(self.roster.step_world(&self.clock, part));
+        sends.extend(self.api().step_shops());
         // The tick anchors the wall clock anew after `set_now`, which may move the step's unix second.
         self.api().expire_roles();
         sends

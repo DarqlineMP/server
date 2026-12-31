@@ -77,6 +77,9 @@ const FLY_OVERRISE: f32 = 10.0;
 const HOVER_TIME: Duration = Duration::from_secs(4);
 // The fastest the game lets a player's body climb in the air, m/s.
 const AIR_CLIMB_MAX: f32 = 12.5;
+/// How long motion that a world property started may outlast it: a flying car sheds its speed about as slowly as one
+/// whose top speed was lowered, and under a light gravity a hop or a jump goes on for as long.
+pub(super) const WORLD_PROPERTY_TAIL: Duration = Duration::from_secs(30);
 // How many `SetVelocity` / `SetGravity` may wait for the owner's echo; past that the gamemode is told the queue is full.
 pub(crate) const PHYSICS_PENDING_MAX: usize = 32;
 // A command its owner acked this long ago counts as applied, echoed or not: a client applies one at its next tick or,
@@ -197,6 +200,7 @@ pub(crate) struct PlayerSummary {
     pub fight_style: u8,                            // server-owned fighting style
     pub headless: bool,                             // server-owned headless state
     pub damage_proof: u8,                           // server-owned damage protection classes (ADR 0133)
+    pub ghost: u32,                                 // server-owned ghost mode (ADR 0135)
     pub visible: bool,                              // the gamemode's say, `set_visible`
     pub frozen: bool,                               // server-owned: the gamemode took the owner's controls away
     pub disabled_controls: u16,                     // server-owned: the controls the owner may not use (CONTROL_*)
@@ -238,6 +242,7 @@ pub(crate) struct AnimState {
     pub(crate) time_ms: u32,
     pub(crate) speed: f32,
     pub(crate) progress: f32,
+    /// On the least game time of its player.
     pub(crate) started_at: Instant,
 }
 
@@ -293,6 +298,10 @@ pub(crate) struct PlayerState {
     // What its frames may have moved it, and the path they did: see `check_movement`.
     pub(super) strict_checks: bool,
     pub(super) mover: MoveCheck,
+    // The game time its client runs on (ADR 0139). What the game times is kept on it: on the least reading `airborne`,
+    // `high_jump_until`, `fire_floor`, the stealth kill's window, the animation's start and the causes in `combat`; on
+    // the most every cadence and what `mover` does.
+    pub(super) clock: GameClock,
     pub(super) history: PositionHistory,
     // Off the ground since when, last seen coming down at what height.
     pub(super) airborne: Option<(Instant, f32)>,
@@ -332,7 +341,7 @@ pub(crate) struct PlayerState {
     pub(super) pending_hits: VecDeque<PendingHit>,
     pub(super) hit_ledger: HitLedger,
     pub(super) last_speed: f32, // most recent PlayerSync speed, m/s — widens the fire origin reach
-    pub(super) last_melee_hit: Option<Instant>, // most recent CREDITED melee DamageReport time — coarse melee cadence
+    pub(super) last_melee_hit: Option<Moment>, // most recent CREDITED melee DamageReport time — coarse melee cadence
     // The pose fields the stealth-kill gate needs, recorded from every PlayerSync alongside `last_pos`.
     // The server owns the decision, so it must judge from ITS OWN view of the players, not the requester's claim.
     pub(super) last_yaw: f32, // heading in degrees — the victim's facing, for the "attacker is behind" test
@@ -507,6 +516,9 @@ pub(crate) struct PlayerState {
     pub(crate) disabled_controls: u16,
     // The gamemode's own say in `frozen`, what `is_frozen` reads.
     pub(super) frozen_by_mode: bool,
+    // The entrance markers it has to step out of first: it stands in them and was put there or has asked already. None
+    // right after the server put it somewhere, until the next look at which those are.
+    pub(super) entrances_held: Option<Vec<u32>>,
     // What its camera shows (owner: `SetCamera`). Kept through death, ended by a new respawn grant.
     pub(crate) camera: Camera,
     pub(super) camera_move: Option<CameraMove>,
@@ -523,8 +535,13 @@ pub(crate) struct PlayerState {
     // The damage classes the mode protects this player from (ADR 0133): kept through death and respawn, gone with the
     // `Client`. The owner gets `SetDamageProof`, the players it is shown to its `PlayerTraits`.
     pub(crate) damage_proof: DamageProof,
+    // Whom the player and what it drives pass through (`GHOST_*` or a group, ADR 0135): kept through death and respawn,
+    // gone with the `Client`. The owner gets `SetGhost`, the players it is shown to its `PlayerTraits`.
+    pub(crate) ghost: u32,
     // The removals of vehicle damage-proofing this client was sent and may not have taken yet (ADR 0134).
     pub(crate) vehicle_proof_removals: VehicleProofRemovals,
+    // The changes of vehicles' own gravity this client was sent and may not have taken yet (ADR 0143).
+    pub(crate) vehicle_gravity_changes: VehicleGravityChanges,
     // Server-owned special action (`SPECIAL_ACTION_*`): set by the facade (`SetSpecialAction` to the owner at
     // `special_rev`), ended by death, by the respawn grant or by the owner's own frame echoing the current rev (it can
     // only report the action gone). The relay carries this value, never the frame's.
@@ -546,6 +563,8 @@ pub(crate) struct PlayerState {
     // What the owner's client runs on: `gravity` as of the last physics revision it echoed, so neither the movement
     // check nor the relay runs ahead of the owner.
     pub(crate) gravity_live: f32,
+    // Until when a jump of a world of high jumps still bounds the body (ADR 0137).
+    pub(crate) high_jump_until: Option<Instant>,
     // `SetVelocity` / `SetGravity` revisions: the last sent, the last the owner echoed as applied (`Frame.physics_rev`),
     // and the commands sent past that, oldest first.
     pub(super) physics_rev: u16,
@@ -710,14 +729,19 @@ impl PlayerState {
         if self.frozen { self.freeze_anchor } else { self.last_pos }
     }
 
-    /// How fast its path says it moves, m/s, to what it claims: what a projectile it throws takes along.
+    /// How fast its path says it moves, m a game second, to what it claims: what a projectile it throws takes along.
     pub(crate) fn fire_speed(&self) -> f32 {
         self.last_speed.min(MAX_FIRE_SPEED)
     }
 
     /// How far from its last synced position this player, on foot, may fire a shot or a projectile from.
     pub(crate) fn fire_reach(&self) -> f32 {
-        ON_FOOT_FIRE_REACH + self.last_speed.min(MAX_FIRE_SPEED) * FIRE_POSITION_LAG
+        ON_FOOT_FIRE_REACH + self.moved_in(FIRE_POSITION_LAG)
+    }
+
+    /// How far it may have moved in `secs` of real time, m, by its last speed.
+    pub(super) fn moved_in(&self, secs: f32) -> f32 {
+        self.last_speed.min(MAX_FIRE_SPEED) * secs * self.clock.speed().fastest
     }
 
     /// `(health, armor)` as the server counts them: what Lua reads, the relay carries and the pickup gate compares.
@@ -798,7 +822,7 @@ impl PlayerState {
         self.paused || self.frozen
     }
 
-    pub(super) fn move_limits(&self, frame: &Frame) -> MoveLimits {
+    pub(super) fn move_limits(&self, frame: &Frame, now: Instant) -> MoveLimits {
         let limits = if self.special_action == SPECIAL_ACTION_JETPACK {
             JETPACK_LIMITS
         } else if frame.parachute_stage > 0 && !frame.on_ground && self.held_slot(PARACHUTE_ITEM).is_some() {
@@ -807,8 +831,11 @@ impl PlayerState {
             FOOT_LIMITS
         };
         // A jump leaves the ground at the same speed whatever the gravity: a lighter body climbs for longer, no faster.
-        // One pulled up speeds up to the game's climb limit.
-        if self.gravity_scale() > 0.0 {
+        // One pulled up speeds up to the game's climb limit. A high jump climbs at that limit from its second step: the
+        // game's gravity ends it 4.7 m up, within the limits, and a lighter one lets it go on.
+        let scale = self.gravity_scale();
+        let high_jump = self.high_jump_until.is_some_and(|until| self.clock.least(now) < until);
+        if scale > 0.0 && !(high_jump && scale < 1.0) {
             limits
         } else {
             MoveLimits {
@@ -863,7 +890,8 @@ impl PlayerState {
                     (Some(window), false) => window,
                     (None, false) => p.sent,
                 };
-                self.mover.throw(speed, p.sent, latest, now);
+                let (earliest, latest) = self.clock.span(p.sent, latest, now);
+                self.mover.throw(speed, earliest, latest, self.clock.moment(now));
             }
             PhysicsCommand::Gravity(gravity) => {
                 self.traits_dirty |= self.gravity_live.to_bits() != gravity.to_bits();
@@ -913,6 +941,13 @@ impl PlayerState {
         self.alive && self.strict_checks
     }
 
+    /// Takes the world properties (`WORLD_PROPERTY_*` bits) its client may run now.
+    pub(crate) fn note_world_properties(&mut self, properties: u8, now: Instant) {
+        if properties & WORLD_PROPERTY_HIGH_JUMP != 0 {
+            self.high_jump_until = Some(self.clock.least(now) + WORLD_PROPERTY_TAIL);
+        }
+    }
+
     /// The movement check holds the body at a server move on its way: its frames show where it was before it.
     pub(crate) fn held_by_warp(&self) -> bool {
         self.judges_movement() && self.mover.warping()
@@ -930,7 +965,7 @@ impl PlayerState {
         now: Instant,
     ) {
         if carrier.is_none() && self.carrier_speed > 0.0 && self.judges_movement() {
-            self.mover.kick(self.carrier_speed, now);
+            self.mover.kick(self.carrier_speed, self.clock.moment(now));
         }
         self.boarded = boarded;
         self.carrier = carrier;
@@ -939,7 +974,10 @@ impl PlayerState {
 
     /// Whether a frame's position fits what the body may do on its own since the last frame, without what carries it.
     pub(crate) fn fits_on_its_own(&self, frame: &Frame, now: Instant) -> bool {
-        !self.judges_movement() || self.mover.fits(frame.pos, &self.move_limits(frame), now)
+        !self.judges_movement()
+            || self
+                .mover
+                .fits(frame.pos, &self.move_limits(frame, now), self.clock.moment(now))
     }
 
     pub(crate) fn check_movement(
@@ -956,7 +994,7 @@ impl PlayerState {
         if let Some((vehicle_pos, speed)) = seat {
             frame.pos = within_reach(frame.pos, vehicle_pos, SEATED_REACH);
             self.drop_pending_throws();
-            self.mover.place(frame.pos, now);
+            self.mover.place(frame.pos, self.clock.moment(now));
             self.seat_speed = Some(speed);
             self.airborne = None;
             self.carrier_speed = 0.0;
@@ -964,20 +1002,23 @@ impl PlayerState {
         }
         // Off its carrier, a jump or a fall keeps the carrier's speed for a while.
         if carrier == 0.0 && self.carrier_speed > 0.0 {
-            self.mover.kick(self.carrier_speed, now);
+            self.mover.kick(self.carrier_speed, self.clock.moment(now));
         }
         // Out of its seat: it starts from there, at the speed the vehicle had.
         if let Some(speed) = self.seat_speed.take() {
-            self.mover.place(self.within_world_bounds(self.last_pos), now);
-            self.mover.kick(speed, now);
+            self.mover
+                .place(self.within_world_bounds(self.last_pos), self.clock.moment(now));
+            self.mover.kick(speed, self.clock.moment(now));
         }
-        let limits = self.move_limits(frame);
+        let limits = self.move_limits(frame, now);
         // A faster limit ended: the speed it allowed does not end with it.
         if limits.speed < self.limit_speed {
-            self.mover.kick(self.limit_speed, now);
+            self.mover.kick(self.limit_speed, self.clock.moment(now));
         }
         self.limit_speed = limits.speed;
-        let moved = self.mover.step(frame.pos, frame.on_ground, &limits, carrier, now);
+        let moved = self
+            .mover
+            .step(frame.pos, frame.on_ground, &limits, carrier, self.clock.moment(now));
         frame.pos = moved.pos;
         let hung = self.observe_air(frame, carrier, seas, now);
         if moved.jump >= TELEPORT_OVERRUN {
@@ -991,8 +1032,9 @@ impl PlayerState {
         }
     }
 
-    // How long this body has hung in the air with nothing to hold it up, once that is too long. A frame that says it stands
-    // on the ground is taken at its word: the server has no collision world. `seas` are the sea levels its client may show.
+    // How long in game time this body has hung in the air with nothing to hold it up, once that is too long. A frame that
+    // says it stands on the ground is taken at its word: the server has no collision world. `seas` are the sea levels its
+    // client may show.
     pub(super) fn observe_air(
         &mut self,
         frame: &Frame,
@@ -1005,7 +1047,7 @@ impl PlayerState {
             || self.mover.warping()
             || self.special_action == SPECIAL_ACTION_JETPACK
             || self.frozen
-            || self.anim.as_ref().is_some_and(|anim| !anim.expired(now))
+            || self.current_anim(now).is_some()
             || carrier > 0.0
             || seas.into_iter().any(|sea| water::may_be_in_water(frame.pos, sea));
         if held {
@@ -1013,6 +1055,7 @@ impl PlayerState {
             return None;
         }
         let z = frame.pos[2];
+        let now = self.clock.least(now);
         let Some((since, top)) = self.airborne else {
             self.airborne = Some((now, z));
             return None;
@@ -1045,13 +1088,15 @@ impl PlayerState {
         if !(recent(claim) && recent(loss_at))
             || self
                 .blown_at
-                .is_some_and(|t| now.saturating_duration_since(t) < BLOW_INTERVAL)
+                .is_some_and(|t| self.clock.most(now).saturating_duration_since(t) < BLOW_INTERVAL)
         {
             return;
         }
-        (self.blow_claim, self.loss_at, self.blown_at) = (None, None, Some(now));
-        self.mover
-            .kick((BLOW_BASE_SPEED + loss * BLOW_SPEED_PER_LOSS).min(BLOW_SPEED), now);
+        (self.blow_claim, self.loss_at, self.blown_at) = (None, None, Some(self.clock.most(now)));
+        self.mover.kick(
+            (BLOW_BASE_SPEED + loss * BLOW_SPEED_PER_LOSS).min(BLOW_SPEED),
+            self.clock.moment(now),
+        );
         self.airborne = None;
     }
 
@@ -1082,9 +1127,9 @@ impl PlayerState {
         self.freeze_anchor = pos;
         self.ground_warp_event = None;
         if ground {
-            self.mover.warp_to_ground(pos, now);
+            self.mover.warp_to_ground(pos, self.clock.moment(now));
         } else {
-            self.mover.warp(pos, now);
+            self.mover.warp(pos, self.clock.moment(now));
         }
         self.history.restart(now);
         self.seat_speed = None;
@@ -1095,6 +1140,7 @@ impl PlayerState {
         self.blow_claim = None;
         self.loss_at = None;
         self.airborne = None;
+        self.entrances_held = None;
         self.pending_hits.clear();
         self.hit_ledger.reset();
     }
@@ -1175,8 +1221,42 @@ impl PlayerState {
     // The server counted this life out: past `deadline` without a `DeathReport` it commits the death itself, in `pose`.
     // Of two such deaths the earlier stands: a stealth kill's long wait must not stretch a death the health count gave.
     pub(super) fn doom(&mut self, deadline: Instant, pose: (u8, u16, u16)) {
-        if self.in_life() && self.doom.is_none_or(|d| deadline < d.deadline) {
-            self.doom = Some(Doom { deadline, pose });
+        self.count_out(Doom {
+            deadline,
+            pose,
+            plays: None,
+        });
+    }
+
+    // As `doom`, `wait` of real time after `delay` of game time, whatever speeds the game runs at until then.
+    pub(super) fn doom_after(&mut self, delay: Duration, wait: Duration, pose: (u8, u16, u16), now: Instant) {
+        let played = self.clock.least(now) + delay;
+        self.count_out(Doom {
+            deadline: self.clock.least_reaches(played, now) + wait,
+            pose,
+            plays: Some((played, wait)),
+        });
+    }
+
+    fn count_out(&mut self, doom: Doom) {
+        if self.in_life() && self.doom.is_none_or(|d| doom.deadline < d.deadline) {
+            self.doom = Some(doom);
+            self.watch_death();
+        }
+    }
+
+    /// Takes the game speeds its client may run at now. A counted death that waits for game time comes at the new ones.
+    pub(super) fn note_game_speed(&mut self, speed: GameSpeed, now: Instant) {
+        let before = self.clock.speed();
+        self.clock.observe(speed, now);
+        if speed == before {
+            return;
+        }
+        if let Some(doom) = &mut self.doom
+            && let Some((played, wait)) = doom.plays
+            && self.clock.least(now) < played
+        {
+            doom.deadline = self.clock.least_reaches(played, now) + wait;
             self.watch_death();
         }
     }
@@ -1269,6 +1349,11 @@ impl PlayerState {
         }
     }
 
+    /// Whether its world bounds let the player be at `pos`.
+    pub(crate) fn world_bounds_allow(&self, pos: [f32; 3]) -> bool {
+        self.within_world_bounds(pos) == pos
+    }
+
     pub(super) fn within_world_bounds(&self, pos: [f32; 3]) -> [f32; 3] {
         within_bounds(pos, self.world_bounds)
     }
@@ -1282,9 +1367,9 @@ impl PlayerState {
         self.input.settle();
         self.last_pos = held;
         if self.mover.warping() {
-            self.mover.rewarp(held, now);
+            self.mover.rewarp(held, self.clock.moment(now));
         } else {
-            self.mover.place(held, now);
+            self.mover.place(held, self.clock.moment(now));
         }
     }
 
@@ -1369,9 +1454,10 @@ impl PlayerState {
         if self.alive && client_alive {
             self.last_pos = frame.pos;
             self.history.push(frame.pos, now);
-            // Its speed is its claim, to no more than its path shows.
+            // Its speed is its claim, to no more than its path shows. The claim is in game time, the path in real time.
             let claimed = frame.vel.iter().map(|v| v * v).sum::<f32>().sqrt() * STEPS_PER_SECOND;
-            self.last_speed = claimed.min(self.history.speed(now) + PATH_SPEED_MARGIN);
+            let shown = self.history.speed(now) / self.clock.speed().slowest;
+            self.last_speed = claimed.min(shown + PATH_SPEED_MARGIN);
             // Keep the pose the stealth-kill gate judges from, with the same freshness as the position.
             self.last_yaw = frame.yaw;
             self.last_move_state = frame.move_state;
@@ -1446,10 +1532,10 @@ impl PlayerState {
             && frame.special_uses != self.special_uses
             && self
                 .special_use_at
-                .is_none_or(|t| now.saturating_duration_since(t) >= SPECIAL_USE_INTERVAL)
+                .is_none_or(|t| self.clock.most(now).saturating_duration_since(t) >= SPECIAL_USE_INTERVAL)
         {
             self.special_uses = frame.special_uses;
-            self.special_use_at = Some(now);
+            self.special_use_at = Some(self.clock.most(now));
             item_used = Some(self.special_action);
         }
         // Gate on the server's own `alive` too: a player can die before its first alive frame, leaving spawn_pending set,
@@ -1547,9 +1633,9 @@ impl PlayerState {
             && !self.reloading
             && self
                 .reload_edge_at
-                .is_none_or(|t| now.saturating_duration_since(t) >= RELOAD_EDGE_INTERVAL);
+                .is_none_or(|t| self.clock.most(now).saturating_duration_since(t) >= RELOAD_EDGE_INTERVAL);
         if started {
-            self.reload_edge_at = Some(now);
+            self.reload_edge_at = Some(self.clock.most(now));
         }
         self.reloading = reloading && (self.reloading || started || !control);
         started.then_some(held)
@@ -1606,6 +1692,7 @@ impl PlayerState {
             fight_style: self.fight_style,
             headless: self.headless,
             damage_proof: self.damage_proof.classes(),
+            ghost: self.ghost,
             visible: !self.hidden,
             frozen: self.frozen_by_mode,
             disabled_controls: self.disabled_controls,
@@ -1894,6 +1981,7 @@ impl PlayerState {
     /// the floor spend; `firing` is the continuous weapon this frame holds the fire of. A store mutation (new rev) or another
     /// weapon starts a fresh floor from the store as it is.
     pub(super) fn spend_continuous_fire(&mut self, firing: Option<u32>, now: Instant) {
+        let now = self.clock.least(now);
         if self.fire_floor.is_some_and(|f| f.rev != self.weapon_rev) {
             self.fire_floor = None;
         }
@@ -1957,6 +2045,7 @@ impl PlayerState {
             damage_group: self.damage_group,
             gravity: self.gravity_live,
             damage_proof: self.damage_proof.classes(),
+            ghost: self.ghost,
         }
     }
 
@@ -1983,7 +2072,7 @@ impl PlayerState {
         }
         self.spawned = true;
         // A PreSpawn player holds no seat or RC, so entering another interior vacates nothing.
-        self.scope.interior = cs.spawn.interior;
+        (self.scope.interior, self.scope.instance) = (cs.spawn.interior, 0);
         self.warp_to(cs.spawn.pos, now);
         Some(cs)
     }
@@ -1997,7 +2086,13 @@ impl PlayerState {
     /// The LIVE current animation, gated by the timed expiry. THE read path for every consumer: an animation that ran out
     /// on the clients must be invisible here.
     pub(crate) fn current_anim(&self, now: Instant) -> Option<AnimState> {
-        self.anim.filter(|a| !a.expired(now))
+        self.anim.filter(|a| !a.expired(self.clock.least(now)))
+    }
+
+    /// `current_anim` with how much game time it has played.
+    pub(super) fn playing_anim(&self, now: Instant) -> Option<(AnimState, Duration)> {
+        self.current_anim(now)
+            .map(|a| (a, self.clock.least(now).saturating_duration_since(a.started_at)))
     }
 
     /// Mirrors the client movement cancel onto the stored animation: every client clears an interruptable non-freeze anim
@@ -2088,7 +2183,7 @@ impl PlayerState {
     /// can't carry over. `spawn` (gamemode decision or SpawnPolicy) is stored so a re-sent grant carries the same point; the
     /// per-death decision is consumed. Returns the new life epoch and whether the spawn is in another interior.
     pub(crate) fn grant_respawn(&mut self, spawn: SpawnPoint, now: Instant) -> (u16, bool) {
-        let interior_changes = self.scope.interior != spawn.interior;
+        let interior_changes = self.scope.interior != spawn.interior || self.scope.instance != 0;
         self.alive = true;
         self.life_epoch = self.life_epoch.wrapping_add(1);
         self.death_at = None;
@@ -2097,7 +2192,7 @@ impl PlayerState {
         self.granted_spawn = Some(spawn);
         // The new life starts in the spawn point's interior (the client sets its area from the grant) at the spawn, so
         // streaming follows it there at once. The death already took it out of its seat and RC; the virtual world stays.
-        self.scope.interior = spawn.interior;
+        (self.scope.interior, self.scope.instance) = (spawn.interior, 0);
         self.warp_to(spawn.pos, now);
         self.pending_respawn = None; // consumed: the grant locks in delay (elapsed) and spawn (stored above)
         self.death_fence = None;
@@ -2125,9 +2220,16 @@ impl PlayerState {
 
     // Melee cadence check, read-only: the claim happens after the victim's dedup commits, so rejected spam advances no
     // state and the window runs from the last CREDITED hit.
-    pub(super) fn melee_cadence_ok(&self, min_interval: Duration, now: Instant) -> bool {
-        self.last_melee_hit
-            .is_none_or(|t| now.saturating_duration_since(t) >= min_interval)
+    // A swing takes game time; a blow `summed` by its client comes in real time.
+    pub(super) fn melee_cadence_ok(&self, min_interval: Duration, summed: bool, now: Instant) -> bool {
+        self.last_melee_hit.is_none_or(|last| {
+            let since = if summed {
+                now.saturating_duration_since(last.real)
+            } else {
+                self.clock.most(now).saturating_duration_since(last.game)
+            };
+            since >= min_interval
+        })
     }
 
     /// Read views for the stealth-kill gate (the fields are private to `PlayerState`).
@@ -2149,17 +2251,17 @@ impl PlayerState {
 
     pub(super) fn stealth_cadence_ok(&self, min_interval: Duration, now: Instant) -> bool {
         self.last_stealth_kill
-            .is_none_or(|t| now.saturating_duration_since(t) >= min_interval)
+            .is_none_or(|t| self.clock.most(now).saturating_duration_since(t) >= min_interval)
     }
 
     pub(super) fn record_stealth_kill(&mut self, now: Instant) {
-        self.last_stealth_kill = Some(now);
+        self.last_stealth_kill = Some(self.clock.most(now));
     }
 
     /// The accepted stealth kill that still owns this player as its victim (its animation has not yet killed the
     /// ped): blocks a second kill and, while live, attributes the death. `None` once the window lapses.
     pub(super) fn stealth_pending(&self, now: Instant) -> Option<StealthPending> {
-        self.stealth_pending.filter(|p| now < p.until)
+        self.stealth_pending.filter(|p| self.clock.least(now) < p.until)
     }
 
     // An accepted damage: the last damager, and it ends a pending vehicle kill.
@@ -2180,7 +2282,7 @@ impl PlayerState {
         now: Instant,
     ) {
         self.stealth_pending = Some(StealthPending {
-            until: now + window,
+            until: self.clock.least(now) + window,
             attacker_id,
             attacker_token,
         });
@@ -2188,7 +2290,7 @@ impl PlayerState {
 
     // Record a credited melee hit's time, opening the cadence window for the next one.
     pub(super) fn record_melee_hit(&mut self, now: Instant) {
-        self.last_melee_hit = Some(now);
+        self.last_melee_hit = Some(self.clock.moment(now));
     }
 
     // DamageReport idempotency: credit an attacker shot to this victim at most once and never reprocess a stale/duplicate
@@ -2250,7 +2352,7 @@ impl PlayerState {
             pace,
             view_age,
             damage,
-            now,
+            self.clock.moment(now),
         )
     }
 
@@ -2269,12 +2371,21 @@ impl PlayerState {
             gun_weapon,
             rays,
             min_interval,
-            now,
+            self.clock.moment(now),
         )
     }
 
+    pub(crate) fn accept_throw(&mut self, min_interval: Duration, now: Instant) -> bool {
+        self.combat.accept_throw(min_interval, self.clock.most(now))
+    }
+
+    pub(crate) fn accept_ordnance(&mut self, now: Instant) -> bool {
+        self.combat.accept_ordnance(self.clock.most(now))
+    }
+
     pub(crate) fn record_area_cause(&mut self, weapon: u32, origin: [f32; 3], now: Instant) {
-        self.combat.record_area_cause(self.scope, weapon, origin, now)
+        self.combat
+            .record_area_cause(self.scope, weapon, origin, self.clock.least(now))
     }
 
     pub(crate) fn record_launch_cause(
@@ -2286,10 +2397,10 @@ impl PlayerState {
         now: Instant,
     ) {
         self.combat
-            .record_launch_cause(self.scope, weapon, origin, launch_speed, target, now)
+            .record_launch_cause(self.scope, weapon, origin, launch_speed, target, self.clock.least(now))
     }
 
     pub(crate) fn record_cannon_cause(&mut self, ray: Ray, now: Instant) {
-        self.combat.record_cannon_cause(self.scope, ray, now)
+        self.combat.record_cannon_cause(self.scope, ray, self.clock.least(now))
     }
 }

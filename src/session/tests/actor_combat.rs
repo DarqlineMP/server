@@ -203,6 +203,50 @@ fn blows_count_once_per_swing_and_by_the_attackers_fighting_style() {
 }
 
 #[test]
+fn a_chainsaw_reports_in_real_time_at_any_game_speed() {
+    // Its client sums the damage for 250 ms of real time.
+    for speed in [0.1, 0.5, 1.0, 3.0] {
+        let mut s = session();
+        combat_pair(&mut s);
+        set_speed(&mut s, speed);
+        s.api().give_weapon(PlayerId(0), 9, 1, true).expect("a chainsaw");
+        let id = vulnerable_actor_at(&mut s, [3.0, 2.0, 3.0]);
+        for _ in 0..4 {
+            s.advance(Duration::from_millis(250));
+            s.handle(hit(id, 0, 9, 5.0), addr(1));
+        }
+        assert_eq!(health(&mut s, id), 80.0, "at {speed}");
+        s.advance(Duration::from_millis(100));
+        s.handle(hit(id, 0, 9, 5.0), addr(1));
+        assert_eq!(health(&mut s, id), 80.0, "too soon at {speed}");
+    }
+}
+
+#[test]
+fn a_change_of_the_game_speed_brings_a_chainsaws_reports_no_closer() {
+    let mut s = session();
+    combat_pair(&mut s);
+    s.api().give_weapon(PlayerId(0), 9, 1, true).expect("a chainsaw");
+    let first = vulnerable_actor_at(&mut s, [3.0, 2.0, 3.0]);
+    let second = vulnerable_actor_at(&mut s, [2.0, 2.0, 3.0]);
+    set_speed(&mut s, 0.1);
+    let params = crate::sdk::WorldGameSpeedParams {
+        speed: 3.0,
+        scope: WorldScope::default(),
+    };
+    s.api().set_world_game_speed(params).expect("room");
+    s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(1));
+    // Its client may run at either speed now.
+    s.handle(hit(first, 0, 9, 5.0), addr(1));
+    s.advance(Duration::from_millis(20));
+    s.handle(hit(second, 0, 9, 5.0), addr(1));
+    assert_eq!((health(&mut s, first), health(&mut s, second)), (95.0, 100.0));
+    s.advance(Duration::from_millis(20));
+    s.handle(hit(second, 0, 9, 5.0), addr(1));
+    assert_eq!(health(&mut s, second), 95.0);
+}
+
+#[test]
 fn one_shot_hits_actors_only_as_many_times_as_it_has_pellets() {
     let mut s = session();
     combat_pair(&mut s);
@@ -486,4 +530,32 @@ fn an_actors_shot_keeps_the_vehicle_killer_of_an_occupant() {
     s.handle(actor_report(5, id, 24, 60.0), addr(2));
     assert_eq!(drain!(s, Damage).last().map(|d| d.actor), Some(Some(id)));
     assert_eq!(driver_dies(&mut s).killer, Some(PlayerId(0)));
+}
+
+#[test]
+fn a_blow_after_a_slow_world_sped_up_counts_and_a_swing_still_takes_its_time() {
+    let blow = |s: &mut Session, id: ActorId| {
+        s.handle(hit(id, 0, 0, 10.0), addr(1));
+        health(s, id)
+    };
+    let slow = || {
+        let mut s = session();
+        combat_pair(&mut s);
+        let id = vulnerable_actor_at(&mut s, [3.0, 2.0, 3.0]);
+        set_speed(&mut s, 0.1);
+        assert_eq!(blow(&mut s, id), 90.0);
+        (s, id)
+    };
+    // 150 ms of game time.
+    let (mut s, id) = slow();
+    s.advance(Duration::from_millis(1500));
+    assert_eq!(blow(&mut s, id), 90.0, "the same swing");
+
+    // The rest of the swing goes by at the new speed, long before it would have at the old one.
+    let (mut s, id) = slow();
+    let start = s.now();
+    set_speed(&mut s, 3.0);
+    s.advance(Duration::from_millis(100));
+    assert!(s.now().duration_since(start) < Duration::from_secs(2));
+    assert_eq!(blow(&mut s, id), 80.0, "the next one");
 }

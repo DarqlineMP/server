@@ -64,8 +64,8 @@ fn hello_assigns_id_token_and_replies_to_sender() {
         },
         addr(1),
     );
-    // ServerHello first, then the newcomer's own server-assigned weapon skills.
-    assert_eq!(sends.len(), 2);
+    // ServerHello first, then the newcomer's own server-assigned weapon skills and the traffic lights of its world.
+    assert_eq!(sends.len(), 3);
     assert_eq!(sends[0].to, vec![addr(1)]);
     match sends[0].packet {
         // ServerHello is session-accept + server-domain config only. Spawn-info (spawn/skin/variant)
@@ -799,6 +799,7 @@ fn a_vehicle_spectate_needs_the_vehicle_in_the_spectators_world() {
             WorldScope {
                 virtual_world: 5,
                 interior: 0,
+                instance: 0,
             },
         )
         .expect("valid vehicle");

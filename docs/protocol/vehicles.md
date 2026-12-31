@@ -421,10 +421,15 @@ controls the vehicle. Lua reads it as `vehicle:wheels_on_ground()`. The relay do
   from the frame while the train is on its rails, and its place on the track (`rail`, `track`) from a frame without the
   derailed bit whose position it took as sent; when the server held the position, the relay carries the server's
   place. The derailed bit derails the train only if the frame is from the driver (not from the
-  syncer of an empty train, and not while the driver is paused), the speed of this or the previous accepted frame is
-  ≥ 0.9 (the game derails only a driven train faster than 1.0 on a curve), the gamemode lets the train derail
+  syncer of an empty train, and not while the driver is paused), the train has gone at least 40 m/s within the last 10 s
+  (the game derails only a driven train faster than 50 m/s on a curve), the gamemode lets the train derail
   (`dlmp.set_train_derailable`), and the gamemode has not put the train back on its rails since the last frame without
-  the bit. A frame cannot put a train back on its rails. The relay carries the server's derailed bit.
+  the bit. The server measures that speed over 3 s of accepted places on the track, counting only the distance the
+  accepted positions confirm, or takes the one the gamemode last set; the `rail_speed` a frame claims does not count. A
+  frame cannot put a train back on its rails. The relay carries the server's derailed bit.
+- Nobody drives a derailed train: it only coasts. The server holds its position to the speed it left the rails at, which
+  runs out as the air and the ground slow the train and grows only with the height it falls or when a train on its rails
+  or a moving object shoves it along. The limit applies from the frame that derails it.
 - After the gamemode sets a train's place on its track ([`VehicleTransform`](#vehicletransform-0x54) bit5), the server
   holds the train at the point of that place, as for a teleported player: frames elsewhere carry it there, until one
   within 25 m of it (or 30 s) ends the hold.
@@ -894,7 +899,7 @@ attacker means no killer. The server respawns a wreck nobody sits in only after 
 Covered: cars (including the quad bike), motorbikes, boats, helicopters and planes.
 
 **Drowning (`cause = 1`).** The controlling player sends it when its copy has sunk so far that the engine dies and the
-occupants drown, and has stayed so for more than 1.5 s (a short dip is not a death). The server accepts it like an
+occupants drown, and has stayed so for more than 1.5 s of game time (a short dip is not a death). The server accepts it like an
 explosion (once per `epoch`; an unknown cause is dropped): the vehicle becomes a wreck, but its health stays at the last
 reported value; resources get `vehicle_death(vehicle, "water", nil)`. The server does not unseat the occupants; they get
 out and drown as usual.
@@ -1258,16 +1263,17 @@ Example: [`vehicle_handling.bin`](../fixtures/protocol/vehicle_handling.bin).
 [u32 relay_seq]         // the vehicle's relay serial at the time of the command (see RemoteVehicleFrame)
 [u16 pose_rev]          // the new transform revision
 [u8  flags]             // bit0 position, bit1 rotation, bit2 velocity, bit3 angular velocity; bit4 frozen;
-                        // bit5 a train's place on its track; bits 6..7 are 0
+                        // bit5 a train's place on its track; bit6 the interior; bit 7 is 0
 [f32 pos[3]]            // world position
 [f32 rot[4]]            // unit quaternion x, y, z, w, as VehicleState.rot
 [f32 move_speed[3]]     // velocity, game units per physics step
 [f32 turn_speed[3]]     // angular velocity, radians per physics step
 [f32 rail]              // bit5: distance along the track, meters from the track start, as VehicleState.rail
 [u8  track]             // bit5: the track, 0..=3
+[i32 interior]          // bit6: the interior the vehicle is in from now on, 0..=255
 ```
 
-Total: 74 bytes. **Position, rotation, velocities and freezing of a vehicle, and a train's place on its track, by the
+Total: 78 bytes. **Position, rotation, velocities and freezing of a vehicle, and a train's place on its track, by the
 gamemode.** The controlling player
 drives the vehicle's position and velocities; a gamemode command (`dlmp.set_vehicle_position` /
 `set_vehicle_rotation` / `set_vehicle_velocity` / `set_vehicle_turn_velocity` / `set_vehicle_frozen`) is the server's,
@@ -1315,17 +1321,26 @@ carries the new position (see [`VehicleFrame`](#vehicleframe-0x3a)). The packet 
 place the server knows (see [`VehicleSync`](#vehiclesync-0x36)). The gamemode command is refused for a derailed train,
 and without a track before any copy has reported the one the train is on.
 
+**Another interior (bit6, always with bit0).** The server moves a vehicle into another interior with everyone aboard when
+it enters or leaves a mod shop. Only the occupants get this bit: the recipient sets its own area to `interior`, loads the
+world around `pos` and moves its copy there with itself in it. An occupant still on its way into its seat is seated at
+once, and one the server took out of the vehicle before the copy moved is put at `pos` on foot. The move replaces a
+[`TeleportPlayer`](player.md#teleportplayer-0x15) received earlier and not applied yet, and a later one replaces the
+move. To every other client the vehicle and its occupants leave one world scope and appear in the other through the
+usual shows and hides, and [`ScopeChanged`](player.md#scopechanged-0x5d) follows this packet for each occupant.
+
 **Server checks.** The position is inside the world (as in `VehicleFrame`), the velocity ≤ 200 m/s, the angular velocity
 ≤ 25 rad/s (on the wire per step, divided by 50), all finite; the vehicle is not a train and not a wreck. A train's
 place: 0 ≤ `rail` ≤ 100000, finite, `track` ≤ 3. A new
 position, rotation or freeze first releases the vehicle from any hitch and winch (both ends, `VehicleTrailer` /
 `VehicleLift`); a new position carries the occupants along (their server position is the vehicle's until their next
 frame), and streaming follows it in the same response. The client decoder rejects an unknown bit, NaN/Inf, a set field outside the vehicle frame bounds (position inside the world,
-|rotation norm − 1| ≤ 0.1, velocity ≤ 5, angular velocity ≤ 1 per step, `rail` 0..=100000, `track` ≤ 3), and a non-zero
-field that is not set.
+|rotation norm − 1| ≤ 0.1, velocity ≤ 5, angular velocity ≤ 1 per step, `rail` 0..=100000, `track` ≤ 3, `interior` 0..=255), an interior
+without a position, and a non-zero field that is not set.
 
 Examples: [`vehicle_transform.bin`](../fixtures/protocol/vehicle_transform.bin),
-[`vehicle_transform_rail.bin`](../fixtures/protocol/vehicle_transform_rail.bin).
+[`vehicle_transform_rail.bin`](../fixtures/protocol/vehicle_transform_rail.bin),
+[`vehicle_transform_interior.bin`](../fixtures/protocol/vehicle_transform_interior.bin).
 
 ### VehicleColors (0x55)
 
@@ -1359,3 +1374,54 @@ new level on its copy, as it holds the level of the show ([`VehicleSync`](#vehic
 a level above 15.
 
 Example: [`vehicle_dirt.bin`](../fixtures/protocol/vehicle_dirt.bin).
+
+### VehicleGravity (0xE1)
+
+```
+[u8  packet_id = 0xE1]
+[u32 event_id]          // position in the per-recipient Server → Client reliable stream
+[u32 vehicle_id]
+[u8  set]               // 1 = the vehicle has its own gravity; 0 = it follows the gravity of its world
+[f32 x, y, z]           // where it pulls, units per step²; length ≤ 0.1; 0, 0, 0 when set = 0
+```
+
+Total: 22 bytes. **The gravity a vehicle falls by** ([ADR 0143](../adr/0143-vehicle-gravity.md)), set by the gamemode
+(`dlmp.set_vehicle_gravity`). (0, 0, −0.008) is the game's own gravity. The server sends the packet to everyone the
+vehicle is streamed to when the gravity changes, and after a show of a vehicle that has its own, a wreck included; a show
+without one leaves the copy with the gravity of its world ([`WorldGravity`](world.md#worldgravity-0xbd)). A respawn and a
+model change keep it. The gravity of a wreck does not change, and a train has none.
+
+Every recipient, the controlling one included, pulls its copy by the vector in each physics step instead of the world's
+gravity. An empty vehicle at rest is woken when the vector changes, and every frame while the vector points anywhere but
+down. The recipient caps the vehicle's speed and height as under a world gravity, and stops a move outward 25 m before
+the sides of the world. The chase camera turns until the pull points down on the screen, a car takes damage from lying on
+its roof as the vector has it, and the hop of an exploding vehicle goes against the vector. The client decoder rejects a
+vector that is not finite or is longer than 0.1, a `set` above 1 and a vector with `set = 0`.
+
+There is no confirmation packet: the server judges the controller's frames by the vector, and by the earlier ones until
+the controller has acknowledged the newest for a second.
+
+Examples: [`vehicle_gravity.bin`](../fixtures/protocol/vehicle_gravity.bin),
+[`vehicle_gravity_world.bin`](../fixtures/protocol/vehicle_gravity_world.bin).
+
+### VehicleGhost (0xDA)
+
+```
+[u8  packet_id = 0xDA]
+[u32 event_id]         // position in the Server → Client reliable stream
+[u32 vehicle_id]
+[u8  moved]            // 1 = a player moves the vehicle, 0 = nobody does
+[u32 ghost]            // the mover's mode, as SetGhost.ghost; 0 with moved = 0
+```
+
+Total: 14 bytes. **Whom the vehicle passes through** ([ADR 0135](../adr/0135-ghost-modes.md)). A vehicle takes the mode of
+the player who moves it: its driver or, for an RC, whoever drives it remotely; a towed vehicle takes the mode of its
+tractor's mover, and one on a winch that of the helicopter's. The server sends the packet to everyone the vehicle is
+streamed to when the value changes, and after every show of a vehicle somebody moves. A show and a hide reset the
+recipient's value to `moved = 0`. Delivery is critical, as for [`VehicleOccupancy`](#vehicleoccupancy-0x39).
+
+A vehicle with `moved = 0` is solid for everyone. One with `moved = 1` and `ghost = 0` is solid except for bodies with the
+mode `0xFFFFFFFF`. Which bodies pass through each other: [SetGhost](player.md#setghost-0xd9). A train's carriages follow
+the engine's value. The client drops a packet with `moved` above 1, or with `moved = 0` and a non-zero `ghost`.
+
+Example: [`vehicle_ghost.bin`](../fixtures/protocol/vehicle_ghost.bin).

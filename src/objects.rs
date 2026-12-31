@@ -1038,7 +1038,7 @@ impl Objects {
                 let at = lerp(m.from, m.to, m.progress(now));
                 let near = (0..3).map(|i| (at[i] - pos[i]).powi(2)).sum::<f32>() <= radius * radius;
                 let way = (0..3).map(|i| (m.to[i] - m.from[i]).powi(2)).sum::<f32>().sqrt();
-                (near && self.solid_below(o, MAX_ATTACH_DEPTH)).then(|| way / m.duration.as_secs_f32())
+                (near && self.solid_below(o, MAX_ATTACH_DEPTH)).then_some(way / m.duration.as_secs_f32())
             })
             .fold(0.0, f32::max)
     }
@@ -1860,6 +1860,7 @@ mod tests {
     const WORLD: WorldScope = WorldScope {
         virtual_world: 0,
         interior: 0,
+        instance: 0,
     };
 
     fn spec() -> ObjectSpec {
@@ -2998,6 +2999,7 @@ mod tests {
         let inside = WorldScope {
             virtual_world: 0,
             interior: 4,
+            instance: 0,
         };
         assert_eq!(pass(WORLD, &mut shown).len(), 1);
         assert!(pass(WORLD, &mut shown).is_empty(), "nothing changed");
@@ -3281,6 +3283,7 @@ mod tests {
         let inside = WorldScope {
             virtual_world: 5,
             interior: 1,
+            instance: 0,
         };
         let mut parents = ObjectParents::default();
         parents.players.insert(

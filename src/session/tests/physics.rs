@@ -1,4 +1,8 @@
 use super::*;
+use crate::protocol::{
+    Ceilings, WORLD_PROPERTIES, WORLD_PROPERTY_CARS_ON_WATER, WORLD_PROPERTY_FLYING_CARS,
+    WORLD_PROPERTY_HIGH_BUNNY_HOP, WORLD_PROPERTY_HIGH_JUMP,
+};
 
 // --- Body physics ---
 
@@ -643,6 +647,7 @@ fn world_gravity(gravity: f32, virtual_world: u32) -> crate::sdk::WorldGravityPa
         scope: WorldScope {
             virtual_world,
             interior: 0,
+            instance: 0,
         },
     }
 }
@@ -870,4 +875,1048 @@ fn a_vehicle_pulled_up_climbs_at_the_speed_its_frames_carry_through_uneven_frame
         vehicle_frame_seq(&mut s, addr(1), vid, seq, st);
     }
     assert!(suspicions(&mut s).is_empty());
+}
+
+// --- World properties (ADR 0137) ---
+
+fn world_properties(properties: u8, virtual_world: u32) -> crate::sdk::WorldPropertiesParams {
+    crate::sdk::WorldPropertiesParams {
+        properties,
+        scope: WorldScope {
+            virtual_world,
+            interior: 0,
+            instance: 0,
+        },
+    }
+}
+
+// The `WorldProperties` in `sends`, by recipient.
+fn properties_sent(sends: &[Send]) -> Vec<(SocketAddr, u8)> {
+    sends
+        .iter()
+        .filter_map(|s| match s.packet {
+            Outbound::WorldProperties { properties, .. } => Some((s.to[0], properties)),
+            _ => None,
+        })
+        .collect()
+}
+
+// Player 0 in a new vehicle of `model` at the origin, which its frames then move at a steady speed.
+struct Ride {
+    vid: u32,
+    seq: u32,
+    pos: [f32; 3],
+}
+
+impl Ride {
+    fn new(s: &mut Session, model: u16) -> Self {
+        let vid = vehicle_of_at(s, model, ORIGIN);
+        s.api()
+            .put_player_in_vehicle(PlayerId(0), VehicleId(vid), 0)
+            .expect("driver");
+        Ride {
+            vid,
+            seq: 0,
+            pos: ORIGIN,
+        }
+    }
+
+    // Moves it for `secs` at `across` and `up`, m/s.
+    fn go(&mut self, s: &mut Session, secs: f32, across: f32, up: f32) {
+        for _ in 0..(secs * 10.0).round() as u32 {
+            self.seq += 1;
+            s.advance(Duration::from_millis(100));
+            self.pos[0] += across * 0.1;
+            self.pos[2] += up * 0.1;
+            let mut st = driving_state(self.pos);
+            st.move_speed = [across / 50.0, 0.0, up / 50.0];
+            let v = s.roster.vehicle(self.vid).expect("vehicle");
+            (st.epoch, st.pose_rev) = (v.epoch, v.pose_rev);
+            vehicle_frame_seq(s, addr(1), self.vid, self.seq, st);
+        }
+    }
+}
+
+const TRACTOR: u16 = 531;
+const BMX: u16 = 481;
+const INFERNUS: u16 = 411;
+
+#[test]
+fn world_properties_reach_their_scope_and_go_with_it() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    join(&mut s, addr(2));
+    s.api().set_virtual_world(PlayerId(1), 7).expect("known");
+    let set = WORLD_PROPERTY_FLYING_CARS | WORLD_PROPERTY_CARS_ON_WATER;
+    let (id, sends) = s.api().set_world_properties(world_properties(set, 0)).expect("room");
+    assert_eq!(properties_sent(&sends), vec![(addr(1), set)], "only its scope");
+    let left = s.api().set_virtual_world(PlayerId(0), 7).expect("known");
+    assert_eq!(properties_sent(&left), vec![(addr(1), 0)], "none elsewhere");
+    let back = s.api().set_virtual_world(PlayerId(0), 0).expect("known");
+    assert_eq!(properties_sent(&back), vec![(addr(1), set)]);
+    let (over, sends) = s
+        .api()
+        .set_world_properties(world_properties(WORLD_PROPERTY_HIGH_JUMP, 0))
+        .expect("room");
+    assert_eq!(properties_sent(&sends), vec![(addr(1), WORLD_PROPERTY_HIGH_JUMP)]);
+    let sends = s.api().reset_world_properties(over).expect("known");
+    assert_eq!(properties_sent(&sends), vec![(addr(1), set)], "the ones set before");
+    let sends = s.api().reset_world_properties(id).expect("known");
+    assert_eq!(properties_sent(&sends), vec![(addr(1), 0)]);
+    assert_eq!(
+        s.api().reset_world_properties(id),
+        Err(ApiError::WorldPropertiesNotFound(id))
+    );
+}
+
+#[test]
+fn a_resource_gives_its_world_properties_a_new_set_even_with_every_slot_taken() {
+    let mut s = session();
+    let mut first = None;
+    for i in 0..crate::world_elements::MAX_WORLD_PROPERTIES as u32 {
+        let (id, _) = s.api().set_world_properties(world_properties(0, i)).expect("room");
+        first.get_or_insert(id);
+    }
+    assert!(s.api().set_world_properties(world_properties(0, 9999)).is_err(), "full");
+    s.api()
+        .replace_world_properties(first.expect("set"), WORLD_PROPERTY_HIGH_JUMP)
+        .expect("a new set needs no new slot");
+    assert_eq!(
+        s.api().world_properties(WorldScope::default()),
+        WORLD_PROPERTY_HIGH_JUMP
+    );
+}
+
+#[test]
+fn a_car_flies_as_fast_as_the_game_lets_it_only_in_a_world_of_flying_cars() {
+    // What a tractor did in flight: 75 m/s down a dive and level out of it, ~36 m/s up.
+    let fly = |properties: u8, model: u16, across: f32, up: f32| {
+        let (mut s, _, _) = strict_pair(ORIGIN);
+        s.api()
+            .set_world_properties(world_properties(properties, 0))
+            .expect("room");
+        Ride::new(&mut s, model).go(&mut s, 6.0, across, up);
+        suspicions(&mut s)
+    };
+    let flagged = vec![(0, "vehicle_speed")];
+    let others = WORLD_PROPERTIES & !WORLD_PROPERTY_FLYING_CARS;
+    for (across, up) in [(75.0, 0.0), (60.0, 36.0), (20.0, 72.0)] {
+        assert!(
+            fly(WORLD_PROPERTY_FLYING_CARS, TRACTOR, across, up).is_empty(),
+            "{across} {up}"
+        );
+        assert_eq!(fly(others, TRACTOR, across, up), flagged, "{across} {up} on the ground");
+    }
+    assert_eq!(
+        fly(WORLD_PROPERTY_FLYING_CARS, TRACTOR, 100.0, 0.0),
+        flagged,
+        "too fast"
+    );
+    assert_eq!(
+        fly(WORLD_PROPERTY_FLYING_CARS, TRACTOR, 0.0, 100.0),
+        flagged,
+        "too steep"
+    );
+    assert_eq!(
+        fly(WORLD_PROPERTY_FLYING_CARS, BMX, 75.0, 0.0),
+        flagged,
+        "a bicycle does not fly"
+    );
+    assert!(
+        fly(WORLD_PROPERTY_FLYING_CARS, INFERNUS, 85.0, 0.0).is_empty(),
+        "a fast car keeps its own top speed"
+    );
+}
+
+#[test]
+fn a_flight_outlasts_the_property_that_let_it_until_its_speed_is_gone() {
+    let (mut s, _, _) = strict_pair(ORIGIN);
+    let (id, _) = s
+        .api()
+        .set_world_properties(world_properties(WORLD_PROPERTY_FLYING_CARS, 0))
+        .expect("room");
+    let mut ride = Ride::new(&mut s, TRACTOR);
+    ride.go(&mut s, 3.0, 40.0, 60.0);
+    s.api().reset_world_properties(id).expect("known");
+    s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(1));
+    ride.go(&mut s, 3.0, 60.0, 50.0);
+    ride.go(&mut s, 10.0, 60.0, -10.0);
+    assert!(suspicions(&mut s).is_empty(), "it glides on");
+    ride.go(&mut s, 30.0, 60.0, 0.0);
+    assert!(suspicions(&mut s).contains(&(0, "vehicle_speed")), "not for good");
+}
+
+#[test]
+fn a_respawned_vehicle_starts_without_the_flight_of_its_old_life() {
+    let (mut s, _, _) = strict_pair(ORIGIN);
+    let (id, _) = s
+        .api()
+        .set_world_properties(world_properties(WORLD_PROPERTY_FLYING_CARS, 0))
+        .expect("room");
+    let mut ride = Ride::new(&mut s, TRACTOR);
+    ride.go(&mut s, 2.0, 60.0, 0.0);
+    s.api().reset_world_properties(id).expect("known");
+    s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(1));
+    s.advance(Duration::from_secs(2));
+    s.api().respawn_vehicle(VehicleId(ride.vid)).expect("known");
+    s.api()
+        .put_player_in_vehicle(PlayerId(0), VehicleId(ride.vid), 0)
+        .expect("driver");
+    ride.pos = ORIGIN;
+    ride.go(&mut s, 3.0, 75.0, 0.0);
+    assert_eq!(suspicions(&mut s), vec![(0, "vehicle_speed")]);
+}
+
+#[test]
+fn a_bicycle_hops_high_within_its_limits_and_goes_on_under_a_light_gravity() {
+    // The hardest high hop measured: 59 m/s off the ground, 68 m up in 2.8 s.
+    let measured = |s: &mut Session, ride: &mut Ride| {
+        for i in 0..28 {
+            ride.go(s, 0.1, 15.0, (56.0 - 2.25 * i as f32).max(0.0));
+        }
+    };
+    let (mut s, _, _) = strict_pair(ORIGIN);
+    s.api()
+        .set_world_properties(world_properties(WORLD_PROPERTY_HIGH_BUNNY_HOP, 0))
+        .expect("room");
+    let mut ride = Ride::new(&mut s, BMX);
+    measured(&mut s, &mut ride);
+    assert!(suspicions(&mut s).is_empty());
+    assert!(
+        (s.api().vehicle(VehicleId(ride.vid)).unwrap().pos[2] - ride.pos[2]).abs() < 0.01,
+        "taken as it is"
+    );
+
+    // The hop is as hard on a bicycle whose handling makes it slow, one hop after another. Returns what the check says
+    // and the most it cut a height by.
+    let slow = |properties: u8| {
+        let (mut s, _, _) = strict_pair(ORIGIN);
+        s.api()
+            .set_world_properties(world_properties(properties, 0))
+            .expect("room");
+        let mut ride = Ride::new(&mut s, BMX);
+        let max_velocity = crate::sdk::vehicle_handling_property("max_velocity").expect("property");
+        s.api()
+            .set_vehicle_handling(VehicleId(ride.vid), max_velocity, Some(20.0))
+            .expect("valid");
+        // Past the time its old top speed still bounds it.
+        ride.go(&mut s, 31.0, 0.0, 0.0);
+        let mut cut = 0.0_f32;
+        for _ in 0..3 {
+            for i in 0..28 {
+                ride.go(&mut s, 0.1, 5.0, (56.0 - 2.25 * i as f32).max(0.0));
+                let taken = s.api().vehicle(VehicleId(ride.vid)).unwrap().pos[2];
+                cut = cut.max(ride.pos[2] - taken);
+            }
+            ride.go(&mut s, 3.2, 5.0, -ride.pos[2] / 3.2);
+        }
+        (suspicions(&mut s), cut)
+    };
+    let (flags, cut) = slow(WORLD_PROPERTY_HIGH_BUNNY_HOP);
+    assert!(flags.is_empty(), "a slow bicycle");
+    assert!(cut < 0.01, "every height taken as it is, cut by {cut}");
+    assert!(
+        slow(0).0.contains(&(0, "vehicle_speed")),
+        "a slow bicycle without the property"
+    );
+
+    let float = |properties: u8, model: u16, speed: f32, reset: bool| {
+        let (mut s, _, _) = strict_pair(ORIGIN);
+        s.api().set_world_gravity(world_gravity(0.0005, 0)).expect("valid");
+        let (id, _) = s
+            .api()
+            .set_world_properties(world_properties(properties, 0))
+            .expect("room");
+        let mut ride = Ride::new(&mut s, model);
+        ride.go(&mut s, 1.0, 5.0, 0.0);
+        if reset {
+            s.api().reset_world_properties(id).expect("known");
+            s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(1));
+        }
+        ride.go(&mut s, 7.0, 5.0, speed);
+        suspicions(&mut s)
+    };
+    let flagged = vec![(0, "vehicle_speed")];
+    assert!(float(WORLD_PROPERTY_HIGH_BUNNY_HOP, BMX, 59.0, false).is_empty());
+    assert!(
+        float(WORLD_PROPERTY_HIGH_BUNNY_HOP, BMX, 59.0, true).is_empty(),
+        "under way at the reset"
+    );
+    assert_eq!(
+        float(WORLD_PROPERTY_HIGH_JUMP, BMX, 59.0, false),
+        flagged,
+        "another property"
+    );
+    assert_eq!(
+        float(WORLD_PROPERTY_HIGH_BUNNY_HOP, BMX, 90.0, false),
+        flagged,
+        "too fast"
+    );
+    assert_eq!(
+        float(WORLD_PROPERTY_HIGH_BUNNY_HOP, TRACTOR, 59.0, false),
+        flagged,
+        "a car does not hop"
+    );
+}
+
+#[test]
+fn a_high_jump_fits_the_limits_and_goes_on_under_a_light_gravity() {
+    // Rises for `secs` at the game's climb limit; returns what the check says.
+    let rise = |properties: u8, gravity: Option<f32>, secs: f32| {
+        let (mut s, _, _) = strict_pair(ORIGIN);
+        s.api()
+            .set_world_properties(world_properties(properties, 0))
+            .expect("room");
+        let mut rev = 0;
+        if let Some(g) = gravity {
+            s.api().set_gravity(PlayerId(0), Some(g)).expect("valid");
+            rev = 1;
+        }
+        let mut z = ORIGIN[2];
+        for seq in 1..=(secs * 10.0) as u32 {
+            s.advance(Duration::from_millis(100));
+            z += 1.25;
+            let frame = Frame {
+                on_ground: false,
+                physics_rev: rev,
+                ..frame_at([ORIGIN[0], ORIGIN[1], z])
+            };
+            send_frame(&mut s, addr(1), seq, frame);
+        }
+        suspicions(&mut s)
+    };
+    let flagged = vec![(0, "fly")];
+    assert!(
+        rise(0, None, 0.7).is_empty(),
+        "a whole high jump is within the usual limits"
+    );
+    assert!(
+        rise(WORLD_PROPERTY_HIGH_JUMP, Some(0.0005), 8.0).is_empty(),
+        "a light body"
+    );
+    assert_eq!(rise(0, Some(0.0005), 8.0), flagged, "without the property");
+    assert_eq!(
+        rise(WORLD_PROPERTY_HIGH_JUMP, None, 8.0),
+        flagged,
+        "the game's gravity ends a jump"
+    );
+}
+
+// --- World ceilings (ADR 0138) ---
+
+fn aircraft_ceiling(aircraft: f32, virtual_world: u32) -> crate::sdk::WorldCeilingsParams {
+    crate::sdk::WorldCeilingsParams {
+        ceilings: Ceilings {
+            jetpack: None,
+            aircraft: Some(aircraft),
+        },
+        scope: WorldScope {
+            virtual_world,
+            interior: 0,
+            instance: 0,
+        },
+    }
+}
+
+// The `WorldCeilings` in `sends`, by recipient.
+fn ceilings_sent(sends: &[Send]) -> Vec<(SocketAddr, Ceilings)> {
+    sends
+        .iter()
+        .filter_map(|s| match s.packet {
+            Outbound::WorldCeilings { ceilings, .. } => Some((s.to[0], ceilings)),
+            _ => None,
+        })
+        .collect()
+}
+
+// How far below the claimed height the server took the ride's vehicle, m.
+fn cut(s: &mut Session, ride: &Ride) -> f32 {
+    ride.pos[2] - s.api().vehicle(VehicleId(ride.vid)).expect("vehicle").pos[2]
+}
+
+fn ack_all(s: &mut Session) {
+    s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(1));
+}
+
+const HYDRA: u16 = 520;
+const MAVERICK: u16 = 487;
+const OVER_CEILING: &str = "vehicle_ceiling";
+
+#[test]
+fn world_ceilings_reach_their_scope_and_go_with_it() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    join(&mut s, addr(2));
+    s.api().set_virtual_world(PlayerId(1), 7).expect("known");
+    let both = Ceilings {
+        jetpack: Some(30.0),
+        aircraft: Some(200.0),
+    };
+    let scope = WorldScope::default();
+    let (id, sends) = s
+        .api()
+        .set_world_ceilings(crate::sdk::WorldCeilingsParams { ceilings: both, scope })
+        .expect("room");
+    assert_eq!(ceilings_sent(&sends), vec![(addr(1), both)], "only its scope");
+    let left = s.api().set_virtual_world(PlayerId(0), 7).expect("known");
+    assert_eq!(ceilings_sent(&left), vec![(addr(1), Ceilings::default())]);
+    let back = s.api().set_virtual_world(PlayerId(0), 0).expect("known");
+    assert_eq!(ceilings_sent(&back), vec![(addr(1), both)]);
+    let over = aircraft_ceiling(500.0, 0);
+    let (over_id, sends) = s.api().set_world_ceilings(over).expect("room");
+    assert_eq!(ceilings_sent(&sends), vec![(addr(1), over.ceilings)], "applies whole");
+    let sends = s.api().reset_world_ceilings(over_id).expect("known");
+    assert_eq!(ceilings_sent(&sends), vec![(addr(1), both)], "the ones set before");
+    let sends = s.api().reset_world_ceilings(id).expect("known");
+    assert_eq!(ceilings_sent(&sends), vec![(addr(1), Ceilings::default())]);
+    assert_eq!(
+        s.api().reset_world_ceilings(id),
+        Err(ApiError::WorldCeilingsNotFound(id))
+    );
+}
+
+#[test]
+fn world_ceilings_are_refused_out_of_range_and_past_their_number() {
+    let mut s = session();
+    for bad in [-1.0, 3001.0, f32::NAN] {
+        assert!(s.api().set_world_ceilings(aircraft_ceiling(bad, 0)).is_err(), "{bad}");
+    }
+    let mut first = None;
+    for i in 0..crate::world_elements::MAX_WORLD_CEILINGS as u32 {
+        let (id, _) = s.api().set_world_ceilings(aircraft_ceiling(100.0, i)).expect("room");
+        first.get_or_insert(id);
+    }
+    let first = first.expect("set");
+    assert!(
+        s.api().set_world_ceilings(aircraft_ceiling(100.0, 9999)).is_err(),
+        "full"
+    );
+    let new = aircraft_ceiling(300.0, 0).ceilings;
+    s.api()
+        .replace_world_ceilings(first, new)
+        .expect("new values need no new slot");
+    assert_eq!(s.api().world_ceilings(WorldScope::default()), new);
+    assert!(
+        s.api()
+            .replace_world_ceilings(first, aircraft_ceiling(-1.0, 0).ceilings)
+            .is_err()
+    );
+}
+
+#[test]
+fn an_aircraft_goes_past_its_ceiling_as_far_as_the_game_lets_it_and_is_cut_there() {
+    // Climbs from 20 m at 30 m/s under a ceiling of 100 m; returns the most it was cut and what the check says.
+    let climb = |model: u16, properties: u8, ceiling: Option<f32>, secs: f32| {
+        let (mut s, _, _) = strict_pair(ORIGIN);
+        s.api()
+            .set_world_properties(world_properties(properties, 0))
+            .expect("room");
+        if let Some(c) = ceiling {
+            s.api().set_world_ceilings(aircraft_ceiling(c, 0)).expect("room");
+        }
+        ack_all(&mut s);
+        s.advance(Duration::from_secs(2));
+        let mut ride = Ride::new(&mut s, model);
+        ride.go(&mut s, secs, 10.0, 30.0);
+        (cut(&mut s, &ride), suspicions(&mut s))
+    };
+    for model in [HYDRA, MAVERICK] {
+        // Within the farthest measured, 101 m past the ceiling.
+        assert_eq!(
+            climb(model, 0, Some(100.0), 5.8),
+            (0.0, vec![]),
+            "{model} on its inertia"
+        );
+        let (cut, flags) = climb(model, 0, Some(100.0), 20.0);
+        assert!((cut - 400.0).abs() < 1.0, "{model} held at 220 m, cut by {cut}");
+        assert_eq!(flags[0], (0, OVER_CEILING), "{model}");
+        assert_eq!(climb(model, 0, None, 20.0), (0.0, vec![]), "{model} without a ceiling");
+        assert_eq!(climb(model, 0, Some(700.0), 20.0), (0.0, vec![]), "{model} below it");
+    }
+    let (cut, flags) = climb(INFERNUS, WORLD_PROPERTY_FLYING_CARS, Some(100.0), 20.0);
+    assert!((cut - 320.0).abs() < 1.0, "a flying car is held at 300 m, cut by {cut}");
+    assert_eq!(flags[0], (0, OVER_CEILING));
+    let (_, flags) = climb(INFERNUS, 0, Some(100.0), 20.0);
+    assert!(
+        flags.iter().all(|f| f.1 != OVER_CEILING),
+        "a car that does not fly has no ceiling"
+    );
+}
+
+#[test]
+fn a_ceiling_lowered_under_a_flight_lets_it_fall_and_no_more() {
+    // A Hydra at 920 m when the ceiling comes down to 100 m: it climbs on for a moment, then sinks at `sink` m/s.
+    let lowered = |sink: f32| {
+        let (mut s, _, _) = strict_pair(ORIGIN);
+        s.api().set_world_ceilings(aircraft_ceiling(1000.0, 0)).expect("room");
+        let mut ride = Ride::new(&mut s, HYDRA);
+        ride.go(&mut s, 9.0, 0.0, 100.0);
+        s.api().set_world_ceilings(aircraft_ceiling(100.0, 0)).expect("room");
+        ack_all(&mut s);
+        ride.go(&mut s, 2.0, 30.0, 20.0);
+        let mut most = 0.0_f32;
+        while ride.pos[2] > 200.0 && ride.seq < 900 {
+            ride.go(&mut s, 0.5, 5.0, -sink);
+            most = most.max(cut(&mut s, &ride));
+        }
+        (most, suspicions(&mut s))
+    };
+    // The slowest fall measured.
+    assert_eq!(lowered(15.0), (0.0, vec![]));
+    let (most, flags) = lowered(0.0);
+    assert!(most > 300.0, "one that stays up is brought down, cut by {most}");
+    assert_eq!(flags[0], (0, OVER_CEILING));
+}
+
+#[test]
+fn a_flight_far_below_its_old_ceiling_falls_from_where_it_is_when_the_ceiling_comes_down() {
+    let (mut s, _, _) = strict_pair(ORIGIN);
+    s.api().set_world_ceilings(aircraft_ceiling(3000.0, 0)).expect("room");
+    ack_all(&mut s);
+    s.advance(Duration::from_secs(2));
+    let mut ride = Ride::new(&mut s, HYDRA);
+    ride.go(&mut s, 9.0, 0.0, 100.0);
+    // Long after the time a new ceiling gives a flight.
+    ride.go(&mut s, 10.0, 30.0, 0.0);
+    s.api().set_world_ceilings(aircraft_ceiling(100.0, 0)).expect("room");
+    ack_all(&mut s);
+    ride.go(&mut s, 6.0, 30.0, 0.0);
+    assert_eq!(cut(&mut s, &ride), 0.0, "it still has time to fall");
+    ride.go(&mut s, 40.0, 5.0, 0.0);
+    let held = cut(&mut s, &ride);
+    assert!(held > 100.0, "one that stays up is brought down, cut by {held}");
+    assert_eq!(suspicions(&mut s)[0], (0, OVER_CEILING));
+}
+
+#[test]
+fn a_ceiling_that_keeps_coming_down_gives_a_flight_no_new_height() {
+    let (mut s, _, _) = strict_pair(ORIGIN);
+    s.api().set_world_ceilings(aircraft_ceiling(700.0, 0)).expect("room");
+    ack_all(&mut s);
+    s.advance(Duration::from_secs(2));
+    let mut ride = Ride::new(&mut s, HYDRA);
+    ride.go(&mut s, 6.0, 0.0, 100.0);
+    for step in 1..=30 {
+        s.api()
+            .set_world_ceilings(aircraft_ceiling(700.0 - 20.0 * step as f32, 0))
+            .expect("room");
+        ack_all(&mut s);
+        ride.go(&mut s, 2.0, 0.0, 20.0);
+    }
+    let height = s.api().vehicle(VehicleId(ride.vid)).expect("vehicle").pos[2];
+    assert!(height < 820.0, "never past the first ceiling's bound, at {height}");
+    assert_eq!(suspicions(&mut s)[0], (0, OVER_CEILING));
+}
+
+#[test]
+fn a_flight_let_go_above_its_ceiling_falls_from_where_it_was_frozen() {
+    let (mut s, _, _) = strict_pair(ORIGIN);
+    s.api().set_world_ceilings(aircraft_ceiling(1000.0, 0)).expect("room");
+    ack_all(&mut s);
+    s.advance(Duration::from_secs(2));
+    let mut ride = Ride::new(&mut s, HYDRA);
+    ride.go(&mut s, 9.0, 0.0, 100.0);
+    s.api().set_world_ceilings(aircraft_ceiling(100.0, 0)).expect("room");
+    ack_all(&mut s);
+    ride.go(&mut s, 20.0, 5.0, 0.0);
+    assert_eq!(cut(&mut s, &ride), 0.0, "little is left of its height");
+    let id = VehicleId(ride.vid);
+    s.api().set_vehicle_frozen(id, true).expect("known");
+    ride.go(&mut s, 20.0, 0.0, 0.0);
+    s.api().set_vehicle_frozen(id, false).expect("known");
+    let mut most = 0.0_f32;
+    for _ in 0..40 {
+        ride.go(&mut s, 0.5, 5.0, -15.0);
+        most = most.max(cut(&mut s, &ride));
+    }
+    assert_eq!((most, suspicions(&mut s)), (0.0, vec![]));
+}
+
+#[test]
+fn a_claim_of_a_raised_sea_out_of_reach_gives_a_flight_no_new_height() {
+    let (mut s, _, _) = strict_pair(ORIGIN);
+    let scope = WorldScope::default();
+    s.api()
+        .set_sea_level(crate::sdk::SeaLevelParams { level: 900.0, scope })
+        .expect("room");
+    s.api().set_world_ceilings(aircraft_ceiling(100.0, 0)).expect("room");
+    ack_all(&mut s);
+    s.advance(Duration::from_secs(2));
+    let mut ride = Ride::new(&mut s, HYDRA);
+    ride.pos = [1200.0, -1000.0, 850.0];
+    s.api()
+        .set_vehicle_position(VehicleId(ride.vid), ride.pos)
+        .expect("placed");
+    // Hovers over dry ground; one frame in twenty claims the sea 1.8 km away.
+    let dry = ride.pos;
+    for _ in 0..60 {
+        ride.go(&mut s, 1.9, 1.0, 0.0);
+        ride.pos = [170.0, -2500.0, dry[2]];
+        ride.go(&mut s, 0.1, 0.0, 0.0);
+        ride.pos = dry;
+    }
+    let height = s.api().vehicle(VehicleId(ride.vid)).expect("vehicle").pos[2];
+    assert!(height < 230.0, "it stays at {height}");
+}
+
+#[test]
+fn a_ceiling_does_not_hold_what_floats_on_a_raised_sea() {
+    const SKIMMER: u16 = 460;
+    // Afloat over the ground the sea covers, and as high beyond it.
+    for (x, y, afloat) in [(170.0, -2500.0, true), (1200.0, -1000.0, false)] {
+        let (mut s, _, _) = strict_pair(ORIGIN);
+        let scope = WorldScope::default();
+        s.api()
+            .set_sea_level(crate::sdk::SeaLevelParams { level: 800.0, scope })
+            .expect("room");
+        s.api().set_world_ceilings(aircraft_ceiling(100.0, 0)).expect("room");
+        ack_all(&mut s);
+        let mut ride = Ride::new(&mut s, SKIMMER);
+        ride.pos = [x, y, 801.0];
+        s.api()
+            .set_vehicle_position(VehicleId(ride.vid), ride.pos)
+            .expect("placed");
+        ride.go(&mut s, 60.0, 10.0, 0.0);
+        let held = cut(&mut s, &ride);
+        assert_eq!(held == 0.0, afloat, "cut by {held}");
+        assert_eq!(suspicions(&mut s).is_empty(), afloat);
+    }
+}
+
+#[test]
+fn a_ceiling_reset_lets_a_flight_climb_on() {
+    let (mut s, _, _) = strict_pair(ORIGIN);
+    let (id, _) = s.api().set_world_ceilings(aircraft_ceiling(100.0, 0)).expect("room");
+    let mut ride = Ride::new(&mut s, MAVERICK);
+    ride.go(&mut s, 5.0, 0.0, 30.0);
+    s.api().reset_world_ceilings(id).expect("known");
+    ride.go(&mut s, 20.0, 0.0, 30.0);
+    assert_eq!((cut(&mut s, &ride), suspicions(&mut s)), (0.0, vec![]));
+}
+
+#[test]
+fn a_ceiling_does_not_hold_what_stands_on_high_ground_hangs_free_of_gravity_or_was_thrown() {
+    // A Maverick set down on the summit of Mount Chiliad, on its wheels or on its side.
+    for wheels in [crate::protocol::VEHICLE_WHEELS_KNOWN | 0x0F, 0] {
+        let (mut s, _, _) = strict_pair(ORIGIN);
+        s.api().set_world_ceilings(aircraft_ceiling(100.0, 0)).expect("room");
+        let ride = Ride::new(&mut s, MAVERICK);
+        let summit = [-2300.0, -1650.0, 484.0];
+        s.api()
+            .set_vehicle_position(VehicleId(ride.vid), summit)
+            .expect("placed");
+        for seq in 1..=600 {
+            s.advance(Duration::from_millis(100));
+            let v = s.roster.vehicle(ride.vid).expect("vehicle");
+            let mut st = driving_state(summit);
+            (st.epoch, st.pose_rev, st.move_speed, st.wheels) = (v.epoch, v.pose_rev, [0.0; 3], wheels);
+            vehicle_frame_seq(&mut s, addr(1), ride.vid, seq, st);
+        }
+        assert_eq!(s.api().vehicle(VehicleId(ride.vid)).expect("vehicle").pos[2], summit[2]);
+        assert!(suspicions(&mut s).is_empty());
+    }
+
+    let (mut s, _, _) = strict_pair(ORIGIN);
+    s.api().set_world_ceilings(aircraft_ceiling(100.0, 0)).expect("room");
+    s.api().set_world_gravity(world_gravity(0.0, 0)).expect("valid");
+    let mut ride = Ride::new(&mut s, MAVERICK);
+    ride.go(&mut s, 30.0, 0.0, 30.0);
+    assert_eq!((cut(&mut s, &ride), suspicions(&mut s)), (0.0, vec![]), "no gravity");
+
+    // Thrown at 200 m/s: gravity stops it 1000 m up.
+    let (mut s, _, _) = strict_pair(ORIGIN);
+    s.api().set_world_ceilings(aircraft_ceiling(100.0, 0)).expect("room");
+    let mut ride = Ride::new(&mut s, MAVERICK);
+    ride.go(&mut s, 1.0, 0.0, 0.0);
+    s.api()
+        .set_vehicle_velocity(VehicleId(ride.vid), [0.0, 0.0, 4.0])
+        .expect("thrown");
+    for i in 0..100 {
+        s.advance(Duration::from_millis(100));
+        ride.pos[2] += (200.0 - 2.0 * i as f32) * 0.1;
+        let v = s.roster.vehicle(ride.vid).expect("vehicle");
+        let mut st = driving_state(ride.pos);
+        (st.epoch, st.pose_rev, st.move_speed) = (v.epoch, v.pose_rev, [0.0, 0.0, 4.0 - 0.04 * i as f32]);
+        ride.seq += 1;
+        vehicle_frame_seq(&mut s, addr(1), ride.vid, ride.seq, st);
+    }
+    assert!(ride.pos[2] > 1000.0);
+    assert!(
+        suspicions(&mut s).iter().all(|f| f.1 != OVER_CEILING),
+        "the throw carries it past the ceiling"
+    );
+}
+
+// --- World game speed (ADR 0139) ---
+
+fn game_speed(speed: f32, virtual_world: u32) -> crate::sdk::WorldGameSpeedParams {
+    crate::sdk::WorldGameSpeedParams {
+        speed,
+        scope: WorldScope {
+            virtual_world,
+            interior: 0,
+            instance: 0,
+        },
+    }
+}
+
+// The `WorldGameSpeed` in `sends`, by recipient.
+fn speeds_sent(sends: &[Send]) -> Vec<(SocketAddr, f32)> {
+    sends
+        .iter()
+        .filter_map(|s| match s.packet {
+            Outbound::WorldGameSpeed { speed, .. } => Some((s.to[0], speed)),
+            _ => None,
+        })
+        .collect()
+}
+
+// A pair under strict checks in a world at `speed`, long enough for its client to run at nothing else.
+fn pair_at(speed: f32) -> Session {
+    let (mut s, _, _) = strict_pair(ORIGIN);
+    set_speed(&mut s, speed);
+    s
+}
+
+// Player 0 on foot, whose frames move it at a steady speed.
+struct Walk {
+    seq: u32,
+    pos: [f32; 3],
+    on_ground: bool,
+}
+
+impl Walk {
+    fn new(s: &mut Session, on_ground: bool) -> Self {
+        let mut w = Walk {
+            seq: 0,
+            pos: ORIGIN,
+            on_ground,
+        };
+        w.go(s, 0.1, 0.0);
+        w
+    }
+
+    // Moves it for `secs` at `across` m/s; how far behind its claim the server then has it, m.
+    fn go(&mut self, s: &mut Session, secs: f32, across: f32) -> f32 {
+        let mut behind = 0.0;
+        for _ in 0..(secs * 10.0).round() as u32 {
+            self.seq += 1;
+            s.advance(Duration::from_millis(100));
+            self.pos[0] += across * 0.1;
+            let frame = Frame {
+                on_ground: self.on_ground,
+                ..frame_at(self.pos)
+            };
+            send_frame(s, addr(1), self.seq, frame);
+            behind = self.pos[0] - s.api().player(PlayerId(0)).expect("player").pos[0];
+        }
+        behind
+    }
+}
+
+#[test]
+fn a_world_game_speed_reaches_its_scope_and_goes_with_it() {
+    let mut s = session();
+    join(&mut s, addr(1));
+    join(&mut s, addr(2));
+    s.api().set_virtual_world(PlayerId(1), 7).expect("known");
+    let (id, sends) = s.api().set_world_game_speed(game_speed(0.5, 0)).expect("room");
+    assert_eq!(speeds_sent(&sends), vec![(addr(1), 0.5)], "only its scope");
+    let left = s.api().set_virtual_world(PlayerId(0), 7).expect("known");
+    assert_eq!(speeds_sent(&left), vec![(addr(1), 1.0)]);
+    let back = s.api().set_virtual_world(PlayerId(0), 0).expect("known");
+    assert_eq!(speeds_sent(&back), vec![(addr(1), 0.5)]);
+    let joined = { s.api().set_virtual_world(PlayerId(1), 0).expect("known") };
+    assert_eq!(speeds_sent(&joined), vec![(addr(2), 0.5)]);
+    let sends = s.api().reset_world_game_speed(id).expect("known");
+    let mut sent = speeds_sent(&sends);
+    sent.sort_by_key(|&(to, _)| to);
+    assert_eq!(sent, vec![(addr(1), 1.0), (addr(2), 1.0)]);
+    assert_eq!(
+        s.api().reset_world_game_speed(id),
+        Err(ApiError::WorldGameSpeedNotFound(id))
+    );
+}
+
+#[test]
+fn a_world_game_speed_is_refused_out_of_range_and_past_their_number() {
+    let mut s = session();
+    for bad in [0.0, 0.05, 3.1, -1.0, f32::NAN] {
+        assert!(s.api().set_world_game_speed(game_speed(bad, 0)).is_err(), "{bad}");
+    }
+    let mut first = None;
+    for i in 0..crate::world_elements::MAX_WORLD_GAME_SPEEDS as u32 {
+        let (id, _) = s.api().set_world_game_speed(game_speed(2.0, i)).expect("room");
+        first.get_or_insert(id);
+    }
+    let first = first.expect("set");
+    assert!(s.api().set_world_game_speed(game_speed(2.0, 9999)).is_err(), "full");
+    s.api()
+        .replace_world_game_speed(first, 0.5)
+        .expect("a new value needs no new slot");
+    assert_eq!(s.api().world_game_speed(WorldScope::default()), Some(0.5));
+    assert!(s.api().replace_world_game_speed(first, 0.0).is_err());
+}
+
+#[test]
+fn a_body_runs_as_fast_as_its_world_and_no_faster() {
+    // A sprint is 8.1 m/s and the limit 9.5, in game time.
+    for speed in [0.5, 1.0, 2.0] {
+        let mut s = pair_at(speed);
+        let mut w = Walk::new(&mut s, true);
+        assert!(w.go(&mut s, 20.0, 8.1 * speed) < 0.01, "a sprint at {speed}");
+        assert!(suspicions(&mut s).is_empty(), "a sprint at {speed}");
+        assert!(w.go(&mut s, 60.0 / speed, 12.0 * speed) > 12.0, "too fast at {speed}");
+        assert_eq!(suspicions(&mut s)[0], (0, "speed"), "too fast at {speed}");
+    }
+}
+
+#[test]
+fn a_vehicle_drives_as_fast_as_its_world_and_no_faster() {
+    // The Infernus goes 66.7 m/s by its handling, and the limit is 1.3 of that.
+    for speed in [0.5, 1.0, 2.0] {
+        let mut s = pair_at(speed);
+        let mut ride = Ride::new(&mut s, INFERNUS);
+        ride.go(&mut s, 20.0, 62.0 * speed, 0.0);
+        assert!(suspicions(&mut s).is_empty(), "at top speed in a world at {speed}");
+        ride.go(&mut s, 20.0 / speed, 110.0 * speed, 0.0);
+        assert_eq!(
+            suspicions(&mut s).first(),
+            Some(&(0, "vehicle_speed")),
+            "too fast in a world at {speed}"
+        );
+    }
+}
+
+#[test]
+fn a_body_hangs_in_the_air_as_long_as_the_game_time_it_has() {
+    // Four seconds of game time without a fall are too long.
+    for (speed, within, past) in [(0.5, 7.5, 1.0), (1.0, 3.7, 0.7), (2.0, 1.8, 0.5)] {
+        let mut s = pair_at(speed);
+        let mut w = Walk::new(&mut s, false);
+        w.go(&mut s, within, 0.0);
+        assert!(suspicions(&mut s).is_empty(), "{within} s at {speed}");
+        w.go(&mut s, past, 0.0);
+        assert_eq!(suspicions(&mut s), vec![(0, "fly")], "{} s at {speed}", within + past);
+    }
+}
+
+#[test]
+fn a_change_of_speed_flags_nobody() {
+    let mut s = pair_at(2.0);
+    let mut w = Walk::new(&mut s, true);
+    // Its client takes each speed a moment after the server sent it and acks it later still.
+    let mut before = 2.0;
+    for next in [0.5, 3.0, 0.1, 2.0, 1.0] {
+        w.go(&mut s, 5.0, 8.1 * before);
+        s.api().set_world_game_speed(game_speed(next, 0)).expect("room");
+        w.go(&mut s, 0.3, 8.1 * before);
+        w.go(&mut s, 0.3, 8.1 * next);
+        ack_all(&mut s);
+        assert!(w.go(&mut s, 5.0, 8.1 * next) < 0.01, "from {before} to {next}");
+        assert!(suspicions(&mut s).is_empty(), "from {before} to {next}");
+        before = next;
+    }
+    // From a slow world into a fast one: a jump half over when the speed changes.
+    let mut s = pair_at(0.5);
+    let mut w = Walk::new(&mut s, false);
+    w.go(&mut s, 3.0, 0.0);
+    set_speed(&mut s, 2.0);
+    w.go(&mut s, 0.1, 0.0);
+    assert!(suspicions(&mut s).is_empty(), "3.7 s of game time in the air");
+}
+
+#[test]
+fn a_new_speed_lends_nothing_for_the_time_before_it() {
+    let (mut s, _, _) = strict_pair(ORIGIN);
+    let mut w = Walk::new(&mut s, true);
+    w.go(&mut s, 60.0, 0.0);
+    s.api().set_world_game_speed(game_speed(3.0, 0)).expect("room");
+    // One frame of 200 m, far less than a minute of running.
+    assert!(w.go(&mut s, 0.1, 2000.0) > 100.0);
+    assert_eq!(suspicions(&mut s).first(), Some(&(0, "teleport")));
+}
+
+#[test]
+fn a_refused_explosion_report_lends_the_driver_no_speed_of_its_senders_world() {
+    let (mut s, _, _) = strict_pair(ORIGIN);
+    s.api().set_world_game_speed(game_speed(3.0, 7)).expect("room");
+    s.api().set_virtual_world(PlayerId(1), 7).expect("known");
+    let mut ride = Ride::new(&mut s, INFERNUS);
+    ride.go(&mut s, 0.1, 0.0, 0.0);
+    let epoch = s.roster.vehicle(ride.vid).expect("vehicle").epoch;
+    for event_id in 1..=200 {
+        let report = Inbound::VehicleExplode {
+            event_id,
+            vehicle_id: ride.vid,
+            epoch,
+            cause: crate::protocol::VEHICLE_DEATH_EXPLODED,
+            attacker: None,
+        };
+        s.handle(report, addr(2));
+        ride.go(&mut s, 0.1, 110.0, 0.0);
+    }
+    assert_eq!(suspicions(&mut s).first(), Some(&(0, "vehicle_speed")));
+}
+
+#[test]
+fn a_faster_world_lends_nothing_once_its_client_left_it() {
+    let mut s = pair_at(2.0);
+    let mut w = Walk::new(&mut s, true);
+    w.go(&mut s, 5.0, 16.0);
+    s.api().set_virtual_world(PlayerId(0), 7).expect("known");
+    ack_all(&mut s);
+    w.go(&mut s, 1.5, 8.1);
+    assert!(suspicions(&mut s).is_empty(), "back at the game's own speed");
+    w.go(&mut s, 5.0, 16.0);
+    assert_eq!(suspicions(&mut s).first(), Some(&(0, "speed")));
+}
+
+#[test]
+fn a_blast_throws_a_body_as_far_as_its_world_carries_it() {
+    // 40 m/s for 50 points of loss, fading over 4 s, in game time.
+    let thrown = |speed: f32, real_ms: u64, far: f32| {
+        let mut s = pair_at(speed);
+        send_frame(&mut s, addr(1), 1, frame_at(ORIGIN));
+        s.note_blow(addr(1), s.now());
+        let hurt = |pos| Frame {
+            hp: 50.0,
+            ..frame_at(pos)
+        };
+        send_frame(&mut s, addr(1), 2, hurt(ORIGIN));
+        s.advance(Duration::from_millis(real_ms));
+        let pos = [ORIGIN[0] + far, ORIGIN[1], ORIGIN[2]];
+        relayed_pos(&send_frame(&mut s, addr(1), 3, hurt(pos))).expect("relayed")[0] - ORIGIN[0]
+    };
+    assert_eq!(thrown(1.0, 1000, 50.0), 50.0);
+    assert_eq!(thrown(2.0, 500, 50.0), 50.0, "twice as fast");
+    assert_eq!(thrown(0.5, 2000, 50.0), 50.0, "half as fast");
+    assert!(thrown(0.5, 1000, 50.0) < 50.0, "no sooner");
+}
+
+#[test]
+fn fire_is_held_to_the_pace_of_its_world() {
+    // A rifle every second of game time: three at once, then one a second.
+    for speed in [0.5, 1.0, 2.0] {
+        let mut s = pair_at(speed);
+        let second = Duration::from_secs(1);
+        let taken = (0..100)
+            .filter(|_| {
+                s.advance(Duration::from_millis(100));
+                ack_all(&mut s);
+                s.spend_fire_pace_for_test(&addr(1), 33, second)
+            })
+            .count() as f32;
+        let fair = 10.0 * speed / 0.9;
+        assert!((fair..fair + 3.5).contains(&taken), "{taken} in 10 s at {speed}");
+    }
+}
+
+#[test]
+fn a_vehicle_burns_out_in_game_time() {
+    // The server takes an explosion after 4 s of burning.
+    let explodes = |speed: f32, real_ms: u64| {
+        let mut s = pair_at(speed);
+        let mut ride = Ride::new(&mut s, INFERNUS);
+        ride.go(&mut s, 0.1, 0.0, 0.0);
+        s.roster.burn_vehicle_for_test(ride.vid);
+        s.advance(Duration::from_millis(real_ms));
+        let epoch = s.roster.vehicle(ride.vid).expect("vehicle").epoch;
+        let report = Inbound::VehicleExplode {
+            event_id: 1,
+            vehicle_id: ride.vid,
+            epoch,
+            cause: crate::protocol::VEHICLE_DEATH_EXPLODED,
+            attacker: None,
+        };
+        s.handle(report, addr(1))
+            .iter()
+            .any(|s| matches!(s.packet, Outbound::VehicleDeath { .. }))
+    };
+    assert!(explodes(1.0, 4100) && !explodes(1.0, 3500));
+    assert!(explodes(2.0, 2100) && !explodes(2.0, 1500));
+    assert!(explodes(0.5, 8100) && !explodes(0.5, 7000));
+}
+
+#[test]
+fn a_new_controller_does_not_recount_the_time_a_vehicle_stood_idle() {
+    // It burns for 2 s at the game's own speed, then its first driver, whose client runs at 3, blows it up.
+    let mut s = pair_at(3.0);
+    let mut ride = Ride::new(&mut s, INFERNUS);
+    s.roster.burn_vehicle_for_test(ride.vid);
+    s.advance(Duration::from_secs(2));
+    ride.go(&mut s, 0.1, 0.0, 0.0);
+    let epoch = s.roster.vehicle(ride.vid).expect("vehicle").epoch;
+    let report = Inbound::VehicleExplode {
+        event_id: 1,
+        vehicle_id: ride.vid,
+        epoch,
+        cause: crate::protocol::VEHICLE_DEATH_EXPLODED,
+        attacker: None,
+    };
+    let sends = s.handle(report, addr(1));
+    assert!(!sends.iter().any(|s| matches!(s.packet, Outbound::VehicleDeath { .. })));
+}
+
+#[test]
+fn a_flight_falls_to_a_lowered_ceiling_at_the_pace_of_its_world() {
+    // A Hydra 720 m over the new ceiling sinks at the slowest fall measured, 15 m a game second.
+    for speed in [0.5, 2.0] {
+        let mut s = pair_at(speed);
+        s.api().set_world_ceilings(aircraft_ceiling(1000.0, 0)).expect("room");
+        let mut ride = Ride::new(&mut s, HYDRA);
+        ride.go(&mut s, 9.0 / speed, 0.0, 100.0 * speed);
+        s.api().set_world_ceilings(aircraft_ceiling(100.0, 0)).expect("room");
+        ack_all(&mut s);
+        ride.go(&mut s, 2.0 / speed, 30.0 * speed, 20.0 * speed);
+        let mut most = 0.0_f32;
+        while ride.pos[2] > 200.0 && ride.seq < 2500 {
+            ride.go(&mut s, 0.5, 5.0, -15.0 * speed);
+            most = most.max(cut(&mut s, &ride));
+        }
+        assert_eq!((most, suspicions(&mut s)), (0.0, vec![]), "at {speed}");
+    }
+}
+
+#[test]
+fn a_loose_trailer_does_not_fly_in_a_world_of_flying_cars() {
+    const ARTICULATED_TRAILER: u16 = 435;
+    let (mut s, _, _) = strict_pair(ORIGIN);
+    s.api()
+        .set_world_properties(world_properties(WORLD_PROPERTY_FLYING_CARS, 0))
+        .expect("room");
+    // Nobody drives it: player 0 beside it syncs it.
+    let vid = vehicle_of_at(&mut s, ARTICULATED_TRAILER, ORIGIN);
+    s.tick();
+    let mut ride = Ride {
+        vid,
+        seq: 0,
+        pos: ORIGIN,
+    };
+    ride.go(&mut s, 6.0, 20.0, 72.0);
+    assert_eq!(suspicions(&mut s), vec![(0, "vehicle_speed")]);
+}
+
+#[test]
+fn a_high_hop_on_a_slope_throws_a_slow_bicycle_across_too() {
+    // At 60 m/s along the up of a bicycle on a 30 degree slope, until it is back at its height.
+    let hop = |properties: u8| {
+        let (mut s, _, _) = strict_pair(ORIGIN);
+        s.api()
+            .set_world_properties(world_properties(properties, 0))
+            .expect("room");
+        let mut ride = Ride::new(&mut s, BMX);
+        let max_velocity = crate::sdk::vehicle_handling_property("max_velocity").expect("property");
+        s.api()
+            .set_vehicle_handling(VehicleId(ride.vid), max_velocity, Some(20.0))
+            .expect("valid");
+        // Past the time its old top speed still bounds it.
+        ride.go(&mut s, 31.0, 0.0, 0.0);
+        for i in 0..52 {
+            ride.go(&mut s, 0.1, 30.0, 52.0 - 2.0 * i as f32);
+        }
+        suspicions(&mut s)
+    };
+    assert!(hop(WORLD_PROPERTY_HIGH_BUNNY_HOP).is_empty());
+    assert_eq!(hop(0), vec![(0, "vehicle_speed")]);
 }

@@ -3,8 +3,9 @@
 
 use super::*;
 use crate::event::{ActorDamage, ActorDeath, PlayerDamage, PlayerDeath, PlayerRoleChange, RedirectEvent};
+use crate::resource::bindings::entrance_table;
 use crate::resource::handles::{LuaActor, LuaWorldWeapon};
-use crate::sdk::{ActorId, WorldWeaponId};
+use crate::sdk::{ActorId, EntranceUse, ModShopLeave, ShopAct, ShopPlace, ShopRequest, WorldWeaponId};
 
 /// What the core answers a `select_group` naming an entity of another resource with.
 const STUDIO_FOREIGN: &str = "only zones of this map";
@@ -761,6 +762,18 @@ impl ResourceHost {
         })
     }
 
+    /// `player_use_entrance(player, entrance, leaving)`, sourced at the player: it walked into the marker of an open
+    /// interior entrance. Returns whether a handler refused (`false`).
+    pub fn dispatch_player_use_entrance(&self, request: &EntranceUse) -> bool {
+        self.dispatch_refusable("player_use_entrance", ElementId::Player(request.player.0), |lua| {
+            let id = u32::from(request.passage.entrance) + 1;
+            let entrance = dispatch::read(&self.dispatch, |api| api.entrance(id))?
+                .map(|view| entrance_table(lua, &view))
+                .transpose()?;
+            (self.player_handle(request.player), entrance, request.passage.leaving).into_lua_multi(lua)
+        })
+    }
+
     /// `player_detonate_satchels(player)`, sourced at the player: it pressed its detonator with a live satchel. Returns
     /// whether a handler refused (`false`).
     pub fn dispatch_player_detonate_satchels(&self, request: &SatchelDetonateRequest) -> bool {
@@ -972,6 +985,57 @@ impl ResourceHost {
                 self.vehicle_handle(change.vehicle),
                 self.vehicle_handle(change.heli),
                 self.player_handle(change.player),
+            )
+                .into_lua_multi(lua)
+        });
+    }
+
+    /// What a shop is about to do, sourced at the vehicle: `mod_shop_enter(vehicle, player, shop)`,
+    /// `vehicle_mod(vehicle, player, component, price)`, `vehicle_paintjob(vehicle, player, paintjob, price)` or
+    /// `vehicle_respray(vehicle, player, color1, color2, price, shop)`. Returns whether a handler refused (`false`).
+    pub fn dispatch_shop(&self, request: &ShopRequest) -> bool {
+        let Some(source) = self.vehicle_source(request.vehicle) else {
+            return true;
+        };
+        let who = || (self.vehicle_handle(request.vehicle), self.player_handle(request.player));
+        match request.act {
+            ShopAct::Enter { shop } => self.dispatch_refusable("mod_shop_enter", source, |lua| {
+                let (vehicle, player) = who();
+                (vehicle, player, ShopPlace::ModShop(shop).key()).into_lua_multi(lua)
+            }),
+            ShopAct::Part { component, price } => self.dispatch_refusable("vehicle_mod", source, |lua| {
+                let (vehicle, player) = who();
+                (vehicle, player, component, price).into_lua_multi(lua)
+            }),
+            ShopAct::Paintjob { paintjob, price } => self.dispatch_refusable("vehicle_paintjob", source, |lua| {
+                let (vehicle, player) = who();
+                (vehicle, player, paintjob, price).into_lua_multi(lua)
+            }),
+            ShopAct::Colors { colors, price, place } => self.dispatch_refusable("vehicle_respray", source, |lua| {
+                let (vehicle, player) = who();
+                (vehicle, player, colors[0], colors[1], price, place.key()).into_lua_multi(lua)
+            }),
+        }
+    }
+
+    /// `mod_shop_leave(vehicle, player, shop)`, sourced at the vehicle: it came out of the shop; the player is nil once it
+    /// left the server.
+    pub fn dispatch_mod_shop_leave(&self, leave: &ModShopLeave) {
+        let Some(source) = self.vehicle_source(leave.vehicle) else {
+            return;
+        };
+        // An earlier handler of the same pass may have kicked it.
+        let player = leave.player.filter(|&player| {
+            matches!(
+                dispatch::read(&self.dispatch, |api| api.player(player).is_some()),
+                Ok(true)
+            )
+        });
+        let _ = self.dispatch_event_with("mod_shop_leave", source, false, |lua| {
+            (
+                self.vehicle_handle(leave.vehicle),
+                player.map(|player| self.player_handle(player)),
+                ShopPlace::ModShop(leave.shop).key(),
             )
                 .into_lua_multi(lua)
         });

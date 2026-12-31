@@ -1,6 +1,6 @@
 # Resources set the gravity per world scope
 
-Status: Accepted (2026-12-04)
+Status: Accepted (2026-12-04), revised 2026-12-31: a vehicle may have its own gravity
 
 ## Context
 
@@ -25,7 +25,8 @@ page.
   set before it, or the game's own gravity.
 - **Everything a client simulates in that scope falls with it.** Every client in the scope applies the scope's gravity
   to the vehicles, objects and actors it steps, the copies of other players' vehicles included. A vehicle falls the same
-  way whoever drives or syncs it, and a change of driver, syncer or tractor changes nothing.
+  way whoever drives or syncs it, and a change of driver, syncer or tractor changes nothing. A vehicle with its own
+  gravity ([ADR 0143](0143-vehicle-gravity.md)) falls by that one instead.
 - **A player's own gravity overrides the world's for its body.** `player:set_gravity` keeps its meaning: it sets the
   body's gravity, and nil makes the body follow the gravity of whatever world it is in. The server sends each player
   the gravity its body falls by, its own or the world gravity that client was sent, and relays that value with the
@@ -51,10 +52,8 @@ page.
 
 - **The gravity of the vehicle's controller.** It needs no new state, but a vehicle would change its arc in the air
   whenever another player took it over, and a tractor would pull its trailer with its own gravity.
-- **A gravity per vehicle.** It keeps a vehicle's fall independent of its controller, but a gamemode would have to set
+- **Only a gravity per vehicle.** It keeps a vehicle's fall independent of its controller, but a gamemode would have to set
   every vehicle and object of a low-gravity area one by one, and objects would still fall with the game's gravity.
-- **A gravity vector per vehicle**, to drive on walls. It is a separate capability with its own physics questions, and
-  nothing here prevents adding it.
 
 ## Consequences
 

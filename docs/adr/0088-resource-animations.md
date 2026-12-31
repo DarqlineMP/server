@@ -1,6 +1,6 @@
 # Resources ship character animations and replace the game's on one player or actor
 
-Status: Accepted (2026-12-04); amended 2026-12-04: up to 24 replacements per ped, clip names without spaces
+Status: Accepted (2026-12-04); revised 2026-12-29: a client tries a block whose file was not there again
 
 ## Context
 
@@ -49,7 +49,9 @@ does not shrink them. A client reuses the room of a removed block for a later on
   file is at most 4 MiB.
 - **Clients.** A client loads every animation block of a running resource once the resource's files have arrived and
   unloads it when the resource stops. Until a block is loaded, its clips play nothing on that client and replacements
-  that use it show the game's clip; a client that could not load the file, or has no room left for it, stays that way.
+  that use it show the game's clip. A client whose copy of the file is missing or cannot be read tries again at growing
+  intervals, and an animation of the block that is still playing starts once the block loads. A client that refuses the
+  file, or has no room left for the block, stays without it until a reload of the resource's models.
   Late joiners and players a ped streams in to receive the ped's replacements with its other state.
 - **Resource stop.** The server stops every animation of the resource's blocks on players and actors and removes the
   replacements that use them; each client gives the game's clips back and unloads the block once no ped plays its clips.

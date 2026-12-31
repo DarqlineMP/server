@@ -123,7 +123,7 @@ pub fn chat_segments_ok(text: &[u8; CHAT_LEN], segments: &[ChatSegment]) -> bool
 pub const UI_COLOR_MAX: u32 = 0x00FF_FFFF;
 
 /// Platform actions on the wire, in `PlatformKeys.keys` order.
-pub const PLATFORM_ACTIONS: usize = 3;
+pub const PLATFORM_ACTIONS: usize = 6;
 
 pub const UI_WIDGET_CHAT: u16 = 1 << 0;
 

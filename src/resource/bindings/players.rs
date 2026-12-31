@@ -121,7 +121,7 @@ pub(super) fn install(
         lua.create_function(move |lua, t: Table| {
             let name: String = t.get("name")?;
             let color: Option<u32> = t.get("color")?;
-            let friendly_fire: Option<bool> = t.get("friendly_fire")?;
+            let friendly_fire = crate::resource::args::opt_flag(&t, "friendly_fire")?;
             let result = dispatch::read(&ctx, |api| {
                 api.add_team(&name, color.unwrap_or(0xFF_FFFF), friendly_fire.unwrap_or(true))
                     .map_err(|e| e.to_string())

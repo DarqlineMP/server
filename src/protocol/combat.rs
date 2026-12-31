@@ -46,6 +46,10 @@ const PKT_DRIVEBY_INTERVALS: u8 = 0x46;
 
 const PKT_DAMAGE_MULTIPLIERS: u8 = 0xA0;
 
+const PKT_WEAPON_GLITCHES: u8 = 0xDB;
+
+const PKT_RELOAD_WEAPON: u8 = 0xDC;
+
 const PKT_CREATE_EXPLOSION: u8 = 0x5A;
 
 const PKT_CREATE_PROJECTILE: u8 = 0xD4;
@@ -206,6 +210,13 @@ pub const DRIVEBY_ON_FOOT: u16 = 0;
 pub const MIN_DRIVEBY_INTERVAL_MS: u16 = 30;
 
 pub const MAX_DRIVEBY_INTERVAL_MS: u16 = 5000;
+
+/// `WeaponGlitches.allowed`: the shot after one whose fire animation a crouch cut comes sooner than the weapon's pace.
+pub const GLITCH_FAST_FIRE: u8 = 1 << 0;
+/// `WeaponGlitches.allowed`: switching to a weapon fills its clip.
+pub const GLITCH_QUICK_RELOAD: u8 = 1 << 1;
+/// Every glitch a gamemode allows or forbids.
+pub const GLITCHES: u8 = GLITCH_FAST_FIRE | GLITCH_QUICK_RELOAD;
 
 /// `DamageMultipliers` covers these damage classes, one multiplier each in this order: melee (fists, melee weapons,
 /// gifts, the parachute), fire 37, spray 41 and 42, explosion 51 and the Predator's guns 52. Mirrored by the C++ codec.
@@ -888,6 +899,18 @@ impl Outbound {
                 b.put(rev);
                 b.finish()
             }
+            Outbound::WeaponGlitches { event_id, allowed } => {
+                let mut b = Writer::new(PKT_WEAPON_GLITCHES);
+                b.put(event_id);
+                b.put(allowed);
+                b.finish()
+            }
+            Outbound::ReloadWeapon { event_id, weapon_type } => {
+                let mut b = Writer::new(PKT_RELOAD_WEAPON);
+                b.put(event_id);
+                b.put(weapon_type);
+                b.finish()
+            }
             Outbound::CreateExplosion {
                 event_id,
                 pos,
@@ -1183,6 +1206,18 @@ impl Outbound {
                     rev: r.u16()?,
                 };
                 r.finish(packet)
+            }
+            PKT_WEAPON_GLITCHES => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let allowed = r.u8().filter(|a| a & !GLITCHES == 0)?;
+                r.finish(Outbound::WeaponGlitches { event_id, allowed })
+            }
+            PKT_RELOAD_WEAPON => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let weapon_type = r.u32().filter(|&w| is_hitscan_weapon(w))?;
+                r.finish(Outbound::ReloadWeapon { event_id, weapon_type })
             }
             PKT_CREATE_EXPLOSION => {
                 let mut r = Reader::new(payload);

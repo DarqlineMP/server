@@ -22,7 +22,7 @@ fn trailer_links(sends: &[Send]) -> Vec<(SocketAddr, u32, Option<u32>, bool)> {
 
 // A (id 0) drives a Linerunner at the spawn with a semi trailer 10 away; B (id 1) stands by the trailer and syncs
 // it. Returns (A's token, B's token, tractor, trailer); A's enter is event 1.
-fn semi_rig(s: &mut Session) -> (u64, u64, u32, u32) {
+pub(super) fn semi_rig(s: &mut Session) -> (u64, u64, u32, u32) {
     let tok_a = join(s, addr(1)).token;
     let tok_b = join(s, addr(2)).token;
     // B moves first: the syncer is picked as the trailer appears.
@@ -341,7 +341,7 @@ fn lifts(sends: &[Send]) -> Vec<(SocketAddr, u32, Option<u32>)> {
 
 // A (id 0) pilots a Leviathan with a magnet at the spawn with an Infernus 10 away; B (id 1) stands by the car and
 // syncs it. Returns (A's token, B's token, heli, car); A's enter is event 1.
-fn magnet_rig(s: &mut Session) -> (u64, u64, u32, u32) {
+pub(super) fn magnet_rig(s: &mut Session) -> (u64, u64, u32, u32) {
     let tok_a = join(s, addr(1)).token;
     let tok_b = join(s, addr(2)).token;
     // B moves first: the syncer is picked as the car appears.

@@ -222,7 +222,7 @@ time they start the launcher. From then on they can't join a server on the old r
 as incompatible.
 
 The server prints its version and protocol revision when it starts and on the `version` command:
-`DarqlineMP server v0.1.0-alpha.6 (build …), protocol v261`. In the launcher, **Settings** shows the revision of the
+`DarqlineMP server v0.1.0-alpha.7 (build …), protocol v271`. In the launcher, **Settings** shows the revision of the
 installed client, and a server's details show the server's revision next to it. The [protocol](../protocol/README.md)
 documents the current revision.
 
@@ -236,9 +236,9 @@ server version it plays on; a client release that names none plays on the same s
 
 - **GitHub**: on [DarqlineMP/server](https://github.com/DarqlineMP/server), choose **Watch** → **Custom** →
   **Releases** to get a notification for every server release.
-- **Discord**: every server release is announced in `#announcements` on the
+- **Discord**: every server release is announced in `#dev-updates` on the
   [DarqlineMP Discord](https://discord.gg/BmXUarnZkZ), with its version, its protocol revision and whether the protocol
-  changed. To get these posts in a channel of your own Discord server, use **Follow** in `#announcements`.
+  changed.
 - **Docker image**: the `alpha` tag always points to the newest alpha, while a `<version>` tag never changes. Pin a
   version tag if you want to choose when to update.
 

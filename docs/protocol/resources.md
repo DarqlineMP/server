@@ -106,6 +106,9 @@ untrusted. A manifest that breaks a rule fails the resource start with reason `i
 - marks the resource start `Failed` with reason `download` after 8 consecutive failures without a new byte, after
   10 min of `503` without progress, or on a full disk or a failed cache write; with reason `integrity` on a size or hash
   mismatch of a file downloaded from the start;
+- fetches a resource start that failed with reason `download` again every 60 s while the session lasts, from its
+  manifest on; the start stays `Failed` until all of its files are here, and then its files are used as if it had not
+  failed;
 - aborts a download at once (by closing the HTTP request) at the end of the session, on a new endpoint, on a new
   `generation` and on the removal of the resource.
 
@@ -124,6 +127,10 @@ its size less its 20-byte header, and once however many of them name it: a model
 of any kind that nothing uses go, longest unused first, and its objects, vehicles or peds wait with it. A client loads
 an image file once, by its SHA-256, for every model, texture and entity texture of any start that names it, and lets it
 go with the last of them.
+
+A client tries a model of any kind, a clothing item, a texture or an entity texture that failed to load again 2 s later,
+doubling the wait after each failure in a row up to 60 s, while something shown uses it. A model or image file that
+breaks a rule below is not tried again until a [reload](#resourcefiles-0x96) replaces it.
 
 A model file is little-endian, in game axes (Z up) and meters. Header, 36 bytes:
 
@@ -340,9 +347,10 @@ A resource's vehicle models ([ADR 0079](../adr/0079-resource-vehicles.md)) reach
 `_models/<model name>.model`: a model whose base in [ResourceModels (0xB4)](#resourcemodels-0xb4) is a vehicle model of
 the game is a vehicle model. A client loads one when a vehicle of it is shown and creates the vehicle once the
 resource's files have arrived and the model's images fit the budget of [Model files](#model-files); when the file did
-not arrive or breaks a rule below, the client shows the base in its place. The vehicle plays as its base everywhere: seats, handling, health, damage
-and sounds are the base's. A model whose base is a train carriage (569, 570, 590) replaces it: a client refuses one
-that does not, and creates the carriages of a [train](vehicles.md) as the model once it has loaded.
+not arrive or breaks a rule below, the client shows the base in its place, until a later try loads the model. The
+vehicle plays as its base everywhere: seats, handling, health, damage and sounds are the base's. A model whose base is a
+train carriage (569, 570, 590) replaces it: a client refuses one that does not, and creates the carriages of a
+[train](vehicles.md) as the model once it has loaded.
 
 The file is little-endian, in game axes (Z up) and meters. Header, 36 bytes:
 
@@ -547,11 +555,12 @@ A resource's animation blocks ([ADR 0088](../adr/0088-resource-animations.md)) r
 `_animations/<block name>.ifp`: the IFP file of version ANP3 as `resource.toml` gives it, checked by the server when the
 resource starts. [ResourceAnimations (0xBB)](#resourceanimations-0xbb) tells which file is which block. A client loads
 every block of a run once the run's files have arrived and checks the file before it does; a block whose file did not
-arrive or breaks a rule plays nothing on that client. The client numbers the clips of a block in the order of the file,
-as [AnimationReplacements](world.md#animationreplacements-0xbc) names them. The run's
-[ResourceRemove](#resourceremove-0x97) unloads the blocks: the players and actors that play their clips get the game's
-clips back. A later block of up to as many clips takes the room of one that went, as the client's tables of blocks and
-clips are shared with the game's and never shrink.
+arrive or breaks a rule plays nothing on that client. A client tries a block whose file did not arrive or was not read
+again, at the intervals of [Model files](#model-files); animations of it wait until it loads. The client numbers the
+clips of a block in the order of the file, as [AnimationReplacements](world.md#animationreplacements-0xbc) names them.
+The run's [ResourceRemove](#resourceremove-0x97) unloads the blocks: the players and actors that play their clips get
+the game's clips back. A later block of up to as many clips takes the room of one that went, as the client's tables of
+blocks and clips are shared with the game's and never shrink.
 
 ## Packets
 

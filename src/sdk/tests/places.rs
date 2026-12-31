@@ -8,6 +8,7 @@ const POINT: [f64; 3] = [100.0, 200.0, 10.0];
 const MAIN: WorldScope = WorldScope {
     virtual_world: 0,
     interior: 0,
+    instance: 0,
 };
 
 // Spawns player `n` at `pos` in `interior` with its first frame there, then moves it to virtual world `world`.
@@ -67,6 +68,7 @@ fn players_near_a_point_are_the_spawned_ones_of_the_scope_within_the_radius_near
     let world_7 = WorldScope {
         virtual_world: 7,
         interior: 0,
+        instance: 0,
     };
     assert_eq!(players(&mut s, 40.0, NearScope::Given(world_7)), Ok(vec![other_world]));
     assert_eq!(
@@ -131,6 +133,7 @@ fn vehicles_near_a_point_are_those_of_the_scope_within_the_radius_nearest_first(
         WorldScope {
             virtual_world: 7,
             interior: 0,
+            instance: 0,
         },
     );
     let inside = place(&mut s, 1, [101.0, 200.0, 10.0], 3, 0);
@@ -140,6 +143,7 @@ fn vehicles_near_a_point_are_those_of_the_scope_within_the_radius_nearest_first(
         WorldScope {
             virtual_world: 0,
             interior: 3,
+            instance: 0,
         },
     );
 

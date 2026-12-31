@@ -713,6 +713,39 @@ fn a_seated_player_leaves_its_vehicle_on_a_world_or_interior_change() {
 }
 
 #[test]
+fn a_teleport_within_the_interior_leaves_the_vehicle_where_it_is() {
+    use crate::protocol::OCCUPANCY_EXIT;
+    let mut s = session();
+    join(&mut s, addr(1)); // id 0
+    let vid = infernus_at_spawn(&mut s);
+    s.tick();
+    enter(&mut s, addr(1), 1, vid, 0);
+    let before = s.api().vehicle(VehicleId(vid)).unwrap().pos;
+    let to = [before[0] + 100.0, before[1], before[2]];
+    let sends = s.api().teleport(PlayerId(0), to, 0.0, 0).expect("teleport");
+    assert_eq!(s.api().player_vehicle(PlayerId(0)), None);
+    let at = |want: fn(&Outbound) -> bool| sends.iter().position(|snd| want(&snd.packet));
+    let exit = at(|p| {
+        matches!(
+            p,
+            Outbound::VehicleOccupancy {
+                kind: OCCUPANCY_EXIT,
+                ..
+            }
+        )
+    });
+    let teleport = at(|p| matches!(p, Outbound::TeleportPlayer { .. }));
+    assert!(exit.expect("exit") < teleport.expect("teleport"));
+    let landed = Frame {
+        pos: to,
+        ..test_frame()
+    };
+    send_frame(&mut s, addr(1), 2, landed);
+    assert_eq!(s.api().player(PlayerId(0)).unwrap().pos, to);
+    assert_eq!(s.api().vehicle(VehicleId(vid)).unwrap().pos, before);
+}
+
+#[test]
 fn a_seated_teleport_without_room_for_exit_and_teleport_changes_nothing() {
     let mut s = session();
     join(&mut s, addr(1)); // id 0
@@ -721,15 +754,17 @@ fn a_seated_teleport_without_room_for_exit_and_teleport_changes_nothing() {
     enter(&mut s, addr(1), 1, vid, 0);
     s.fill_reliable_tx(0, 1);
     let pos = s.api().spawn_point().pos;
-    assert_eq!(
-        s.api().teleport(PlayerId(0), pos, 0.0, 5),
-        Err(crate::sdk::ApiError::ReliableQueueFull)
-    );
-    assert_eq!(
-        s.api().player_vehicle(PlayerId(0)),
-        Some((VehicleId(vid), 0)),
-        "still seated"
-    );
+    for interior in [0, 5] {
+        assert_eq!(
+            s.api().teleport(PlayerId(0), pos, 0.0, interior),
+            Err(crate::sdk::ApiError::ReliableQueueFull)
+        );
+        assert_eq!(
+            s.api().player_vehicle(PlayerId(0)),
+            Some((VehicleId(vid), 0)),
+            "still seated"
+        );
+    }
 }
 
 #[test]

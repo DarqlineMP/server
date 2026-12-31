@@ -516,6 +516,7 @@ fn teleport_validates_position_and_targets_the_owner() {
             heading: 1.25,
             area: 18,
             ground: false,
+            camera_behind: false,
         }
     );
     assert_eq!(s.api().player(PlayerId(0)).unwrap().interior, 18);

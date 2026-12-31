@@ -172,6 +172,7 @@ mod tests {
     const HERE: WorldScope = WorldScope {
         virtual_world: 0,
         interior: 0,
+        instance: 0,
     };
 
     fn near(grid: &Grid, scope: WorldScope, pos: [f32; 3], reach: f32) -> Vec<u32> {
@@ -186,6 +187,7 @@ mod tests {
         let there = WorldScope {
             virtual_world: 1,
             interior: 0,
+            instance: 0,
         };
         grid.insert(HERE, [250.0, 0.0, 0.0], 3);
         grid.insert(HERE, [-99.0, 99.0, 50.0], 1);

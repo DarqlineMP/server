@@ -100,3 +100,12 @@ decisions about parts of DarqlineMP that are not in this repository, and removed
 | [0132](0132-player-roles-and-rights.md) | Players hold roles that the operator defines, and the server answers every rights check |
 | [0133](0133-damage-protection-of-players.md) | A player protected from a class of damage refuses it on its own client, and the server credits none of it |
 | [0134](0134-damage-proof-vehicles.md) | A damage-proof vehicle takes no damage on any copy, and the server takes no loss from it |
+| [0135](0135-ghost-modes.md) | Players and the vehicles they move pass through each other by a ghost mode the server sets |
+| [0136](0136-weapon-glitch-policy.md) | The server allows or forbids weapon glitches; clients hold every player to the policy, and the server checks the fire pace by it |
+| [0137](0137-world-properties-by-world-scope.md) | Resources turn on flying cars, cars on water, high bicycle hops and high jumps per world scope |
+| [0138](0138-flight-ceilings-by-world-scope.md) | Resources set how high jetpacks and aircraft fly per world scope; the server holds aircraft to it |
+| [0139](0139-game-speed-by-world-scope.md) | Resources set how fast the game runs per world scope; the server measures what the game times on a game clock |
+| [0140](0140-mod-shops-and-resprays.md) | The server runs the game's mod shops and Pay'n'Sprays; the game mode may refuse every step |
+| [0141](0141-interior-entrances.md) | The server runs the game's interior entrances; the game mode opens them and may refuse every passage |
+| [0142](0142-traffic-lights.md) | The server runs one traffic light cycle for everyone; resources stop it or set the lights per world scope |
+| [0143](0143-vehicle-gravity.md) | A vehicle may have its own gravity, a vector, on every copy; the camera, the movement checks and burning on the roof follow it |

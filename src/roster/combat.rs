@@ -239,30 +239,30 @@ impl CombatState {
         pace: Option<Duration>,
         view_age: Duration,
         (floor, cap): (f32, f32),
-        now: Instant,
+        Moment { real, game, .. }: Moment,
     ) -> bool {
         if self.last_shot_order.is_some_and(|o| order <= o)
             || self
                 .last_hand_shot
-                .is_some_and(|t| now.saturating_duration_since(t) < min_interval)
+                .is_some_and(|t| game.saturating_duration_since(t) < min_interval)
         {
             return false;
         }
         if strict
             && let Some(pace) = pace
-            && !self.spend_fire_pace(weapon, pace, now)
+            && !self.spend_fire_pace(weapon, pace, game)
         {
             return false;
         }
         self.last_shot_order = Some(order);
         self.relayed_shot_order = order;
-        self.last_hand_shot = Some(now);
+        self.last_hand_shot = Some(game);
         self.record_shot(ShotRecord {
             order,
             weapon,
             start: ray.0,
             end: ray.1,
-            time: now,
+            time: real,
             view_age,
             scope,
             floor,
@@ -312,7 +312,7 @@ impl CombatState {
         gun_weapon: Option<(u32, f32)>,
         rays: &[Ray],
         min_interval: Duration,
-        now: Instant,
+        Moment { real, game, .. }: Moment,
     ) -> bool {
         let Some(last) = u32::try_from(rays.len().saturating_sub(1))
             .ok()
@@ -323,17 +323,17 @@ impl CombatState {
         if self.last_shot_order.is_some_and(|o| order <= o)
             || self
                 .last_vehicle_volley
-                .is_some_and(|t| now.saturating_duration_since(t) < min_interval)
+                .is_some_and(|t| game.saturating_duration_since(t) < min_interval)
         {
             return false;
         }
         // `min_interval` is half the game's: that much a jitter may bring two volleys closer, not all of them.
-        if strict && !self.spend_fire_pace(VOLLEY_PACE_KEY, min_interval * 2, now) {
+        if strict && !self.spend_fire_pace(VOLLEY_PACE_KEY, min_interval * 2, game) {
             return false;
         }
         self.last_shot_order = Some(last);
         self.relayed_shot_order = last;
-        self.last_vehicle_volley = Some(now);
+        self.last_vehicle_volley = Some(game);
         if let Some((weapon, floor)) = gun_weapon {
             for (k, ray) in (0u32..).zip(rays) {
                 // A volley's recipient does not stand back.
@@ -342,7 +342,7 @@ impl CombatState {
                     weapon,
                     start: ray.0,
                     end: ray.1,
-                    time: now,
+                    time: real,
                     view_age: Duration::ZERO,
                     scope,
                     floor,

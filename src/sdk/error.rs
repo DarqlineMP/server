@@ -8,8 +8,8 @@ use crate::clock::{MAX_UTC_OFFSET_MIN, MIN_UTC_OFFSET_MIN};
 use crate::effects::{EffectLimit, MAX_EFFECTS, MAX_EFFECTS_PER_ENTITY, MAX_EFFECTS_PER_OWNER};
 use crate::ids::{
     ActorId, BlipId, BuildingRemovalId, CheckpointId, ColshapeId, EffectId, GangZoneId, LabelId, MarkerId, ObjectId,
-    PickupId, PlayerId, SeaLevelId, SoundId, TeamId, VehicleId, VoiceChannelId, WorldGravityId, WorldMarkerId,
-    WorldWeaponId,
+    PickupId, PlayerId, SeaLevelId, SoundId, TeamId, TrafficLightsId, VehicleId, VoiceChannelId, WorldCeilingsId,
+    WorldGameSpeedId, WorldGravityId, WorldMarkerId, WorldPropertiesId, WorldWeaponId,
 };
 use crate::objects::MAX_OBJECTS;
 use crate::protocol::VEHICLE_MAX_HEALTH;
@@ -60,6 +60,14 @@ pub enum ApiError {
     TooManySeaLevels,
     WorldGravityNotFound(WorldGravityId),
     TooManyWorldGravities,
+    WorldPropertiesNotFound(WorldPropertiesId),
+    TooManyWorldProperties,
+    WorldCeilingsNotFound(WorldCeilingsId),
+    TooManyWorldCeilings,
+    WorldGameSpeedNotFound(WorldGameSpeedId),
+    TooManyWorldGameSpeeds,
+    TrafficLightsNotFound(TrafficLightsId),
+    TooManyTrafficLights,
     ObjectNotFound(ObjectId),
     TooManyObjects,
     TooManyVehicles,
@@ -169,6 +177,7 @@ pub enum ApiError {
     InvalidWalkingStyle(u8),
     InvalidFightingStyle(u8),
     InvalidDamageProofClasses(u8),
+    InvalidGhostGroup(u32),
     InvalidControls(u16),
     PlayerNotAlive(PlayerId),
     PlayerNotSpawned(PlayerId),
@@ -183,6 +192,9 @@ pub enum ApiError {
     NoDamageMultiplier(u32),
     InvalidDamageMultiplier(f32),
     InvalidGarage(u32),
+    InvalidPriceFactor(f32),
+    /// No interior entrance has this id.
+    EntranceNotFound(u32),
     /// A number that is no object model of the game nor of a running resource.
     NoDrawDistanceModel(u32),
     /// No running resource replaces the game model (ADR 0081).
@@ -348,6 +360,10 @@ pub enum ApiError {
     SoundNotInWorld(u16),
     SoundNotFound(SoundId),
     TooManySounds(SoundLimit),
+    /// Not a weapon glitch (`GLITCH_NAMES`).
+    UnknownGlitch,
+    /// The held weapon takes no reload, its clip is full or it has no ammo outside it.
+    NothingToReload(PlayerId),
     /// The player has no live satchel to blow up.
     NoSatchels(PlayerId),
     InvalidExplosionType(u8),
@@ -437,6 +453,30 @@ impl fmt::Display for ApiError {
                 crate::world_elements::MAX_SEA_LEVELS
             ),
             ApiError::WorldGravityNotFound(id) => write!(f, "no such world gravity id {}", id.0),
+            ApiError::WorldPropertiesNotFound(id) => write!(f, "no such world properties id {}", id.0),
+            ApiError::TooManyWorldProperties => write!(
+                f,
+                "too many sets of world properties (the server holds {})",
+                crate::world_elements::MAX_WORLD_PROPERTIES
+            ),
+            ApiError::WorldCeilingsNotFound(id) => write!(f, "no such world ceilings id {}", id.0),
+            ApiError::TooManyWorldCeilings => write!(
+                f,
+                "too many sets of world ceilings (the server holds {})",
+                crate::world_elements::MAX_WORLD_CEILINGS
+            ),
+            ApiError::WorldGameSpeedNotFound(id) => write!(f, "no such world game speed id {}", id.0),
+            ApiError::TooManyWorldGameSpeeds => write!(
+                f,
+                "too many world game speeds (the server holds {})",
+                crate::world_elements::MAX_WORLD_GAME_SPEEDS
+            ),
+            ApiError::TrafficLightsNotFound(id) => write!(f, "no such traffic lights id {}", id.0),
+            ApiError::TooManyTrafficLights => write!(
+                f,
+                "too many settings of traffic lights (the server holds {})",
+                crate::world_elements::MAX_TRAFFIC_LIGHTS
+            ),
             ApiError::TooManyWorldGravities => write!(
                 f,
                 "too many world gravities (the server holds {})",
@@ -836,6 +876,12 @@ impl fmt::Display for ApiError {
                     DRIVEBY_FIRST_WEAPON + DRIVEBY_WEAPON_COUNT as u32 - 1
                 )
             }
+            ApiError::InvalidPriceFactor(factor) => write!(
+                f,
+                "price factor {factor} out of range (0..={})",
+                super::shops::MAX_PRICE_FACTOR
+            ),
+            ApiError::EntranceNotFound(id) => write!(f, "no entrance with id {id}"),
             ApiError::InvalidGarage(id) => write!(f, "garage {id} out of range (0..{GARAGE_COUNT})"),
             ApiError::NoDrawDistanceModel(model) => {
                 write!(
@@ -932,6 +978,9 @@ impl fmt::Display for ApiError {
             ApiError::InvalidFightingStyle(s) => {
                 write!(f, "fighting style {s} not a player style (4..=7, 15 or 16)")
             }
+            ApiError::InvalidGhostGroup(g) => {
+                write!(f, "ghost group {g} out of range (1..={})", u32::MAX - 1)
+            }
             ApiError::InvalidDamageProofClasses(c) => {
                 write!(f, "damage protection classes {c:#04x} name no class or an unknown one")
             }
@@ -963,6 +1012,8 @@ impl fmt::Display for ApiError {
             ApiError::PlayerNotAnimating(id) => {
                 write!(f, "player id {} has no animation playing", id.0)
             }
+            ApiError::UnknownGlitch => write!(f, "unknown weapon glitch (\"fast_fire\" or \"quick_reload\")"),
+            ApiError::NothingToReload(id) => write!(f, "player id {} holds no weapon that needs a reload", id.0),
             ApiError::NoSatchels(id) => write!(f, "player id {} has no live satchel", id.0),
             ApiError::InvalidExplosionType(t) => {
                 write!(f, "explosion type {t} out of range (0..={MAX_EXPLOSION_TYPE})")

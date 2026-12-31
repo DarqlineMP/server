@@ -81,7 +81,7 @@ gamemode reads this ledger and the relay carries it as `Frame.hp` / `armor`.
 | Floor | An accepted bullet report ([`WeaponShot`](#weaponshot-0x09), [`VehicleShot`](vehicles.md#vehicleshot-0x47)) and an accepted melee report deduct at least a floor, armor first. Bullet: 0.33 × the weapon's `damage` from the [`WeaponProperties`](#weaponproperties-0x60) revision the shot echoed, at the shooter's tier (within 5 s of a skill change, the lower of the two tiers); vehicle guns at the std tier; the Predator's guns (52): 0.33 × 15; a shotgun: one pellet. A blow with any melee weapon, the fist or a gun butt: 1.32 (0.33 × the weakest blow). The melee floor and the Predator bullet floor are multiplied by the class multiplier ([`DamageMultipliers`](#damagemultipliers-0xa0)); while the victim's client may still apply the previous table, by the lower of that and the current one. A gun-butt blow takes no multiplier. 0.01 is subtracted from every floor. A report that arrives after a frame credited without it collects the rest of the floor beyond what was deducted by the frame that passed its `damage_seq` after the last vital command; the loss such a frame showed counts toward the floor of only the first report after the frame starts, so one hit's loss never pays another hit's floor. The body part and the claimed damage do not affect the floor; fire, spray, explosion, ramming and environmental reports have no floor |
 | Revision | A frame or report echoing a `vital_rev` older than the last command sent does not touch the ledger (a report still gives attribution) until the command is settled: echoed, 2 s after the `ClientAck` of its event, or 15 s after it was sent. A frame does not take an echo newer than what was sent, and a report with such an echo is discarded |
 | Order | A frame with a `damage_seq` newer than the last credited report waits for that report up to 1 s (a new frame does not restart the wait), then is credited on its own; one loss is deducted once |
-| Death by the ledger | When the ledger's health reaches 0, on an accepted vehicle explosion ([`VehicleExplode`](vehicles.md#vehicleexplode-0x3d) with an explosion) for its occupants (except the killer's teammates while friendly fire is off, and those protected from the explosion's class, see [Damage protection](#damage-protection)), or on an accepted stealth kill, the server waits for the [`DeathReport`](player.md#deathreport-0x1b) for 2 × RTT + 1 s (RTT counted up to 1 s; a stealth kill adds 10 s for its animation), then commits the death itself: the victim gets `SetHealth(0)` (critical; the victim gets a respawn only after its `ClientAck` of that event), everyone else [`PlayerWasted`](player.md#playerwasted-0x1c) with the default pose `(0, 0, 15)` (a stealth kill: the knife victim pose `(4, 87, 352)`), the gamemode `player_death` with the killer from the last damage. Leaving the vehicle after an accepted explosion does not cancel the death; of two counted deaths, the earlier deadline applies |
+| Death by the ledger | When the ledger's health reaches 0, on an accepted vehicle explosion ([`VehicleExplode`](vehicles.md#vehicleexplode-0x3d) with an explosion) for its occupants (except the killer's teammates while friendly fire is off, and those protected from the explosion's class, see [Damage protection](#damage-protection)), or on an accepted stealth kill, the server waits for the [`DeathReport`](player.md#deathreport-0x1b) for 2 × RTT + 1 s (RTT counted up to 1 s; a stealth kill adds 10 s of game time for its animation), then commits the death itself: the victim gets `SetHealth(0)` (critical; the victim gets a respawn only after its `ClientAck` of that event), everyone else [`PlayerWasted`](player.md#playerwasted-0x1c) with the default pose `(0, 0, 15)` (a stealth kill: the knife victim pose `(4, 87, 352)`), the gamemode `player_death` with the killer from the last damage. Leaving the vehicle after an accepted explosion does not cancel the death; of two counted deaths, the earlier deadline applies |
 | Leaving | A player counted dead leaves dead: `player_death` comes before its `player_disconnect` |
 
 ## Packets
@@ -129,7 +129,8 @@ the shot ([ADR 0024](../adr/0024-server-owned-weapon-inventory-reconciliation.md
   gamemode's shorter fire loop to the game's (never below 15 ms), and a strictly increasing `order`. A seated shooter
   uses half the drive-by interval instead, if the gamemode set one ([`DriveByIntervals`](#drivebyintervals-0x46)). On
   average the shooter also holds the game's fire interval of the weapon at its tier, scaled the same way (a seated shooter
-  with a gamemode drive-by interval: that interval): each shot costs 0.9 of it, a burst of up to three shots is
+  with a gamemode drive-by interval: that interval; while the gamemode allows fast fire, and for 5 s after it forbids it,
+  the weapon's fire time if that is shorter and its clip holds more than one round, [`WeaponGlitches`](#weaponglitches-0xdb)): each shot costs 0.9 of it, a burst of up to three shots is
   tolerated, and switching to another weapon gives up to 1 s of headroom.
 
 An accepted shot takes one round from the server's inventory (one packet = one trigger pull = one round, a shotgun's
@@ -533,7 +534,9 @@ cause (its author is the author of the cause).
 **Ramming (`weapon = 49`), running over or helicopter blades (`50`), `shot_order = 0`.** The attacker is the driver of the
 vehicle that dealt the damage; credited if it is of the same generation, alive, sits in the driver's seat (seat 0) of an
 unwrecked vehicle in the victim's scope, within 25 of the victim by the last accepted position. A passenger, or a vehicle
-without a driver, gives no attacker.
+without a driver, gives no attacker. A report between bodies that pass through each other
+([SetGhost](player.md#setghost-0xd9)) is discarded like one between teammates: no credit, no last damage. A seated victim's
+body is its vehicle.
 
 **A static actor's shot, `attacker_kind = 1`.** The bullet of an actor that fires
 ([`ActorState`](world.md#actorstate-0xa8) `firing`). Credited if the actor is shown to the victim and in its scope,
@@ -629,7 +632,8 @@ hit only when the attacker is spawned and alive, the actor is shown to it
   properties the shot was accepted with, at the shooter's tier (within 5 s of a skill change, the higher of the two).
 - **Blow** (melee, or a hitscan weapon with `shot_order = 0`): as for a player victim, the attacker holds the weapon, is
   not frozen or cuffed, has fire, is within 6 of the actor and not over the melee cadence; one blow of one weapon on one actor counts at
-  most once per 200 ms (the client sums a chainsaw's continuous damage over that time). The loss is capped at the
+  most once per 200 ms of game time (a chainsaw's per 200 ms of real time: the client sums its continuous damage for
+  250 ms). The loss is capped at the
   strongest move of the combos the blow can come from, × 2.0 (the strongest strength) × 0.33: fists, knuckles and gun
   butts strike in the attacker's server-owned fighting style, other weapons in their own combo, every weapon also in
   the standard combo; with the standard style a fist takes at most 16.5.
@@ -775,6 +779,49 @@ observation. The client decoder rejects a packet with a value outside 0..=10 (or
 (`dlmp.set_damage_multiplier` → `nil, err`).
 
 Example: [`damage_multipliers.bin`](../fixtures/protocol/damage_multipliers.bin).
+
+### WeaponGlitches (0xDB)
+
+Server → Client, on the [reliable event lane](README.md#reliable-event-lane), critical. The weapon glitches the gamemode
+allows ([ADR 0136](../adr/0136-weapon-glitch-policy.md)).
+
+```
+[u8  packet_id = 0xDB]
+[u32 event_id]          // position in the per-recipient S→C reliable stream
+[u8  allowed]           // bit 0 fast fire, bit 1 quick reload; 0 = every glitch is forbidden
+```
+
+Total: 6 bytes. Authority: the server (the gamemode, `dlmp.set_glitch_allowed`). It is sent to everyone on a change, and to
+a new connection right after `ServerHello` if any glitch is allowed; a new connection starts with none. The client
+decoder rejects a packet with any other bit.
+
+- **Fast fire.** Crouching or standing up drops the fire animation of the shot just fired, and the next shot comes after
+  the weapon's fire time instead of a whole fire loop. While it is forbidden, the client does not start another shot of
+  that weapon until the loop of the last one would have ended. The server checks the pace of
+  [`WeaponShot`](#weaponshot-0x09) by the same policy.
+- **Quick reload.** The game fills the clip of a weapon the player switches to. While it is forbidden, the client keeps the
+  clip as it was when the weapon was put away; a reload that was running then still completes.
+
+Example: [`weapon_glitches.bin`](../fixtures/protocol/weapon_glitches.bin).
+
+### ReloadWeapon (0xDC)
+
+Server → Client, on the [reliable event lane](README.md#reliable-event-lane). Makes the recipient reload the weapon it
+holds.
+
+```
+[u8  packet_id = 0xDC]
+[u32 event_id]
+[u32 weapon_type]      // a hitscan weapon: 22..=34 or 38
+```
+
+Total: 9 bytes. Authority: the server (the gamemode, `player:reload_weapon`), which sends it only to a living player on foot
+whose held weapon has room in its clip and ammo outside it. The client applies it in the same queue as the inventory
+changes and starts the game's own reload; it does nothing if the player holds another weapon by then, already reloads or
+has a full clip. The packet changes no inventory, so it carries no `rev`: other players see the reload through the weapon
+state in `Frame`. The client decoder rejects any other weapon.
+
+Example: [`reload_weapon.bin`](../fixtures/protocol/reload_weapon.bin).
 
 ### TakeWeapon (0x24) / SetWeaponAmmo (0x25) / ClearWeapons (0x26) / SetArmedWeapon (0x27)
 

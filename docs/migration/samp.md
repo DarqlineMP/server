@@ -59,7 +59,7 @@ adapt the part of your game mode that uses that function or event.
 | `OnVehicleDamageStatusUpdate` | `vehicle_damage` |
 | `OnUnoccupiedVehicleUpdate` | `vehicle_syncer` names the player who drives the physics of an empty vehicle; the server keeps its position |
 | `OnTrailerUpdate` | `trailer_attach`, `trailer_detach` |
-| `OnVehicleMod`, `OnVehiclePaintjob`, `OnVehicleRespray`, `OnEnterExitModShop` | none: a garage never repairs, repaints or tunes; change components, paintjobs and colors from the game mode |
+| `OnVehicleMod`, `OnVehiclePaintjob`, `OnVehicleRespray`, `OnEnterExitModShop` | `vehicle_mod`, `vehicle_paintjob`, `vehicle_respray` (return `false` to refuse), `mod_shop_enter` (can be refused too) and `mod_shop_leave`. The shops are shut until [`dlmp.set_mod_shops_open`](../../resources/.types/dlmp.lua#dlmp.set_mod_shops_open) and [`dlmp.set_resprays_open`](../../resources/.types/dlmp.lua#dlmp.set_resprays_open) open them, and no money is taken: charge the `price` of the event |
 | `OnVehicleSirenStateChange` | none: `vehicle:siren()` reads the state; `vehicle_control` reports a driver's engine and lights switches |
 | `OnVehicleStreamIn`, `OnVehicleStreamOut`, `OnActorStreamIn`, `OnActorStreamOut` | none: the server streams them |
 | `OnPlayerStreamIn`, `OnPlayerStreamOut` | `player_stream_in`, `player_stream_out` |
@@ -113,7 +113,7 @@ adapt the part of your game mode that uses that function or event.
 | `EnableZoneNames` | `dlmp.set_game_hud_visible(target, "zone_name", visible)` |
 | `EnableStuntBonusForAll`, `EnableStuntBonusForPlayer` | none: there are no stunt bonuses |
 | `UsePlayerPedAnims`, `EnableAllAnimations`, `AreAllAnimationsEnabled`, `IsValidAnimationLibrary` | `player:set_walking_style(style)`; every library of the [animation catalog](../catalog/animations.md) is available |
-| `DisableInteriorEnterExits` | none: the game's entrance markers are off; teleport players with `player:teleport` |
+| `DisableInteriorEnterExits` | nothing to call: the game's entrances are shut by default. A mode that relies on them calls [`dlmp.set_entrances_open(true)`](../../resources/.types/dlmp.lua#dlmp.set_entrances_open); `player_use_entrance` can refuse a player |
 | `ConnectNPC` | none yet: NPCs that move are [planned](features.md#world) |
 
 ## World
@@ -164,7 +164,8 @@ adapt the part of your game mode that uses that function or event.
 | `SetPlayerGravity`, `GetPlayerGravity` | `player:set_gravity(gravity)`, `player:gravity()`; it pulls only the player's body, not the vehicle the player drives |
 | `SetPlayerWorldBounds`, `GetPlayerWorldBounds`, `ClearPlayerWorldBounds` | `player:set_world_bounds(min_x, min_y, max_x, max_y)`, `player:world_bounds()`, `player:clear_world_bounds()` |
 | `TogglePlayerControllable`, `IsPlayerControllable` | `player:set_frozen(frozen)`, `player:is_frozen()` (the opposite flag) |
-| `TogglePlayerGhostMode`, `GetPlayerGhostMode`, `DisableRemoteVehicleCollisions` | none |
+| `TogglePlayerGhostMode`, `GetPlayerGhostMode` | [`player:set_ghost(true)`](../../resources/.types/dlmp.lua#Player:set_ghost), `player:ghost()`; it covers the vehicle the player drives too |
+| `DisableRemoteVehicleCollisions` | `player:set_ghost(true)` for each player, or `player:set_ghost(group)` so that only the players of one group pass through each other. Players on foot pass through each other as well; parked vehicles stay solid |
 | `TogglePlayerWidescreen`, `IsPlayerWidescreenToggled` | none |
 | `SetPlayerShopName` | none: shops are closed; build a shop with a menu |
 | `GetPlayerState` | `player:state()`: `"on_foot"`, `"driver"`, `"passenger"`, `"dead"`, `"spectating"` |
@@ -278,7 +279,7 @@ vehicle's nitro burn while its driver holds the Nitro key, without running out, 
 | `GetVehicleModelInfo` | `dlmp.vehicle_model_info(model)` gives the name, type and seats; none for the sizes and seat positions |
 | `IsVehicleStreamedIn` | none: the server streams vehicles |
 | `EnableVehicleFriendlyFire` | `team:set_friendly_fire(on)` |
-| `IsPlayerInModShop` | none: a garage never tunes a vehicle |
+| `IsPlayerInModShop` | `player:mod_shop() ~= nil` |
 
 ## Objects
 

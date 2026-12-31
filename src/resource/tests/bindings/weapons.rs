@@ -224,6 +224,55 @@ fn driveby_interval_is_set_and_read_from_lua() {
 }
 
 #[test]
+fn glitches_and_a_forced_reload_from_lua() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            dlmp.set_timer(50, 1, function()
+                probe("default " .. tostring(dlmp.is_glitch_allowed("fast_fire")))
+                probe("set " .. tostring(dlmp.set_glitch_allowed("fast_fire", true)))
+                probe("fire " .. tostring(dlmp.is_glitch_allowed("fast_fire")))
+                probe("reload " .. tostring(dlmp.is_glitch_allowed("quick_reload")))
+                local ok, err = dlmp.set_glitch_allowed("fast_sprint", true)
+                probe("unknown " .. tostring(ok) .. " " .. tostring(err:find("unknown weapon glitch") ~= nil))
+                ok, err = dlmp.is_glitch_allowed("fast_sprint")
+                probe("unknown " .. tostring(ok) .. " " .. tostring(err:find("unknown weapon glitch") ~= nil))
+                local p = dlmp.get_player(0)
+                ok, err = p:reload_weapon()
+                probe("unarmed " .. tostring(ok) .. " " .. tostring(err:find("needs a reload") ~= nil))
+                p:give_weapon(31, 100, true)
+                p:set_ammo(31, 100, 10)
+                probe("reload " .. tostring(p:reload_weapon()))
+            end)
+            "#,
+    );
+    let at = h.session.now() + Duration::from_millis(60);
+    let sends = h.tick_timers(at);
+    assert!(
+        sends
+            .iter()
+            .any(|s| matches!(s.packet, Outbound::ReloadWeapon { weapon_type: 31, .. }))
+    );
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            "default false",
+            "set true",
+            "fire true",
+            "reload false",
+            "unknown nil true",
+            "unknown nil true",
+            "unarmed nil true",
+            "reload true",
+        ]
+    );
+}
+
+#[test]
 fn damage_multiplier_is_set_and_read_from_lua() {
     // A valid multiplier applies, nil restores the game's own; a weapon without one or a value out of range is a refusal
     // (nil, err), not a Lua error.

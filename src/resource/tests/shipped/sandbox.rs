@@ -12,8 +12,8 @@ use crate::session::{Send, Session};
 use crate::test_support::{Harness, connect};
 
 // The sandbox's surface: every module's handlers and commands.
-const SANDBOX_EVENT_HANDLERS: usize = 69;
-const SANDBOX_COMMANDS: usize = 181;
+const SANDBOX_EVENT_HANDLERS: usize = 75;
+const SANDBOX_COMMANDS: usize = 195;
 
 #[test]
 fn rmb_removes_buildings_around_the_caller_and_off_brings_them_back() {
@@ -76,6 +76,133 @@ fn worldgravity_sets_the_gravity_of_the_callers_world_and_reset_gives_it_back() 
     assert!(gravities(&sends).is_empty(), "out of range");
     let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), "worldgravity reset"));
     assert_eq!(gravities(&sends), vec![crate::protocol::DEFAULT_GRAVITY]);
+}
+
+#[test]
+fn vgravity_gives_the_callers_vehicle_a_vector_keeps_it_to_the_ground_and_resets_it() {
+    let (mut h, _token) = world_with("sandbox");
+    let mut run = |line: &str| {
+        let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), line));
+        sends
+            .iter()
+            .filter_map(|s| match s.packet {
+                Outbound::VehicleGravity { gravity, .. } => Some(gravity),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    run("veh 411");
+    assert_eq!(run("vgravity 0 0.008 0"), vec![Some([0.0, 0.008, 0.0])]);
+    assert!(run("vgravity 0 1 0").is_empty(), "too strong");
+    assert!(run("vgravity 0 0.008").is_empty(), "not a vector");
+    let stuck = run("vgravity stick");
+    let [Some([x, y, z])] = stuck[..] else {
+        panic!("one vector: {stuck:?}");
+    };
+    assert!(
+        x.abs() < 1e-6 && y.abs() < 1e-6 && (z + 0.008).abs() < 1e-6,
+        "level: down"
+    );
+    assert_eq!(run("vgravity reset"), vec![None]);
+}
+
+#[test]
+fn worldprops_sets_the_properties_of_the_callers_world_and_reset_gives_them_back() {
+    use crate::protocol::{WORLD_PROPERTIES, WORLD_PROPERTY_FLYING_CARS, WORLD_PROPERTY_HIGH_JUMP};
+    let (mut h, _token) = world_with("sandbox");
+    let mut run = |line: &str| {
+        let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), line));
+        sends
+            .iter()
+            .filter_map(|s| match s.packet {
+                Outbound::WorldProperties { properties, .. } => Some(properties),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        run("worldprops flying_cars high_jump"),
+        vec![WORLD_PROPERTY_FLYING_CARS | WORLD_PROPERTY_HIGH_JUMP]
+    );
+    assert_eq!(run("worldprops all"), vec![WORLD_PROPERTIES]);
+    assert!(run("worldprops nothing").is_empty(), "no such property");
+    assert_eq!(run("worldprops reset"), vec![0]);
+}
+
+#[test]
+fn worldceilings_sets_the_ceilings_of_the_callers_world_and_reset_gives_them_back() {
+    let (mut h, _token) = world_with("sandbox");
+    let mut run = |line: &str| {
+        let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), line));
+        sends
+            .iter()
+            .filter_map(|s| match s.packet {
+                Outbound::WorldCeilings { ceilings, .. } => Some((ceilings.jetpack, ceilings.aircraft)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run("worldceilings 300"), vec![(None, Some(300.0))]);
+    assert_eq!(run("worldceilings - 40"), vec![(Some(40.0), None)]);
+    assert!(run("worldceilings high").is_empty(), "no number");
+    assert!(run("worldceilings").is_empty(), "no value");
+    assert_eq!(run("worldceilings reset"), vec![(None, None)]);
+}
+
+#[test]
+fn gamespeed_sets_the_speed_of_the_callers_world_and_reset_gives_it_back() {
+    let (mut h, _token) = world_with("sandbox");
+    let mut run = |line: &str| {
+        let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), line));
+        sends
+            .iter()
+            .filter_map(|s| match s.packet {
+                Outbound::WorldGameSpeed { speed, .. } => Some(speed),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run("gamespeed 0.5"), vec![0.5]);
+    assert_eq!(run("gamespeed 2"), vec![2.0]);
+    assert!(run("gamespeed fast").is_empty(), "no number");
+    assert!(run("gamespeed 10").is_empty(), "out of range");
+    assert_eq!(run("gamespeed reset"), vec![1.0]);
+}
+
+#[test]
+fn trafficlights_set_stop_and_give_back_the_traffic_lights_of_the_callers_world() {
+    use crate::protocol::{PedestrianLight, TrafficLight, TrafficLights};
+    let (mut h, _token) = world_with("sandbox");
+    let mut run = |line: &str| {
+        let (_, sends) = h.run_in_dispatch(|h| h.dispatch_command(PlayerId(0), line));
+        sends
+            .iter()
+            .filter_map(|s| match s.packet {
+                Outbound::TrafficLights { lights, .. } => Some(lights),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let fixed = |north_south, east_west, pedestrians| {
+        vec![TrafficLights::Fixed {
+            north_south,
+            east_west,
+            pedestrians,
+        }]
+    };
+    assert_eq!(
+        run("trafficlights red blinking_yellow"),
+        fixed(TrafficLight::Red, TrafficLight::BlinkingYellow, PedestrianLight::Off)
+    );
+    assert_eq!(run("trafficlights run"), vec![TrafficLights::Cycle]);
+    assert_eq!(
+        run("trafficlights stop"),
+        fixed(TrafficLight::Green, TrafficLight::Red, PedestrianLight::Stop)
+    );
+    assert!(run("trafficlights purple red").is_empty(), "no such light");
+    assert!(run("trafficlights red").is_empty(), "one way only");
+    assert!(run("trafficlights").is_empty(), "a question");
+    assert_eq!(run("trafficlights reset"), vec![TrafficLights::Cycle]);
 }
 
 #[test]
@@ -799,6 +926,65 @@ fn mystats_counts_kills_and_deaths_from_the_death_context() {
     assert!(contains(&killer_stats, "kills: 1"), "killer has one kill");
     let (_, victim_stats) = run_command(&mut h, 1, "mystats");
     assert!(contains(&victim_stats, "deaths: 1"), "victim has one death");
+}
+
+#[test]
+fn altmenu_gives_left_alt_to_the_menu_and_reset_gives_it_back_to_the_hud_stats() {
+    let (mut h, _token) = world_with("sandbox");
+    let show_hud_key = |sends: &[Send]| {
+        sends.iter().find_map(|s| match s.packet {
+            Outbound::PlatformKeys { keys, .. } => Some(keys[crate::sdk::PlatformAction::ShowHud as usize]),
+            _ => None,
+        })
+    };
+    let declared = |sends: &[Send]| {
+        sends
+            .iter()
+            .any(|s| matches!(s.packet, Outbound::ActionDeclare { default_key: 0xA4, .. }))
+    };
+    let opens_menu = |h: &mut Harness| {
+        let (_, sends) = h.run_in_dispatch(|h| {
+            h.dispatch_player_action(&crate::sdk::PlayerActionInput {
+                player: PlayerId(0),
+                name: "sandbox_interact".to_string(),
+                pressed: true,
+                from_client: true,
+            });
+        });
+        sends.iter().any(|s| matches!(s.packet, Outbound::MenuShow { .. }))
+    };
+    for (argument, key) in [("off", 0), ("J", b'J')] {
+        let (_, sends) = run_command(&mut h, 0, &format!("altmenu {argument}"));
+        assert_eq!(show_hud_key(&sends), Some(key));
+        assert!(declared(&sends), "{argument}");
+        let (_, sends) = run_command(&mut h, 0, "platformkey show_hud reset");
+        assert_eq!(show_hud_key(&sends), None, "the menu still has the key");
+        let (_, sends) = run_command(&mut h, 0, "altmenu reset");
+        assert_eq!(show_hud_key(&sends), Some(0xA4));
+        assert!(sends.iter().any(|s| matches!(s.packet, Outbound::ActionRemove { .. })));
+    }
+
+    run_command(&mut h, 0, "altmenu off");
+    let (_, sends) = run_command(&mut h, 0, "altmenu T");
+    assert_eq!(show_hud_key(&sends), None, "a refused key changes nothing");
+    let (_, sends) = run_command(&mut h, 0, "altmenu J");
+    assert_eq!(show_hud_key(&sends), Some(b'J'));
+    assert!(!declared(&sends), "the menu keeps its key");
+    assert!(opens_menu(&mut h));
+    run_command(&mut h, 0, "altmenu reset");
+    assert!(!opens_menu(&mut h), "another resource's action of that name");
+
+    for index in 0..64 {
+        // Whatever fits: the sandbox declares some of its own.
+        let _ = h.session.api().register_action(&format!("filler_{index}"), "", None);
+    }
+    for (set, tried, kept) in [("reset", "off", 0xA4), ("J", "off", b'J'), ("off", "J", 0)] {
+        run_command(&mut h, 0, &format!("platformkey show_hud {set}"));
+        let (_, sends) = run_command(&mut h, 0, &format!("altmenu {tried}"));
+        assert!(!declared(&sends), "no room for the action");
+        let last = sends.iter().rev().find_map(|s| show_hud_key(std::slice::from_ref(s)));
+        assert_eq!(last, Some(kept), "the HUD stats have the key back they had");
+    }
 }
 
 #[test]

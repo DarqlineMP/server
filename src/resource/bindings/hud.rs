@@ -176,13 +176,15 @@ pub(super) fn install(
     let reg = registries.clone();
     dlmp.set(
         "set_game_hud_visible",
-        lua.create_function(move |lua, (target, component, visible): (Value, String, bool)| {
-            let target = args::hud_target(&target)?;
-            let bit = args::game_hud_component(&component)?;
-            hud_write(lua, &ctx, &reg, id, |api, owner| {
-                api.set_game_hud_visible(target, owner, bit, visible)
-            })
-        })?,
+        lua.create_function(
+            move |lua, (target, component, args::Flag(visible)): (Value, String, args::Flag)| {
+                let target = args::hud_target(&target)?;
+                let bit = args::game_hud_component(&component)?;
+                hud_write(lua, &ctx, &reg, id, |api, owner| {
+                    api.set_game_hud_visible(target, owner, bit, visible)
+                })
+            },
+        )?,
     )?;
 
     let ctx = dispatch.clone();

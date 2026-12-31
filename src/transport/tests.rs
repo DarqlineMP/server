@@ -1014,6 +1014,20 @@ fn heard(
     None
 }
 
+// The voice stats once `sent` copies are counted: the relay counts a copy after the socket took it, which may be after the
+// listener has it.
+fn stats_of_sent(l: &Listening, sent: u64) -> VoiceStats {
+    let mut stats = l.hub.take_voice_stats();
+    let deadline = Instant::now() + WAIT;
+    while stats.frames_out < sent && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        let more = l.hub.take_voice_stats();
+        stats.frames_out += more.frames_out;
+        stats.dropped_not_allowed += more.dropped_not_allowed;
+    }
+    stats
+}
+
 fn peer_of(connection: &dlmp_game::Connection, addr: SocketAddr) -> crate::voice::Peer {
     crate::voice::Peer {
         addr,
@@ -1131,7 +1145,7 @@ async fn the_first_frames_of_a_transmission_wait_for_the_speaker_s_listeners() {
     send(&a, &l, &speaker, Frame::Voice, &voice(2, NEARBY));
     assert_eq!(heard(&b, &l, &mut listener, WAIT), Some((1, 10, 2, NEARBY, 40.0)));
     assert_eq!(l.hub.take_voice_talking(), [(1, 10)]);
-    assert_eq!(l.hub.take_voice_stats().frames_out, 3);
+    assert_eq!(stats_of_sent(&l, 3).frames_out, 3);
 
     // A frame that waited longer than the frames held for one speaker last is too late to send.
     l.hub.publish_voice(route_of(from_a, speaker.binding, None));
@@ -1246,15 +1260,7 @@ async fn frames_held_for_a_route_taken_away_never_leave_even_when_it_comes_back(
     assert_eq!(heard(&b, &l, &mut listener, QUIET), None);
     send(&a, &l, &speaker, Frame::Voice, &voice(0, NEARBY));
     assert_eq!(heard(&b, &l, &mut listener, WAIT), Some((1, 10, 0, NEARBY, 40.0)));
-    // The relay counts a copy once the socket took it, which may be after the listener has it.
-    let mut stats = l.hub.take_voice_stats();
-    let deadline = Instant::now() + WAIT;
-    while stats.frames_out == 0 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-        let more = l.hub.take_voice_stats();
-        stats.frames_out += more.frames_out;
-        stats.dropped_not_allowed += more.dropped_not_allowed;
-    }
+    let stats = stats_of_sent(&l, 1);
     assert_eq!((stats.frames_out, stats.dropped_not_allowed), (1, 1), "{stats:?}");
 }
 

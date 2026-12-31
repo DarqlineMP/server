@@ -1,6 +1,6 @@
 # Refusable events fail closed; chat is one of them
 
-Status: Accepted (2026-10-28)
+Status: Accepted (2026-10-28); revised 2026-12-30: the shop events and `player_use_entrance` are refusable
 
 ## Context
 
@@ -15,8 +15,9 @@ lane ([ADR 0007](0007-reliable-event-lane.md)) carries chat in both directions.
 ## Decision
 
 - **The refusable events** are `vehicle_start_enter`, `vehicle_jack`, `vehicle_control`, `trailer_attach`,
-  `winch_attach`, `player_remote_enter`, `player_detonate_satchels`, `player_stealth_kill`, `player_chat` and
-  `player_connecting`. The return value of every other event is ignored.
+  `winch_attach`, `mod_shop_enter`, `vehicle_mod`, `vehicle_paintjob`, `vehicle_respray`, `player_use_entrance`,
+  `player_remote_enter`, `player_detonate_satchels`, `player_stealth_kill`, `player_chat` and `player_connecting`. The return value of every
+  other event is ignored.
 - **The event is refused if any handler returns `false`, raises an error or runs past the callback time limit**,
   including a handler that catches the time-limit error with its own `pcall`. `nil`, `true` and any other value let the
   action through. All handlers run in any case, so several resources (a filter and a logger, say) coexist. An event

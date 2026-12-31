@@ -762,6 +762,7 @@ fn a_sea_level_holds_its_scope_until_reset_or_the_stop_of_its_resource() {
     let world3 = crate::world_scope::WorldScope {
         virtual_world: 3,
         interior: 0,
+        instance: 0,
     };
     assert_eq!(h.session.api().sea_level(world3), None, "reset");
     let (drain_id, _) =
@@ -805,11 +806,13 @@ fn a_world_gravity_holds_its_scope_until_reset_or_the_stop_of_its_resource() {
     let world3 = crate::world_scope::WorldScope {
         virtual_world: 3,
         interior: 0,
+        instance: 0,
     };
     assert_eq!(h.session.api().world_gravity(world3), None, "reset");
     let world4 = crate::world_scope::WorldScope {
         virtual_world: 4,
         interior: 0,
+        instance: 0,
     };
     assert_eq!(
         h.session.api().world_gravity(world4),
@@ -835,6 +838,222 @@ fn a_world_gravity_holds_its_scope_until_reset_or_the_stop_of_its_resource() {
     stopped.expect("stop");
     assert_eq!(h.session.api().world_gravity(scope), None, "the game's own gravity");
     assert_eq!(h.session.api().world_gravity(world4), None);
+}
+
+#[test]
+fn world_properties_hold_their_scope_until_reset_or_the_stop_of_their_resource() {
+    use crate::protocol::{WORLD_PROPERTY_CARS_ON_WATER, WORLD_PROPERTY_FLYING_CARS, WORLD_PROPERTY_HIGH_JUMP};
+    let mut h = Harness::new();
+    let scope = crate::world_scope::WorldScope::default();
+    let world3 = crate::world_scope::WorldScope {
+        virtual_world: 3,
+        interior: 0,
+        instance: 0,
+    };
+    let stunts = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                local first = assert(dlmp.set_world_properties({ high_jump = true }))
+                assert(tostring(first):match("^world_properties:%d+$"))
+                local second = assert(dlmp.set_world_properties({ flying_cars = true, cars_on_water = true }))
+                assert(second == first, "a new set of its own")
+                local gone = assert(dlmp.set_world_properties({ high_bunny_hop = true, virtual_world = 3 }))
+                assert(dlmp.reset_world_properties(gone) == true)
+                local ok, err = dlmp.reset_world_properties(gone)
+                assert(ok == nil and type(err) == "string", "already gone")
+            end)
+        "#;
+    let race = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                assert(dlmp.set_world_properties({}))
+                assert(dlmp.set_world_properties({ high_jump = true, virtual_world = 3 }))
+            end)
+        "#;
+    let (stunts_id, _) =
+        h.run_in_dispatch(|h| h.start_resource("stunts", vec![("server.lua".into(), stunts.into())], |_| {}));
+    let stunts_id = stunts_id.expect("start");
+    let set = WORLD_PROPERTY_CARS_ON_WATER | WORLD_PROPERTY_FLYING_CARS;
+    assert_eq!(h.session.api().world_properties(scope), set, "the new set alone");
+    assert_eq!(h.session.api().world_properties(world3), 0, "reset");
+    let (race_id, _) =
+        h.run_in_dispatch(|h| h.start_resource("race", vec![("server.lua".into(), race.into())], |_| {}));
+    let race_id = race_id.expect("start");
+    assert_eq!(
+        h.session.api().world_properties(scope),
+        0,
+        "the latest set applies whole"
+    );
+    assert_eq!(h.session.api().world_properties(world3), WORLD_PROPERTY_HIGH_JUMP);
+    let (stopped, _) = h.run_in_dispatch(|h| h.stop_resource(race_id));
+    stopped.expect("stop");
+    assert_eq!(h.session.api().world_properties(scope), set, "the ones set before");
+    assert_eq!(h.session.api().world_properties(world3), 0);
+    let (stopped, _) = h.run_in_dispatch(|h| h.stop_resource(stunts_id));
+    stopped.expect("stop");
+    assert_eq!(h.session.api().world_properties(scope), 0, "the game's own rules");
+}
+
+#[test]
+fn a_world_game_speed_holds_its_scope_until_reset_or_the_stop_of_its_resource() {
+    let mut h = Harness::new();
+    let scope = crate::world_scope::WorldScope::default();
+    let world3 = crate::world_scope::WorldScope {
+        virtual_world: 3,
+        interior: 0,
+        instance: 0,
+    };
+    let race = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                local first = assert(dlmp.set_world_game_speed({ speed = 0.5 }))
+                assert(tostring(first):match("^world_game_speed:%d+$"))
+                local second = assert(dlmp.set_world_game_speed({ speed = 2 }))
+                assert(second == first, "a new value of its own")
+                for _, bad in ipairs({ 0, -1, 0.05, 3.5, 0 / 0 }) do
+                    local ok, err = dlmp.set_world_game_speed({ speed = bad })
+                    assert(ok == nil and type(err) == "string", "out of range")
+                end
+                assert(not pcall(dlmp.set_world_game_speed, {}), "no speed named")
+                local gone = assert(dlmp.set_world_game_speed({ speed = 3, virtual_world = 3 }))
+                assert(dlmp.reset_world_game_speed(gone) == true)
+                local ok, err = dlmp.reset_world_game_speed(gone)
+                assert(ok == nil and type(err) == "string", "already gone")
+            end)
+        "#;
+    let slow = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                assert(dlmp.set_world_game_speed({ speed = 0.25 }))
+            end)
+        "#;
+    let (race_id, _) =
+        h.run_in_dispatch(|h| h.start_resource("race", vec![("server.lua".into(), race.into())], |_| {}));
+    let race_id = race_id.expect("start");
+    assert_eq!(h.session.api().world_game_speed(scope), Some(2.0));
+    assert_eq!(h.session.api().world_game_speed(world3), None, "reset");
+    let (slow_id, _) =
+        h.run_in_dispatch(|h| h.start_resource("slow", vec![("server.lua".into(), slow.into())], |_| {}));
+    let slow_id = slow_id.expect("start");
+    assert_eq!(h.session.api().world_game_speed(scope), Some(0.25), "the latest wins");
+    let (stopped, _) = h.run_in_dispatch(|h| h.stop_resource(slow_id));
+    stopped.expect("stop");
+    assert_eq!(h.session.api().world_game_speed(scope), Some(2.0), "the one before");
+    let (stopped, _) = h.run_in_dispatch(|h| h.stop_resource(race_id));
+    stopped.expect("stop");
+    assert_eq!(h.session.api().world_game_speed(scope), None);
+}
+
+#[test]
+fn traffic_lights_hold_their_scope_until_reset_or_the_stop_of_their_resource() {
+    use crate::protocol::TrafficLight;
+    use crate::sdk::PedestrianLight;
+    let mut h = Harness::new();
+    let scope = crate::world_scope::WorldScope::default();
+    let city = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                local now = dlmp.traffic_lights()
+                assert(now.cycle and now.north_south == "green" and now.east_west == "red" and now.pedestrians == "stop")
+                local first = assert(dlmp.set_traffic_lights({ north_south = "red", east_west = "red" }))
+                assert(tostring(first):match("^traffic_lights:%d+$"))
+                now = dlmp.traffic_lights({})
+                assert(not now.cycle and now.north_south == "red" and now.pedestrians == "walk")
+                local second = assert(dlmp.set_traffic_lights({ cycle = false }))
+                assert(second == first, "a new setting of its own")
+                now = dlmp.traffic_lights()
+                assert(not now.cycle and now.north_south == "green" and now.east_west == "red", "stopped where it was")
+                for _, bad in ipairs({
+                    {},
+                    { north_south = "red" },
+                    { east_west = "red" },
+                    { cycle = true, north_south = "red", east_west = "red" },
+                    { north_south = "blue", east_west = "red" },
+                }) do
+                    assert(not pcall(dlmp.set_traffic_lights, bad))
+                end
+                local gone = assert(dlmp.set_traffic_lights({ cycle = false, virtual_world = 3 }))
+                assert(dlmp.traffic_lights({ virtual_world = 3 }).cycle == false)
+                assert(dlmp.reset_traffic_lights(gone) == true)
+                assert(dlmp.traffic_lights({ virtual_world = 3 }).cycle)
+                local ok, err = dlmp.reset_traffic_lights(gone)
+                assert(ok == nil and type(err) == "string", "already gone")
+            end)
+        "#;
+    let night = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                assert(dlmp.set_traffic_lights({ north_south = "blinking_yellow", east_west = "off" }))
+            end)
+        "#;
+    let (city_id, _) =
+        h.run_in_dispatch(|h| h.start_resource("city", vec![("server.lua".into(), city.into())], |_| {}));
+    let city_id = city_id.expect("start");
+    let (night_id, _) =
+        h.run_in_dispatch(|h| h.start_resource("night", vec![("server.lua".into(), night.into())], |_| {}));
+    let night_id = night_id.expect("start");
+    let shown = h.session.api().traffic_lights(scope);
+    assert_eq!(
+        (shown.north_south, shown.east_west, shown.pedestrians),
+        (TrafficLight::BlinkingYellow, TrafficLight::Off, PedestrianLight::Off),
+        "the latest wins"
+    );
+    let (stopped, _) = h.run_in_dispatch(|h| h.stop_resource(night_id));
+    stopped.expect("stop");
+    assert_eq!(
+        h.session.api().traffic_lights(scope).north_south,
+        TrafficLight::Green,
+        "the one before"
+    );
+    let (stopped, _) = h.run_in_dispatch(|h| h.stop_resource(city_id));
+    stopped.expect("stop");
+    assert!(h.session.api().traffic_lights(scope).cycle);
+}
+
+#[test]
+fn world_ceilings_hold_their_scope_until_reset_or_the_stop_of_their_resource() {
+    use crate::protocol::Ceilings;
+    let mut h = Harness::new();
+    let scope = crate::world_scope::WorldScope::default();
+    let world3 = crate::world_scope::WorldScope {
+        virtual_world: 3,
+        interior: 0,
+        instance: 0,
+    };
+    let ceilings = |jetpack, aircraft| Ceilings { jetpack, aircraft };
+    let city = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                local first = assert(dlmp.set_world_ceilings({ jetpack = 40, aircraft = 300 }))
+                assert(tostring(first):match("^world_ceilings:%d+$"))
+                local second = assert(dlmp.set_world_ceilings({ aircraft = 250 }))
+                assert(second == first, "new values of its own")
+                local ok, err = dlmp.set_world_ceilings({ aircraft = 3001 })
+                assert(ok == nil and type(err) == "string", "out of range")
+                local gone = assert(dlmp.set_world_ceilings({ jetpack = 10, virtual_world = 3 }))
+                assert(dlmp.reset_world_ceilings(gone) == true)
+                ok, err = dlmp.reset_world_ceilings(gone)
+                assert(ok == nil and type(err) == "string", "already gone")
+            end)
+        "#;
+    let race = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                assert(dlmp.set_world_ceilings({}))
+            end)
+        "#;
+    let (city_id, _) =
+        h.run_in_dispatch(|h| h.start_resource("city", vec![("server.lua".into(), city.into())], |_| {}));
+    let city_id = city_id.expect("start");
+    let set = ceilings(None, Some(250.0));
+    assert_eq!(h.session.api().world_ceilings(scope), set, "the new values alone");
+    assert_eq!(h.session.api().world_ceilings(world3), Ceilings::default(), "reset");
+    let (race_id, _) =
+        h.run_in_dispatch(|h| h.start_resource("race", vec![("server.lua".into(), race.into())], |_| {}));
+    let race_id = race_id.expect("start");
+    assert_eq!(
+        h.session.api().world_ceilings(scope),
+        Ceilings::default(),
+        "the latest set applies whole"
+    );
+    let (stopped, _) = h.run_in_dispatch(|h| h.stop_resource(race_id));
+    stopped.expect("stop");
+    assert_eq!(h.session.api().world_ceilings(scope), set, "the ones set before");
+    let (stopped, _) = h.run_in_dispatch(|h| h.stop_resource(city_id));
+    stopped.expect("stop");
+    assert_eq!(h.session.api().world_ceilings(scope), Ceilings::default());
 }
 
 #[test]
@@ -1399,4 +1618,32 @@ fn pickups_and_objects_read_back_their_place_movement_and_parent() {
     h.session.advance(Duration::from_millis(500));
     assert!(eval(&mut h, id, "return attached()"));
     assert!(eval(&mut h, id, "return gone()"));
+}
+
+#[test]
+fn a_boolean_takes_no_other_type() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let (id, _) = start_with_probe(&mut h, "flags", "");
+    for code in [
+        r#"dlmp.set_traffic_lights({ cycle = "false" })"#,
+        "dlmp.set_traffic_lights({ cycle = 0 })",
+        "dlmp.set_world_properties({ flying_cars = 1 })",
+        "dlmp.set_garage_open(1, 0)",
+        r#"dlmp.get_player(0):set_frozen("false")"#,
+        r#"dlmp.add_event_handler("player_chat", dlmp.root, print, { propagate = 0 })"#,
+        r#"dlmp.add_command_handler("flag", print, { case_sensitive = "false" })"#,
+        r#"dlmp.studio_answer(dlmp.get_player(0), "key", "false")"#,
+    ] {
+        let test = format!(
+            "local ok, err = pcall(function() {code} end) return not ok and tostring(err):find('boolean') ~= nil"
+        );
+        assert!(eval(&mut h, id, &test), "{code}");
+    }
+    assert!(eval(
+        &mut h,
+        id,
+        "return dlmp.set_garage_open(1, true) and dlmp.is_garage_open(1) and dlmp.set_garage_open(1, nil) and not dlmp.is_garage_open(1)"
+    ));
 }

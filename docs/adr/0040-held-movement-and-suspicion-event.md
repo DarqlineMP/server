@@ -1,7 +1,6 @@
 # The server holds movement to plausible limits; the game mode decides on suspicion
 
-Status: Accepted (2026-11-02); revised 2026-12-16: a carrier is the one the player names in its frames
-([ADR 0128](0128-standing-on-moving-vehicles-and-objects.md)).
+Status: Accepted (2026-11-02); revised 2026-12-30: a derailed train is held to its coast.
 
 ## Context
 
@@ -21,11 +20,14 @@ punishes an honest player on a lagging connection.
   for a bounded while. A carrier (a vehicle roof, a train, a moving object) lends its speed while the player stands on
   it, as the player names it in its frames and the server checks it, and for a while after the player leaves it
   ([ADR 0128](0128-standing-on-moving-vehicles-and-objects.md)).
+- **A derailed train only coasts.** Its limit is the speed the server saw it leave the rails at, which runs out as the
+  game's air and ground slow it and grows only with the height it falls. The derailment itself counts only from a train
+  the server saw go fast enough for the game to derail it.
 - **No correction goes to the client.** A cheating client only fools itself; the protocol and the client stay as they
   are.
 - **What cannot be decided deterministically becomes the `player_suspicion` event.** It carries a class (`teleport`,
-  `speed`, `fly`, `vehicle_teleport`, `vehicle_speed`, `god_mode`, `vehicle_god_mode`), the measured value and the limit,
-  and the number of distinct witnesses it rests on. It fires at most once per class per player in 5 s. The sanction is
+  `speed`, `fly`, `vehicle_teleport`, `vehicle_speed`, `vehicle_ceiling`, `god_mode`, `vehicle_god_mode`), the measured
+  value and the limit, and the number of distinct witnesses it rests on. It fires at most once per class per player in 5 s. The sanction is
   the game mode's (`player:kick`, a warning, nothing); clamping does not depend on it.
 - **Limits are server constants** based on the game's own speeds, with no tuning surface until a game mode needs one.
 

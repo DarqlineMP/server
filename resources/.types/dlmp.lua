@@ -298,6 +298,10 @@ function Player:is_frozen() end
 ---@return boolean|nil proof, string|nil err
 function Player:is_damage_proof(class) end
 
+---Whom the player passes through (`set_ghost`): `true` for everyone, `false` for nobody, a number for the group.
+---@return boolean|integer|nil ghost, string|nil err
+function Player:ghost() end
+
 ---True while the player may use the control (`set_control_enabled`); for `"all"`, while no control is disabled.
 ---@param control PlayerControl An unknown name raises a Lua error.
 ---@return boolean|nil enabled, string|nil err
@@ -336,6 +340,10 @@ function Player:nametag_distance() end
 ---theme's color.
 ---@return integer|nil color 0xRRGGBB, string|nil err
 function Player:color() end
+
+---The mod shop the player's vehicle is in: `"transfender"`, `"loco_low_co"` or `"wheel_arch_angels"`; nil outside one.
+---@return string|nil shop, string|nil err
+function Player:mod_shop() end
 
 ---What the player's camera shows: `"own"`, `"fixed"` or `"spectate"`.
 ---@return string|nil mode, string|nil err
@@ -518,6 +526,12 @@ function Player:clear_weapons() end
 ---@return boolean|nil ok, string|nil err
 function Player:set_armed_weapon(weapon) end
 
+---Makes a living player on foot reload the firearm in hand (22..34, 38), with the game's reload animation and time.
+---`player_weapon_reload` reports it as any other reload. Fails if the player holds no such weapon, the clip is full or
+---there is no ammo outside the clip.
+---@return boolean|nil ok, string|nil err
+function Player:reload_weapon() end
+
 ---Sets one weapon-skill slot. `skill` is the 0..10 class index, `value` the
 ---0..1000 level. Stored state (persists across respawns); read it back with `skills`.
 ---@param skill integer
@@ -525,9 +539,9 @@ function Player:set_armed_weapon(weapon) end
 ---@return boolean|nil ok, string|nil err
 function Player:set_weapon_skill(skill, value) end
 
----Moves the player; `args.interior` also becomes its interior. Moving to another interior first removes the player from
----its vehicle. Fails from the player's death until its respawn is confirmed (`player_spawn`); choose where a dead player
----respawns with `set_respawn`.
+---Moves the player; `args.interior` also becomes its interior. A player in a vehicle leaves it, and the vehicle stays
+---where it is; to move both, use `dlmp.set_vehicle_position`. Fails from the player's death until its respawn is
+---confirmed (`player_spawn`); choose where a dead player respawns with `set_respawn`.
 ---@param args TeleportArgs
 ---@return boolean|nil ok, string|nil err
 function Player:teleport(args) end
@@ -753,6 +767,20 @@ function Player:set_headless(headless) end
 ---@param proof boolean
 ---@return boolean|nil ok, string|nil err
 function Player:set_damage_proof(class, proof) end
+
+---Lets the player pass through other players instead of colliding with them. `true`: through every player. A number: only
+---through the players of the same group. `false`: collides again. Two players pass through each other when either has
+---`true` or both have the same group. Groups are numbers from 1 to 4294967294 that you choose, shared by all resources.
+---The vehicle the player drives takes the player's mode, with its trailer or the vehicle on its winch, and so does an RC
+---the player drives; a passenger's own mode does not matter. Everything else stays solid: the world, objects, actors, and
+---vehicles that nobody drives. A ram, a run-over and rotor blades do no damage between them; bullets, blows and explosions
+---still do (`set_damage_proof` stops those).
+---When the mode ends while two of them overlap, they become solid to each other once they are apart.
+---Kept through death and respawn; ends on disconnect. If set before the first spawn, it applies from that spawn on.
+---Everyone the player is shown to can learn its mode.
+---@param ghost boolean|integer A value of another type, or a number that is not a whole one, raises a Lua error.
+---@return boolean|nil ok, string|nil err
+function Player:set_ghost(ghost) end
 
 ---Disables or restores the player's controls. A frozen player does nothing on its own, on foot or driving; the vehicle
 ---it drives is held still (except a train), and the gamemode can still teleport the player and seat it. Kept through
@@ -1203,6 +1231,38 @@ local WorldGravity = {}
 
 ---@return integer id
 function WorldGravity:id() end
+
+---The special properties of a virtual world and interior, owned by the resource that set them (reset when that resource
+---stops). `dlmp.reset_world_properties` destroys them.
+---@class WorldProperties
+local WorldProperties = {}
+
+---@return integer id
+function WorldProperties:id() end
+
+---How high jetpacks and aircraft fly in a virtual world and interior, owned by the resource that set it (reset when that
+---resource stops). `dlmp.reset_world_ceilings` destroys it.
+---@class WorldCeilings
+local WorldCeilings = {}
+
+---@return integer id
+function WorldCeilings:id() end
+
+---How fast the game runs in a virtual world and interior, owned by the resource that set it (reset when that resource
+---stops). `dlmp.reset_world_game_speed` destroys it.
+---@class WorldGameSpeed
+local WorldGameSpeed = {}
+
+---@return integer id
+function WorldGameSpeed:id() end
+
+---How the traffic lights work in a virtual world and interior, owned by the resource that set it (reset when that
+---resource stops). `dlmp.reset_traffic_lights` destroys it.
+---@class TrafficLights
+local TrafficLights = {}
+
+---@return integer id
+function TrafficLights:id() end
 
 ---A checkpoint for one player, owned by the resource that created it (removed when that resource stops or the player
 ---leaves). Raises `checkpoint_enter` and `checkpoint_leave`. Reads on a removed checkpoint return `nil, err`.
@@ -1761,6 +1821,11 @@ function Vehicle:velocity() end
 ---Turn velocity in rad/s about the world axes, sourced like `velocity`.
 ---@return number|nil x, number|string|nil y, number|nil z
 function Vehicle:turn_velocity() end
+
+---The vehicle's own gravity (`dlmp.set_vehicle_gravity`): the vector it falls by. Nil without an error while the vehicle
+---follows the gravity of its world.
+---@return number|nil x, number|string|nil y, number|nil z
+function Vehicle:gravity() end
 
 ---Whether the vehicle is held still (`dlmp.set_vehicle_frozen` or a frozen driver).
 ---@return boolean|nil frozen, string|nil err
@@ -3072,6 +3137,10 @@ function DlmpJson.decode(text) end
 --- `vehicle_jack(vehicle, jacker, victim)`, `vehicle_syncer(vehicle, syncer, previous)`, `vehicle_respawn(vehicle)`,
 --- `trailer_attach(trailer, tractor, player)`, `trailer_detach(trailer, tractor, player)`,
 --- `winch_attach(vehicle, heli, player)`, `winch_detach(vehicle, heli, player)`,
+--- `mod_shop_enter(vehicle, player, shop)`, `mod_shop_leave(vehicle, player, shop)`,
+--- `vehicle_mod(vehicle, player, component, price)`, `vehicle_paintjob(vehicle, player, paintjob, price)`,
+--- `vehicle_respray(vehicle, player, color1, color2, price, shop)`,
+--- `player_use_entrance(player, entrance, leaving)`,
 --- `player_remote_enter(player, rc)`, `player_remote_exit(player, rc, reason)`,
 --- `player_detonate_satchels(player)`.
 ---`player_weapon_fire` fires for each accepted shot; `x, y, z` is where its ray ended, and at most one of the hits is
@@ -3087,8 +3156,8 @@ function DlmpJson.decode(text) end
 ---`player_weapon_reload` fires when the held weapon starts reloading. Observe-only.
 ---
 ---`player_suspicion` fires when a player's client reports something implausible, at most once per class every 5 s:
----`class` is `"teleport"`, `"speed"` or `"fly"` (the player's own frames), `"vehicle_teleport"` or `"vehicle_speed"` (a
----vehicle it controls), `"god_mode"` (hits it ignores, or health it gave itself) or `"vehicle_god_mode"`; `value`
+---`class` is `"teleport"`, `"speed"` or `"fly"` (the player's own frames), `"vehicle_teleport"`, `"vehicle_speed"` or
+---`"vehicle_ceiling"` (a vehicle it controls; the last is a flight above `dlmp.set_world_ceilings`), `"god_mode"` (hits it ignores, or health it gave itself) or `"vehicle_god_mode"`; `value`
 ---compared to `limit` shows the margin, in the class's own unit. The server already enforces the limits on the frame;
 ---any sanction is up to the gamemode (`player:kick`). False positives are possible, so weigh repeated reports: a single
 ---shooter can shoot through a wall and make its target look like `"god_mode"`. `witnesses` is the number of players
@@ -3139,6 +3208,24 @@ function DlmpJson.decode(text) end
 ---syncs it without a pilot); return `false` to refuse it, and the vehicle drops again. `winch_detach` fires when the
 ---pilot releases it. Neither fires when the core releases a vehicle that gets a driver, explodes, respawns or is
 ---destroyed (or whose helicopter does), nor for `dlmp.set_vehicle_winch`.
+---`mod_shop_enter` fires when a driver stops at the entrance of an open mod shop that serves its vehicle
+---(`dlmp.set_mod_shops_open`); return `false` to refuse it, and the vehicle stays outside. The driver is asked again once
+---it has driven off and come back. `shop` is `"transfender"`, `"loco_low_co"` or `"wheel_arch_angels"`. While the
+---vehicle is inside, it and everyone aboard are in the shop's interior; a driver whose world bounds leave
+---that interior out is not served. `mod_shop_leave` fires when it is out again;
+---`player` is the driver it came in with, nil once that player left the server.
+---`vehicle_mod` fires when the driver buys a component in a mod shop, `vehicle_paintjob` when it buys a paintjob and
+---`vehicle_respray` when it buys a color there or stops in an open Pay'n'Spray (`dlmp.set_resprays_open`; `shop` is then
+---`"pay_n_spray"`), each before the vehicle changes. Return `false` to refuse it, and the vehicle stays as it was.
+---`price` is what the menu shows. The server takes no money, so a handler charges it, with priority `"low"` so that no
+---handler after it refuses a paid purchase; a mode that wants a Pay'n'Spray to clear the wanted level does so there. A
+---bought color, a paintjob and a Pay'n'Spray also repair the vehicle, and every purchase washes it. None of these fire for
+---`dlmp.add_vehicle_component`, `dlmp.set_vehicle_paintjob` and `dlmp.set_vehicle_colors`.
+---`player_use_entrance` fires when a player on foot walks into the marker of an open interior entrance
+---(`dlmp.set_entrances_open`) that leads somewhere within its world bounds, before it is moved; `leaving` is true on the
+---way out. `entrance` is an `Entrance`. Return
+---`false` to refuse it: the player stays, and is asked about again once it has stepped out of the marker. A player put
+---into a marker, by a spawn or `Player:teleport`, has to step out of it first too.
 ---`player_remote_enter` fires when an uncuffed player on foot who drives no RC vehicle takes control of one within a
 ---few meters with its key (F; not a locked one, nor one someone else drives); return `false` to refuse it.
 ---`dlmp.set_remote_vehicle` does not raise it.
@@ -3202,9 +3289,10 @@ function DlmpJson.decode(text) end
 ---`player:send_message(...)`, or send the line to a team or world with `player:send_chat(...)`); `nil` or `true` allows
 ---the broadcast.
 ---Every event that can be refused (`vehicle_start_enter`, `vehicle_jack`, `vehicle_control`, `trailer_attach`,
----`winch_attach`, `player_remote_enter`, `player_detonate_satchels`, `player_stealth_kill`, `player_chat`,
----`player_connecting`) fails closed: a handler that raises an error or exceeds the
----time limit refuses it, as `false` would. All handlers still run; the return value of any other event is ignored.
+---`winch_attach`, `mod_shop_enter`, `vehicle_mod`, `vehicle_paintjob`, `vehicle_respray`, `player_use_entrance`,
+---`player_remote_enter`, `player_detonate_satchels`, `player_stealth_kill`, `player_chat`,
+---`player_connecting`) fails closed: a handler that raises an error or exceeds the time limit refuses it, as `false`
+---would. All handlers still run; the return value of any other event is ignored.
 ---An event whose source vehicle an earlier handler already destroyed is not raised (a refusable event is refused).
 ---Player events reach `dlmp.root` handlers, not `dlmp.resource_root` ones: players belong to no resource.
 ---@param event string
@@ -3976,6 +4064,12 @@ function dlmp.set_headless(player, headless) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.set_damage_proof(player, class, proof) end
 
+---Same as `Player:set_ghost`.
+---@param player Player
+---@param ghost boolean|integer
+---@return boolean|nil ok, string|nil err
+function dlmp.set_ghost(player, ghost) end
+
 ---Same as `Player:set_control_enabled`.
 ---@param player Player
 ---@param control PlayerControl
@@ -4159,6 +4253,11 @@ function dlmp.clear_weapons(player) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.set_armed_weapon(player, weapon) end
 
+---Same as `Player:reload_weapon`.
+---@param player Player
+---@return boolean|nil ok, string|nil err
+function dlmp.reload_weapon(player) end
+
 ---Same as `Player:set_weapon_skill`.
 ---@param player Player
 ---@param skill integer
@@ -4228,6 +4327,26 @@ function dlmp.set_damage_multiplier(weapon, multiplier) end
 ---@param weapon integer
 ---@return number|nil
 function dlmp.damage_multiplier(weapon) end
+
+---A way the game lets a player shoot more than the weapon does.
+---`fast_fire` (the C-bug): crouching or standing up right after a shot cuts its animation, and the next shot comes
+---sooner, for the Desert Eagle about 0.6 s after the last one instead of 0.8 s.
+---`quick_reload`: switching to another weapon and back fills the clip without a reload.
+---@alias WeaponGlitch "fast_fire"|"quick_reload"
+
+---Allows or forbids a weapon glitch for every player; both are forbidden by default. While `fast_fire` is forbidden,
+---cutting the animation does not bring the next shot sooner, and the server drops shots faster than the weapon fires.
+---While `quick_reload` is forbidden, a weapon keeps the clip it was put away with. The setting is server-wide and
+---persists after the resource stops.
+---@param glitch WeaponGlitch
+---@param allowed boolean
+---@return boolean|nil ok, string|nil err
+function dlmp.set_glitch_allowed(glitch, allowed) end
+
+---Returns whether a weapon glitch is allowed (see `dlmp.set_glitch_allowed`).
+---@param glitch WeaponGlitch
+---@return boolean|nil allowed, string|nil err
+function dlmp.is_glitch_allowed(glitch) end
 
 ---Allows or disallows a weapon (1..46, except 19..21) for every player; all weapons are allowed by default. Disallowing
 ---a weapon removes it from every player who holds it. A disallowed weapon cannot be given, and the server drops every
@@ -4393,8 +4512,9 @@ function dlmp.reset_time(player) end
 function dlmp.reset_weather(player) end
 
 ---Opens or closes the door of a native garage (id 0..49) for every client; all doors are closed by default. Only the
----door moves: a garage never repairs, repaints, tunes, arms or stores a vehicle. The setting is server-wide and
----persists after the resource stops.
+---door moves: the mod shops and Pay'n'Sprays work only while `dlmp.set_mod_shops_open` and `dlmp.set_resprays_open` open
+---them, which also keeps their doors open, and no garage arms or stores a vehicle. The setting is server-wide and persists
+---after the resource stops.
 ---@param id integer
 ---@param open boolean
 ---@return boolean|nil ok, string|nil err
@@ -4404,6 +4524,76 @@ function dlmp.set_garage_open(id, open) end
 ---@param id integer
 ---@return boolean|nil
 function dlmp.is_garage_open(id) end
+
+---Opens or shuts the game's five mod shops; they are shut by default. A driver who stops at the entrance of an open one
+---goes in with everyone aboard: the shop's menu offers the components its vehicle takes, colors and paintjobs, and shows
+---each on the vehicle before it is bought. Lowriders are served by Loco Low Co. in Los Santos, street racers by Wheel
+---Arch Angels in San Fierro and other cars by TransFender. Events let the game mode refuse the visit and each purchase
+---and charge for it (`mod_shop_enter`, `vehicle_mod`, `vehicle_paintjob`, `vehicle_respray`). Shutting the shops brings out
+---whoever is in one. A vehicle that carries an actor is not served. The setting is server-wide and persists after the
+---resource stops.
+---@param open boolean
+---@param price_factor? number Multiplies the game's prices, 0 .. 1000; 1 by default. With 0 the menu shows no prices. A menu already open keeps its prices.
+---@return boolean|nil ok, string|nil err
+function dlmp.set_mod_shops_open(open, price_factor) end
+
+---@return boolean
+function dlmp.mod_shops_open() end
+
+---Opens or shuts the game's ten Pay'n'Sprays; they are shut by default. A driver who stops inside an open one has its
+---vehicle repaired and painted in colors its model comes in, behind the shut door, unless a `vehicle_respray` handler
+---refuses. Police and army vehicles, buses, the Fire Truck, the Ambulance and bicycles are not served. The setting is
+---server-wide and persists after the resource stops.
+---@param open boolean
+---@param price_factor? number Multiplies the game's price of $100, 0 .. 1000; 1 by default.
+---@return boolean|nil ok, string|nil err
+function dlmp.set_resprays_open(open, price_factor) end
+
+---@return boolean
+function dlmp.resprays_open() end
+
+---@class EntranceLanding
+---@field x number
+---@field y number
+---@field z number
+---@field heading number Degrees.
+---@field interior integer
+
+---@class Entrance One of the game's interior entrances; a snapshot.
+---@field id integer From 1; the same on every server.
+---@field name string The name the game shows for the place, such as `"Ammu-Nation"`; empty for a few places without one. Many entrances share a name, and many lead to the same interior.
+---@field x number The marker outside, like `y` and `z`.
+---@field y number
+---@field z number
+---@field interior integer The interior that marker is in: 0 on the street, another one for a door inside a building.
+---@field inside EntranceLanding Where a player stands after going in.
+---@field outside EntranceLanding Where a player stands after coming out.
+---@field open boolean
+
+---Opens or shuts the game's interior entrances: the markers at the doors of shops, clubs, casinos and safe houses. They
+---are shut by default. An open one shows its marker to players nearby, and a player who walks into it on foot is moved
+---inside, or out again, unless a `player_use_entrance` handler refuses. Players come out where they went in, even if the
+---entrance was shut in the meantime; a player the game mode put inside comes out of the first open entrance that leads
+---there. Virtual worlds stay as they are, so players who came through different doors of a chain of shops meet in the same
+---interior. The burglary houses are not among the entrances, and opening hours are ignored. The setting is server-wide,
+---covers every virtual world and persists after the resource stops.
+---```lua
+---local shops = {}
+---for _, entrance in ipairs(dlmp.entrances()) do
+---    if entrance.name == "Ammu-Nation" then
+---        shops[#shops + 1] = entrance.id
+---    end
+---end
+---dlmp.set_entrances_open(true, shops)
+---```
+---@param open boolean
+---@param ids? integer[] The entrances to open or shut, all of them by default. An unknown id fails the call and changes nothing.
+---@return boolean|nil ok, string|nil err
+function dlmp.set_entrances_open(open, ids) end
+
+---Returns every interior entrance of the game, in the order of the ids.
+---@return Entrance[]
+function dlmp.entrances() end
 
 -- --- World elements ---
 
@@ -4584,8 +4774,8 @@ function dlmp.reset_sea_level(sea_level) end
 ---@field virtual_world? integer
 ---@field interior? integer
 
----Sets the gravity of the spec's world: every vehicle, loose object and actor there falls with it, and so does every
----player body without a gravity of its own (`Player:set_gravity`). Everyone in the world sees the same motion, whoever
+---Sets the gravity of the spec's world: every loose object and actor there falls with it, and so does every vehicle
+---(`dlmp.set_vehicle_gravity`) and player body (`Player:set_gravity`) without a gravity of its own. Everyone in the world sees the same motion, whoever
 ---drives or syncs a vehicle. Vehicles go no faster than 250 m/s and stop climbing just below 4000 m. The latest gravity
 ---set for a world is its gravity; a resource holds one per world, so its new call for the same world gives that one a
 ---new value and returns the same handle. Resetting a gravity gives the world the gravity set before it, or the
@@ -4598,6 +4788,109 @@ function dlmp.set_world_gravity(spec) end
 ---@param world_gravity WorldGravity
 ---@return boolean|nil ok, string|nil err
 function dlmp.reset_world_gravity(world_gravity) end
+
+---@class WorldPropertiesSpec
+---@field cars_on_water? boolean Cars drive on water. Defaults to false, like the other properties.
+---@field flying_cars? boolean A car with a driver flies like a plane once it is fast enough: the throttle gives thrust,
+---and the driver steers it with the controls of a plane. It goes no faster than 75 m/s, on the ground too.
+---@field high_bunny_hop? boolean A bicycle's hop is five times as hard: up to about 70 m high for the best rider.
+---@field high_jump? boolean Players on foot jump about 4.7 m high, five times the usual height. A fall from that height
+---still hurts.
+---@field virtual_world? integer
+---@field interior? integer
+
+---Sets the special properties of the spec's world: those it names are on, every other one is off. They act on every
+---player and vehicle there, and everyone in the world sees the same motion. The latest set of properties given to a world
+---applies whole; a resource holds one per world, so its new call for the same world replaces its own set and returns the
+---same handle. Resetting them gives the world the properties set before them, or none. At most 256 sets exist.
+---@param spec WorldPropertiesSpec
+---@return WorldProperties|nil world_properties, string|nil err
+function dlmp.set_world_properties(spec) end
+
+---Destroys a set of world properties: its world gets the ones set before it, or none.
+---@param world_properties WorldProperties
+---@return boolean|nil ok, string|nil err
+function dlmp.reset_world_properties(world_properties) end
+
+---@class WorldCeilingsSpec
+---@field jetpack? number How far above the ground a jetpack climbs, 0..3000 m. The ground includes roofs and trees.
+---Defaults to the game's own 100 m.
+---@field aircraft? number The height in the world that planes, helicopters, remote-controlled aircraft and flying cars
+---climb to, 0..3000 m. Defaults to the game's own 800 m (remote-controlled aircraft have lower ones).
+---@field virtual_world? integer
+---@field interior? integer
+
+---Sets how high jetpacks and aircraft fly in the spec's world. Both ceilings are soft, as the game's own are: a jetpack
+---swings up to about 25 m past its ceiling, and an aircraft in a fast climb goes up to 100 m past it (a flying car
+---180 m) before it sinks back. An aircraft above a ceiling that was just lowered falls to it. The server holds aircraft
+---to the ceiling and raises `player_suspicion` with `"vehicle_ceiling"`; it does not check jetpacks. The latest set of
+---ceilings given to a world applies whole; a resource holds one per world, so its new call for the same world replaces
+---its own set and returns the same handle. Resetting them gives the world the ceilings set before them, or the game's
+---own. At most 256 sets exist.
+---@param spec WorldCeilingsSpec
+---@return WorldCeilings|nil world_ceilings, string|nil err
+function dlmp.set_world_ceilings(spec) end
+
+---Destroys a set of world ceilings: its world gets the ones set before it, or the game's own.
+---@param world_ceilings WorldCeilings
+---@return boolean|nil ok, string|nil err
+function dlmp.reset_world_ceilings(world_ceilings) end
+
+---@class WorldGameSpeedSpec
+---@field speed number 0.1 to 3; 1 is the game's own speed, 0.5 plays everything at half of it.
+---@field virtual_world? integer
+---@field interior? integer
+
+---Sets how fast the game runs in the spec's world: everyone there moves, drives, falls, shoots and reloads that much
+---faster or slower, and everyone sees the same motion. Speeds the API reads and sets stay in the game's own time: at
+---speed 2, a car at 40 m/s covers 80 m in a second. What the server times keeps real time: the world clock, timers,
+---moving objects, world weapons, camera transitions and respawns. The latest speed set for a world is its speed; a
+---resource holds one per world, so its new call for the same world gives that one a new value and returns the same
+---handle. Resetting a speed gives the world the speed set before it, or the game's own. At most 256 exist.
+---@param spec WorldGameSpeedSpec
+---@return WorldGameSpeed|nil world_game_speed, string|nil err
+function dlmp.set_world_game_speed(spec) end
+
+---Destroys a world game speed: its world gets the speed set before it, or the game's own.
+---@param world_game_speed WorldGameSpeed
+---@return boolean|nil ok, string|nil err
+function dlmp.reset_world_game_speed(world_game_speed) end
+
+---@alias TrafficLight "green"|"yellow"|"red"|"off"|"blinking_yellow"
+
+---Either `cycle` or both ways.
+---@class TrafficLightsSpec
+---@field cycle? boolean false stops the lights as the server's cycle shows them now; true runs the cycle.
+---@field north_south? TrafficLight What traffic that drives north or south sees.
+---@field east_west? TrafficLight What traffic that drives east or west sees.
+---@field virtual_world? integer
+---@field interior? integer
+
+---Sets the traffic lights of the spec's world. Without a setting they run one cycle, the same for every player on the
+---server: north and south go first, then east and west, then pedestrians, 33 seconds in all. When you set both ways
+---yourself, pedestrians walk while both are red, and their lights are off if a way is off or blinks. The latest setting
+---made for a world applies; a resource holds one per world, so its new call for the same world changes that one and
+---returns the same handle. At most 256 exist. An unknown light, or a spec with neither or both forms, is an error.
+---@param spec TrafficLightsSpec
+---@return TrafficLights|nil traffic_lights, string|nil err
+function dlmp.set_traffic_lights(spec) end
+
+---Destroys a setting of traffic lights: its world gets the one made before it, or the server's cycle where it is by
+---then.
+---@param traffic_lights TrafficLights
+---@return boolean|nil ok, string|nil err
+function dlmp.reset_traffic_lights(traffic_lights) end
+
+---@class TrafficLightsView
+---@field north_south TrafficLight
+---@field east_west TrafficLight
+---@field pedestrians "walk"|"stop"|"off"
+---@field cycle boolean Whether the lights change by themselves.
+
+---Returns what the traffic lights of a world show now. A player sees a change a moment later, by its network delay.
+---@param world? { virtual_world?: integer, interior?: integer } Virtual world 0 and interior 0 by default.
+---@return TrafficLightsView
+function dlmp.traffic_lights(world) end
 
 ---@class CheckpointSpec
 ---@field player Player The player the checkpoint is for; a player can have up to 16 at once.
@@ -5655,10 +5948,11 @@ function dlmp.ui_theme() end
 ---controls already use the key, that client leaves the action unbound until the player binds a key. Fails with
 ---`nil, err` for a name that is not lowercase letters, digits and `_` up to 32 bytes, a description over 64 bytes or
 ---longer than one line, an already declared name, more than 64 actions, or a default key used by the client (T, Y,
----B, O, CapsLock, Tab, F1, F2, F5, F7, F8, F11, F12, Backspace), by the game's stock controls (the left, right and middle
----mouse buttons among them), by a platform action's stock
----key (K, L, G, even while that action is moved or off) or by another action. The calling resource owns the action until
----`dlmp.unregister_action` or until the resource stops.
+---B, O, CapsLock, F1, F2, F5, F7, F8, F11, F12, Backspace), by the game's stock controls (the left, right and middle
+---mouse buttons among them), by a platform action or by another action. The stock key of a platform action (K, L, G,
+---LeftAlt, Tab, Z) is available only to the resource that moved that action or turned it off with
+---`dlmp.set_platform_action_key`. The calling resource owns the action until `dlmp.unregister_action` or until the
+---resource stops.
 ---@param name string
 ---@param description string
 ---@param default_key? string
@@ -5670,18 +5964,30 @@ function dlmp.register_action(name, description, default_key) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.unregister_action(name) end
 
----Changes the default key of a platform action or, with `false`, disables it for everyone. A key the player bound
----themselves is kept; a disabled action stays disabled. An unknown action or a key of the wrong type raises a Lua
----error; an unknown key name, a key `dlmp.register_action` would reject (the action's own stock key is always
----allowed) or an action whose key another resource holds fails with `nil, err`. The calling resource holds the key
----until `dlmp.reset_platform_action_key` or until the resource stops.
----@param action "engine"|"lights"|"passenger"
+---Changes the default key of a platform action or, with `false`, disables it for everyone. The actions and their stock
+---keys are `engine` (K), `lights` (L), `passenger` (G, enter a vehicle as a passenger), `show_hud` (LeftAlt, show the HUD
+---stats), `player_list` (Tab, held) and `radar_zoom_out` (Z). A key the player bound themselves is kept; a disabled
+---action stays disabled. While the action is moved or disabled, this resource may give its stock key to an action of its
+---own with `dlmp.register_action`:
+---```lua
+---dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+---    dlmp.set_platform_action_key("show_hud", false)
+---    dlmp.register_action("interact", "Interaction menu", "LeftAlt")
+---end)
+---```
+---An unknown action or a key of the wrong type raises a Lua error. An unknown key name, a key that
+---`dlmp.register_action` would reject, the stock key of another platform action, or an action whose key another resource
+---holds fails with `nil, err`. The action's own stock key is accepted unless a declared action has it. The calling
+---resource holds the key until `dlmp.reset_platform_action_key` or until the resource stops; the stop removes the
+---resource's actions first, then restores the stock key.
+---@param action "engine"|"lights"|"passenger"|"show_hud"|"player_list"|"radar_zoom_out"
 ---@param key string|false
 ---@return boolean|nil ok, string|nil err
 function dlmp.set_platform_action_key(action, key) end
 
----Restores a platform action's stock key (K, L, G) and releases it.
----@param action "engine"|"lights"|"passenger"
+---Restores a platform action's stock key and releases it. Fails with `nil, err` while a declared action has that key:
+---call `dlmp.unregister_action` first.
+---@param action "engine"|"lights"|"passenger"|"show_hud"|"player_list"|"radar_zoom_out"
 ---@return boolean|nil ok, string|nil err
 function dlmp.reset_platform_action_key(action) end
 
@@ -5990,6 +6296,24 @@ function dlmp.set_vehicle_health(vehicle, health) end
 ---@param proof boolean
 ---@return boolean|nil ok, string|nil err
 function dlmp.set_vehicle_damage_proof(vehicle, proof) end
+
+---Gives a vehicle a gravity of its own, so it drives on walls and ceilings: a vector that points where the vehicle is
+---pulled, in the units of `dlmp.set_world_gravity`. (0, 0, -0.008) is the game's own gravity, (0, 0.008, 0) pulls the
+---vehicle north as hard as the game pulls it down, and (0, 0, 0) makes it float. The vector is at most 0.1 long. Nil in
+---place of it makes the vehicle follow the gravity of its world again.
+---
+---Every player sees the vehicle fall the same way, whoever drives or syncs it, and the camera behind it turns so that
+---the pull points down on the driver's screen. A car burns when it lies on its roof as its own gravity has it. The people
+---who get out fall with their own gravity. To keep a vehicle on a curved surface, set the vector again as the surface
+---turns; 10 times a second is enough, as the camera smooths the steps.
+---
+---The gravity survives a respawn and a model change. It cannot be set on a train or a wreck.
+---@param vehicle Vehicle
+---@param x number|nil
+---@param y? number
+---@param z? number
+---@return boolean|nil ok, string|nil err
+function dlmp.set_vehicle_gravity(vehicle, x, y, z) end
 
 ---Sets a vehicle's visible damage for everyone; parts that become detached fly off. An omitted list means those parts
 ---are intact. Not for wrecks.

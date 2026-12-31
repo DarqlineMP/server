@@ -104,8 +104,9 @@ end)
 
 Some events ask before the server acts: a handler can refuse them by returning `false`
 ([ADR 0038](../adr/0038-refusable-events-fail-closed.md)). They are `vehicle_start_enter`, `vehicle_jack`,
-`vehicle_control`, `trailer_attach`, `winch_attach`, `player_remote_enter`, `player_detonate_satchels`,
-`player_stealth_kill`, `player_chat` and `player_connecting`.
+`vehicle_control`, `trailer_attach`, `winch_attach`, `mod_shop_enter`, `vehicle_mod`, `vehicle_paintjob`,
+`vehicle_respray`, `player_use_entrance`, `player_remote_enter`, `player_detonate_satchels`, `player_stealth_kill`,
+`player_chat` and `player_connecting`.
 
 - One handler returning `false` refuses the event; `nil`, `true` and any other value let it through. All handlers run
   in any case.

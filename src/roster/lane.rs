@@ -162,11 +162,15 @@ impl Roster {
         c.player.note_physics_acks(|event| c.reliable.acked(event), now);
         c.player.note_warp_ack(|event| c.reliable.acked(event), now);
         c.shown_elements.note_sea_acks(|event| c.reliable.acked(event), now);
-        c.shown_elements.note_gravity_acks(|event| c.reliable.acked(event), now);
+        c.shown_elements.note_world_acks(|event| c.reliable.acked(event), now);
+        c.note_game_speed(now);
         c.player.vitals.note_acks(|event| c.reliable.acked(event), now);
         c.player.damage_proof.note_acks(|event| c.reliable.acked(event), now);
         c.player
             .vehicle_proof_removals
+            .note_acks(|event| c.reliable.acked(event), now);
+        c.player
+            .vehicle_gravity_changes
             .note_acks(|event| c.reliable.acked(event), now);
         c.player
             .multiplier_delivery

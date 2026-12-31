@@ -8,6 +8,9 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use crate::game_clock::Moment;
+use crate::protocol::GAME_SPEED;
+
 /// What a player was suspected of, as the `player_suspicion` event names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuspicionClass {
@@ -16,12 +19,13 @@ pub enum SuspicionClass {
     Fly,
     VehicleTeleport,
     VehicleSpeed,
+    VehicleCeiling,
     GodMode,
     VehicleGodMode,
 }
 
 impl SuspicionClass {
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 8;
 
     pub fn name(self) -> &'static str {
         match self {
@@ -30,6 +34,7 @@ impl SuspicionClass {
             SuspicionClass::Fly => "fly",
             SuspicionClass::VehicleTeleport => "vehicle_teleport",
             SuspicionClass::VehicleSpeed => "vehicle_speed",
+            SuspicionClass::VehicleCeiling => "vehicle_ceiling",
             SuspicionClass::GodMode => "god_mode",
             SuspicionClass::VehicleGodMode => "vehicle_god_mode",
         }
@@ -86,11 +91,12 @@ struct Throw {
     until: Instant,
 }
 
-/// The accepted position of a body and what it may still spend.
+/// The accepted position of a body and what it may still spend. The body moves on its client's game clock, so every speed
+/// here is one of game time, m a game second; only a warp's deadline waits for the client's disk in real time.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MoveCheck {
     pos: [f32; 3],
-    at: Instant,
+    at: Moment,
     reach: f32,
     rise: f32,
     // Until then a stall's credit is kept above the burst.
@@ -120,10 +126,12 @@ pub(crate) struct Moved {
 }
 
 impl MoveCheck {
-    pub(crate) fn new(pos: [f32; 3], now: Instant) -> Self {
+    pub(crate) fn new(pos: [f32; 3], now: impl Into<Moment>) -> Self {
+        let at = now.into();
+        let now = at.game;
         Self {
             pos,
-            at: now,
+            at,
             reach: f32::INFINITY,
             rise: f32::INFINITY,
             stall_until: now,
@@ -139,15 +147,16 @@ impl MoveCheck {
 
     /// The server put the body at `to`. Frames from before it landed keep arriving and count for nothing, until one comes
     /// near `to` or the deadline passes.
-    pub(crate) fn warp(&mut self, to: [f32; 3], now: Instant) {
-        self.start_warp(to, false, Some(now + WARP_DEADLINE), now);
+    pub(crate) fn warp(&mut self, to: [f32; 3], now: impl Into<Moment>) {
+        let now = now.into();
+        self.start_warp(to, false, Some(now.real + WARP_DEADLINE), now);
     }
 
     /// As `warp`, onto the ground under `to`: the client finds its height, so a standing body within the horizontal reach
     /// ends it, at any height. The client waits for the ground from when it has the teleport, so the deadline starts at
     /// `delivered`.
-    pub(crate) fn warp_to_ground(&mut self, to: [f32; 3], now: Instant) {
-        self.start_warp(to, true, None, now);
+    pub(crate) fn warp_to_ground(&mut self, to: [f32; 3], now: impl Into<Moment>) {
+        self.start_warp(to, true, None, now.into());
     }
 
     /// The client has the ground warp on its way: its deadline starts.
@@ -158,25 +167,36 @@ impl MoveCheck {
     }
 
     /// Moves the target of the warp on its way, keeping its kind and whether its client has it.
-    pub(crate) fn rewarp(&mut self, to: [f32; 3], now: Instant) {
-        let (ground, deadline) = self.warp.map_or((false, Some(now + WARP_DEADLINE)), |w| {
-            (w.ground, w.deadline.map(|_| now + WARP_DEADLINE))
-        });
+    pub(crate) fn rewarp(&mut self, to: [f32; 3], now: impl Into<Moment>) {
+        let now = now.into();
+        let deadline = now.real + WARP_DEADLINE;
+        let (ground, deadline) = self
+            .warp
+            .map_or((false, Some(deadline)), |w| (w.ground, w.deadline.map(|_| deadline)));
         self.start_warp(to, ground, deadline, now);
     }
 
-    fn start_warp(&mut self, to: [f32; 3], ground: bool, deadline: Option<Instant>, now: Instant) {
+    fn start_warp(&mut self, to: [f32; 3], ground: bool, deadline: Option<Instant>, now: Moment) {
         *self = Self::new(to, now);
         self.warp = Some(Warp { to, deadline, ground });
     }
 
     /// The server put the body at `to`, and the client is told to be there by the same step: no landing to wait for.
-    pub(crate) fn place(&mut self, to: [f32; 3], now: Instant) {
+    pub(crate) fn place(&mut self, to: [f32; 3], now: impl Into<Moment>) {
         *self = Self::new(to, now);
     }
 
+    /// Another client moves the body from now on, from `to`: it answers for nothing before, and gets no more to spend than
+    /// was left, or two clients taking turns would each bring a burst.
+    pub(crate) fn hand_over(&mut self, to: [f32; 3], now: impl Into<Moment>) {
+        let (reach, rise) = (self.reach, self.rise);
+        self.place(to, now);
+        (self.reach, self.rise) = (reach, rise);
+    }
+
     /// Something threw the body at up to `speed` m/s: it may keep that speed for a moment, fading out.
-    pub(crate) fn kick(&mut self, speed: f32, now: Instant) {
+    pub(crate) fn kick(&mut self, speed: f32, now: impl Into<Moment>) {
+        let now = now.into().game;
         if speed > self.carry_at(now) {
             self.carry = speed;
             self.carry_from = now;
@@ -186,7 +206,9 @@ impl MoveCheck {
     /// The server threw the body at `speed` m/s, and its client applied that at some moment from `earliest` to `latest`.
     /// Whenever that was, the body may take the path of such a throw for `CARRY_FADE` (a body in the air hardly slows),
     /// no faster than the throw, and a frame may show all of it at once: the frames between may have been lost.
-    pub(crate) fn throw(&mut self, speed: f32, earliest: Instant, latest: Instant, now: Instant) {
+    /// `earliest` and `latest` are on the game clock of `now`.
+    pub(crate) fn throw(&mut self, speed: f32, earliest: Instant, latest: Instant, now: impl Into<Moment>) {
+        let Moment { game: now, fastest, .. } = now.into();
         // Once none runs, what came before is over and leaves nothing to this one.
         if self.throws.iter().flatten().all(|t| now > t.until) {
             (self.throws, self.thrown, self.throw_bank) = ([None; THROW_SLOTS], 0.0, 0.0);
@@ -208,7 +230,7 @@ impl MoveCheck {
             .expect("slots");
         self.throws[slot] = Some(throw);
         // It sets the speed: what an earlier one may still have run until now is on the path, not in the bank.
-        self.throw_bank = speed * THROW_JITTER.as_secs_f32();
+        self.throw_bank = speed * jitter_secs(fastest);
     }
 
     // The fastest throw the body may have had over all of `from..to`, m/s.
@@ -248,22 +270,22 @@ impl MoveCheck {
             .flatten()
             .map(|t| t.speed * CARRY_FADE.as_secs_f32())
             .sum();
-        (self.throw_bank + self.thrown_path(self.at, now))
+        (self.throw_bank + self.thrown_path(self.at.game, now))
             .min(paths - self.thrown)
             .max(0.0)
     }
 
     // What a frame at `now` may leave of its room for the next: the jitter of the speed the body may have from now on.
     // A frame after which the body is known to be on a slower throw leaves nothing of the faster one.
-    fn throw_jitter(&self, now: Instant) -> f32 {
+    fn throw_jitter(&self, now: Moment) -> f32 {
         let speed = self
             .throws
             .iter()
             .flatten()
-            .filter(|t| t.since <= now && now < t.until)
+            .filter(|t| t.since <= now.game && now.game < t.until)
             .map(|t| t.speed)
             .fold(0.0, f32::max);
-        speed * THROW_JITTER.as_secs_f32()
+        speed * jitter_secs(now.fastest)
     }
 
     // How long ago the inherited speed came, s: a stall before it gains nothing from it.
@@ -296,12 +318,25 @@ impl MoveCheck {
         }
     }
 
+    // The game time since the last frame that counts: all of it, up to a stall of `STALL_MAX` in real time.
+    fn credited(&self, now: Moment) -> Duration {
+        let real = now.real.saturating_duration_since(self.at.real);
+        let game = now.game.saturating_duration_since(self.at.game);
+        if real <= STALL_MAX {
+            game
+        } else {
+            STALL_MAX.mul_f64(game.as_secs_f64() / real.as_secs_f64())
+        }
+    }
+
     /// True if `claim` fits what the body may do on its own, without what it stands on.
-    pub(crate) fn fits(&self, claim: [f32; 3], limits: &MoveLimits, now: Instant) -> bool {
+    pub(crate) fn fits(&self, claim: [f32; 3], limits: &MoveLimits, now: impl Into<Moment>) -> bool {
         if self.warp.is_some() {
             return true;
         }
-        let dt = now.saturating_duration_since(self.at).min(STALL_MAX).as_secs_f32();
+        let now = now.into();
+        let dt = self.credited(now).as_secs_f32();
+        let now = now.game;
         let carried = dt.min(self.carry_age(now)) * self.carry_at(now);
         // A body just put somewhere has its whole burst, as `step` takes it.
         let (reach, rise) = if self.reach.is_finite() {
@@ -331,11 +366,13 @@ impl MoveCheck {
         standing: bool,
         limits: &MoveLimits,
         carrier: f32,
-        now: Instant,
+        now: impl Into<Moment>,
     ) -> Moved {
+        let at = now.into();
+        let now = at.game;
         if let Some(Warp { to, deadline, .. }) = self.warp {
             if self.lands(claim, standing) {
-                self.place(claim, now);
+                self.place(claim, at);
                 return Moved {
                     pos: claim,
                     overrun: 0.0,
@@ -343,7 +380,7 @@ impl MoveCheck {
                     jump: 0.0,
                 };
             }
-            if deadline.is_none_or(|d| now < d) {
+            if deadline.is_none_or(|d| at.real < d) {
                 return Moved {
                     pos: to,
                     overrun: 0.0,
@@ -357,13 +394,13 @@ impl MoveCheck {
         if !self.reach.is_finite() {
             (self.reach, self.rise) = (limits.burst, limits.rise_burst);
         }
-        let elapsed = now.saturating_duration_since(self.at);
+        let elapsed = self.credited(at);
         let carry = self.carry_at(now);
         let extra = carry + carrier;
         if elapsed > STALL_MIN {
-            self.stall_until = now + elapsed.min(STALL_MAX);
+            self.stall_until = now + elapsed;
         }
-        let credited = elapsed.min(STALL_MAX).as_secs_f32();
+        let credited = elapsed.as_secs_f32();
         let carried = credited.min(CARRIER_CREDIT.as_secs_f32()) * carrier;
         let thrown = credited.min(self.carry_age(now)) * carry;
         self.reach += credited * limits.speed + thrown + carried;
@@ -372,7 +409,7 @@ impl MoveCheck {
             self.reach = self.reach.min(limits.burst);
             self.rise = self.rise.min(limits.rise_burst);
         } else {
-            let most = STALL_MAX.as_secs_f32();
+            let most = STALL_MAX.as_secs_f32().max(credited);
             self.reach = self.reach.min(limits.burst + most * (limits.speed + extra));
             self.rise = self.rise.min(limits.rise_burst + most * (limits.rise_speed + extra));
         }
@@ -390,8 +427,8 @@ impl MoveCheck {
         self.reach += thrown_far;
         self.rise += thrown_up;
         self.thrown += spent;
-        self.throw_bank = (room - spent).max(0.0).min(self.throw_jitter(now));
-        self.at = now;
+        self.throw_bank = (room - spent).max(0.0).min(self.throw_jitter(at));
+        self.at = at;
 
         let overrun = (dist - self.reach).max(0.0);
         if overrun > 0.0 {
@@ -425,6 +462,11 @@ impl MoveCheck {
             jump,
         }
     }
+}
+
+// The jitter of the network in game time: a faster game goes further in it.
+fn jitter_secs(fastest: f32) -> f32 {
+    THROW_JITTER.as_secs_f32() * fastest.max(GAME_SPEED)
 }
 
 fn horizontal(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -918,6 +960,18 @@ mod tests {
         // 10 s at 10 m/s, and the burst is spent at the start.
         assert!(last.pos[0] <= 10.0 * 10.0 + FOOT.burst, "{}", last.pos[0]);
         assert!(last.overrun > 100.0, "{}", last.overrun);
+    }
+
+    #[test]
+    fn clients_that_take_turns_with_a_body_get_one_burst_between_them() {
+        let base = Instant::now();
+        let mut c = MoveCheck::new([0.0; 3], base);
+        for i in 1..=20 {
+            let now = at(base, i * 500);
+            c.hand_over(c.pos(), now);
+            c.step([1000.0, 0.0, 0.0], true, &FOOT, 0.0, at(base, i * 500 + 16));
+        }
+        assert!(c.pos()[0] <= 10.0 * 10.0 + FOOT.burst, "{}", c.pos()[0]);
     }
 
     #[test]

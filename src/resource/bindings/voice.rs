@@ -19,8 +19,8 @@ pub(super) fn install(
         "create_voice_channel",
         lua.create_function(move |lua, t: Table| {
             let name: String = t.get("name")?;
-            let nearby: Option<bool> = t.get("nearby")?;
-            let anyone_speaks: Option<bool> = t.get("anyone_speaks")?;
+            let nearby = crate::resource::args::opt_flag(&t, "nearby")?;
+            let anyone_speaks = crate::resource::args::opt_flag(&t, "anyone_speaks")?;
             let sound = match t.get::<Option<String>>("sound")?.as_deref() {
                 None | Some("normal") => ChannelSound::Normal,
                 Some("radio") => ChannelSound::Radio,

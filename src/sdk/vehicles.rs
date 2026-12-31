@@ -7,7 +7,8 @@ use crate::protocol::pos_in_world;
 use crate::protocol::{
     HANDLING_ABS, HANDLING_DRIVE_TYPE, HANDLING_HANDBRAKE_REAR_WHEEL_STEER, HANDLING_PROPERTIES,
     HANDLING_STEER_REAR_WHEELS, MAX_VEHICLE_DIRT, MAX_VEHICLE_NITRO, TRAIN_TRACKS, VEHICLE_COMPONENT_SLOTS,
-    VEHICLE_MAX_COLOR, VEHICLE_MAX_RAIL, VEHICLE_PLATE_LEN, VehicleDamageStatus, handling_value_ok, plate_is_valid,
+    VEHICLE_MAX_COLOR, VEHICLE_MAX_RAIL, VEHICLE_PLATE_LEN, VehicleDamageStatus, gravity_vector_ok, handling_value_ok,
+    plate_is_valid,
 };
 use crate::protocol::{
     VEHICLE_FULL_HEALTH, VEHICLE_GEAR_UP, VEHICLE_MAX_DOOR_STATE, VEHICLE_MAX_PANEL_STATE, VEHICLE_MAX_TURRET_PITCH,
@@ -100,6 +101,8 @@ pub struct VehicleView {
     pub lifter: Option<VehicleId>,
     /// The dirt level every copy holds, 0 ..= `MAX_VEHICLE_DIRT`.
     pub dirt: u8,
+    /// Its own gravity (ADR 0143), None while it falls by its world's.
+    pub gravity: Option<[f32; 3]>,
     /// Its tuning: the part of each kind (index = kind, 0 = none), paintjob, number plate (None = the game's own),
     /// taxi light and nitro charges left (0 without nitro).
     pub components: [u16; VEHICLE_COMPONENT_SLOTS],
@@ -753,6 +756,21 @@ impl ServerApi<'_> {
         self.edit_vehicle(vehicle, VehicleEdit::DamageProof(proof))
     }
 
+    /// Gives `vehicle` a gravity of its own (ADR 0143): the vector it falls by, in the units of `set_world_gravity` and
+    /// pointing where it pulls (`[0.0, 0.0, -DEFAULT_GRAVITY]` is the game's own), no longer than `MAX_GRAVITY`; None
+    /// makes it follow the gravity of its world again. Every copy falls by it whoever controls the vehicle. A respawn and
+    /// a model change keep it; not on a train (`VehicleIsTrain`), and a wreck only respawns (`VehicleWrecked`).
+    pub fn set_vehicle_gravity(
+        &mut self,
+        vehicle: VehicleId,
+        gravity: Option<[f32; 3]>,
+    ) -> Result<Vec<Send>, ApiError> {
+        if gravity.is_some_and(|g| !gravity_vector_ok(g)) {
+            return Err(ApiError::InvalidPhysics("gravity (finite, no longer than 0.1)"));
+        }
+        self.edit_vehicle(vehicle, VehicleEdit::Gravity(gravity))
+    }
+
     /// Puts the landing gear of `vehicle` down or up on every copy, its pilot's too: each copy moves it from where it
     /// stands, as the gear key does, and the pilot may move it again. Only a plane whose gear retracts
     /// (`VehicleNoLandingGear`); a respawn puts it down, a wreck only respawns (`VehicleWrecked`).
@@ -1057,6 +1075,7 @@ impl ServerApi<'_> {
             colors: v.colors,
             variant: v.variant,
             dirt: v.dirt,
+            gravity: v.gravity,
             scope: v.scope,
             health: v.health,
             wrecked: v.wrecked,

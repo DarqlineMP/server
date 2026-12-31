@@ -12,8 +12,10 @@ mod world;
 
 pub(crate) use elements::{
     LuaBlip, LuaBuildingRemoval, LuaCheckpoint, LuaColshape, LuaGangZone, LuaLabel, LuaMarker, LuaSeaLevel,
-    LuaWorldGravity, LuaWorldMarker, blip_arg, building_removal_arg, checkpoint_arg, colshape_arg, gang_zone_arg,
-    label_arg, marker_arg, sea_level_arg, world_gravity_arg, world_marker_arg,
+    LuaTrafficLights, LuaWorldCeilings, LuaWorldGameSpeed, LuaWorldGravity, LuaWorldMarker, LuaWorldProperties,
+    blip_arg, building_removal_arg, checkpoint_arg, colshape_arg, gang_zone_arg, label_arg, marker_arg, sea_level_arg,
+    traffic_lights_arg, world_ceilings_arg, world_game_speed_arg, world_gravity_arg, world_marker_arg,
+    world_properties_arg,
 };
 pub(crate) use players::{LuaPlayer, LuaTeam, PLAYER_TWINS, PlayerArg, chat_recipients, player_arg, team_arg};
 pub(crate) use server::{LuaAuthRequest, LuaPending};

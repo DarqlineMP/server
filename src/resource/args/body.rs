@@ -97,13 +97,13 @@ pub(crate) fn parse_animation(t: &Table) -> mlua::Result<(String, String, Animat
         req::<String>(t, "name")?,
         AnimationParams {
             delta: opt::<f32>(t, "delta", 1.0)?,
-            looped: opt::<bool>(t, "looped", true)?,
-            lock_x: opt::<bool>(t, "lock_x", false)?,
-            lock_y: opt::<bool>(t, "lock_y", false)?,
-            freeze: opt::<bool>(t, "freeze", false)?,
+            looped: super::opt_flag(t, "looped")?.unwrap_or(true),
+            lock_x: super::opt_flag(t, "lock_x")?.unwrap_or(false),
+            lock_y: super::opt_flag(t, "lock_y")?.unwrap_or(false),
+            freeze: super::opt_flag(t, "freeze")?.unwrap_or(false),
             time_ms: opt::<u32>(t, "time_ms", 0)?,
-            interruptable: opt::<bool>(t, "interruptable", true)?,
-            retain_state: opt::<bool>(t, "retain_state", false)?,
+            interruptable: super::opt_flag(t, "interruptable")?.unwrap_or(true),
+            retain_state: super::opt_flag(t, "retain_state")?.unwrap_or(false),
         },
     ))
 }

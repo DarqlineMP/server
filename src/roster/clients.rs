@@ -202,7 +202,12 @@ impl Client {
         self.reliable.rtt().unwrap_or(UNMEASURED_RTT).min(HIT_SETTLE_MAX_RTT) * 2 + DEATH_REPORT_WAIT
     }
 
-    /// `PlayerState::check_movement` with the water the client may show.
+    /// Takes the game speeds the client may run at now (ADR 0139).
+    pub(super) fn note_game_speed(&mut self, now: Instant) {
+        self.player.note_game_speed(self.shown_elements.game_speed(now), now);
+    }
+
+    /// `PlayerState::check_movement` with the water and the world properties the client may run.
     pub(crate) fn check_movement(
         &mut self,
         frame: &mut Frame,
@@ -210,6 +215,9 @@ impl Client {
         carrier: f32,
         now: Instant,
     ) -> Option<(SuspicionClass, f32, f32)> {
+        self.note_game_speed(now);
+        self.player
+            .note_world_properties(self.shown_elements.world_properties(now), now);
         let seas = self.shown_elements.sea_levels(SeaWitness::Frame, now);
         self.player.check_movement(frame, seat, carrier, seas, now)
     }

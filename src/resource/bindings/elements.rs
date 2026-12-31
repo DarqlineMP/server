@@ -1,7 +1,7 @@
 //! `dlmp` bindings: labels, blips, markers, gang zones, checkpoints and colshapes.
 
 use super::*;
-use crate::sdk::WorldGravityId;
+use crate::sdk::{TrafficLightsId, WorldCeilingsId, WorldGameSpeedId, WorldGravityId, WorldPropertiesId};
 
 pub(super) fn install(
     lua: &Lua,
@@ -221,6 +221,184 @@ pub(super) fn install(
         "reset_world_gravity",
         lua.create_function(move |lua, g: AnyUserData| {
             destroy_owned(lua, &ctx, &reg, handles::world_gravity_arg(&g)?)
+        })?,
+    )?;
+
+    // dlmp.set_world_game_speed({speed, virtual_world?, interior?}) -> world_game_speed | nil, err;
+    // dlmp.reset_world_game_speed(world_game_speed) gives the scope the speed set before it, or the game's own. Owned like the
+    // rest: stop resets. A resource holds one speed per scope (ADR 0092): a new call gives its own a new value and
+    // returns its handle.
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "set_world_game_speed",
+        lua.create_function(move |lua, t: Table| {
+            let params = args::parse_world_game_speed(&t)?;
+            let own: Vec<WorldGameSpeedId> = reg
+                .borrow()
+                .owned
+                .of(id)
+                .into_iter()
+                .filter_map(WorldGameSpeedId::of)
+                .collect();
+            let result = dispatch::access_deferred(&ctx, |api, sends| {
+                let mine = own
+                    .into_iter()
+                    .find(|&g| api.world_game_speed_scope(g) == Some(params.scope));
+                let (gid, v) = match mine {
+                    Some(g) => (g, api.replace_world_game_speed(g, params.speed)),
+                    None => match api.set_world_game_speed(params) {
+                        Ok((g, v)) => (g, Ok(v)),
+                        Err(e) => return Err(e.to_string()),
+                    },
+                };
+                sends.extend(v.map_err(|e| e.to_string())?);
+                Ok(gid)
+            })?;
+            created(lua, &reg, id, result, |gid| LuaWorldGameSpeed { id: gid })
+        })?,
+    )?;
+
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "reset_world_game_speed",
+        lua.create_function(move |lua, g: AnyUserData| {
+            destroy_owned(lua, &ctx, &reg, handles::world_game_speed_arg(&g)?)
+        })?,
+    )?;
+
+    // dlmp.set_traffic_lights({cycle} | {north_south, east_west}, virtual_world?, interior?) -> traffic_lights | nil, err;
+    // dlmp.reset_traffic_lights(traffic_lights) gives the scope the lights set before them, or the server's cycle. Owned
+    // and replaced as a game speed is.
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "set_traffic_lights",
+        lua.create_function(move |lua, t: Table| {
+            let (setting, scope) = args::parse_traffic_lights(&t)?;
+            let own: Vec<TrafficLightsId> = reg
+                .borrow()
+                .owned
+                .of(id)
+                .into_iter()
+                .filter_map(TrafficLightsId::of)
+                .collect();
+            let result = dispatch::access_deferred(&ctx, |api, sends| {
+                let mine = own.into_iter().find(|&l| api.traffic_lights_scope(l) == Some(scope));
+                let (lights, v) = match mine {
+                    Some(l) => (l, api.replace_traffic_lights(l, setting)),
+                    None => match api.set_traffic_lights(setting, scope) {
+                        Ok((l, v)) => (l, Ok(v)),
+                        Err(e) => return Err(e.to_string()),
+                    },
+                };
+                sends.extend(v.map_err(|e| e.to_string())?);
+                Ok(lights)
+            })?;
+            created(lua, &reg, id, result, |lights| LuaTrafficLights { id: lights })
+        })?,
+    )?;
+
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "reset_traffic_lights",
+        lua.create_function(move |lua, l: AnyUserData| {
+            destroy_owned(lua, &ctx, &reg, handles::traffic_lights_arg(&l)?)
+        })?,
+    )?;
+
+    // dlmp.traffic_lights({virtual_world?, interior?}?) -> what they show at this step.
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "traffic_lights",
+        lua.create_function(move |lua, t: Option<Table>| {
+            let scope = t.as_ref().map(args::parse_scope).transpose()?.unwrap_or_default();
+            let view = dispatch::read(&ctx, |api| api.traffic_lights(scope))?;
+            args::traffic_lights_table(lua, &view)
+        })?,
+    )?;
+
+    // dlmp.set_world_properties({cars_on_water?, flying_cars?, high_bunny_hop?, high_jump?, virtual_world?, interior?}) ->
+    // world_properties | nil, err; dlmp.reset_world_properties(world_properties) gives the scope the properties set before
+    // them, or none. Owned and held one a scope, as a world gravity is.
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "set_world_properties",
+        lua.create_function(move |lua, t: Table| {
+            let params = args::parse_world_properties(&t)?;
+            let own: Vec<WorldPropertiesId> = reg
+                .borrow()
+                .owned
+                .of(id)
+                .into_iter()
+                .filter_map(WorldPropertiesId::of)
+                .collect();
+            let result = dispatch::access_deferred(&ctx, |api, sends| {
+                let mine = own
+                    .into_iter()
+                    .find(|&p| api.world_properties_scope(p) == Some(params.scope));
+                let set = match mine {
+                    Some(p) => api.replace_world_properties(p, params.properties).map(|v| (p, v)),
+                    None => api.set_world_properties(params),
+                };
+                let (pid, v) = set.map_err(|e| e.to_string())?;
+                sends.extend(v);
+                Ok(pid)
+            })?;
+            created(lua, &reg, id, result, |pid| LuaWorldProperties { id: pid })
+        })?,
+    )?;
+
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "reset_world_properties",
+        lua.create_function(move |lua, p: AnyUserData| {
+            destroy_owned(lua, &ctx, &reg, handles::world_properties_arg(&p)?)
+        })?,
+    )?;
+
+    // dlmp.set_world_ceilings({jetpack?, aircraft?, virtual_world?, interior?}) -> world_ceilings | nil, err;
+    // dlmp.reset_world_ceilings(world_ceilings) gives the scope the ceilings set before them, or the game's own. Owned
+    // and held one a scope, as a world gravity is.
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "set_world_ceilings",
+        lua.create_function(move |lua, t: Table| {
+            let params = args::parse_world_ceilings(&t)?;
+            let own: Vec<WorldCeilingsId> = reg
+                .borrow()
+                .owned
+                .of(id)
+                .into_iter()
+                .filter_map(WorldCeilingsId::of)
+                .collect();
+            let result = dispatch::access_deferred(&ctx, |api, sends| {
+                let mine = own
+                    .into_iter()
+                    .find(|&c| api.world_ceilings_scope(c) == Some(params.scope));
+                let set = match mine {
+                    Some(c) => api.replace_world_ceilings(c, params.ceilings).map(|v| (c, v)),
+                    None => api.set_world_ceilings(params),
+                };
+                let (cid, v) = set.map_err(|e| e.to_string())?;
+                sends.extend(v);
+                Ok(cid)
+            })?;
+            created(lua, &reg, id, result, |cid| LuaWorldCeilings { id: cid })
+        })?,
+    )?;
+
+    let ctx = dispatch.clone();
+    let reg = registries.clone();
+    dlmp.set(
+        "reset_world_ceilings",
+        lua.create_function(move |lua, c: AnyUserData| {
+            destroy_owned(lua, &ctx, &reg, handles::world_ceilings_arg(&c)?)
         })?,
     )?;
 

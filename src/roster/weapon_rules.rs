@@ -1,7 +1,7 @@
 //! Weapon policy of the gamemode: allowed weapons, weapon properties, damage multipliers and drive-by pace.
 
 use super::*;
-use crate::protocol::{DAMAGE_MULTIPLIER_COUNT, GAME_DAMAGE_MULTIPLIER};
+use crate::protocol::{DAMAGE_MULTIPLIER_COUNT, GAME_DAMAGE_MULTIPLIER, GLITCH_FAST_FIRE, WEAPON_PROPERTY_CLIP};
 
 // How long a shot fired at a replaced weapon properties revision is still checked by it: the change reaches and applies
 // on every connected client well within this, and a shot in flight lands within it. Past it the shot is dropped.
@@ -10,7 +10,127 @@ pub(crate) const WEAPON_PROPERTY_REV_GRACE: Duration = Duration::from_secs(5);
 // Most replaced revisions kept; a burst of changes past it drops the oldest early.
 pub(super) const MAX_WEAPON_PROPERTY_HISTORY: usize = 1024;
 
+// How long after fast fire was forbidden a shot may still come at its pace: fired before the client heard of it.
+pub(crate) const GLITCH_CHANGE_GRACE: Duration = Duration::from_secs(5);
+
+/// Why a forced reload was refused.
+pub(crate) enum ReloadError {
+    PlayerNotFound,
+    PlayerNotSpawned,
+    PlayerNotAlive,
+    PlayerInVehicle,
+    /// The held weapon takes no reload, its clip is full or it has no ammo outside it.
+    NothingToReload,
+    QueueFull,
+}
+
 impl Roster {
+    /// The weapon glitches the gamemode allows (`GLITCH_*` bits), none by default.
+    pub(crate) fn glitches(&self) -> u8 {
+        self.glitches
+    }
+
+    /// Allows or forbids `glitch` (one `GLITCH_*` bit) and tells everyone; no change sends nothing.
+    pub(crate) fn set_glitch_allowed(&mut self, glitch: u8, allowed: bool) -> Vec<Send> {
+        let next = if allowed {
+            self.glitches | glitch
+        } else {
+            self.glitches & !glitch
+        };
+        if next == self.glitches {
+            return Vec::new();
+        }
+        self.glitches = next;
+        if glitch == GLITCH_FAST_FIRE {
+            self.fast_fire_forbidden_at = (!allowed).then_some(self.now);
+        }
+        let now = self.now;
+        self.clients
+            .iter_mut()
+            .filter_map(|(&addr, c)| {
+                // Critical: a client that missed it fires at a pace the server refuses.
+                let pkt = c.reliable.enqueue_critical(now, |event_id| Outbound::WeaponGlitches {
+                    event_id,
+                    allowed: next,
+                })?;
+                Some(Send::one(addr, pkt))
+            })
+            .collect()
+    }
+
+    /// `WeaponGlitches` for one player after its connect, None while every glitch is forbidden: a fresh connection starts
+    /// there.
+    pub(crate) fn send_connect_glitches(&mut self, id: u32) -> Option<Send> {
+        let (now, allowed) = (self.now, self.glitches);
+        if allowed == 0 {
+            return None;
+        }
+        let (&addr, c) = self.clients.entry_by_id_mut(id)?;
+        let pkt = c
+            .reliable
+            .enqueue_critical(now, |event_id| Outbound::WeaponGlitches { event_id, allowed })?;
+        Some(Send::one(addr, pkt))
+    }
+
+    /// Whether a shot arriving now may have been fired with fast fire allowed.
+    fn fast_fire_admitted(&self) -> bool {
+        self.glitches & GLITCH_FAST_FIRE != 0
+            || self
+                .fast_fire_forbidden_at
+                .is_some_and(|at| self.now.duration_since(at) < GLITCH_CHANGE_GRACE)
+    }
+
+    /// The time between two shots of `weapon` at the on-foot pace that the player at `addr` holds on average, fired at weapon
+    /// properties revision `rev`: the game's own as the mode changed it (`interval_scale`), or with fast
+    /// fire that of a cut fire animation. None for a weapon without properties.
+    pub(crate) fn shot_pace(&self, addr: SocketAddr, weapon: u32, rev: u16, interval_scale: f32) -> Option<Duration> {
+        let shooter = &self.clients.get(&addr)?.player;
+        let tier = shooter.weapon_tier(weapon);
+        let whole = weapons::game_fire_interval(weapon, tier)?.mul_f32(interval_scale);
+        // A crouch cuts the animation of a shooter on foot only.
+        if !self.fast_fire_admitted() || self.vehicle_seat_of(shooter.id).is_some() {
+            return Some(whole);
+        }
+        let cut = self
+            .weapon_properties_at(rev, self.now)
+            .and_then(|table| table.cut_fire_interval(weapon, tier));
+        Some(cut.map_or(whole, |cut| cut.min(whole)))
+    }
+
+    /// Makes a player on foot reload the weapon it holds: `ReloadWeapon` to its client, whose frames then show the reload.
+    pub(crate) fn reload_weapon(&mut self, id: u32) -> Result<Send, ReloadError> {
+        let now = self.now;
+        let seated = self.vehicle_seat_of(id).is_some();
+        let (&addr, c) = self.clients.entry_by_id_mut(id).ok_or(ReloadError::PlayerNotFound)?;
+        if !c.player.is_spawned() {
+            return Err(ReloadError::PlayerNotSpawned);
+        }
+        if !c.player.is_alive() {
+            return Err(ReloadError::PlayerNotAlive);
+        }
+        if seated {
+            return Err(ReloadError::PlayerInVehicle);
+        }
+        let weapon = c.player.armed_weapon;
+        let clip = self
+            .weapon_properties
+            .get(weapon, c.player.weapon_tier(weapon))
+            .map_or(0, |values| values[WEAPON_PROPERTY_CLIP] as u32);
+        if c.player
+            .held_slot(weapon)
+            .is_none_or(|w| w.clip_ammo >= clip.min(w.total_ammo))
+        {
+            return Err(ReloadError::NothingToReload);
+        }
+        c.reliable
+            .enqueue(now, |event_id| Outbound::ReloadWeapon {
+                event_id,
+                weapon_type: weapon,
+            })
+            .map(|pkt| Send::one(addr, pkt))
+            .ok_or(ReloadError::QueueFull)
+    }
+
     /// Whether the gamemode allows `weapon` (every weapon by default).
     pub(crate) fn weapon_allowed(&self, weapon: u32) -> bool {
         weapons::allowed_by(self.disallowed_weapons, weapon)

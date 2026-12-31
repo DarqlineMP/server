@@ -1,5 +1,5 @@
 //! World elements: 3D labels, map blips, objective markers, world markers, gang zones, removals of the game's buildings,
-//! sea levels, per-player checkpoints and the colshapes a client is shown. The server owns them; a client gets what is visible to it and draws or applies
+//! sea levels, gravities, world properties, flight ceilings, game speeds, traffic lights, per-player checkpoints and the colshapes a client is shown. The server owns them; a client gets what is visible to it and draws or applies
 //! that. See docs/protocol/world.md §Label3D.
 
 use std::collections::{HashMap, HashSet};
@@ -9,18 +9,21 @@ use std::time::{Duration, Instant};
 use tracing::warn;
 
 use crate::colshapes::ShownColshape;
+use crate::entrances::Entrances;
 use crate::footprints::{Footprint, Footprints, Kind};
+use crate::game_clock::GameSpeed;
 use crate::grid::Placed;
 use crate::id_hash::{IdMap, IdSet};
 use crate::player_set::PlayerSet;
 use crate::protocol::pos_in_world;
 use crate::protocol::{
     ATTACH_NONE, ATTACH_PLAYER, ATTACH_VEHICLE, BLIP_PULSE, BLIP_SHORT_RANGE, BUILDING_ANY_MODEL, CHECKPOINT_AIR,
-    CHECKPOINT_AIR_FINISH, COLSHAPE_PART_POINTS, DEFAULT_GRAVITY, LABEL_TEXT_LEN, MARKER_TEXT_LEN, Outbound,
-    WORLD_MARKER_CORONA, WORLD_MARKER_CYLINDER,
+    CHECKPOINT_AIR_FINISH, COLSHAPE_PART_POINTS, Ceilings, DEFAULT_GRAVITY, GAME_SPEED, LABEL_TEXT_LEN,
+    MARKER_TEXT_LEN, Outbound, TrafficLights, WORLD_MARKER_CORONA, WORLD_MARKER_CYLINDER,
 };
 use crate::reliable::{ReliableEndpoint, bundles_for};
 use crate::send::Send;
+use crate::traffic_lights::{TrafficLightsView, phase_ms, runs_on_phase, stopped_at, view_at};
 use crate::world_scope::WorldScope;
 
 /// Elements of one family alive at once: an upper bound on what every reconcile walks.
@@ -29,7 +32,7 @@ pub(crate) const MAX_ELEMENTS: usize = 4096;
 pub(crate) const MAX_BUILDING_REMOVALS: usize = 1024;
 /// Sea levels alive at once (ADR 0072): far more than world scopes a gamemode floods.
 pub(crate) const MAX_SEA_LEVELS: usize = 256;
-// How late a frame its client sent under a sea level or world gravity may come after the ack of the next: a client
+// How late a frame its client sent under a sea level, world gravity, world properties or ceilings may come after the ack of the next: a client
 // applies one at its next frame, and frames do not wait on one another.
 const FRAME_LATENESS: Duration = Duration::from_secs(1);
 // Sea levels sent to one client and not yet replaced for every check. At the bound the next waits until its client
@@ -37,9 +40,17 @@ const FRAME_LATENESS: Duration = Duration::from_secs(1);
 const MAX_UNSETTLED_SEAS: usize = 32;
 /// World gravities alive at once (ADR 0093), as many as sea levels.
 pub(crate) const MAX_WORLD_GRAVITIES: usize = 256;
-// World gravities sent to one client whose ack is not a frame window old. At the bound the next waits: the client
-// applies only the latest anyway.
-const MAX_UNSETTLED_GRAVITIES: usize = 32;
+/// Sets of world properties alive at once (ADR 0137), as many as gravities.
+pub(crate) const MAX_WORLD_PROPERTIES: usize = 256;
+/// Settings of traffic lights alive at once (ADR 0142), as many as gravities.
+pub(crate) const MAX_TRAFFIC_LIGHTS: usize = 256;
+/// Sets of flight ceilings alive at once (ADR 0138), as many as gravities.
+pub(crate) const MAX_WORLD_CEILINGS: usize = 256;
+/// World game speeds alive at once (ADR 0139), as many as gravities.
+pub(crate) const MAX_WORLD_GAME_SPEEDS: usize = 256;
+// World gravities, sets of world properties or of ceilings sent to one client whose ack is not a frame window old. At the bound the
+// next waits: the client applies only the latest anyway.
+const MAX_UNSETTLED: usize = 32;
 /// Checkpoints of one player, well within what a client draws.
 pub(crate) const MAX_CHECKPOINTS_PER_PLAYER: usize = 16;
 // Shown to one player at once, nearest first: what a client draws and its map stays readable with.
@@ -293,11 +304,42 @@ struct SeaLevel {
     scope: WorldScope,
 }
 
-// A gravity set for a scope; the latest one set for a scope is its gravity.
-struct WorldGravity {
+// The values of one kind that resources set for world scopes by calls (ADR 0092), oldest first: the latest one set for a
+// scope applies there.
+struct ScopeValues<T> {
+    set: Vec<ScopeValue<T>>,
+}
+
+struct ScopeValue<T> {
     id: u32,
-    gravity: f32,
+    value: T,
     scope: WorldScope,
+}
+
+impl<T: Copy> ScopeValues<T> {
+    fn remove(&mut self, id: u32) -> bool {
+        let before = self.set.len();
+        self.set.retain(|v| v.id != id);
+        self.set.len() != before
+    }
+
+    // Gives `id` a new value, as the latest set for its scope; false if there is none.
+    fn replace(&mut self, id: u32, value: T) -> bool {
+        let Some(i) = self.set.iter().position(|v| v.id == id) else {
+            return false;
+        };
+        let held = self.set.remove(i);
+        self.set.push(ScopeValue { value, ..held });
+        true
+    }
+
+    fn scope_of(&self, id: u32) -> Option<WorldScope> {
+        self.set.iter().find(|v| v.id == id).map(|v| v.scope)
+    }
+
+    fn of(&self, scope: WorldScope) -> Option<T> {
+        self.set.iter().rev().find(|v| v.scope == scope).map(|v| v.value)
+    }
 }
 
 struct Checkpoint {
@@ -398,24 +440,92 @@ pub(crate) struct Shown {
     sea_applied: Option<f32>,
     // The sea levels sent since, oldest first, which it may have applied.
     seas_sent: Vec<SentSea>,
-    // The world gravity its client has applied for sure, None for the game's own, and those sent since, oldest first.
-    gravity_applied: Option<f32>,
-    gravities_sent: Vec<SentGravity>,
+    // The world gravity its client runs, None for the game's own.
+    gravity: Delivery<Option<f32>>,
+    // The world properties its client runs (`WORLD_PROPERTY_*` bits).
+    properties: Delivery<u8>,
+    // The flight ceilings its client runs.
+    ceilings: Delivery<Ceilings>,
+    // The world game speed its client runs at; None is the game's own.
+    game_speed: Delivery<Option<f32>>,
+    // The traffic lights sent to its client last; None while they are owed: before the first, and once the queue had no
+    // room to tell the phase again.
+    traffic_lights: Option<TrafficLights>,
     // A zone or form was marked stale since the last reconcile, which sends it again.
     resend: bool,
 }
 
-struct SentGravity {
-    gravity: Option<f32>,
+// A value of its world scope as one client runs it: the one it has applied for sure, and those sent since, oldest
+// first, any of which its frames may show.
+#[derive(Default)]
+struct Delivery<T> {
+    applied: T,
+    sent: Vec<Sent<T>>,
+}
+
+struct Sent<T> {
+    value: T,
     event_id: u32,
     acked: Option<Instant>,
 }
 
-impl SentGravity {
-    // Whether every frame its client sent before it applied this gravity has come by `now`.
+impl<T> Sent<T> {
+    // Whether every frame its client sent before it applied this value has come by `now`.
     fn replaces_earlier(&self, now: Instant) -> bool {
         self.acked
             .is_some_and(|t| now.saturating_duration_since(t) >= FRAME_LATENESS)
+    }
+}
+
+impl<T: Copy + PartialEq> Delivery<T> {
+    // What a frame the server takes at `now` may have been sent under: the last value whose ack is a frame window old,
+    // then each sent since. A change the server has not sent yet is not among them.
+    fn known(&self, now: Instant) -> impl Iterator<Item = T> + '_ {
+        let (applied, sent) = match self.sent.iter().rposition(|s| s.replaces_earlier(now)) {
+            Some(i) => (None, &self.sent[i..]),
+            None => (Some(self.applied), &self.sent[..]),
+        };
+        applied.into_iter().chain(sent.iter().map(|s| s.value))
+    }
+
+    fn note_acks(&mut self, acked: impl Fn(u32) -> bool, now: Instant) {
+        for s in self.sent.iter_mut().filter(|s| s.acked.is_none()) {
+            if acked(s.event_id) {
+                s.acked = Some(now);
+            }
+        }
+        self.settle(now);
+    }
+
+    // Forgets the values a later one replaced for every frame.
+    fn settle(&mut self, now: Instant) {
+        if let Some(i) = self.sent.iter().rposition(|s| s.replaces_earlier(now)) {
+            self.applied = self.sent[i].value;
+            self.sent.drain(..=i);
+        }
+    }
+
+    // The value sent last, or the one applied.
+    fn latest(&self) -> T {
+        self.sent.last().map_or(self.applied, |s| s.value)
+    }
+
+    // Whether its client runs `value` for sure and waits for no other.
+    fn settled_with(&self, value: T) -> bool {
+        self.sent.is_empty() && self.applied == value
+    }
+
+    // Whether `value` is to be sent now.
+    fn wants(&self, value: T) -> bool {
+        self.latest() != value && self.sent.len() < MAX_UNSETTLED
+    }
+
+    fn note_sent(&mut self, value: T, event_id: u32) {
+        self.sent.push(Sent {
+            value,
+            event_id,
+            acked: None,
+        });
     }
 }
 
@@ -516,48 +626,68 @@ impl Shown {
         self.seas_sent.last().map_or(self.sea_applied, |s| s.level)
     }
 
-    /// The world gravities a frame the server takes at `now` may have been sent under, None for the game's own: the
-    /// last one whose ack is a frame window old, then each sent since. A change the server has not sent yet is not among
-    /// them.
+    /// The world gravities a frame the server takes at `now` may have been sent under, None for the game's own.
     pub(crate) fn world_gravities(&self, now: Instant) -> impl Iterator<Item = Option<f32>> + '_ {
-        let (applied, sent) = match self.gravities_sent.iter().rposition(|g| g.replaces_earlier(now)) {
-            Some(i) => (None, &self.gravities_sent[i..]),
-            None => (Some(self.gravity_applied), &self.gravities_sent[..]),
-        };
-        applied.into_iter().chain(sent.iter().map(|g| g.gravity))
+        self.gravity.known(now)
     }
 
-    /// Notes when the client acked each world gravity sent to it; `acked` tells whether it acked an event.
-    pub(crate) fn note_gravity_acks(&mut self, acked: impl Fn(u32) -> bool, now: Instant) {
-        for g in self.gravities_sent.iter_mut().filter(|g| g.acked.is_none()) {
-            if acked(g.event_id) {
-                g.acked = Some(now);
-            }
-        }
-        self.settle_gravities(now);
+    /// Every world property on in any set a frame the server takes at `now` may have been sent under.
+    pub(crate) fn world_properties(&self, now: Instant) -> u8 {
+        self.properties.known(now).fold(0, |all, p| all | p)
     }
 
-    // Forgets the gravities a later one replaced for every frame.
-    fn settle_gravities(&mut self, now: Instant) {
-        if let Some(i) = self.gravities_sent.iter().rposition(|g| g.replaces_earlier(now)) {
-            self.gravity_applied = self.gravities_sent[i].gravity;
-            self.gravities_sent.drain(..=i);
-        }
+    /// The highest aircraft ceiling a frame the server takes at `now` may have been sent under; None if it may have been
+    /// sent under none.
+    pub(crate) fn aircraft_ceiling(&self, now: Instant) -> Option<f32> {
+        self.ceilings
+            .known(now)
+            .map(|c| c.aircraft)
+            .reduce(|a, b| Some(a?.max(b?)))
+            .flatten()
     }
 
-    /// Whether its client has applied `sea` and `gravity` for sure and waits for no other: a later pass has nothing of
-    /// either to send or to settle.
-    pub(crate) fn settled_with(&self, sea: Option<f32>, gravity: Option<f32>) -> bool {
+    /// The game speeds a frame the server takes at `now` may have been sent under.
+    pub(crate) fn game_speed(&self, now: Instant) -> GameSpeed {
+        self.game_speed
+            .known(now)
+            .map(|s| GameSpeed::of(s.unwrap_or(GAME_SPEED)))
+            .reduce(GameSpeed::with)
+            .unwrap_or_default()
+    }
+
+    /// Notes when the client acked each world gravity, set of world properties and of ceilings sent to it; `acked` tells whether it
+    /// acked an event.
+    pub(crate) fn note_world_acks(&mut self, acked: impl Fn(u32) -> bool, now: Instant) {
+        self.gravity.note_acks(&acked, now);
+        self.properties.note_acks(&acked, now);
+        self.ceilings.note_acks(&acked, now);
+        self.game_speed.note_acks(&acked, now);
+    }
+
+    /// Whether its client has applied `sea`, `gravity`, `properties`, `ceilings` and `game_speed` for sure and waits for no other, and was
+    /// sent `traffic_lights`: a later pass has nothing of them to send or to settle.
+    pub(crate) fn settled_with(
+        &self,
+        sea: Option<f32>,
+        gravity: Option<f32>,
+        properties: u8,
+        ceilings: Ceilings,
+        game_speed: Option<f32>,
+        traffic_lights: TrafficLights,
+    ) -> bool {
         !self.resend
             && self.seas_sent.is_empty()
-            && self.gravities_sent.is_empty()
             && self.sea_applied.map(f32::to_bits) == sea.map(f32::to_bits)
-            && self.gravity_applied.map(f32::to_bits) == gravity.map(f32::to_bits)
+            && self.gravity.settled_with(gravity)
+            && self.properties.settled_with(properties)
+            && self.ceilings.settled_with(ceilings)
+            && self.game_speed.settled_with(game_speed)
+            && self.traffic_lights == Some(traffic_lights)
     }
 
     /// The world gravity sent to its client last, or the one it applied; None for the game's own.
     pub(crate) fn world_gravity(&self) -> Option<f32> {
-        self.gravities_sent.last().map_or(self.gravity_applied, |g| g.gravity)
+        self.gravity.latest()
     }
 
     pub(crate) fn has_colshape(&self, id: u32) -> bool {
@@ -586,8 +716,8 @@ impl Shown {
     }
 }
 
-/// Every label, blip, gang zone, building removal, sea level, world gravity and checkpoint. Ids are monotonic and never
-/// reused.
+/// Every label, blip, gang zone, building removal, sea level, world gravity, set of world properties or ceilings and checkpoint. Ids are
+/// monotonic and never reused.
 pub(crate) struct WorldElements {
     labels: Vec<Label>,
     blips: Vec<Blip>,
@@ -596,8 +726,16 @@ pub(crate) struct WorldElements {
     gang_zones: Vec<GangZone>,
     building_removals: Vec<BuildingRemoval>,
     sea_levels: Vec<SeaLevel>,
-    world_gravities: Vec<WorldGravity>,
+    world_gravities: ScopeValues<f32>,
+    world_properties: ScopeValues<u8>,
+    world_ceilings: ScopeValues<Ceilings>,
+    world_game_speeds: ScopeValues<f32>,
+    traffic_lights: ScopeValues<TrafficLights>,
+    // When the traffic light cycle began: with the server.
+    traffic_cycle_start: Instant,
     checkpoints: Vec<Checkpoint>,
+    /// The game's interior entrances: their markers are world markers no resource owns.
+    pub(crate) entrances: Entrances,
     next_id: u32,
     crossings: Vec<CheckpointCrossing>,
     marker_crossings: Vec<WorldMarkerCrossing>,
@@ -613,6 +751,10 @@ pub(crate) struct ElementCounts {
     pub(crate) building_removals: usize,
     pub(crate) sea_levels: usize,
     pub(crate) world_gravities: usize,
+    pub(crate) world_properties: usize,
+    pub(crate) world_ceilings: usize,
+    pub(crate) world_game_speeds: usize,
+    pub(crate) traffic_lights: usize,
     pub(crate) checkpoints: usize,
 }
 
@@ -626,12 +768,16 @@ impl WorldElements {
             gang_zones: self.gang_zones.len(),
             building_removals: self.building_removals.len(),
             sea_levels: self.sea_levels.len(),
-            world_gravities: self.world_gravities.len(),
+            world_gravities: self.world_gravities.set.len(),
+            world_properties: self.world_properties.set.len(),
+            world_ceilings: self.world_ceilings.set.len(),
+            world_game_speeds: self.world_game_speeds.set.len(),
+            traffic_lights: self.traffic_lights.set.len(),
             checkpoints: self.checkpoints.len(),
         }
     }
 
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(now: Instant) -> Self {
         Self {
             labels: Vec::new(),
             blips: Vec::new(),
@@ -640,8 +786,14 @@ impl WorldElements {
             gang_zones: Vec::new(),
             building_removals: Vec::new(),
             sea_levels: Vec::new(),
-            world_gravities: Vec::new(),
+            world_gravities: ScopeValues { set: Vec::new() },
+            world_properties: ScopeValues { set: Vec::new() },
+            world_ceilings: ScopeValues { set: Vec::new() },
+            world_game_speeds: ScopeValues { set: Vec::new() },
+            traffic_lights: ScopeValues { set: Vec::new() },
+            traffic_cycle_start: now,
             checkpoints: Vec::new(),
+            entrances: Entrances::default(),
             next_id: 1,
             crossings: Vec::new(),
             marker_crossings: Vec::new(),
@@ -652,6 +804,20 @@ impl WorldElements {
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
         id
+    }
+
+    /// Opens or shuts one of the game's interior entrances.
+    pub(crate) fn set_entrance_open(&mut self, entrance: u16, open: bool) {
+        let next_id = &mut self.next_id;
+        self.entrances.set_open(entrance, open, |count| {
+            let first = if next_id.checked_add(count).is_some() {
+                *next_id
+            } else {
+                1
+            };
+            *next_id = first + count;
+            first
+        });
     }
 
     /// Free slots of each family, so something that adds to several can be refused before it adds to any.
@@ -803,42 +969,206 @@ impl WorldElements {
 
     /// Sets the gravity of `scope` until this one is removed or a later one is set for the scope.
     pub(crate) fn add_world_gravity(&mut self, gravity: f32, scope: WorldScope) -> Option<u32> {
-        if self.world_gravities.len() >= MAX_WORLD_GRAVITIES {
+        if self.world_gravities.set.len() >= MAX_WORLD_GRAVITIES {
             return None;
         }
         let id = self.take_id();
-        self.world_gravities.push(WorldGravity { id, gravity, scope });
+        self.world_gravities.set.push(ScopeValue {
+            id,
+            value: gravity,
+            scope,
+        });
         Some(id)
     }
 
     pub(crate) fn remove_world_gravity(&mut self, id: u32) -> bool {
-        let before = self.world_gravities.len();
-        self.world_gravities.retain(|g| g.id != id);
-        self.world_gravities.len() != before
+        self.world_gravities.remove(id)
     }
 
     /// Gives world gravity `id` a new value, as the latest set for its scope; false if there is no such gravity.
     pub(crate) fn replace_world_gravity(&mut self, id: u32, gravity: f32) -> bool {
-        let Some(i) = self.world_gravities.iter().position(|g| g.id == id) else {
-            return false;
-        };
-        let mut g = self.world_gravities.remove(i);
-        g.gravity = gravity;
-        self.world_gravities.push(g);
-        true
+        self.world_gravities.replace(id, gravity)
     }
 
     pub(crate) fn world_gravity_scope(&self, id: u32) -> Option<WorldScope> {
-        self.world_gravities.iter().find(|g| g.id == id).map(|g| g.scope)
+        self.world_gravities.scope_of(id)
     }
 
     /// The gravity of `scope`: the latest set there, None for the game's own.
     pub(crate) fn world_gravity(&self, scope: WorldScope) -> Option<f32> {
-        self.world_gravities
-            .iter()
-            .rev()
-            .find(|g| g.scope == scope)
-            .map(|g| g.gravity)
+        self.world_gravities.of(scope)
+    }
+
+    /// Sets the properties of `scope` (`WORLD_PROPERTY_*` bits) until these are removed or later ones are set for the
+    /// scope.
+    pub(crate) fn add_world_properties(&mut self, properties: u8, scope: WorldScope) -> Option<u32> {
+        if self.world_properties.set.len() >= MAX_WORLD_PROPERTIES {
+            return None;
+        }
+        let id = self.take_id();
+        self.world_properties.set.push(ScopeValue {
+            id,
+            value: properties,
+            scope,
+        });
+        Some(id)
+    }
+
+    pub(crate) fn remove_world_properties(&mut self, id: u32) -> bool {
+        self.world_properties.remove(id)
+    }
+
+    /// Gives world properties `id` a new set, as the latest set for their scope; false if there are none.
+    pub(crate) fn replace_world_properties(&mut self, id: u32, properties: u8) -> bool {
+        self.world_properties.replace(id, properties)
+    }
+
+    pub(crate) fn world_properties_scope(&self, id: u32) -> Option<WorldScope> {
+        self.world_properties.scope_of(id)
+    }
+
+    /// The properties of `scope`: the latest set there, none on without one.
+    pub(crate) fn world_properties(&self, scope: WorldScope) -> u8 {
+        self.world_properties.of(scope).unwrap_or(0)
+    }
+
+    /// Sets the flight ceilings of `scope` until these are removed or later ones are set for the scope.
+    pub(crate) fn add_world_ceilings(&mut self, ceilings: Ceilings, scope: WorldScope) -> Option<u32> {
+        if self.world_ceilings.set.len() >= MAX_WORLD_CEILINGS {
+            return None;
+        }
+        let id = self.take_id();
+        self.world_ceilings.set.push(ScopeValue {
+            id,
+            value: ceilings,
+            scope,
+        });
+        Some(id)
+    }
+
+    pub(crate) fn remove_world_ceilings(&mut self, id: u32) -> bool {
+        self.world_ceilings.remove(id)
+    }
+
+    /// Gives world ceilings `id` new values, as the latest set for their scope; false if there are none.
+    pub(crate) fn replace_world_ceilings(&mut self, id: u32, ceilings: Ceilings) -> bool {
+        self.world_ceilings.replace(id, ceilings)
+    }
+
+    pub(crate) fn world_ceilings_scope(&self, id: u32) -> Option<WorldScope> {
+        self.world_ceilings.scope_of(id)
+    }
+
+    /// The flight ceilings of `scope`: the latest set there, the game's own without one.
+    pub(crate) fn world_ceilings(&self, scope: WorldScope) -> Ceilings {
+        self.world_ceilings.of(scope).unwrap_or_default()
+    }
+
+    /// Sets the game speed of `scope` until this one is removed or a later one is set for the scope.
+    pub(crate) fn add_world_game_speed(&mut self, speed: f32, scope: WorldScope) -> Option<u32> {
+        if self.world_game_speeds.set.len() >= MAX_WORLD_GAME_SPEEDS {
+            return None;
+        }
+        let id = self.take_id();
+        self.world_game_speeds.set.push(ScopeValue {
+            id,
+            value: speed,
+            scope,
+        });
+        Some(id)
+    }
+
+    pub(crate) fn remove_world_game_speed(&mut self, id: u32) -> bool {
+        self.world_game_speeds.remove(id)
+    }
+
+    /// Gives world game speed `id` a new value, as the latest set for its scope; false if there is none.
+    pub(crate) fn replace_world_game_speed(&mut self, id: u32, speed: f32) -> bool {
+        self.world_game_speeds.replace(id, speed)
+    }
+
+    pub(crate) fn world_game_speed_scope(&self, id: u32) -> Option<WorldScope> {
+        self.world_game_speeds.scope_of(id)
+    }
+
+    /// The game speed of `scope`: the latest set there, None for the game's own.
+    pub(crate) fn world_game_speed(&self, scope: WorldScope) -> Option<f32> {
+        self.world_game_speeds.of(scope)
+    }
+
+    /// Sets the traffic lights of `scope` until this setting is removed or a later one is made for the scope.
+    pub(crate) fn add_traffic_lights(&mut self, lights: TrafficLights, scope: WorldScope) -> Option<u32> {
+        if self.traffic_lights.set.len() >= MAX_TRAFFIC_LIGHTS {
+            return None;
+        }
+        let id = self.take_id();
+        self.traffic_lights.set.push(ScopeValue {
+            id,
+            value: lights,
+            scope,
+        });
+        Some(id)
+    }
+
+    pub(crate) fn remove_traffic_lights(&mut self, id: u32) -> bool {
+        self.traffic_lights.remove(id)
+    }
+
+    /// Gives setting `id` new lights, as the latest set for its scope; false if there is none.
+    pub(crate) fn replace_traffic_lights(&mut self, id: u32, lights: TrafficLights) -> bool {
+        self.traffic_lights.replace(id, lights)
+    }
+
+    pub(crate) fn traffic_lights_scope(&self, id: u32) -> Option<WorldScope> {
+        self.traffic_lights.scope_of(id)
+    }
+
+    /// The traffic lights of `scope`: the latest set there, else the cycle.
+    pub(crate) fn traffic_lights(&self, scope: WorldScope) -> TrafficLights {
+        self.traffic_lights.of(scope).unwrap_or(TrafficLights::Cycle)
+    }
+
+    /// What the lights of `scope` show at `now`.
+    pub(crate) fn traffic_lights_view(&self, scope: WorldScope, now: Instant) -> TrafficLightsView {
+        view_at(self.traffic_lights(scope), phase_ms(self.traffic_cycle_start, now))
+    }
+
+    /// The lights the cycle shows at `now`, as a setting that keeps them.
+    pub(crate) fn stopped_traffic_lights(&self, now: Instant) -> TrafficLights {
+        stopped_at(phase_ms(self.traffic_cycle_start, now))
+    }
+
+    fn send_traffic_lights(
+        &self,
+        lights: TrafficLights,
+        shown: &mut Shown,
+        reliable: &mut ReliableEndpoint<Outbound>,
+        addr: SocketAddr,
+        now: Instant,
+        out: &mut Vec<Send>,
+    ) {
+        let phase_ms = phase_ms(self.traffic_cycle_start, now);
+        let sent = reliable.enqueue(now, |event_id| Outbound::TrafficLights {
+            event_id,
+            lights,
+            phase_ms,
+        });
+        shown.traffic_lights = sent.is_some().then_some(lights);
+        out.extend(sent.map(|pkt| Send::one(addr, pkt)));
+    }
+
+    /// Tells a client the phase again if what it was sent last needs one; without room in its queue the next reconcile does.
+    pub(crate) fn resync_traffic_lights(
+        &self,
+        shown: &mut Shown,
+        reliable: &mut ReliableEndpoint<Outbound>,
+        addr: SocketAddr,
+        now: Instant,
+        out: &mut Vec<Send>,
+    ) {
+        if let Some(lights) = shown.traffic_lights.filter(|&l| runs_on_phase(l)) {
+            self.send_traffic_lights(lights, shown, reliable, addr, now, out);
+        }
     }
 
     pub(crate) fn add_checkpoint(&mut self, spec: CheckpointSpec) -> Option<u32> {
@@ -1080,6 +1410,7 @@ impl WorldElements {
             zone.visibility.forget(id);
         }
         self.checkpoints.retain(|c| c.spec.player != id);
+        self.entrances.forget(id);
     }
 
     /// Takes away the labels and blips on a removed vehicle.
@@ -1423,15 +1754,22 @@ impl WorldElements {
         );
 
         // Models and coronas are capped apart: a corona takes none of the client's marker slots.
-        let mut models: Vec<(&WorldMarker, f32)> = Vec::new();
-        let mut coronas: Vec<(&WorldMarker, f32)> = Vec::new();
+        let mut models: Vec<((u32, u32, WorldMarkerSpec), f32)> = Vec::new();
+        let mut coronas: Vec<((u32, u32, WorldMarkerSpec), f32)> = Vec::new();
+        // The marker of an entrance never changes, so its revision stays 1.
+        let entrances = self
+            .entrances
+            .markers_near(viewer.id, viewer.pos, viewer.scope)
+            .map(|(id, spec)| (id, 1, spec));
         for m in self
             .world_markers
             .iter()
             .filter(|m| m.spec.scope == viewer.scope && m.spec.concerns(viewer.id))
+            .map(|m| (m.id, m.rev, m.spec))
+            .chain(entrances)
         {
-            let entry = (m, dist2(m.spec.pos, viewer.pos));
-            if m.spec.kind == WORLD_MARKER_CORONA {
+            let entry = (m, dist2(m.2.pos, viewer.pos));
+            if m.2.kind == WORLD_MARKER_CORONA {
                 coronas.push(entry);
             } else {
                 models.push(entry);
@@ -1441,7 +1779,7 @@ impl WorldElements {
         nearest(&mut coronas, MAX_SHOWN_CORONAS);
         models.extend(coronas);
         // The client limits each kind apart: a shown marker changing kind frees its slot before a new one takes it.
-        let mut wanted: Vec<(u32, u32)> = models.iter().map(|(m, _)| (m.id, m.rev)).collect();
+        let mut wanted: Vec<(u32, u32)> = models.iter().map(|((id, rev, _), _)| (*id, *rev)).collect();
         wanted.sort_by_key(|(id, _)| !shown.world_markers.contains_key(id));
         sync_family(
             &wanted,
@@ -1452,17 +1790,20 @@ impl WorldElements {
             out,
             world_marker_hide,
             |id, event_id| {
-                let m = models.iter().find(|(m, _)| m.id == id).map(|(m, _)| *m)?;
+                let spec = models
+                    .iter()
+                    .find(|((m, ..), _)| *m == id)
+                    .map(|((.., spec), _)| *spec)?;
                 Some(Outbound::WorldMarker {
                     event_id,
                     marker_id: id,
                     active: true,
-                    kind: m.spec.kind,
-                    pos: m.spec.pos,
-                    size: m.spec.size,
-                    color: m.spec.color,
-                    alpha: m.spec.alpha,
-                    target: m.spec.target,
+                    kind: spec.kind,
+                    pos: spec.pos,
+                    size: spec.size,
+                    color: spec.color,
+                    alpha: spec.alpha,
+                    target: spec.target,
                 })
             },
         );
@@ -1532,12 +1873,9 @@ impl WorldElements {
             }
         }
 
-        shown.settle_gravities(now);
+        shown.gravity.settle(now);
         let gravity = self.world_gravity(viewer.scope);
-        if gravity.map(f32::to_bits) != shown.world_gravity().map(f32::to_bits)
-            && shown.gravities_sent.len() < MAX_UNSETTLED_GRAVITIES
-            && !viewer.world_gravity_held
-        {
+        if shown.gravity.wants(gravity) && !viewer.world_gravity_held {
             let mut sent_id = 0;
             if let Some(pkt) = reliable.enqueue(now, |event_id| {
                 sent_id = event_id;
@@ -1546,13 +1884,56 @@ impl WorldElements {
                     gravity: gravity.unwrap_or(DEFAULT_GRAVITY),
                 }
             }) {
-                shown.gravities_sent.push(SentGravity {
-                    gravity,
-                    event_id: sent_id,
-                    acked: None,
-                });
+                shown.gravity.note_sent(gravity, sent_id);
                 out.push(Send::one(addr, pkt));
             }
+        }
+
+        shown.properties.settle(now);
+        let properties = self.world_properties(viewer.scope);
+        if shown.properties.wants(properties) {
+            let mut sent_id = 0;
+            if let Some(pkt) = reliable.enqueue(now, |event_id| {
+                sent_id = event_id;
+                Outbound::WorldProperties { event_id, properties }
+            }) {
+                shown.properties.note_sent(properties, sent_id);
+                out.push(Send::one(addr, pkt));
+            }
+        }
+
+        shown.ceilings.settle(now);
+        let ceilings = self.world_ceilings(viewer.scope);
+        if shown.ceilings.wants(ceilings) {
+            let mut sent_id = 0;
+            if let Some(pkt) = reliable.enqueue(now, |event_id| {
+                sent_id = event_id;
+                Outbound::WorldCeilings { event_id, ceilings }
+            }) {
+                shown.ceilings.note_sent(ceilings, sent_id);
+                out.push(Send::one(addr, pkt));
+            }
+        }
+
+        shown.game_speed.settle(now);
+        let game_speed = self.world_game_speed(viewer.scope);
+        if shown.game_speed.wants(game_speed) {
+            let mut sent_id = 0;
+            if let Some(pkt) = reliable.enqueue(now, |event_id| {
+                sent_id = event_id;
+                Outbound::WorldGameSpeed {
+                    event_id,
+                    speed: game_speed.unwrap_or(GAME_SPEED),
+                }
+            }) {
+                shown.game_speed.note_sent(game_speed, sent_id);
+                out.push(Send::one(addr, pkt));
+            }
+        }
+
+        let traffic_lights = self.traffic_lights(viewer.scope);
+        if shown.traffic_lights != Some(traffic_lights) {
+            self.send_traffic_lights(traffic_lights, shown, reliable, addr, now, out);
         }
 
         let checkpoints: Vec<&Checkpoint> = self

@@ -3,14 +3,16 @@
 use mlua::{AnyUserData, Lua, Table, Value};
 
 use crate::protocol::{
-    CHECKPOINT_AIR, CHECKPOINT_AIR_FINISH, CHECKPOINT_NORMAL, CHECKPOINT_RACE, CHECKPOINT_RACE_FINISH,
-    WORLD_MARKER_ARROW, WORLD_MARKER_CORONA, WORLD_MARKER_CYLINDER, WORLD_MARKER_RING,
+    CHECKPOINT_AIR, CHECKPOINT_AIR_FINISH, CHECKPOINT_NORMAL, CHECKPOINT_RACE, CHECKPOINT_RACE_FINISH, Ceilings,
+    WORLD_MARKER_ARROW, WORLD_MARKER_CORONA, WORLD_MARKER_CYLINDER, WORLD_MARKER_RING, WORLD_PROPERTY_CARS_ON_WATER,
+    WORLD_PROPERTY_FLYING_CARS, WORLD_PROPERTY_HIGH_BUNNY_HOP, WORLD_PROPERTY_HIGH_JUMP,
 };
 use crate::resource::handles::vehicle_arg;
 use crate::sdk::{
     Attach, BlipParams, BuildingRemovalParams, CheckpointParams, ColshapeForm, DEFAULT_GANG_ZONE_ALPHA,
-    DEFAULT_LABEL_DRAW_DISTANCE, GangZoneParams, LabelParams, MAX_POLYGON_POINTS, MarkerParams, SeaLevelParams,
-    WorldGravityParams, WorldMarkerParams, WorldScope,
+    DEFAULT_LABEL_DRAW_DISTANCE, GangZoneParams, LabelParams, MAX_POLYGON_POINTS, MarkerParams, PedestrianLight,
+    SeaLevelParams, TrafficLight, TrafficLightsSetting, TrafficLightsView, WorldCeilingsParams, WorldGameSpeedParams,
+    WorldGravityParams, WorldMarkerParams, WorldPropertiesParams, WorldScope,
 };
 
 use super::{icon_by_name, opt, opt_player, parse_pos, parse_scope, req};
@@ -22,7 +24,7 @@ pub(crate) fn parse_gang_zone(t: &Table) -> mlua::Result<GangZoneParams> {
         max: [req::<f32>(t, "max_x")?, req::<f32>(t, "max_y")?],
         color: opt::<u32>(t, "color", 0xFF_FFFF)?,
         alpha: opt::<u8>(t, "alpha", DEFAULT_GANG_ZONE_ALPHA)?,
-        visible: opt::<bool>(t, "visible", true)?,
+        visible: super::opt_flag(t, "visible")?.unwrap_or(true),
         scope: parse_scope(t)?,
     })
 }
@@ -51,6 +53,99 @@ pub(crate) fn parse_world_gravity(t: &Table) -> mlua::Result<WorldGravityParams>
         gravity: req(t, "gravity")?,
         scope: parse_scope(t)?,
     })
+}
+
+/// `{cars_on_water = false, flying_cars = false, high_bunny_hop = false, high_jump = false, virtual_world?, interior?}`.
+pub(crate) fn parse_world_properties(t: &Table) -> mlua::Result<WorldPropertiesParams> {
+    let mut properties = 0;
+    for (name, bit) in [
+        ("cars_on_water", WORLD_PROPERTY_CARS_ON_WATER),
+        ("flying_cars", WORLD_PROPERTY_FLYING_CARS),
+        ("high_bunny_hop", WORLD_PROPERTY_HIGH_BUNNY_HOP),
+        ("high_jump", WORLD_PROPERTY_HIGH_JUMP),
+    ] {
+        if super::opt_flag(t, name)?.unwrap_or(false) {
+            properties |= bit;
+        }
+    }
+    Ok(WorldPropertiesParams {
+        properties,
+        scope: parse_scope(t)?,
+    })
+}
+
+/// `{jetpack?, aircraft?, virtual_world?, interior?}`.
+pub(crate) fn parse_world_ceilings(t: &Table) -> mlua::Result<WorldCeilingsParams> {
+    Ok(WorldCeilingsParams {
+        ceilings: Ceilings {
+            jetpack: opt(t, "jetpack", None)?,
+            aircraft: opt(t, "aircraft", None)?,
+        },
+        scope: parse_scope(t)?,
+    })
+}
+
+/// `{speed, virtual_world?, interior?}`.
+pub(crate) fn parse_world_game_speed(t: &Table) -> mlua::Result<WorldGameSpeedParams> {
+    Ok(WorldGameSpeedParams {
+        speed: req(t, "speed")?,
+        scope: parse_scope(t)?,
+    })
+}
+
+const TRAFFIC_LIGHTS: [(&str, TrafficLight); 5] = [
+    ("green", TrafficLight::Green),
+    ("yellow", TrafficLight::Yellow),
+    ("red", TrafficLight::Red),
+    ("off", TrafficLight::Off),
+    ("blinking_yellow", TrafficLight::BlinkingYellow),
+];
+
+/// `{cycle}` or `{north_south, east_west}`, each also `virtual_world?, interior?`.
+pub(crate) fn parse_traffic_lights(t: &Table) -> mlua::Result<(TrafficLightsSetting, WorldScope)> {
+    let light = |key: &str| -> mlua::Result<Option<TrafficLight>> {
+        opt::<Option<String>>(t, key, None)?
+            .map(|name| {
+                TRAFFIC_LIGHTS
+                    .into_iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, l)| l)
+                    .ok_or_else(|| {
+                        mlua::Error::RuntimeError(format!(
+                            "field '{key}': '{name}' is not one of green, yellow, red, off, blinking_yellow"
+                        ))
+                    })
+            })
+            .transpose()
+    };
+    let setting = match (super::opt_flag(t, "cycle")?, light("north_south")?, light("east_west")?) {
+        (Some(true), None, None) => TrafficLightsSetting::Cycle,
+        (Some(false), None, None) => TrafficLightsSetting::Stopped,
+        (None, Some(north_south), Some(east_west)) => TrafficLightsSetting::Fixed { north_south, east_west },
+        _ => {
+            return Err(mlua::Error::RuntimeError(
+                "traffic lights take either 'cycle' or both 'north_south' and 'east_west'".into(),
+            ));
+        }
+    };
+    Ok((setting, parse_scope(t)?))
+}
+
+pub(crate) fn traffic_lights_table(lua: &Lua, view: &TrafficLightsView) -> mlua::Result<Table> {
+    let name = |light| TRAFFIC_LIGHTS.into_iter().find(|(_, l)| *l == light).map(|(n, _)| n);
+    let t = lua.create_table()?;
+    t.set("north_south", name(view.north_south))?;
+    t.set("east_west", name(view.east_west))?;
+    t.set(
+        "pedestrians",
+        match view.pedestrians {
+            PedestrianLight::Walk => "walk",
+            PedestrianLight::Stop => "stop",
+            PedestrianLight::Off => "off",
+        },
+    )?;
+    t.set("cycle", view.cycle)?;
+    Ok(t)
 }
 
 /// `{kind = "sphere", x, y, z, radius}`, `{kind = "cylinder", x, y, z, radius, height}` with `x, y, z` the center of its
@@ -198,8 +293,8 @@ pub(crate) fn parse_blip(t: &Table) -> mlua::Result<BlipParams> {
         viewer: opt_player(t, "player")?,
         scope: parse_scope(t)?,
         size: opt::<f32>(t, "size", 1.0)?,
-        pulse: opt::<bool>(t, "pulse", false)?,
-        short_range: opt::<bool>(t, "short_range", false)?,
+        pulse: super::opt_flag(t, "pulse")?.unwrap_or(false),
+        short_range: super::opt_flag(t, "short_range")?.unwrap_or(false),
         draw_distance: t.get::<Option<f32>>("draw_distance")?,
     })
 }

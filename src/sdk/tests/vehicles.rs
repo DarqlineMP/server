@@ -362,6 +362,7 @@ fn vehicle_streaming_respects_distance_and_world_scope() {
     let scope = WorldScope {
         virtual_world: 3,
         interior: 0,
+        instance: 0,
     };
     let (vw_id, sends) = s
         .api()

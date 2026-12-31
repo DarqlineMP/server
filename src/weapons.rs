@@ -341,6 +341,19 @@ pub(crate) struct WeaponPropertyTable {
 }
 
 impl WeaponPropertyTable {
+    /// The shortest time between two shots of `weapon` at `skill` when the shooter cuts the fire animation short: the next
+    /// one starts over and fires at its fire time. None for a weapon whose clip holds one round: its reload keeps the pace.
+    pub(crate) fn cut_fire_interval(&self, weapon: u32, skill: u8) -> Option<Duration> {
+        let values = self.get(weapon, skill)?;
+        (values[WEAPON_PROPERTY_CLIP] > 1.0).then(|| {
+            let fire_time = WEAPON_PROPERTY_LOOPS
+                .iter()
+                .map(|&start| values[start + 2])
+                .fold(f32::INFINITY, f32::min);
+            Duration::from_secs_f32(fire_time.max(0.0))
+        })
+    }
+
     /// The properties of `weapon` at `skill`: the gamemode's where set, else the game's own.
     pub(crate) fn get(&self, weapon: u32, skill: u8) -> Option<[f32; WEAPON_PROPERTIES]> {
         let game = game_properties(weapon, skill)?;

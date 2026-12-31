@@ -3,6 +3,31 @@
 use mlua::IntoLuaMulti;
 
 use super::*;
+use crate::sdk::{EntranceLanding, EntranceView};
+
+/// One of the game's interior entrances as a script sees it.
+pub(crate) fn entrance_table(lua: &Lua, view: &EntranceView) -> mlua::Result<Table> {
+    let place = |t: &Table, [x, y, z]: [f32; 3], interior: i32| {
+        t.set("x", x)?;
+        t.set("y", y)?;
+        t.set("z", z)?;
+        t.set("interior", interior)
+    };
+    let landing = |at: &EntranceLanding| {
+        let t = lua.create_table()?;
+        place(&t, at.pos, at.interior)?;
+        t.set("heading", at.heading)?;
+        Ok::<_, mlua::Error>(t)
+    };
+    let t = lua.create_table()?;
+    t.set("id", view.id)?;
+    t.set("name", view.name)?;
+    place(&t, view.pos, view.interior)?;
+    t.set("inside", landing(&view.inside)?)?;
+    t.set("outside", landing(&view.outside)?)?;
+    t.set("open", view.open)?;
+    Ok(t)
+}
 
 pub(super) fn install(
     lua: &Lua,
@@ -77,7 +102,7 @@ pub(super) fn install(
     let ctx = dispatch.clone();
     dlmp.set(
         "set_garage_open",
-        lua.create_function(move |lua, (id, open): (u32, bool)| {
+        lua.create_function(move |lua, (id, args::Flag(open)): (u32, args::Flag)| {
             actions::act(lua, &ctx, |api| api.set_garage_open(id, open))
         })?,
     )?;
@@ -86,6 +111,60 @@ pub(super) fn install(
     dlmp.set(
         "is_garage_open",
         lua.create_function(move |_, id: u32| dispatch::read(&ctx, |api| api.garage_open(id)))?,
+    )?;
+
+    // dlmp.set_mod_shops_open(open, price_factor?) / dlmp.set_resprays_open(open, price_factor?) -> true | nil, err;
+    // dlmp.mod_shops_open() / dlmp.resprays_open() -> bool
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "set_mod_shops_open",
+        lua.create_function(move |lua, (args::Flag(open), factor): (args::Flag, Option<f32>)| {
+            actions::act(lua, &ctx, |api| {
+                api.set_mod_shops_open(open.then(|| factor.unwrap_or(1.0)))
+            })
+        })?,
+    )?;
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "mod_shops_open",
+        lua.create_function(move |_, ()| dispatch::read(&ctx, |api| api.mod_shops_open()))?,
+    )?;
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "set_resprays_open",
+        lua.create_function(move |lua, (args::Flag(open), factor): (args::Flag, Option<f32>)| {
+            actions::act(lua, &ctx, |api| {
+                api.set_resprays_open(open.then(|| factor.unwrap_or(1.0)))
+            })
+        })?,
+    )?;
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "resprays_open",
+        lua.create_function(move |_, ()| dispatch::read(&ctx, |api| api.resprays_open()))?,
+    )?;
+
+    // dlmp.set_entrances_open(open, ids?) -> true | nil, err; dlmp.entrances() -> {entrance...} (every one of the game's
+    // interior entrances, by id)
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "set_entrances_open",
+        lua.create_function(move |lua, (args::Flag(open), ids): (args::Flag, Option<Vec<u32>>)| {
+            actions::act(lua, &ctx, |api| api.set_entrances_open(open, ids.as_deref()))
+        })?,
+    )?;
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "entrances",
+        lua.create_function(move |lua, ()| {
+            let views = dispatch::read(&ctx, |api| api.entrances())?;
+            lua.create_sequence_from(
+                views
+                    .iter()
+                    .map(|view| entrance_table(lua, view))
+                    .collect::<mlua::Result<Vec<_>>>()?,
+            )
+        })?,
     )?;
 
     // dlmp.create_pickup({model, x, y, z, ...}) -> pickup | nil, err

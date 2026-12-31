@@ -27,6 +27,7 @@ mod editing;
 mod effects;
 mod elements;
 mod entity_textures;
+mod entrances;
 mod error;
 mod hud;
 mod input;
@@ -36,6 +37,7 @@ mod players;
 mod requests;
 mod roles;
 mod server;
+mod shops;
 mod sounds;
 mod surface_effects;
 #[cfg(test)]
@@ -49,7 +51,7 @@ mod world;
 mod world_weapons;
 
 pub use body::{
-    AnimationParams, MAX_ANIM_TIME_MS, PlayerAnimation, PlayerStat, SpecialAction, WorldBounds,
+    AnimationParams, GhostMode, MAX_ANIM_TIME_MS, PlayerAnimation, PlayerStat, SpecialAction, WorldBounds,
     default_walking_style_for_skin,
 };
 pub use camera::{CameraView, MAX_CAMERA_TRANSITION_MS, MIN_CAMERA_LOOK_DISTANCE};
@@ -63,8 +65,10 @@ pub use effects::EffectParams;
 pub use elements::{
     BLIP_DRAW_DISTANCES, BlipParams, BuildingRemovalParams, CheckpointParams, DEFAULT_GANG_ZONE_ALPHA,
     DEFAULT_LABEL_DRAW_DISTANCE, GangZoneParams, GangZoneView, LabelParams, MarkerParams, SeaLevelParams,
-    WorldGravityParams, WorldMarkerParams,
+    TrafficLightsSetting, WorldCeilingsParams, WorldGameSpeedParams, WorldGravityParams, WorldMarkerParams,
+    WorldPropertiesParams,
 };
+pub use entrances::{EntranceLanding, EntranceView};
 pub use error::ApiError;
 pub use hud::{
     AnnouncementParams, GaugeParams, NotificationParams, ProgressParams, SpeedometerParams, StatusLineParams,
@@ -75,6 +79,7 @@ pub use players::{ChatRecipients, FindPlayerError, PLAYER_KEY_NAMES, PlayerCarri
 pub(crate) use players::{is_ped_base, is_retexturable_skin};
 pub use roles::{Issuer, RoleChange, RoleTarget};
 pub use server::{PendingPlayerView, RedirectParams};
+pub use shops::MAX_PRICE_FACTOR;
 pub use sounds::{SoundParams, StreamSource};
 pub use surface_effects::EffectPatch;
 pub(crate) use vehicles::check_respawn_delay;
@@ -114,22 +119,24 @@ pub use crate::effects::{
 };
 pub use crate::event::{
     AuditEntry, AuditIssuer, AuditRole, AuditTarget, AuthIdentityEvent, AuthRequestEvent, CheckpointEvent,
-    ColshapeEntity, ColshapeEvent, DialogResponse, DisconnectReason, EditEntity, EditEvent, EditEventKind, GameEvent,
-    MenuEvent, MenuEventKind, OfferEvent, PendingAuthEvent, PendingDisconnect, PendingEnd, PickupInteracted,
-    PlayerActionInput, PlayerChat, PlayerCommand, PlayerDamage, PlayerDeath, PlayerInteriorChange, PlayerKeyChange,
-    PlayerPause, PlayerProjectileCreate, PlayerRemoteExit, PlayerRoleChange, PlayerStateChange, PlayerStreamChange,
-    PlayerSuspicion, PlayerVehicleChange, PlayerVoice, PlayerWaypoint, PlayerWeaponFire, PlayerWeaponReload,
-    PlayerWeaponSwitch, RedirectEvent, RemoteEnterRequest, RemoteExitReason, RoleChangeReason, SatchelDetonateRequest,
-    ServerEvent, ShotTarget, SpectateLoss, SpectateTarget, StealthKillRequest, StudioAction, StudioEvent,
-    StudioValueArg, TrailerHitchRequest, TrailerUnhitch, VehicleControlRequest, VehicleDamageChange, VehicleDeath,
-    VehicleDeathCause, VehicleEnterRequest, VehicleJackRequest, VehicleSyncerChange, ViewActionEvent, ViewClosed,
-    ViewReady, VoiceChannelChange, WinchLiftRequest, WinchRelease, WorldMarkerEvent,
+    ColshapeEntity, ColshapeEvent, DialogResponse, DisconnectReason, EditEntity, EditEvent, EditEventKind, EntranceUse,
+    GameEvent, MenuEvent, MenuEventKind, ModShopLeave, OfferEvent, PendingAuthEvent, PendingDisconnect, PendingEnd,
+    PickupInteracted, PlayerActionInput, PlayerChat, PlayerCommand, PlayerDamage, PlayerDeath, PlayerInteriorChange,
+    PlayerKeyChange, PlayerPause, PlayerProjectileCreate, PlayerRemoteExit, PlayerRoleChange, PlayerStateChange,
+    PlayerStreamChange, PlayerSuspicion, PlayerVehicleChange, PlayerVoice, PlayerWaypoint, PlayerWeaponFire,
+    PlayerWeaponReload, PlayerWeaponSwitch, RedirectEvent, RemoteEnterRequest, RemoteExitReason, RoleChangeReason,
+    SatchelDetonateRequest, ServerEvent, ShopAct, ShopRequest, ShotTarget, SpectateLoss, SpectateTarget,
+    StealthKillRequest, StudioAction, StudioEvent, StudioValueArg, TrailerHitchRequest, TrailerUnhitch,
+    VehicleControlRequest, VehicleDamageChange, VehicleDeath, VehicleDeathCause, VehicleEnterRequest,
+    VehicleJackRequest, VehicleSyncerChange, ViewActionEvent, ViewClosed, ViewReady, VoiceChannelChange,
+    WinchLiftRequest, WinchRelease, WorldMarkerEvent,
 };
 pub use crate::hud::{HudOwner, HudTarget};
 pub use crate::ids::{
     ActorId, BlipId, BuildingRemovalId, CheckpointId, ColshapeId, DialogId, EffectId, GangZoneId, LabelId, MarkerId,
-    MenuId, ObjectId, OfferId, PickupId, PlayerId, RedirectId, SeaLevelId, SoundId, TeamId, VehicleId, ViewId,
-    VoiceChannelId, WorldGravityId, WorldMarkerId, WorldWeaponId,
+    MenuId, ObjectId, OfferId, PickupId, PlayerId, RedirectId, SeaLevelId, SoundId, TeamId, TrafficLightsId, VehicleId,
+    ViewId, VoiceChannelId, WorldCeilingsId, WorldGameSpeedId, WorldGravityId, WorldMarkerId, WorldPropertiesId,
+    WorldWeaponId,
 };
 pub use crate::input_actions::PlatformAction;
 pub use crate::objects::{ObjectMovement, PedBone};
@@ -137,9 +144,12 @@ pub use crate::pickups::{PickupBehavior, PickupSpec};
 pub use crate::players::{PlayerLifeState, PlayerListScope};
 pub use crate::protocol::MAX_CAMERA_COORD;
 pub use crate::protocol::{MODEL_PHYSICS_PROPERTIES, ModelPhysics, SurfaceProperties};
+pub use crate::protocol::{PedestrianLight, TrafficLight};
 pub use crate::roster::screens::ScreenCamera;
+pub use crate::shops::ShopPlace;
 pub use crate::sounds::{MAX_SHOWN_SOUNDS, MAX_SOUNDS, MAX_SOUNDS_PER_ENTITY, SoundEntity, SoundLimit, SoundPlace};
 pub use crate::spawn::SpawnPoint;
+pub use crate::traffic_lights::TrafficLightsView;
 pub use crate::vehicle_models::VehicleKind;
 pub use crate::vehicles::{
     NitroMode, PlayerVehicleParams, VehicleDoor, VehicleParam, VehicleSpec, VehicleVariant, Winch,

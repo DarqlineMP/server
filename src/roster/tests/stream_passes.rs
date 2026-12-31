@@ -45,6 +45,7 @@ impl Rng {
         WorldScope {
             virtual_world: u32::from(self.chance(0.15)),
             interior: if self.chance(0.1) { 3 } else { 0 },
+            instance: 0,
         }
     }
 

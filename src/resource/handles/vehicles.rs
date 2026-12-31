@@ -295,6 +295,19 @@ impl UserData for LuaVehicle {
                 api.vehicle(this.id).map(|v| v.dirt)
             })
         });
+        // The vector, or a nil for a vehicle that falls by its world's gravity.
+        methods.add_method("gravity", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| api.vehicle(this.id))? {
+                Some(v) => Ok(MultiValue::from_vec(match v.gravity {
+                    Some(g) => g.iter().map(|&x| Value::Number(x.into())).collect(),
+                    None => vec![Value::Nil],
+                })),
+                None => {
+                    let (a, b) = actions::fail(lua, &format!("vehicle {} not found", this.id.0))?;
+                    Ok(MultiValue::from_vec(vec![a, b]))
+                }
+            }
+        });
         methods.add_method("nitro_charges", |lua, this, ()| {
             actions::read_or_gone(lua, &this.ctx, ("vehicle", this.id.0), |api| {
                 api.vehicle(this.id).map(|v| v.nitro)

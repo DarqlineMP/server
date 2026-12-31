@@ -859,6 +859,7 @@ impl ResourceHost {
                     sends.extend(v);
                 }
             }
+            // After its actions: one of them may have the stock key.
             for &action in &platform_keys {
                 if let Ok(v) = api.reset_platform_action_key(action) {
                     sends.extend(v);

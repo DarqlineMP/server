@@ -83,7 +83,8 @@ pub const VEHICLE_MAX_EXTRA: u8 = 5;
 pub const VEHICLE_NO_EXTRA: u8 = 0xFF;
 
 /// `VehicleTransform.flags` bits: the fields it sets (position, rotation, move speed, turn speed), the vehicle is
-/// frozen (always with position and rotation, where it is held), and a train's place on its track (`rail`, `track`).
+/// frozen (always with position and rotation, where it is held), a train's place on its track (`rail`, `track`), and the
+/// interior it is in from now on with everyone aboard (`interior`, always with a position).
 pub const VEHICLE_TRANSFORM_POS: u8 = 0x01;
 
 pub const VEHICLE_TRANSFORM_ROT: u8 = 0x02;
@@ -95,6 +96,8 @@ pub const VEHICLE_TRANSFORM_TURN: u8 = 0x08;
 pub const VEHICLE_TRANSFORM_FROZEN: u8 = 0x10;
 
 pub const VEHICLE_TRANSFORM_RAIL: u8 = 0x20;
+
+pub const VEHICLE_TRANSFORM_INTERIOR: u8 = 0x40;
 
 /// `VehicleTuning`: one part per kind (index = kind, 0 = none), part ids, the plate length, "not set" for the
 /// paintjob, the most paintjobs a model has and the taxi light bit; and the highest dirt level (`VehicleSync`,
@@ -436,6 +439,9 @@ const PKT_VEHICLE_TRANSFORM: u8 = 0x54;
 const PKT_VEHICLE_COLORS: u8 = 0x55;
 
 const PKT_VEHICLE_DIRT: u8 = 0xCE;
+
+const PKT_VEHICLE_GHOST: u8 = 0xDA;
+const PKT_VEHICLE_GRAVITY: u8 = 0xE1;
 
 const PKT_VEHICLE_MOVING_PARTS: u8 = 0xD6;
 
@@ -1416,6 +1422,7 @@ impl Outbound {
                 turn_speed,
                 rail,
                 track,
+                interior,
             } => {
                 let mut b = Writer::new(PKT_VEHICLE_TRANSFORM);
                 b.put(event_id);
@@ -1432,6 +1439,7 @@ impl Outbound {
                 b.vec3(&turn_speed);
                 b.put(rail);
                 b.u8(track);
+                b.put(interior);
                 b.finish()
             }
             Outbound::VehicleColors {
@@ -1454,6 +1462,32 @@ impl Outbound {
                 b.put(event_id);
                 b.put(vehicle_id);
                 b.u8(dirt);
+                b.finish()
+            }
+            Outbound::VehicleGravity {
+                event_id,
+                vehicle_id,
+                gravity,
+            } => {
+                let mut b = Writer::new(PKT_VEHICLE_GRAVITY);
+                b.put(event_id);
+                b.put(vehicle_id);
+                b.u8(gravity.is_some() as u8);
+                for axis in gravity.unwrap_or_default() {
+                    b.put(axis);
+                }
+                b.finish()
+            }
+            Outbound::VehicleGhost {
+                event_id,
+                vehicle_id,
+                ghost,
+            } => {
+                let mut b = Writer::new(PKT_VEHICLE_GHOST);
+                b.put(event_id);
+                b.put(vehicle_id);
+                b.u8(ghost.is_some() as u8);
+                b.put(ghost.unwrap_or(GHOST_NONE));
                 b.finish()
             }
             _ => return None,
@@ -1797,11 +1831,19 @@ impl Outbound {
                 let turn_speed = r.vec3()?;
                 let rail = r.f32()?;
                 let track = r.u8()?;
+                let interior = r.i32()?;
+                let moves_interior = flags & VEHICLE_TRANSFORM_INTERIOR != 0;
+                if moves_interior && flags & VEHICLE_TRANSFORM_POS == 0
+                    || !(0..=if moves_interior { MAX_AREA } else { 0 }).contains(&interior)
+                {
+                    return None;
+                }
                 let fields = VEHICLE_TRANSFORM_POS
                     | VEHICLE_TRANSFORM_ROT
                     | VEHICLE_TRANSFORM_MOVE
                     | VEHICLE_TRANSFORM_TURN
-                    | VEHICLE_TRANSFORM_RAIL;
+                    | VEHICLE_TRANSFORM_RAIL
+                    | VEHICLE_TRANSFORM_INTERIOR;
                 if flags & !(fields | VEHICLE_TRANSFORM_FROZEN) != 0 {
                     return None;
                 }
@@ -1828,6 +1870,7 @@ impl Outbound {
                     turn_speed,
                     rail,
                     track,
+                    interior,
                 };
                 r.finish(packet)
             }
@@ -1845,6 +1888,36 @@ impl Outbound {
                     colors,
                 };
                 r.finish(packet)
+            }
+            PKT_VEHICLE_GHOST => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let vehicle_id = r.u32()?;
+                let ghost = match (r.bool()?, r.u32()?) {
+                    (true, ghost) => Some(ghost),
+                    (false, GHOST_NONE) => None,
+                    (false, _) => return None,
+                };
+                r.finish(Outbound::VehicleGhost {
+                    event_id,
+                    vehicle_id,
+                    ghost,
+                })
+            }
+            PKT_VEHICLE_GRAVITY => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let vehicle_id = r.u32()?;
+                let set = r.u8()?;
+                let gravity = [r.f32()?, r.f32()?, r.f32()?];
+                if set > 1 || !gravity_vector_ok(gravity) || (set == 0 && gravity != [0.0; 3]) {
+                    return None;
+                }
+                r.finish(Outbound::VehicleGravity {
+                    event_id,
+                    vehicle_id,
+                    gravity: (set == 1).then_some(gravity),
+                })
             }
             PKT_VEHICLE_DIRT => {
                 let mut r = Reader::new(payload);

@@ -71,3 +71,87 @@ dlmp.add_command_handler("garage", function(player, id)
     end
     return true
 end)
+
+-- The game's mod shops and Pay'n'Sprays, shut by default: /modshops and /resprays open them at the game's prices times
+-- a factor, or shut them; /refuse <event> makes this resource refuse a shop event or an entrance, or let it through again.
+local shop_switches = {
+    modshops = { set = dlmp.set_mod_shops_open, open = dlmp.mod_shops_open },
+    resprays = { set = dlmp.set_resprays_open, open = dlmp.resprays_open },
+}
+for name, switch in pairs(shop_switches) do
+    dlmp.add_command_handler(name, function(player, factor)
+        if factor and factor ~= "off" and not tonumber(factor) then
+            player:send_message(string.format("usage: /%s [<price factor> | off]", name))
+            return true
+        end
+        local open = factor ~= "off" and (factor ~= nil or not switch.open())
+        local ok, err = switch.set(open, tonumber(factor))
+        report(player, ok, err)
+        if ok then
+            player:send_message(string.format("%s %s", name, open and "open" or "shut"))
+        end
+        return true
+    end)
+end
+
+local refused = { player_use_entrance = false }
+for _, event in ipairs({ "mod_shop_enter", "vehicle_mod", "vehicle_paintjob", "vehicle_respray" }) do
+    refused[event] = false
+    dlmp.add_event_handler(event, dlmp.root, function(vehicle, player, ...)
+        print(
+            string.format("%s: vehicle %d, player %d, %s", event, vehicle:id(), player:id(), table.concat({ ... }, " "))
+        )
+        return not refused[event]
+    end)
+end
+
+dlmp.add_command_handler("refuse", function(player, event)
+    if refused[event] == nil then
+        player:send_message(
+            "usage: /refuse mod_shop_enter | vehicle_mod | vehicle_paintjob | vehicle_respray | player_use_entrance"
+        )
+        return true
+    end
+    refused[event] = not refused[event]
+    player:send_message(string.format("%s: %s", event, refused[event] and "refused" or "allowed"))
+    return true
+end)
+
+dlmp.add_event_handler("player_use_entrance", dlmp.root, function(player, entrance, leaving)
+    print(
+        string.format(
+            "player_use_entrance: player %d, entrance %d %s, %s",
+            player:id(),
+            entrance.id,
+            entrance.name,
+            leaving and "out" or "in"
+        )
+    )
+    return not refused.player_use_entrance
+end)
+
+-- The game's interior entrances, shut by default: /entrances opens or shuts them all; /entrance <id> goes to the street
+-- side of one, "in" to where it leads.
+dlmp.add_command_handler("entrances", function(player)
+    local open = not dlmp.entrances()[1].open
+    local ok, err = dlmp.set_entrances_open(open)
+    report(player, ok, err)
+    if ok then
+        player:send_message("entrances " .. (open and "open" or "shut"))
+    end
+    return true
+end)
+
+dlmp.add_command_handler("entrance", function(player, id, side)
+    local entrance = dlmp.entrances()[tonumber(id)]
+    if not entrance then
+        player:send_message("usage: /entrance <id> [in]")
+        return true
+    end
+    local ok, err = player:teleport(side == "in" and entrance.inside or entrance.outside)
+    report(player, ok, err)
+    if ok then
+        player:send_message(string.format("entrance %d %s", entrance.id, entrance.name))
+    end
+    return true
+end)

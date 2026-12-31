@@ -115,12 +115,33 @@ pub(super) fn install(
         lua.create_function(move |_, weapon: u32| dispatch::read(&ctx, |api| api.damage_multiplier(weapon)))?,
     )?;
 
+    // dlmp.set_glitch_allowed(glitch, allowed) -> true | nil, err / dlmp.is_glitch_allowed(glitch) -> bool | nil, err
+    // (server-wide; glitch "fast_fire" | "quick_reload")
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "set_glitch_allowed",
+        lua.create_function(move |lua, (glitch, args::Flag(allowed)): (String, args::Flag)| {
+            actions::act(lua, &ctx, |api| api.set_glitch_allowed(&glitch, allowed))
+        })?,
+    )?;
+
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "is_glitch_allowed",
+        lua.create_function(move |lua, glitch: String| {
+            match dispatch::read(&ctx, |api| api.glitch_allowed(&glitch))? {
+                Ok(allowed) => Ok((Value::Boolean(allowed), Value::Nil)),
+                Err(e) => actions::fail(lua, &e.to_string()),
+            }
+        })?,
+    )?;
+
     // dlmp.set_weapon_allowed(weapon, allowed) -> true | nil, err / dlmp.is_weapon_allowed(weapon) -> bool  (server-wide;
     // disallowing takes the weapon from everyone)
     let ctx = dispatch.clone();
     dlmp.set(
         "set_weapon_allowed",
-        lua.create_function(move |lua, (weapon, allowed): (u32, bool)| {
+        lua.create_function(move |lua, (weapon, args::Flag(allowed)): (u32, args::Flag)| {
             actions::act(lua, &ctx, |api| api.set_weapon_allowed(weapon, allowed))
         })?,
     )?;

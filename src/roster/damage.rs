@@ -99,6 +99,8 @@ pub(crate) enum DamageOutcome {
     NoMatchingShot,
     /// The attacker shares the victim's damage group: no credit, not even as a killer.
     FriendlyFire,
+    /// A ram, a run-over or a rotor's hit between bodies that pass through each other (ADR 0135).
+    Ghost,
     Duplicate,
 }
 
@@ -185,6 +187,9 @@ pub(crate) struct StealthKill {
 pub(super) struct Doom {
     pub(super) deadline: Instant,
     pub(super) pose: (u8, u16, u16),
+    // For a death the client plays out first: when that ends, on the least reading of its game clock, and how long after
+    // it the deadline comes.
+    pub(super) plays: Option<(Instant, Duration)>,
 }
 
 /// A stealth kill accepted on a player who is not dead yet: who did it, and until when this record
@@ -431,7 +436,7 @@ impl Roster {
             return DamageOutcome::NoMatchingShot;
         }
         let (victim_pos, victim_scope) = (vc.player.last_pos(), vc.player.scope);
-        if !self.correlate_melee(attacker_id, attacker_token, weapon, victim_pos, victim_scope) {
+        if !self.correlate_melee(attacker_id, attacker_token, weapon, false, victim_pos, victim_scope) {
             return DamageOutcome::NoMatchingShot;
         }
         // Idempotency (shot_order = 0 -> seq-only dedup); drops retransmits/stale seq.
@@ -474,7 +479,7 @@ impl Roster {
         if !(vc.player.is_spawned() && vc.player.is_alive()) {
             return DamageOutcome::NoMatchingShot;
         }
-        let (victim_pos, victim_scope) = (vc.player.last_pos(), vc.player.scope);
+        let (victim_id, victim_pos, victim_scope) = (vc.player.id, vc.player.last_pos(), vc.player.scope);
         let now = self.now;
         let driver_live = self.clients.by_id(attacker_id).is_some_and(|c| {
             c.conn.token == attacker_token && c.player.is_spawned() && c.player.is_alive() && !c.player.frozen
@@ -491,6 +496,9 @@ impl Roster {
         });
         if !(driver_live && driven_near) {
             return DamageOutcome::NoMatchingShot;
+        }
+        if self.passes_through(attacker_id, victim_id) {
+            return DamageOutcome::Ghost;
         }
         let Some(vc) = self.clients.get_mut(&victim) else {
             return DamageOutcome::Duplicate;
@@ -593,11 +601,14 @@ impl Roster {
             .by_id(attacker_id)
             .filter(|c| c.conn.token == attacker_token)
             .and_then(|c| {
-                c.player
-                    .combat
-                    .area_cause(weapon, victim_key, victim_pos, victim_scope, now, |(id, epoch)| {
-                        self.vehicles.get(id).filter(|v| v.epoch == epoch).map(|v| v.pos)
-                    })
+                c.player.combat.area_cause(
+                    weapon,
+                    victim_key,
+                    victim_pos,
+                    victim_scope,
+                    c.player.clock.least(now),
+                    |(id, epoch)| self.vehicles.get(id).filter(|v| v.epoch == epoch).map(|v| v.pos),
+                )
             })
         else {
             return DamageOutcome::NoMatchingShot;
@@ -624,7 +635,10 @@ impl Roster {
         else {
             return DamageOutcome::Duplicate;
         };
-        let cause_weapon = ac.player.combat.strike_area_cause(index, weapon, victim_key, now);
+        let cause_weapon = ac
+            .player
+            .combat
+            .strike_area_cause(index, weapon, victim_key, ac.player.clock.least(now));
         let Some(vc) = self.clients.get_mut(&victim) else {
             return DamageOutcome::Duplicate;
         };
@@ -642,12 +656,14 @@ impl Roster {
     }
 
     // Read-only contact check: attacker live (id + token), not cuffed, with its fire enabled, in the victim's scope,
-    // holding the weapon (fists always), within MAX_MELEE_DIST, not inside the cadence window.
+    // holding the weapon (fists always), within MAX_MELEE_DIST, not inside the cadence window. The window is game time, or
+    // real time for a blow `summed` by its client.
     pub(super) fn correlate_melee(
         &self,
         attacker_id: u32,
         attacker_token: u32,
         weapon: u32,
+        summed: bool,
         victim_pos: [f32; 3],
         victim_scope: WorldScope,
     ) -> bool {
@@ -667,7 +683,7 @@ impl Roster {
         if weapon != 0 && c.player.held_slot(weapon).is_none() {
             return false;
         }
-        if !c.player.melee_cadence_ok(MELEE_MIN_INTERVAL, self.now) {
+        if !c.player.melee_cadence_ok(MELEE_MIN_INTERVAL, summed, self.now) {
             return false;
         }
         let apos = c.player.last_pos();
@@ -685,14 +701,21 @@ impl Roster {
 
     /// How far from a hitscan ray the player `victim_id` may have been: its vehicle's speed while seated, else its own.
     pub(super) fn hit_reach(&self, victim_id: u32) -> f32 {
-        let (speed, seat_reach) = match self.vehicle_seat_of(victim_id) {
+        let (moved, seat_reach) = match self.vehicle_seat_of(victim_id) {
             Some((vehicle_id, _)) => (
-                self.vehicles.get(vehicle_id).map_or(0.0, |v| v.path_speed(self.now)),
+                self.vehicles
+                    .get(vehicle_id)
+                    .map_or(0.0, |v| v.moved_in(SHOT_VICTIM_FRAME_AGE, self.now)),
                 SEATED_VICTIM_REACH,
             ),
-            None => (self.clients.by_id(victim_id).map_or(0.0, |c| c.player.last_speed), 0.0),
+            None => (
+                self.clients
+                    .by_id(victim_id)
+                    .map_or(0.0, |c| c.player.moved_in(SHOT_VICTIM_FRAME_AGE)),
+                0.0,
+            ),
         };
-        SHOT_VICTIM_REACH + seat_reach + speed.min(MAX_FIRE_SPEED) * SHOT_VICTIM_FRAME_AGE
+        SHOT_VICTIM_REACH + seat_reach + moved
     }
 
     // The least loss of the named attacker's (id + matching generation token) recent accepted shot, fired in the victim's
@@ -985,7 +1008,7 @@ impl Roster {
             .filter(|t| {
                 let (pos, cam) = (player.last_pos, player.last_cam);
                 let along = |d: f32| [pos[0] + cam[0] * d, pos[1] + cam[1] * d, pos[2] + cam[2] * d];
-                let reach = SHOT_HIT_REACH + t.player.last_speed.min(MAX_FIRE_SPEED) * SHOT_HIT_LAG;
+                let reach = SHOT_HIT_REACH + t.player.moved_in(SHOT_HIT_LAG);
                 t.player.in_world()
                     && dist2_to_segment(t.player.last_pos, along(-AIM_CAMERA_BACK), along(AIM_RAY_LENGTH))
                         <= reach * reach
@@ -1109,8 +1132,9 @@ impl Roster {
             // arriving ~2s later resolves through the ordinary `player_death` join.
             c.player
                 .reserve_stealth_victim(STEALTH_KILL_VICTIM_WINDOW, attacker_id, kill.attacker_token, self.now);
-            let deadline = self.now + STEALTH_KILL_DEATH_DELAY + c.death_wait();
-            c.player.doom(deadline, STEALTH_KILL_POSE);
+            let wait = c.death_wait();
+            c.player
+                .doom_after(STEALTH_KILL_DEATH_DELAY, wait, STEALTH_KILL_POSE, self.now);
         }
         Ok(kill)
     }

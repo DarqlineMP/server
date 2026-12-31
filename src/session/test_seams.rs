@@ -84,6 +84,19 @@ impl Session {
         self.roster.keep_vehicle_streamed(player_id, vehicle_id);
     }
 
+    /// The level of the player's open menu: its id on the wire and the names of its items.
+    pub(crate) fn menu_level_for_test(&self, player_id: u32) -> Option<(u32, Vec<String>)> {
+        self.roster.menu_level_for_test(player_id)
+    }
+
+    pub(crate) fn scope_for_test(&self, player_id: u32) -> crate::world_scope::WorldScope {
+        self.roster.scope_for_test(player_id)
+    }
+
+    pub(crate) fn vehicle_scope_for_test(&self, vehicle_id: u32) -> crate::world_scope::WorldScope {
+        self.roster.vehicle(vehicle_id).expect("vehicle").scope
+    }
+
     /// Runs the streaming pass the step runs, alone.
     pub(crate) fn reconcile_streaming(&mut self) -> Vec<Send> {
         self.roster.reconcile_streaming()

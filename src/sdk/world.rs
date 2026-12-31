@@ -975,7 +975,8 @@ impl ServerApi<'_> {
     }
 
     /// Opens or shuts the door of native garage `garage` for every client (all shut by default). Server-wide like
-    /// `set_vehicle_jacking`; only the door moves, the garage itself (respray, bombs, tuning, storage) stays off.
+    /// `set_vehicle_jacking`; only the door moves, the garage itself (respray, bombs, tuning, storage) stays off. The door
+    /// of an open mod shop or Pay'n'Spray is the shop's.
     pub fn set_garage_open(&mut self, garage: u32, open: bool) -> Result<Vec<Send>, ApiError> {
         if garage >= GARAGE_COUNT {
             return Err(ApiError::InvalidGarage(garage));

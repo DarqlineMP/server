@@ -420,6 +420,7 @@ fn add_pickup_scoped_validates_position() {
     let scope = WorldScope {
         virtual_world: 2,
         interior: 7,
+        instance: 0,
     };
     assert!(
         s.api()

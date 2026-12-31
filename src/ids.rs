@@ -30,6 +30,22 @@ pub struct SeaLevelId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WorldGravityId(pub u32);
 
+/// Server-domain handle for a set of world properties a resource set for a world scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WorldPropertiesId(pub u32);
+
+/// Server-domain handle for the flight ceilings a resource set for a world scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WorldCeilingsId(pub u32);
+
+/// Server-domain handle for a game speed a resource set for a world scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WorldGameSpeedId(pub u32);
+
+/// Server-domain handle for the traffic lights a resource set for a world scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TrafficLightsId(pub u32);
+
 /// Server-domain handle for a checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CheckpointId(pub u32);

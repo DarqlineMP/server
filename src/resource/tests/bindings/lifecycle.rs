@@ -456,6 +456,10 @@ fn every_destroy_drops_the_owner_record_also_for_an_entity_already_gone() {
                     },
                     { dlmp.reset_sea_level, assert(dlmp.set_sea_level({ level = 10 })) },
                     { dlmp.reset_world_gravity, assert(dlmp.set_world_gravity({ gravity = 0.004 })) },
+                    { dlmp.reset_world_properties, assert(dlmp.set_world_properties({ high_jump = true })) },
+                    { dlmp.reset_world_ceilings, assert(dlmp.set_world_ceilings({ jetpack = 30 })) },
+                    { dlmp.reset_world_game_speed, assert(dlmp.set_world_game_speed({ speed = 0.5 })) },
+                    { dlmp.reset_traffic_lights, assert(dlmp.set_traffic_lights({ cycle = false })) },
                     { dlmp.destroy_checkpoint, assert(dlmp.create_checkpoint({ player = p, x = 1, y = 2, z = 3 })) },
                     {
                         dlmp.destroy_colshape,
@@ -493,13 +497,13 @@ fn every_destroy_drops_the_owner_record_also_for_an_entity_already_gone() {
     };
 
     assert!(eval(&mut h, "return make()"));
-    assert_eq!(h.host.registries.borrow().owned.of(id).len(), 15);
+    assert_eq!(h.host.registries.borrow().owned.of(id).len(), 19);
     assert!(eval(&mut h, "return destroy_all(false)"));
     assert!(h.host.registries.borrow().owned.of(id).is_empty());
 
     assert!(eval(&mut h, "return make()"));
     let entities = h.host.registries.borrow().owned.of(id);
-    assert_eq!(entities.len(), 15);
+    assert_eq!(entities.len(), 19);
     {
         let mut api = h.session.api();
         for entity in entities {

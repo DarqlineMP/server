@@ -6,7 +6,7 @@ use super::*;
 /// positions lag their last frames.
 pub(crate) const VEHICLE_TOW_DISTANCE: f32 = 25.0;
 /// The most links in one chain of hitched vehicles (the baggage tug pulls up to three baggage trailers).
-const MAX_TOW_CHAIN: usize = 4;
+pub(super) const MAX_TOW_CHAIN: usize = 4;
 /// How far apart (server positions) a winch pickup may be: the magnet's rope hangs ~20 below the helicopter, and both
 /// positions lag their last frames.
 pub(crate) const VEHICLE_WINCH_DISTANCE: f32 = 30.0;

@@ -11,6 +11,7 @@ use crate::protocol::{
     SPECIAL_ACTION_SMOKE, SPECIAL_ACTION_SPRUNK, SPECIAL_ACTION_URINATE, SPECIAL_ACTION_WINE, audio_stream_distance_ok,
     audio_stream_volume_ok, gravity_ok, is_fighting_style, set_velocity_ok, sound_ok, world_bounds_ok, world_sound_ok,
 };
+use crate::protocol::{GHOST_EVERYONE, GHOST_NONE};
 use crate::protocol::{controls_ok, damage_proof_ok};
 use crate::roster::{AnimState, STEPS_PER_SECOND, VisibilityError};
 use crate::send::Send;
@@ -235,6 +236,36 @@ pub(super) fn anim_name_field(s: &str) -> Result<[u8; ANIM_NAME_LEN], ApiError> 
     Ok(field)
 }
 
+/// Whom a player passes through (`ServerApi::set_ghost`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GhostMode {
+    /// It collides with everyone, except those who pass through every player.
+    Off,
+    /// It passes through every player.
+    Everyone,
+    /// It passes through the players of the same group, 1 ..= `u32::MAX - 1`.
+    Group(u32),
+}
+
+impl GhostMode {
+    pub(super) fn from_wire(ghost: u32) -> Self {
+        match ghost {
+            GHOST_NONE => GhostMode::Off,
+            GHOST_EVERYONE => GhostMode::Everyone,
+            group => GhostMode::Group(group),
+        }
+    }
+
+    fn to_wire(self) -> Result<u32, ApiError> {
+        match self {
+            GhostMode::Off => Ok(GHOST_NONE),
+            GhostMode::Everyone => Ok(GHOST_EVERYONE),
+            GhostMode::Group(group @ (GHOST_NONE | GHOST_EVERYONE)) => Err(ApiError::InvalidGhostGroup(group)),
+            GhostMode::Group(group) => Ok(group),
+        }
+    }
+}
+
 impl ServerApi<'_> {
     /// Plays a named IFP animation, broadcast to every client including the subject. The server has no catalog: it
     /// validates the form (printable ASCII names below ANIM_NAME_LEN, finite positive `delta`, capped `time_ms`); unknown
@@ -364,6 +395,16 @@ impl ServerApi<'_> {
             .set_damage_proof(id.0, next)
             .map_err(ApiError::reliable(id))?;
         Ok(send.into_iter().collect())
+    }
+
+    /// Lets the player and what it drives pass through the players `ghost` names, and through what they drive (ADR 0135).
+    /// Everything else stays solid for it. Every client turns the collision of such pairs off, and the server credits no
+    /// ram, run-over or rotor hit between them. Stored: the owner gets `SetGhost`, the others its `PlayerTraits` and the
+    /// vehicle's `VehicleGhost`; kept through death and respawn. No packet for no change. Valid in PreSpawn or dead.
+    pub fn set_ghost(&mut self, id: PlayerId, ghost: GhostMode) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .set_ghost(id.0, ghost.to_wire()?)
+            .map_err(ApiError::reliable(id))
     }
 
     /// Hides the player from the others or shows it again; no packet for no change. A hidden player is streamed to nobody,

@@ -1,7 +1,7 @@
 # World
 
 Server-owned world state shown to each client: pickups, time of day and weather, garage doors, 3D labels, checkpoints,
-world markers, radar blips, gang zones, removals of the game's buildings, the sea level, the gravity, draw distances, hours and physical properties of object models, the textures of
+world markers, radar blips, gang zones, removals of the game's buildings, the sea level, the gravity, the special properties of a world, its flight ceilings, its traffic lights, draw distances, hours and physical properties of object models, the textures of
 vehicles, players and actors, colshape outlines, objects, static actors, visual effects and map waypoints. All of it is server-authoritative; the client
 reports only pickup touches, its map waypoint and the sea levels it applied. "World bounds" on this page means |x|, |y| ≤ 6650 and z from −200 to
 4000.
@@ -176,8 +176,10 @@ Example: [`run_clock.bin`](../fixtures/protocol/run_clock.bin).
 ```
 
 Total: 13 bytes. Server-wide doors of the game's garages; all are closed by default, and the gamemode opens and closes
-them with `dlmp.set_garage_open`. Garages have no function on the client: repair, respray, tuning, bombs and vehicle
-storage do not work, and a door is only physics. The initial mask travels in
+them with `dlmp.set_garage_open`. The door of an open mod shop or Pay'n'Spray
+([ADR 0140](../adr/0140-mod-shops-and-resprays.md)) is the server's own: it stays open and shuts while the garage works
+on a vehicle. Garages have no function on the client: the server repairs, resprays and tunes, bombs and vehicle storage
+do not work, and a door is only physics. The initial mask travels in
 [ServerHello (0x02)](connection.md#serverhello-0x02), where the client sets the doors at once; this packet goes on an
 actual change, to every connected client, as critical, and the door moves at the game's own speed and with its sound.
 The client decoder rejects this packet (and `ServerHello`) with any bit at 50 or above.
@@ -261,7 +263,7 @@ Total: 44 bytes. The decoder rejects `active` other than 0 / 1 and, with `active
 out of range or a target that is not finite.
 
 - A cylinder stands on the ground or the water below its position; an arrow is a cone pointing down that sits on a
-  surface within 1.5 m below its position, at half its size; a ring is upright; a corona is a glow at its position.
+  surface within 1.5 m below its position, at half its size, and is not drawn within 1.6 m of the camera; a ring is upright; a corona is a glow at its position.
 - The game draws cylinders, arrows and rings in 32 slots that the client's checkpoints share: a race checkpoint takes
   two slots, any other checkpoint one, the arrow of a vehicle objective one. A marker that finds no slot is not drawn
   until one frees up; coronas take no slot.
@@ -416,8 +418,8 @@ is set.
 [f32 gravity]          // units per step²; 0.008 = the game's; -0.1..0.1, finite, otherwise the packet fails decoding; < 0 pulls up
 ```
 
-Total: 9 bytes. The client applies the gravity to every vehicle, object and actor it steps, its copies of other players'
-vehicles included: each physics step the game pulls them by `gravity` instead of 0.008. An empty vehicle at rest, which
+Total: 9 bytes. The client applies the gravity to every object and actor it steps and to every vehicle without its own
+gravity ([`VehicleGravity`](vehicles.md#vehiclegravity-0xe1)), its copies of other players' vehicles included: each physics step the game pulls them by `gravity` instead of 0.008. An empty vehicle at rest, which
 the game no longer steps, is woken when the gravity changes, and every frame while it is below 0. The client caps each
 vehicle's speed just under 5 units per step and stops its climb 25 m below the top of the world, so its frames stay
 within the bounds of [VehicleFrame](vehicles.md#vehicleframe-0x3a) under any gravity and after one is reset. A
@@ -430,6 +432,141 @@ acknowledged for a second are outstanding; a change past that waits, and the cli
 has at that moment.
 
 Example: [`world_gravity.bin`](../fixtures/protocol/world_gravity.bin).
+
+### WorldProperties (0xDD)
+
+The special properties of the player's world scope
+([ADR 0137](../adr/0137-world-properties-by-world-scope.md)). Server → Client, reliable event lane, per player. Sent when
+the properties of the player's scope change and when the player moves to a scope with others. A new connection starts
+with none and receives those of its scope if any is on.
+
+```
+[u8  packet_id = 0xDD]
+[u32 event_id]
+[u8  properties]       // bit 0 cars on water, bit 1 flying cars, bit 2 high bunny hop, bit 3 high jump; others = decoding fails
+```
+
+Total: 6 bytes. The client applies the properties to every player and vehicle it steps, its copies of other players and
+their vehicles included, and turns off those whose bit is 0. When a connection ends, it turns all of them off.
+
+- **Cars on water.** A car keeps to the surface of the water and drives on it as on a road.
+- **Flying cars.** A car with a driver moves by the flight model of a plane: the throttle gives thrust, and the driver's
+  controls pitch, roll and yaw it. Its speed is held to 1.5 units per step (75 m/s).
+- **High bunny hop.** The hop of a bicycle is five times as hard: up to 60 m/s off the ground.
+- **High jump.** A player's jump is ten times as hard. Its first step moves up at about 1.2 units per step (60 m/s);
+  from the second on, the game holds the climb to 0.25 units per step (12.5 m/s).
+
+There is no confirmation packet: the server judges frames by every property in the sets the client may run, which are the
+one it acknowledged more than a second ago and all sent since, and for 30 s after a property is gone. While a client may
+run flying cars, a car may move and climb at 80 m/s, or at the limit of its handling if that is higher. With high
+hops, a bicycle may climb at 20 m/s on average, or at the limit of its handling if that is higher, and at 62 m/s under a
+gravity lighter than the game's. With high jumps, a player may climb at 12.5 m/s under such a gravity. At most 32
+WorldProperties the client has not acknowledged for a second are outstanding; a change past that waits, and the client
+then receives the set its scope has at that moment.
+
+Example: [`world_properties.bin`](../fixtures/protocol/world_properties.bin).
+
+### WorldCeilings (0xDE)
+
+How high jetpacks and aircraft fly in the player's world scope
+([ADR 0138](../adr/0138-flight-ceilings-by-world-scope.md)). Server → Client, reliable event lane, per player. Sent when
+the ceilings of the player's scope change and when the player moves to a scope with others. A new connection starts with
+the game's own and receives those of its scope if any is set.
+
+```
+[u8  packet_id = 0xDE]
+[u32 event_id]
+[u8  set]              // bit 0 jetpack, bit 1 aircraft; others = decoding fails
+[f32 jetpack]          // meters above the ground, 0..=3000; 0 while its bit is 0
+[f32 aircraft]         // height in the world, m, 0..=3000; 0 while its bit is 0
+```
+
+Total: 14 bytes. A ceiling whose bit is set and that is out of range or not a number fails decoding. One whose bit is 0
+is the game's own: 100 m for a jetpack, 800 m for an aircraft, and bands of their own for remote-controlled aircraft.
+The client applies the ceilings to every player and vehicle it steps, its copies of other players and their vehicles
+included. When a connection ends, it goes back to the game's own.
+
+- **Jetpack.** Above the ceiling the climb loses its thrust over 20 m. The ground is what lies under the client's camera,
+  roofs and trees included. A jetpack that climbs without a pause swings up to about 25 m past the ceiling.
+- **Aircraft.** The ceiling holds planes, helicopters, remote-controlled aircraft and the cars of a world of flying cars.
+  Above it wings and rotors lose their lift with height, and the vehicle flies on by its inertia.
+
+There is no confirmation packet: the server judges vehicle frames by the highest aircraft ceiling the client may run,
+among the one it acknowledged more than a second ago and all sent since. It takes an aircraft up to 120 m past the
+ceiling and a flying car up to 200 m, and cuts a height above that. A flight that is higher when it comes under the
+ceiling keeps its height for 5 s and then falls at 10 m/s or faster. The check does not apply under a gravity lighter
+than the game's, to a vehicle on a tow or a winch, in the water or frozen, nor below 540 m to one that has wheels on the
+ground or does not move. The jetpack's ceiling is not checked. At most 32 WorldCeilings the client has not acknowledged
+for a second are outstanding; a change past that waits, and the client then receives the ceilings its scope has at that
+moment.
+
+Examples: [`world_ceilings.bin`](../fixtures/protocol/world_ceilings.bin),
+[`world_ceilings_aircraft.bin`](../fixtures/protocol/world_ceilings_aircraft.bin).
+
+### WorldGameSpeed (0xDF)
+
+How fast the game runs in the player's world scope ([ADR 0139](../adr/0139-game-speed-by-world-scope.md)). Server →
+Client, reliable event lane, per player. Sent when the speed of the player's scope changes and when the player moves to
+a scope with another one. A new connection starts at 1 and receives the speed of its scope if one is set.
+
+```
+[u8  packet_id = 0xDF]
+[u32 event_id]
+[f32 speed]            // seconds of game time per second; 1 = the game's own; 0.1..=3, otherwise the packet fails decoding
+```
+
+Total: 9 bytes. The client runs everything the game plays at this speed: physics, animations, weapons and effects, its
+copies of other players and their vehicles included. It holds the speed over any change the game makes itself, at 1 too.
+A frame advances the game by up to 60 ms times the speed (60 ms below 1). When a connection ends, the client goes back to
+1.
+
+Every speed in a frame stays per physics step of 20 ms of game time, so a body covers `speed` times that in real time.
+Times the server sends stay in real time, among them the minute of `RunClock`, the moves of objects, the transitions of
+`SetCamera` and the fire interval of a world weapon. Played times of animations (`elapsed_ms` of `ApplyAnimation` and
+`ActorState`) and their durations are in game time.
+
+There is no confirmation packet: the server judges what the client sends by the speeds it may run at, the one it
+acknowledged more than a second ago and all sent since. At most 32 WorldGameSpeed the client has not acknowledged for a
+second are outstanding; a change past that waits, and the client then receives the speed its scope has at that moment.
+
+Example: [`world_game_speed.bin`](../fixtures/protocol/world_game_speed.bin).
+
+### TrafficLights (0xE0)
+
+What the traffic lights show in the player's world scope ([ADR 0142](../adr/0142-traffic-lights.md)). Server → Client,
+reliable event lane, per player. Sent to every player as it joins, when the lights of its scope change and when it moves
+to a scope with others.
+
+```
+[u8  packet_id = 0xE0]
+[u32 event_id]
+[u8  north_south]      // lights for traffic that drives north or south: 0 green, 1 yellow, 2 red, 3 off,
+                       // 4 blinking yellow, 5 = the cycle
+[u8  east_west]        // the same for traffic that drives east or west
+[u8  pedestrians]      // 0 walk, 2 stop, 3 off, 5 = the cycle
+[u16 phase_ms]         // how far the cycle was when the packet was made, 0..=32767
+```
+
+Total: 10 bytes. Another code, 5 in only some of the three fields, or a phase past the cycle fails decoding. The client
+counts the phase on from the moment it receives the packet, in real time at any game speed, and starts over at 32768. While the
+cycle runs or a way blinks, the server sends the packet again every 45 s, or as soon after that as the player's queue has
+room, and the client takes the new phase.
+
+| Phase, ms | North-south | East-west | Pedestrians |
+|---|---|---|---|
+| 0 | green | red | stop |
+| 10000 | yellow | red | stop |
+| 12000 | red | green | stop |
+| 22000 | red | yellow | stop |
+| 24000 | red | red | walk |
+| 30768 | red | red | stop, blinking: dark for the first 300 ms of every 800 |
+
+Blinking yellow is lit for the first 1024 ms of every 2048 ms of the phase. The stop signal of the `pedestrians` field does
+not blink. A light that was knocked over is dark. Before the first packet and after the connection ends, the client shows
+the game's own lights.
+
+Examples: [`traffic_lights.bin`](../fixtures/protocol/traffic_lights.bin),
+[`traffic_lights_fixed.bin`](../fixtures/protocol/traffic_lights_fixed.bin).
 
 ### ModelDrawDistances (0xB6)
 

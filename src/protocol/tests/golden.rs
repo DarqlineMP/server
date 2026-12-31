@@ -1196,6 +1196,7 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                     damage_group: 7,
                     gravity: 0.004,
                     damage_proof: 1, // from players
+                    ghost: 5,
                 },
                 relation: Relation { rev: 9, teammate: true },
             },
@@ -1518,6 +1519,18 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 heading: 1.25,
                 area: 18,
                 ground: true,
+                camera_behind: false,
+            },
+        ),
+        (
+            "teleport_player_entrance",
+            Outbound::TeleportPlayer {
+                event_id: 43,
+                pos: [1.5, -2.5, 3.5],
+                heading: 90.0,
+                area: 18,
+                ground: false,
+                camera_behind: true,
             },
         ),
         (
@@ -1698,6 +1711,7 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 turn_speed: [0.0; 3],
                 rail: 0.0,
                 track: 0,
+                interior: 0,
             },
         ),
         (
@@ -1715,6 +1729,28 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 turn_speed: [0.0; 3],
                 rail: 1234.5,
                 track: 2,
+                interior: 0,
+            },
+        ),
+        (
+            "vehicle_transform_interior",
+            Outbound::VehicleTransform {
+                event_id: 42,
+                vehicle_id: 7,
+                epoch: 2,
+                relay_seq: 0x55667788,
+                pose_rev: 0x0F10,
+                flags: VEHICLE_TRANSFORM_POS
+                    | VEHICLE_TRANSFORM_ROT
+                    | VEHICLE_TRANSFORM_FROZEN
+                    | VEHICLE_TRANSFORM_INTERIOR,
+                pos: [1.5, -2.5, 3.5],
+                rot: [0.0, 0.0, 0.5, 0.75],
+                move_speed: [0.0; 3],
+                turn_speed: [0.0; 3],
+                rail: 0.0,
+                track: 0,
+                interior: 3,
             },
         ),
         (
@@ -1726,11 +1762,35 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
             },
         ),
         (
+            "vehicle_ghost",
+            Outbound::VehicleGhost {
+                event_id: 42,
+                vehicle_id: 7,
+                ghost: Some(5),
+            },
+        ),
+        (
             "vehicle_dirt",
             Outbound::VehicleDirt {
                 event_id: 42,
                 vehicle_id: 7,
                 dirt: 12,
+            },
+        ),
+        (
+            "vehicle_gravity",
+            Outbound::VehicleGravity {
+                event_id: 42,
+                vehicle_id: 7,
+                gravity: Some([0.0, 0.008, 0.0]),
+            },
+        ),
+        (
+            "vehicle_gravity_world",
+            Outbound::VehicleGravity {
+                event_id: 42,
+                vehicle_id: 7,
+                gravity: None,
             },
         ),
         (
@@ -1752,6 +1812,20 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
             },
         ),
         ("clear_weapons", Outbound::ClearWeapons { event_id: 42, rev: 9 }),
+        (
+            "weapon_glitches",
+            Outbound::WeaponGlitches {
+                event_id: 42,
+                allowed: GLITCH_QUICK_RELOAD,
+            },
+        ),
+        (
+            "reload_weapon",
+            Outbound::ReloadWeapon {
+                event_id: 42,
+                weapon_type: 24,
+            },
+        ),
         (
             "set_armed_weapon",
             Outbound::SetArmedWeapon {
@@ -1829,6 +1903,7 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
                 headless: true,
             },
         ),
+        ("set_ghost", Outbound::SetGhost { event_id: 42, ghost: 5 }),
         (
             "set_damage_proof",
             Outbound::SetDamageProof {
@@ -2140,7 +2215,7 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
             "platform_keys",
             Outbound::PlatformKeys {
                 event_id: 5,
-                keys: [b'K', 0, b'G'],
+                keys: [b'K', 0, b'G', 0, 0x09, b'J'],
             },
         ),
         (
@@ -2629,6 +2704,60 @@ fn outbound_fixtures() -> Vec<(&'static str, Outbound)> {
             Outbound::WorldGravity {
                 event_id: 5,
                 gravity: 0.002,
+            },
+        ),
+        (
+            "world_properties",
+            Outbound::WorldProperties {
+                event_id: 5,
+                properties: WORLD_PROPERTY_FLYING_CARS | WORLD_PROPERTY_HIGH_JUMP,
+            },
+        ),
+        (
+            "world_ceilings",
+            Outbound::WorldCeilings {
+                event_id: 5,
+                ceilings: Ceilings {
+                    jetpack: Some(40.0),
+                    aircraft: Some(250.5),
+                },
+            },
+        ),
+        (
+            "world_ceilings_aircraft",
+            Outbound::WorldCeilings {
+                event_id: 6,
+                ceilings: Ceilings {
+                    jetpack: None,
+                    aircraft: Some(300.0),
+                },
+            },
+        ),
+        (
+            "world_game_speed",
+            Outbound::WorldGameSpeed {
+                event_id: 5,
+                speed: 0.5,
+            },
+        ),
+        (
+            "traffic_lights",
+            Outbound::TrafficLights {
+                event_id: 5,
+                lights: TrafficLights::Cycle,
+                phase_ms: 12_345,
+            },
+        ),
+        (
+            "traffic_lights_fixed",
+            Outbound::TrafficLights {
+                event_id: 6,
+                lights: TrafficLights::Fixed {
+                    north_south: TrafficLight::BlinkingYellow,
+                    east_west: TrafficLight::Red,
+                    pedestrians: PedestrianLight::Off,
+                },
+                phase_ms: 32_767,
             },
         ),
         (
@@ -3901,7 +4030,7 @@ fn a_boolean_byte_other_than_0_or_1_drops_the_packet() {
         ("player_sync", 5 + jet_stop),
         ("remote_player_sync", 13 + relayed_jet_stop),
         ("vehicle_control", 10),
-        ("player_traits", -15), // headless
+        ("player_traits", -19), // headless
         ("player_traits", -1),  // the relation's teammate
         ("set_headless", 5),
         ("set_frozen", 5),
@@ -4075,6 +4204,10 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             BuildingRemoval,
             WaterLevel,
             WorldGravity,
+            WorldProperties,
+            WorldCeilings,
+            WorldGameSpeed,
+            TrafficLights,
             ModelDrawDistances,
             ModelHours,
             ModelPhysics,
@@ -4144,12 +4277,16 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             RunClock,
             DriveByIntervals,
             DamageMultipliers,
+            WeaponGlitches,
+            ReloadWeapon,
             GarageDoors,
             VehicleTuning,
             VehicleHandling,
             VehicleTransform,
             VehicleColors,
             VehicleDirt,
+            VehicleGravity,
+            VehicleGhost,
             TakeWeapon,
             SetWeaponAmmo,
             ClearWeapons,
@@ -4164,6 +4301,7 @@ fn every_packet_has_a_golden_fixture_and_an_id_of_its_own() {
             PlayerClothes,
             SetHeadless,
             SetDamageProof,
+            SetGhost,
             SetDisabledControls,
             PlayerNametag,
             PlayerChatBubble,

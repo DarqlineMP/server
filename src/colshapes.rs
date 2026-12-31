@@ -974,6 +974,7 @@ mod tests {
         let elsewhere = WorldScope {
             virtual_world: 7,
             interior: 0,
+            instance: 0,
         };
         assert!(shapes.shown_to(0, elsewhere, AT).is_empty(), "another world");
         shapes.forget_player(0);
@@ -1008,6 +1009,7 @@ mod tests {
             WorldScope {
                 virtual_world: 1,
                 interior: 0,
+                instance: 0,
             },
         ];
         let mut colliders: Vec<(Collider, [f32; 3], usize)> = (0..30u32)

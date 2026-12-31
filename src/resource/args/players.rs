@@ -1,13 +1,13 @@
 //! Arguments of player actions: messages, teleports, spawns and player readbacks.
 
-use mlua::{Table, Value};
+use mlua::{FromLua, Lua, Table, Value};
 
 use crate::protocol::{
     CONTROL_AIM, CONTROL_CROUCH, CONTROL_ENTER_EXIT, CONTROL_FIRE, CONTROL_JUMP, CONTROL_SPRINT, CONTROL_VEHICLE_FIRE,
     CONTROL_WEAPON_SWITCH, CONTROLS_ALL,
 };
 use crate::protocol::{DAMAGE_PROOF_ALL, DAMAGE_PROOF_ENVIRONMENT, DAMAGE_PROOF_PLAYERS};
-use crate::sdk::{PlayerLifeState, PlayerView};
+use crate::sdk::{GhostMode, PlayerLifeState, PlayerView};
 use crate::spawn::SpawnPoint;
 
 use super::{opt, parse_point, req};
@@ -33,6 +33,30 @@ pub(crate) fn parse_message(message: &Value) -> mlua::Result<Vec<(String, Option
 /// Borrows parsed runs for `ServerApi::send_message_segments`.
 pub(crate) fn message_runs(runs: &[(String, Option<u32>)]) -> Vec<(&str, Option<u32>)> {
     runs.iter().map(|(text, color)| (text.as_str(), *color)).collect()
+}
+
+/// A `Player:set_ghost` argument: `true` passes through everyone, `false` through nobody, a number is a group.
+pub(crate) fn ghost_mode(value: Value, lua: &Lua) -> mlua::Result<GhostMode> {
+    Ok(match value {
+        Value::Boolean(true) => GhostMode::Everyone,
+        Value::Boolean(false) => GhostMode::Off,
+        group @ (Value::Integer(_) | Value::Number(_)) => GhostMode::Group(u32::from_lua(group, lua)?),
+        other => {
+            return Err(mlua::Error::runtime(format!(
+                "ghost must be a boolean or a group number, got {}",
+                other.type_name()
+            )));
+        }
+    })
+}
+
+/// The value `Player:ghost` returns for a mode, as `ghost_mode` reads it.
+pub(crate) fn ghost_value(ghost: GhostMode) -> Value {
+    match ghost {
+        GhostMode::Off => Value::Boolean(false),
+        GhostMode::Everyone => Value::Boolean(true),
+        GhostMode::Group(group) => Value::Integer(i64::from(group)),
+    }
 }
 
 /// The damage protection classes a `DamageProofClass` name stands for; an unknown name raises a Lua error.
@@ -70,7 +94,7 @@ pub(crate) fn player_name(view: &PlayerView) -> String {
 /// `Player:teleport` args: a point, and `ground` to stand the player on the ground under x, y; `z` is then optional and
 /// only guesses the height (default 0).
 pub(crate) fn parse_teleport(t: &Table) -> mlua::Result<(SpawnPoint, bool)> {
-    let ground = opt::<bool>(t, "ground", false)?;
+    let ground = super::opt_flag(t, "ground")?.unwrap_or(false);
     let z = if ground {
         opt::<f32>(t, "z", 0.0)?
     } else {

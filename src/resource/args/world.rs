@@ -22,6 +22,7 @@ pub(crate) fn parse_near_scope(value: &Value) -> mlua::Result<NearScope> {
         Value::Table(t) => Ok(NearScope::Given(WorldScope {
             virtual_world: req(t, "virtual_world")?,
             interior: req(t, "interior")?,
+            instance: 0,
         })),
         _ => Err(mlua::Error::runtime(
             "expected a scope: a table {virtual_world, interior} or a player or vehicle handle",
@@ -53,7 +54,7 @@ pub(crate) fn parse_pickup(t: &Table) -> mlua::Result<(PickupSpec, Option<WorldS
         model: req::<u32>(t, "model")?,
         pos: [req::<f32>(t, "x")?, req::<f32>(t, "y")?, req::<f32>(t, "z")?],
         scale: opt::<f32>(t, "scale", 1.0)?,
-        highlight: opt::<bool>(t, "highlight", true)?,
+        highlight: super::opt_flag(t, "highlight")?.unwrap_or(true),
         behavior,
         respawn: t.get::<Option<u64>>("respawn_ms")?.map(Duration::from_millis),
         viewer: opt_player(t, "player")?,
@@ -63,6 +64,7 @@ pub(crate) fn parse_pickup(t: &Table) -> mlua::Result<(PickupSpec, Option<WorldS
         Some(WorldScope {
             virtual_world: opt::<u32>(t, "virtual_world", 0)?,
             interior: opt::<i32>(t, "interior", 0)?,
+            instance: 0,
         })
     } else {
         None
@@ -149,7 +151,7 @@ pub(crate) fn parse_actor(t: &Table) -> mlua::Result<ActorParams> {
         pos: [req::<f32>(t, "x")?, req::<f32>(t, "y")?, req::<f32>(t, "z")?],
         heading: opt::<f32>(t, "heading", 0.0)?,
         scope: parse_scope(t)?,
-        on_ground: opt::<bool>(t, "on_ground", false)?,
+        on_ground: super::opt_flag(t, "on_ground")?.unwrap_or(false),
     })
 }
 
@@ -221,6 +223,6 @@ pub(crate) fn parse_object(t: &Table) -> mlua::Result<Result<ObjectParams, Strin
         viewer: opt_player(t, "player")?,
         scope: parse_scope(t)?,
         scale: opt::<f32>(t, "scale", 1.0)?,
-        collision: opt::<bool>(t, "collision", true)?,
+        collision: super::opt_flag(t, "collision")?.unwrap_or(true),
     }))
 }

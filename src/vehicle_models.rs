@@ -629,6 +629,11 @@ pub(crate) fn is_bike(model: u16) -> bool {
     )
 }
 
+/// Whether `model` moves by the car physics: neither a bike, a boat, a train nor an aircraft.
+pub(crate) fn is_car(model: u16) -> bool {
+    !is_bike(model) && !is_boat(model) && !is_train(model) && !is_aircraft(model)
+}
+
 /// Whether `model` is a bicycle: its rider pedals.
 pub(crate) fn is_bicycle(model: u16) -> bool {
     matches!(model, 481 | 509 | 510)

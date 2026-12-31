@@ -397,6 +397,11 @@ impl Session {
         match self.roster.accept_menu_input(from, menu_id, action, item) {
             Ok((player, menu, outcome, packets)) => {
                 sends.extend(packets);
+                // The menu of a mod shop is the server's own (ADR 0140): no resource hears of it.
+                if let Some(shown) = self.api().shop_menu_input(player, menu, &outcome) {
+                    sends.extend(shown);
+                    return Ok(sends);
+                }
                 let kind = match outcome {
                     MenuOutcome::Hover(name) => Some(MenuEventKind::Hover(name)),
                     MenuOutcome::Select(name) => Some(MenuEventKind::Select(name)),

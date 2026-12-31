@@ -103,3 +103,26 @@ fn an_edit_the_vehicle_cannot_take_changes_nothing() {
     }
     assert_eq!(r.vehicle(car), before);
 }
+
+#[test]
+fn the_angles_of_a_vehicle_on_a_wall_give_its_rotation_back() {
+    let up = |[x, y, z, w]: [f32; 4]| {
+        [
+            2.0 * (x * z + w * y),
+            2.0 * (y * z - w * x),
+            1.0 - 2.0 * (x * x + y * y),
+        ]
+    };
+    let wire = |q: [f32; 4]| q.map(|c| (c * 32767.0).round() / 32767.0);
+    for pitch in [90.0, 89.99, 89.6, 89.0, 45.0, -89.7, -90.0_f32] {
+        for roll in [0.0, 37.0, 170.0_f32] {
+            for heading in [0.0, 90.0, 211.0_f32] {
+                let q = wire(rotation_of_euler(pitch, roll, heading));
+                let [p, r, h] = euler_of_rotation(&q);
+                let (a, b) = (up(q), up(rotation_of_euler(p, r, h)));
+                let along: f32 = (0..3).map(|i| a[i] * b[i]).sum();
+                assert!(along > 0.9995, "{pitch} {roll} {heading}: {p} {r} {h}, {along}");
+            }
+        }
+    }
+}

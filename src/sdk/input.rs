@@ -49,45 +49,49 @@ impl ServerApi<'_> {
     }
 
     /// Moves the default key of a platform action, or turns the action off (`None`). The action's own stock key is
-    /// always allowed back; a player's own choice of key stays theirs.
+    /// refused only while a script action has it; a player's own choice of key stays theirs.
     pub fn set_platform_action_key(&mut self, action: PlatformAction, key: Option<u8>) -> Result<Vec<Send>, ApiError> {
         let slot = action as usize;
         let mut keys = self.roster.platform_keys();
         if keys[slot] == key.unwrap_or(0) {
             return Ok(vec![]);
         }
-        if let Some(key) = key
-            && key != input_actions::DEFAULT_PLATFORM_KEYS[slot]
-            && !self.server_key_is_free(key)
-        {
-            return Err(ApiError::ActionKeyTaken);
+        if let Some(key) = key {
+            let chord = input_actions::Chord::plain(key);
+            let free = if key == action.stock_key() {
+                !self.is_declared_default(chord)
+            } else {
+                PlatformAction::with_stock_key(chord).is_none() && self.server_chord_is_free(chord)
+            };
+            if !free {
+                return Err(ApiError::ActionKeyTaken);
+            }
         }
         keys[slot] = key.unwrap_or(0);
         Ok(self.roster.set_platform_keys(keys))
     }
 
-    /// Puts a platform action back on its stock key.
+    /// Puts a platform action back on its stock key; refused while a script action has that key.
     pub fn reset_platform_action_key(&mut self, action: PlatformAction) -> Result<Vec<Send>, ApiError> {
-        let slot = action as usize;
-        self.set_platform_action_key(action, Some(input_actions::DEFAULT_PLATFORM_KEYS[slot]))
+        self.set_platform_action_key(action, Some(action.stock_key()))
     }
 
-    // Free for a server to offer: neither the client's nor the game's, nor another action's default right now.
-    fn server_key_is_free(&self, key: u8) -> bool {
-        self.server_chord_is_free(input_actions::Chord { key, mods: 0 })
-    }
-
-    // A chord is nobody's stock key: the core and the game read plain keys.
+    // Free for a script action: neither the client's nor the game's, nor another action's default right now. The stock
+    // key of a moved or turned-off platform action is free; whose resource may take it is the caller's to check. A chord
+    // with modifiers is nobody's stock key: the core and the game read plain keys.
     fn server_chord_is_free(&self, chord: input_actions::Chord) -> bool {
         let plain_is_free = chord.mods != 0
-            || (input_actions::key_is_free_for_server(chord.key) && !self.roster.platform_keys().contains(&chord.key));
-        plain_is_free
-            && crate::protocol::key_is_bindable(chord.key)
-            && !self
-                .roster
-                .input_actions()
-                .iter()
-                .any(|a| a.default_key == chord.key && a.default_mods == chord.mods)
+            || (!self.roster.platform_keys().contains(&chord.key)
+                && (PlatformAction::with_stock_key(chord).is_some()
+                    || input_actions::key_is_free_for_server(chord.key)));
+        plain_is_free && crate::protocol::key_is_bindable(chord.key) && !self.is_declared_default(chord)
+    }
+
+    fn is_declared_default(&self, chord: input_actions::Chord) -> bool {
+        self.roster
+            .input_actions()
+            .iter()
+            .any(|a| a.default_key == chord.key && a.default_mods == chord.mods)
     }
 
     /// Shows one player the prompt of a declared action in its one slot, replacing the last. The client adds the key the

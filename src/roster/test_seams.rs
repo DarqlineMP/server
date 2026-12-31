@@ -58,12 +58,10 @@ impl Roster {
 
     #[cfg(test)]
     pub(crate) fn spend_fire_pace_for_test(&mut self, addr: &SocketAddr, weapon: u32, pace: Duration) -> bool {
-        self.clients
-            .get_mut(addr)
-            .expect("connected")
-            .player
-            .combat
-            .spend_fire_pace(weapon, pace, self.now)
+        let now = self.now;
+        let player = &mut self.clients.get_mut(addr).expect("connected").player;
+        let game = player.clock.most(now);
+        player.combat.spend_fire_pace(weapon, pace, game)
     }
 
     #[cfg(test)]
@@ -106,6 +104,19 @@ impl Roster {
             .push(from, now.checked_sub(span).expect("backdate within the clock range"));
         v.path.push(v.pos, now);
         v.moved_at = Some(now);
+    }
+
+    /// The level of the player's open menu: its id on the wire and the names of its items.
+    #[cfg(test)]
+    pub(crate) fn menu_level_for_test(&self, id: u32) -> Option<(u32, Vec<String>)> {
+        let menu = self.clients.by_id(id)?.menu.as_ref()?;
+        let names = menu.level().entries.iter().map(|e| e.name.clone()).collect();
+        Some((menu.level_id, names))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scope_for_test(&self, id: u32) -> WorldScope {
+        self.clients.by_id(id).expect("connected").player.scope
     }
 
     #[cfg(test)]

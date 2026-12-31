@@ -362,6 +362,119 @@ const PKT_WATER_APPLIED: u8 = 0xAD;
 
 const PKT_WORLD_GRAVITY: u8 = 0xBD;
 
+const PKT_WORLD_PROPERTIES: u8 = 0xDD;
+
+/// `WorldProperties.properties`: cars drive on water.
+pub const WORLD_PROPERTY_CARS_ON_WATER: u8 = 1 << 0;
+/// `WorldProperties.properties`: a car with a driver flies like a plane.
+pub const WORLD_PROPERTY_FLYING_CARS: u8 = 1 << 1;
+/// `WorldProperties.properties`: a bicycle hops five times as hard.
+pub const WORLD_PROPERTY_HIGH_BUNNY_HOP: u8 = 1 << 2;
+/// `WorldProperties.properties`: a player on foot jumps as fast as the game lets a body climb.
+pub const WORLD_PROPERTY_HIGH_JUMP: u8 = 1 << 3;
+/// Every world property.
+pub const WORLD_PROPERTIES: u8 = WORLD_PROPERTY_CARS_ON_WATER
+    | WORLD_PROPERTY_FLYING_CARS
+    | WORLD_PROPERTY_HIGH_BUNNY_HOP
+    | WORLD_PROPERTY_HIGH_JUMP;
+
+const PKT_WORLD_CEILINGS: u8 = 0xDE;
+
+/// `WorldCeilings.set`: the packet carries a jetpack ceiling.
+const CEILING_JETPACK: u8 = 1 << 0;
+/// `WorldCeilings.set`: the packet carries an aircraft ceiling.
+const CEILING_AIRCRAFT: u8 = 1 << 1;
+/// The highest flight ceiling, m: far enough below the top of the world for what flies on past it.
+pub const MAX_CEILING: f32 = 3000.0;
+
+/// How high the jetpacks and the aircraft of a world scope fly, each None for the game's own ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Ceilings {
+    /// Meters above the ground.
+    pub jetpack: Option<f32>,
+    /// The height in the world, m.
+    pub aircraft: Option<f32>,
+}
+
+/// Whether every ceiling set is one the client applies.
+pub fn ceilings_ok(c: &Ceilings) -> bool {
+    [c.jetpack, c.aircraft]
+        .into_iter()
+        .flatten()
+        .all(|m| (0.0..=MAX_CEILING).contains(&m))
+}
+
+const PKT_WORLD_GAME_SPEED: u8 = 0xDF;
+
+/// The game's own speed: a second of game time a second.
+pub const GAME_SPEED: f32 = 1.0;
+/// The slowest and the fastest game a world scope may have. At the fastest a client at 50 FPS takes the longest step the
+/// game takes at 17 FPS.
+pub const MIN_GAME_SPEED: f32 = 0.1;
+pub const MAX_GAME_SPEED: f32 = 3.0;
+
+/// Whether `speed` is one the client applies.
+pub fn game_speed_ok(speed: f32) -> bool {
+    (MIN_GAME_SPEED..=MAX_GAME_SPEED).contains(&speed)
+}
+
+const PKT_TRAFFIC_LIGHTS: u8 = 0xE0;
+
+/// The traffic light cycle, ms: a phase is below it.
+pub const TRAFFIC_CYCLE_MS: u16 = 32_768;
+
+// In all three fields: the lights show the cycle at the packet's phase.
+const TRAFFIC_LIGHT_CYCLE: u8 = 5;
+
+/// What the traffic lights for one way show. The discriminants are the wire codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TrafficLight {
+    Green = 0,
+    Yellow = 1,
+    Red = 2,
+    Off = 3,
+    BlinkingYellow = 4,
+}
+
+impl TrafficLight {
+    fn from_wire(code: u8) -> Option<Self> {
+        [Self::Green, Self::Yellow, Self::Red, Self::Off, Self::BlinkingYellow]
+            .into_iter()
+            .find(|&l| l as u8 == code)
+    }
+}
+
+/// What the pedestrian lights show. The discriminants are the wire codes, those of `TrafficLight` for green, red and off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PedestrianLight {
+    Walk = 0,
+    Stop = 2,
+    Off = 3,
+}
+
+impl PedestrianLight {
+    fn from_wire(code: u8) -> Option<Self> {
+        [Self::Walk, Self::Stop, Self::Off]
+            .into_iter()
+            .find(|&l| l as u8 == code)
+    }
+}
+
+/// How the traffic lights of a world scope work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrafficLights {
+    /// The server's cycle, the same in every scope.
+    Cycle,
+    /// The same lights until they are set again.
+    Fixed {
+        north_south: TrafficLight,
+        east_west: TrafficLight,
+        pedestrians: PedestrianLight,
+    },
+}
+
 const PKT_MODEL_DRAW_DISTANCES: u8 = 0xB6;
 
 const PKT_MODEL_HOURS: u8 = 0xC2;
@@ -1302,6 +1415,48 @@ impl Outbound {
                 b.put(gravity);
                 b.finish()
             }
+            Outbound::WorldProperties { event_id, properties } => {
+                let mut b = Writer::new(PKT_WORLD_PROPERTIES);
+                b.put(event_id);
+                b.put(properties);
+                b.finish()
+            }
+            Outbound::WorldCeilings { event_id, ceilings } => {
+                let bit = |c: Option<f32>, bit: u8| if c.is_some() { bit } else { 0 };
+                let mut b = Writer::new(PKT_WORLD_CEILINGS);
+                b.put(event_id);
+                b.u8(bit(ceilings.jetpack, CEILING_JETPACK) | bit(ceilings.aircraft, CEILING_AIRCRAFT));
+                b.put(ceilings.jetpack.unwrap_or(0.0));
+                b.put(ceilings.aircraft.unwrap_or(0.0));
+                b.finish()
+            }
+            Outbound::WorldGameSpeed { event_id, speed } => {
+                let mut b = Writer::new(PKT_WORLD_GAME_SPEED);
+                b.put(event_id);
+                b.put(speed);
+                b.finish()
+            }
+            Outbound::TrafficLights {
+                event_id,
+                lights,
+                phase_ms,
+            } => {
+                let codes = match lights {
+                    TrafficLights::Cycle => [TRAFFIC_LIGHT_CYCLE; 3],
+                    TrafficLights::Fixed {
+                        north_south,
+                        east_west,
+                        pedestrians,
+                    } => [north_south as u8, east_west as u8, pedestrians as u8],
+                };
+                let mut b = Writer::new(PKT_TRAFFIC_LIGHTS);
+                b.put(event_id);
+                for code in codes {
+                    b.u8(code);
+                }
+                b.put(phase_ms);
+                b.finish()
+            }
             Outbound::EntityTextures {
                 event_id,
                 kind,
@@ -2051,6 +2206,50 @@ impl Outbound {
                 let event_id = r.u32()?;
                 let gravity = r.f32().filter(|&g| gravity_ok(g))?;
                 r.finish(Outbound::WorldGravity { event_id, gravity })
+            }
+            PKT_WORLD_PROPERTIES => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let properties = r.u8().filter(|p| p & !WORLD_PROPERTIES == 0)?;
+                r.finish(Outbound::WorldProperties { event_id, properties })
+            }
+            PKT_WORLD_CEILINGS => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let set = r.u8().filter(|s| s & !(CEILING_JETPACK | CEILING_AIRCRAFT) == 0)?;
+                let (jetpack, aircraft) = (r.f32()?, r.f32()?);
+                let ceilings = Ceilings {
+                    jetpack: (set & CEILING_JETPACK != 0).then_some(jetpack),
+                    aircraft: (set & CEILING_AIRCRAFT != 0).then_some(aircraft),
+                };
+                if !ceilings_ok(&ceilings) {
+                    return None;
+                }
+                r.finish(Outbound::WorldCeilings { event_id, ceilings })
+            }
+            PKT_WORLD_GAME_SPEED => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let speed = r.f32().filter(|&s| game_speed_ok(s))?;
+                r.finish(Outbound::WorldGameSpeed { event_id, speed })
+            }
+            PKT_TRAFFIC_LIGHTS => {
+                let mut r = Reader::new(payload);
+                let event_id = r.u32()?;
+                let lights = match [r.u8()?, r.u8()?, r.u8()?] {
+                    [TRAFFIC_LIGHT_CYCLE, TRAFFIC_LIGHT_CYCLE, TRAFFIC_LIGHT_CYCLE] => TrafficLights::Cycle,
+                    [north_south, east_west, pedestrians] => TrafficLights::Fixed {
+                        north_south: TrafficLight::from_wire(north_south)?,
+                        east_west: TrafficLight::from_wire(east_west)?,
+                        pedestrians: PedestrianLight::from_wire(pedestrians)?,
+                    },
+                };
+                let phase_ms = r.u16().filter(|&p| p < TRAFFIC_CYCLE_MS)?;
+                r.finish(Outbound::TrafficLights {
+                    event_id,
+                    lights,
+                    phase_ms,
+                })
             }
             PKT_ENTITY_TEXTURES => {
                 let mut r = Reader::new(payload);

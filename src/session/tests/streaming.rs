@@ -30,6 +30,7 @@ fn join_streams_only_same_scope_pickups() {
             WorldScope {
                 virtual_world: 1,
                 interior: 0,
+                instance: 0,
             },
         )
         .expect("valid pickup");
@@ -45,6 +46,7 @@ fn join_streams_only_same_scope_pickups() {
             WorldScope {
                 virtual_world: 0,
                 interior: 5,
+                instance: 0,
             },
         )
         .expect("valid pickup");
@@ -105,6 +107,7 @@ fn interior_teleport_changes_scope_and_streams_hide_and_show() {
             WorldScope {
                 virtual_world: 0,
                 interior: 5,
+                instance: 0,
             },
         )
         .expect("valid pickup");
@@ -151,6 +154,7 @@ fn foreign_scope_touch_rejected_then_accepted_after_entering_world() {
             WorldScope {
                 virtual_world: 1,
                 interior: 0,
+                instance: 0,
             },
         )
         .expect("valid pickup");
@@ -238,6 +242,7 @@ fn scope_does_not_survive_disconnect_on_id_reuse() {
             WorldScope {
                 virtual_world: 1,
                 interior: 0,
+                instance: 0,
             },
         )
         .expect("valid pickup");
@@ -500,6 +505,7 @@ fn a_show_carries_the_traits_set_while_the_player_was_hidden_and_goes_first() {
         damage_group: 0,
         gravity: 0.004,
         damage_proof: 0,
+        ghost: 0,
     };
     for seq in [2, 4] {
         let sends = walk(&mut s, addr(2), seq, near);

@@ -1,5 +1,6 @@
 //! Server-owned vehicles: frames, damage, occupancy, parameters and tuning.
 
+use super::derailment::{Coast, CoastWorld, RailRun};
 use super::*;
 
 // A native entry starts a few meters from a door; the rest covers movement since the last states reached the server.
@@ -75,30 +76,93 @@ const LIFTED_REACH: f32 = 60.0;
 // How long a climb that a light world gravity built lasts under the game's: the game's gravity stops the fastest climb
 // a frame may carry (`VEHICLE_MAX_MOVE_SPEED` per step) in this many steps.
 const LIGHT_GRAVITY_CLIMB: Duration = Duration::from_millis((VEHICLE_MAX_MOVE_SPEED / DEFAULT_GRAVITY * 20.0) as u64);
-// A vehicle a world gravity pulls up may climb this long at the speed its frames may carry between two frames that are
-// not yet a stall.
+// A vehicle a gravity pulls up or sideways may go that way this long at the speed its frames may carry between two frames
+// that are not yet a stall.
 const PULLED_UP_BURST_SECS: f32 = 0.5;
 
-/// How a world gravity lets a vehicle climb, the freest first (ADR 0093).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Climb {
-    /// It pulls up: the vehicle rises as fast as its frames may carry.
-    PulledUp,
-    /// It is lighter than the game's: a jump keeps its climb up to the vehicle's speed.
-    Light,
-    /// The game's gravity or a heavier one.
-    Game,
+// The game holds a flying car to 75 m/s whatever its handling; what one physics step adds on top fits the margin.
+const FLYING_CAR_SPEED: f32 = 80.0;
+// The hardest hop of a bicycle in a world of high hops leaves the ground at 60 m/s, whatever its handling; under a
+// gravity lighter than the game's it keeps that speed.
+const HIGH_HOP_SPEED: f32 = 62.0;
+// The game's gravity stops that hop 68 m up in 2.8 s: this climb with the burst covers its whole path.
+const HIGH_HOP_RISE: f32 = 20.0;
+// A hop goes along the bicycle's own up, so on a slope it throws the bicycle across too: this and the burst cover the way
+// it makes in the air on a slope of up to 45 degrees.
+const HIGH_HOP_ACROSS: f32 = 35.0;
+
+/// What of its gravity and its world lets a vehicle move past its handling: how it may climb, whether it falls sideways
+/// (ADR 0143), and the world properties it takes part in (ADR 0137).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Freedom {
+    climb: Climb,
+    sideways: bool,
+    flies: bool,
+    hops_high: bool,
 }
 
-impl Climb {
-    fn of(gravity: f32) -> Self {
-        if gravity < 0.0 {
-            Climb::PulledUp
-        } else if gravity < DEFAULT_GRAVITY {
-            Climb::Light
-        } else {
-            Climb::Game
+// How far past an aircraft ceiling a flight still goes, m. Climbing at the 75 m/s the game holds a flight to, the farthest
+// aircraft went 101 m past it, and a flying car, whose thrust the ceiling leaves alone, 180 m.
+const AIRCRAFT_OVERSHOOT: f32 = 120.0;
+const FLYING_CAR_OVERSHOOT: f32 = 200.0;
+// How long a flight that a new ceiling, a move or a throw finds above it may keep its height, then how fast it falls at
+// least: a Hydra, the slowest, sinks at 15 m/s under full throttle.
+const CEILING_HOLD_SECS: f32 = 5.0;
+const CEILING_FALL_SPEED: f32 = 10.0;
+// The ground of the map goes no higher: above it nothing but flight keeps a vehicle up.
+const HIGHEST_GROUND: f32 = 540.0;
+// What the game's gravity takes off a climb, m/s a second.
+const GAME_GRAVITY: f32 = DEFAULT_GRAVITY * STEPS_PER_SECOND * STEPS_PER_SECOND;
+// The most time without frames that a fall is judged over: a vehicle nobody stepped did not fall.
+const CEILING_STALL_SECS: f32 = 10.0;
+
+/// The most height a flight under an aircraft ceiling may still have (ADR 0138): where it was above the ceiling, until
+/// it has fallen to it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct FlightTop {
+    top: f32,
+    // For how long `top` still holds, s.
+    hold: f32,
+    // The highest it could go by itself at its last frame under a ceiling.
+    highest: f32,
+    at: Instant,
+}
+
+impl FlightTop {
+    // Of a flight at `height` that the server threw up at `climb` m/s: only gravity stops it.
+    fn of(height: f32, climb: f32, now: Instant) -> Self {
+        let climb = climb.max(0.0);
+        Self {
+            top: height + climb * climb / (2.0 * GAME_GRAVITY) + FLYING_CAR_OVERSHOOT,
+            hold: climb / GAME_GRAVITY + CEILING_HOLD_SECS,
+            highest: f32::NEG_INFINITY,
+            at: now,
         }
+    }
+
+    fn holds(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at).as_secs_f32() < self.hold
+    }
+
+    // The top at `now` of a flight last seen at `height` that by itself goes no higher than `highest`.
+    fn step(&mut self, height: f32, highest: f32, now: Instant) -> f32 {
+        let passed = now
+            .saturating_duration_since(self.at)
+            .as_secs_f32()
+            .min(CEILING_STALL_SECS);
+        let fell = (passed - self.hold).max(0.0) * CEILING_FALL_SPEED;
+        self.hold = (self.hold - passed).max(0.0);
+        self.at = now;
+        self.top -= fell;
+        // A flight that kept to its ceiling when that came down falls from where it is; one already falling to it falls on.
+        if highest < self.highest && self.top <= self.highest {
+            let fresh = Self::of(height, 0.0, now);
+            let thrown = if self.hold > 0.0 { self.top } else { f32::NEG_INFINITY };
+            self.top = fresh.top.min(self.highest).max(thrown);
+            self.hold = self.hold.max(fresh.hold);
+        }
+        self.highest = highest;
+        self.top.max(highest)
     }
 }
 
@@ -127,11 +191,15 @@ pub(crate) struct WheelContact {
     pub at: Instant,
 }
 
-/// How fast vehicle `v` may move under `climb`, by the world gravities its controller's client may run: its top speed
-/// with what a hill and nitro add. The handling's top speed does not bound an aircraft (its flight model has its own
-/// thrust) or a train (its speed is set along the track).
-fn vehicle_limits(v: &Vehicle, climb: Climb, now: Instant) -> MoveLimits {
-    let speed = if vehicle_models::is_train(v.model) {
+/// How fast vehicle `v` may move with the `freedom` of the world its controller's client may run: its top speed with
+/// what a hill and nitro add. The handling's top speed does not bound an aircraft or a flying car (the flight model has
+/// its own thrust) or a train (its speed is set along the track, and off it the train only coasts).
+fn vehicle_limits(v: &Vehicle, freedom: Freedom, now: Instant) -> MoveLimits {
+    let now = v.clock.least(now);
+    let coast = v.train.and_then(|t| t.coast);
+    let speed = if let Some(coast) = coast {
+        coast.speed()
+    } else if vehicle_models::is_train(v.model) {
         TRAIN_MAX_SPEED * STEPS_PER_SECOND
     } else if vehicle_models::is_aircraft(v.model) {
         AIRCRAFT_TOP_SPEED
@@ -140,20 +208,39 @@ fn vehicle_limits(v: &Vehicle, climb: Climb, now: Instant) -> MoveLimits {
             Some((held, until)) if now < until => handling_top_speed(&v.handling, v.model).max(held),
             _ => handling_top_speed(&v.handling, v.model),
         };
-        top / KMH_PER_MS * VEHICLE_TOP_SPEED_MARGIN
+        let driven = top / KMH_PER_MS * VEHICLE_TOP_SPEED_MARGIN;
+        if freedom.flies {
+            driven.max(FLYING_CAR_SPEED)
+        } else if freedom.hops_high {
+            driven.max(HIGH_HOP_ACROSS)
+        } else {
+            driven
+        }
     };
-    let (rise_speed, rise_burst) = match climb {
+    // A fall sideways is as free as one down, and only the ground it lands on stops it.
+    // Its climb goes by `Climb` alone.
+    let (along, burst) = if freedom.sideways {
+        let fall = speed.max(VEHICLE_MAX_MOVE_SPEED * STEPS_PER_SECOND);
+        (fall, VEHICLE_BURST.max(fall * PULLED_UP_BURST_SECS))
+    } else {
+        (speed, VEHICLE_BURST)
+    };
+    // A derailed train may be thrown up at its whole speed: the climb takes it off the coast.
+    let flies = freedom.flies || vehicle_models::is_aircraft(v.model) || coast.is_some();
+    let (rise_speed, rise_burst) = match freedom.climb {
         Climb::PulledUp => {
             let rise = speed.max(VEHICLE_MAX_MOVE_SPEED * STEPS_PER_SECOND);
             (rise, VEHICLE_BURST.max(rise * PULLED_UP_BURST_SECS))
         }
+        Climb::Light if freedom.hops_high => (speed.max(HIGH_HOP_SPEED), VEHICLE_BURST),
         Climb::Light => (speed, VEHICLE_BURST),
-        Climb::Game if vehicle_models::is_aircraft(v.model) => (speed, VEHICLE_BURST),
+        Climb::Game if flies => (speed, VEHICLE_BURST),
+        Climb::Game if freedom.hops_high => ((speed * VEHICLE_RISE_SHARE).max(HIGH_HOP_RISE), VEHICLE_BURST),
         Climb::Game => (speed * VEHICLE_RISE_SHARE, VEHICLE_BURST),
     };
     MoveLimits {
-        speed,
-        burst: VEHICLE_BURST,
+        speed: along,
+        burst,
         rise_speed,
         rise_burst,
     }
@@ -173,9 +260,6 @@ pub(crate) const VEHICLE_MIN_BURN: Duration = Duration::from_millis(4000);
 // An aircraft moving faster than this (units per physics step, 10 m/s) may blow up on impact at once; a parked one
 // cannot.
 const AIRCRAFT_CRASH_SPEED: f32 = 0.2;
-// The game derails a train only above 1.0 (its driver's copy, on a curve): a derail reported from a slower train is
-// refused, with a margin for the frame that carried the speed.
-const TRAIN_DERAIL_SPEED: f32 = 0.9;
 
 /// One server-owned vehicle. The server owns existence and spawn state; the client mirrors it as
 /// a native vehicle it creates/removes. Occupancy, driving state and health arrive in later slices.
@@ -240,6 +324,12 @@ pub(crate) struct Vehicle {
     // Damage-proof (ADR 0134): every copy holds it whole, and the server takes no loss from its frames and reports. A
     // respawn and a model change keep it.
     pub damage_proof: bool,
+    /// Its own gravity (ADR 0143), units per step a step, pointing where it pulls; None to fall by its world's. A respawn
+    /// and a model change keep it.
+    pub gravity: Option<[f32; 3]>,
+    // The ghost mode it takes from the player who moves it as its viewers know it (`sync_vehicle_ghosts`), None while
+    // nobody does.
+    pub(super) ghost: Option<u32>,
     // The serial of its last relayed frame: one order for the relay whoever controls it, as the sources' own counters
     // are unrelated.
     pub relay_seq: u32,
@@ -257,9 +347,13 @@ pub(crate) struct Vehicle {
     // The revision of the gamemode's last transform: a controller's frame counts only once its copy took it, so a frame
     // that crossed a transform cannot move the vehicle back. A frozen vehicle is held at `pos` / `rot` on every copy.
     pub pose_rev: u16,
-    // Held by the gamemode (`mode_frozen`) or by its frozen driver; every other rule reads `frozen`.
+    // Held by the gamemode (`mode_frozen`), by its frozen driver, in a mod shop (`home`) or by the garage working on it
+    // (`serviced`); every other rule reads `frozen`.
     pub frozen: bool,
     pub mode_frozen: bool,
+    pub serviced: bool,
+    // The scope a vehicle in a mod shop came from and goes back to (ADR 0140); None outside one.
+    pub home: Option<WorldScope>,
     // The last player at its wheel; None once that player left.
     pub last_driver: Option<u32>,
     // The vehicle towing it. Its controller is its tractor's (see `Roster::desired_syncer`).
@@ -302,6 +396,10 @@ pub(crate) struct Vehicle {
     pub hydraulics: u16,
     // What its frames may have moved it (see `accept_vehicle_frame`); the shots on it and what it lost.
     pub(super) mover: MoveCheck,
+    // The game time of the clients that step it (ADR 0139), by its controller's. On the least reading are the limits that
+    // outlast their cause (`slowing`, the `*_until` below, `flight_top`) and the start of a nitro charge; on the most
+    // `burning_since`, `nitro_refilled` and `part_slew`.
+    pub(super) clock: GameClock,
     pub(super) hit_ledger: HitLedger,
     // Where its frames took it, and whose frames they were: a new controller answers for nothing before it.
     pub(super) path: PathSpeed,
@@ -320,6 +418,13 @@ pub(crate) struct Vehicle {
     // vehicle (ADR 0093).
     pub(super) pulled_up_until: Option<Instant>,
     pub(super) light_until: Option<Instant>,
+    // Until when the speed of a fall sideways still bounds it (ADR 0143).
+    pub(super) sideways_until: Option<Instant>,
+    // Until when what it did under a world of flying cars, or of high hops, still bounds it (ADR 0137).
+    pub(super) flies_until: Option<Instant>,
+    pub(super) hops_until: Option<Instant>,
+    // How high it may still be under an aircraft ceiling; None while nothing bounds its height.
+    pub(super) flight_top: Option<FlightTop>,
 }
 
 /// A vehicle's server-owned tuning: its part of each kind (index = kind, 0 = none), paintjob, number plate, taxi light,
@@ -391,7 +496,15 @@ impl VehicleHandling {
     }
 }
 
-// Queues the tuning, handling and freeze of vehicle `v` just shown to `addr` (its copy is created bare, at its heading),
+fn vehicle_gravity_event(event_id: u32, v: &Vehicle) -> Outbound {
+    Outbound::VehicleGravity {
+        event_id,
+        vehicle_id: v.id,
+        gravity: v.gravity,
+    }
+}
+
+// Queues the ghost mode, gravity, tuning, handling and freeze of vehicle `v` just shown to `addr` (its copy is created bare, at its heading),
 // critical: nothing repeats them. `new_looks`: the client held a copy of another model, whose tuning and handling it
 // keeps for the vehicle until told otherwise, so both go even when they are the game's own.
 pub(super) fn enqueue_after_show(
@@ -402,6 +515,20 @@ pub(super) fn enqueue_after_show(
     new_looks: bool,
     out: &mut Vec<Send>,
 ) {
+    if let Some(ghost) = v.ghost {
+        match reliable.enqueue_critical(now, |event_id| vehicle_ghost_event(event_id, v.id, Some(ghost))) {
+            Some(pkt) => out.push(Send::one(addr, pkt)),
+            None => {
+                warn!(from = %addr, "reliable lane overflowed - vehicle ghost mode not queued, the link is torn down")
+            }
+        }
+    }
+    if v.gravity.is_some() {
+        match reliable.enqueue_critical(now, |event_id| vehicle_gravity_event(event_id, v)) {
+            Some(pkt) => out.push(Send::one(addr, pkt)),
+            None => warn!(from = %addr, "reliable lane overflowed - vehicle gravity not queued, the link is torn down"),
+        }
+    }
     if new_looks || v.tuning != VehicleTuning::default() {
         match reliable.enqueue_critical(now, |event_id| v.tuning.event(event_id, v.id)) {
             Some(pkt) => out.push(Send::one(addr, pkt)),
@@ -459,6 +586,26 @@ pub(crate) struct Train {
     pub rail: Option<RailPlace>,
     /// Whether the game may derail it on a curve; the gamemode may forbid it. A respawn keeps it.
     pub derailable: bool,
+    // How fast it has gone along its track, and what bounds it off its rails: some while it is derailed.
+    pub(super) run: RailRun,
+    pub(super) coast: Option<Coast>,
+}
+
+impl Train {
+    // Off its rails at `height`, going on at the speed of its run. A derailed train has no speed along its track, nor a
+    // place on it.
+    fn leave_rails(&mut self, height: f32, now: Instant) {
+        self.coast = Some(Coast::of(self.run.speed(now), height, now));
+        self.derailed = true;
+        self.stand();
+    }
+
+    // At rest, its place on its track not known yet.
+    fn stand(&mut self) {
+        self.speed = 0.0;
+        self.rail = None;
+        self.run = RailRun::default();
+    }
 }
 
 /// A place on a track: the distance from the track start (meters, within the track's length) and the track.
@@ -469,10 +616,93 @@ pub(crate) struct RailPlace {
 }
 
 impl Vehicle {
-    // How its movement check lets it climb: by the lightest gravity `known` to its controller's client now, or by a
-    // lighter one before it whose climb may still be under way.
-    fn climb(&mut self, known: f32, now: Instant) -> Climb {
-        let climb = Climb::of(known);
+    // Takes the game speeds the client of its controller may run at now. The time before a new controller passed at the
+    // speeds of the last one.
+    fn note_game_speed(&mut self, controller: u32, speed: GameSpeed, now: Instant) {
+        if self.frames_from != Some(controller) {
+            self.clock.settle(now);
+        }
+        self.clock.observe(speed, now);
+    }
+
+    // What its movement check lets it do: by its own gravity and those its controller's client may still run (`earlier`),
+    // the lightest world gravity and every world property (`WORLD_PROPERTY_*` bits) known to that client now, or by
+    // earlier ones whose motion may still be under way.
+    fn freedom(&mut self, earlier: Option<Pull>, (world, properties): (f32, u8), now: Instant) -> Freedom {
+        let mut pull = Pull::of(self.gravity);
+        if let Some(earlier) = earlier {
+            pull = pull.with(earlier);
+        }
+        if pull.world {
+            pull.climb = pull.climb.min(Climb::of(world));
+        }
+        let now = self.clock.least(now);
+        if properties & WORLD_PROPERTY_FLYING_CARS != 0 {
+            self.flies_until = Some(now + WORLD_PROPERTY_TAIL);
+        }
+        if properties & WORLD_PROPERTY_HIGH_BUNNY_HOP != 0 {
+            self.hops_until = Some(now + WORLD_PROPERTY_TAIL);
+        }
+        if pull.sideways {
+            self.sideways_until = Some(now + TOP_SPEED_SLOWDOWN);
+        }
+        let lasts = |until: Option<Instant>| until.is_some_and(|until| now < until);
+        Freedom {
+            climb: self.climb(pull.climb, now),
+            sideways: lasts(self.sideways_until),
+            flies: lasts(self.flies_until)
+                && vehicle_models::is_car(self.model)
+                && !vehicle_models::is_trailer(self.model),
+            hops_high: lasts(self.hops_until) && vehicle_models::is_bicycle(self.model),
+        }
+    }
+
+    // The highest its frame `claim` may show it under `ceiling`, the highest one its controller's client may run; None if
+    // nothing bounds it. The game lets no flight stay above its ceiling, but only its own gravity or a heavier one
+    // brings a flight down, and the ground or the water may be higher than the ceiling: a vehicle on its wheels or at rest
+    // stands on the ground, as far as the server can tell, and one `in_water` floats or sinks slowly.
+    fn flight_bound(
+        &mut self,
+        ceiling: Option<f32>,
+        freedom: Freedom,
+        claim: &VehicleState,
+        in_water: bool,
+        now: Instant,
+    ) -> Option<f32> {
+        let flies = freedom.flies || vehicle_models::is_aircraft(self.model);
+        let on_wheels = claim.wheels & VEHICLE_WHEELS_KNOWN != 0 && claim.wheels & !VEHICLE_WHEELS_KNOWN != 0;
+        let grounded = claim.pos[2] <= HIGHEST_GROUND && (on_wheels || self.shown_speed(now) < RAM_MIN_SPEED);
+        let hangs = self.towed_by.is_some() || self.lifted_by.is_some();
+        let bound = ceiling.filter(|_| {
+            flies
+                && freedom.climb == Climb::Game
+                && !grounded
+                && !in_water
+                && !hangs
+                && !self.frozen
+                && !self.mover.warping()
+        });
+        let now = self.clock.least(now);
+        let Some(ceiling) = bound else {
+            // A throw off the ground goes on, from wherever the vehicle has got to.
+            self.flight_top = self.flight_top.filter(|t| t.holds(now)).map(|t| FlightTop {
+                top: t.top.max(self.pos[2] + FLYING_CAR_OVERSHOOT),
+                ..t
+            });
+            return None;
+        };
+        let top = self.flight_top.get_or_insert(FlightTop::of(self.pos[2], 0.0, now));
+        let overshoot = if freedom.flies {
+            FLYING_CAR_OVERSHOOT
+        } else {
+            AIRCRAFT_OVERSHOOT
+        };
+        Some(top.step(self.pos[2], ceiling + overshoot, now))
+    }
+
+    // How its movement check lets it climb: as the gravities known to its controller's client now do, or by a lighter one
+    // before them whose climb may still be under way. `now` is on the least game time.
+    fn climb(&mut self, climb: Climb, now: Instant) -> Climb {
         match climb {
             Climb::PulledUp => self.pulled_up_until = Some(now + LIGHT_GRAVITY_CLIMB),
             Climb::Light => self.light_until = Some(now + LIGHT_GRAVITY_CLIMB),
@@ -530,6 +760,11 @@ impl Vehicle {
             turn_speed: pick(VEHICLE_TRANSFORM_TURN, self.turn_speed),
             rail: rail.map_or(0.0, |r| r.distance),
             track: rail.map_or(0, |r| r.track),
+            interior: if flags & VEHICLE_TRANSFORM_INTERIOR != 0 {
+                self.scope.interior
+            } else {
+                0
+            },
         }
     }
 
@@ -543,9 +778,20 @@ impl Vehicle {
         self.move_speed.iter().map(|x| x * x).sum::<f32>().sqrt()
     }
 
-    // Its speed as far as its path shows, m/s: a frame's claim alone moves nothing, and a stopped path stands still.
+    // The speed its path shows, m a game second.
+    fn shown_speed(&self, now: Instant) -> f32 {
+        self.path.speed(now) / self.clock.speed().slowest
+    }
+
+    // Its speed as far as its path shows, m a game second: a frame's claim alone moves nothing, and a stopped path stands
+    // still.
     pub(crate) fn path_speed(&self, now: Instant) -> f32 {
-        (self.speed() * STEPS_PER_SECOND).min(self.path.speed(now) + VEHICLE_PATH_MARGIN)
+        (self.speed() * STEPS_PER_SECOND).min(self.shown_speed(now) + VEHICLE_PATH_MARGIN)
+    }
+
+    /// How far it may have moved in `secs` of real time, m, by that speed.
+    pub(super) fn moved_in(&self, secs: f32, now: Instant) -> f32 {
+        self.path_speed(now).min(MAX_FIRE_SPEED) * secs * self.clock.speed().fastest
     }
 
     /// Whether the fire key or a crash blows the RC up now: its setting, unless it is damage-proof (ADR 0134).
@@ -557,7 +803,7 @@ impl Vehicle {
     pub(super) fn put_health(&mut self, health: f32, now: Instant) {
         self.health = health;
         if health < VEHICLE_BURN_HEALTH {
-            self.burning_since.get_or_insert(now);
+            self.burning_since.get_or_insert(self.clock.most(now));
         } else {
             self.burning_since = None;
         }
@@ -572,7 +818,7 @@ impl Vehicle {
                 || credited;
         }
         self.burning_since
-            .is_some_and(|t| now.saturating_duration_since(t) >= VEHICLE_MIN_BURN)
+            .is_some_and(|t| self.clock.most(now).saturating_duration_since(t) >= VEHICLE_MIN_BURN)
     }
 
     /// The `VEHICLE_PARAM_*` bits of its engine, lights, lock, winch, alarm, siren and damage-proofing as player `mine`
@@ -627,46 +873,41 @@ pub(crate) struct AcceptedVehicleFrame {
 }
 
 /// Takes the train part of an accepted frame into `t`: the speed along the track and, from a frame whose position the
-/// server took as it came (`placed`), the place on it while on rails; a derail the game could make (a fast train the
-/// gamemode lets derail; not one it just put back on rails and the copy has not taken yet). The relayed derail bit is
-/// the server's, and so is the relayed place when the server held the position. Returns whether the frame derailed the
-/// train.
-pub(super) fn accept_train_state(t: &mut Train, state: &mut VehicleState, by_driver: bool, placed: bool) -> bool {
+/// server took as it came (`placed`), the place on it while on rails. The relayed derail bit is the server's, and so is
+/// the relayed place when the server held the position. `now` is on the least game time.
+fn accept_train_state(t: &mut Train, state: &mut VehicleState, placed: bool, now: Instant) {
     let on_rails = state.flags & VEHICLE_FLAG_DERAILED == 0;
     if on_rails {
         t.rerail_pending = false;
     }
-    let derail = derail_taken(t, state, by_driver);
-    // Off its rails a train has no speed along its track, nor a place on it.
-    if derail {
-        t.derailed = true;
-        t.speed = 0.0;
-        t.rail = None;
-    } else if !t.derailed {
+    if !t.derailed {
         t.speed = state.rail_speed;
         // A copy off its rails that the server keeps on them no longer tells where on its track the train is.
         if on_rails && placed {
-            t.rail = Some(RailPlace {
+            let place = RailPlace {
                 distance: state.rail,
                 track: state.track,
-            });
+            };
+            t.rail = Some(place);
+            t.run.push(place, state.pos, now);
         } else if let Some(r) = t.rail {
             (state.rail, state.track) = (r.distance, r.track);
         }
     }
     state.flags = (state.flags & !VEHICLE_FLAG_DERAILED) | if t.derailed { VEHICLE_FLAG_DERAILED } else { 0 };
-    derail
 }
 
 /// Whether the derailed bit of `state` derails train `t`: only a driven train derails in the game, so an empty one's
-/// syncer or a passenger cannot report one, and only at the speed the game derails one.
-fn derail_taken(t: &Train, state: &VehicleState, by_driver: bool) -> bool {
+/// syncer or a passenger cannot report one, and only at the speed the game derails one, by the way the server saw it go;
+/// not one the gamemode keeps on its rails, or just put back on them and the copy has not taken yet. `now` is on the
+/// least game time.
+fn derail_taken(t: &Train, state: &VehicleState, by_driver: bool, now: Instant) -> bool {
     by_driver
         && state.flags & VEHICLE_FLAG_DERAILED != 0
         && t.derailable
         && !t.derailed
         && !t.rerail_pending
-        && t.speed.abs().max(state.rail_speed.abs()) >= TRAIN_DERAIL_SPEED
+        && t.run.derails(now)
 }
 
 /// Why a `VehicleFrame` was dropped.
@@ -825,6 +1066,8 @@ pub(crate) enum VehicleEdit {
     Winch(Option<Winch>),
     /// Damage-proof (ADR 0134) or not; turning it on also puts every copy at the server's health and damage.
     DamageProof(bool),
+    /// Its own gravity (ADR 0143), or its world's (None); a respawn and a model change keep it. Not on a train.
+    Gravity(Option<[f32; 3]>),
 }
 
 /// A change of a vehicle's tuning; everyone the vehicle is streamed to gets the whole tuning.
@@ -860,7 +1103,7 @@ pub(crate) enum TrainEdit {
 }
 
 // What the observers of a vehicle get after an edit changed it.
-enum EditShown {
+pub(super) enum EditShown {
     Health,
     Damage,
     Colors,
@@ -881,6 +1124,10 @@ enum EditShown {
     /// Damage-proofing turned on (with the server's health and damage) or off.
     DamageProof {
         on: bool,
+    },
+    /// Its own gravity, from one that let it do `before`.
+    Gravity {
+        before: Pull,
     },
 }
 
@@ -915,7 +1162,19 @@ impl Vehicle {
         Some(EditShown::DamageProof { on: proof })
     }
 
-    fn edit_colors(&mut self, colors: [u8; 2]) -> Option<EditShown> {
+    fn edit_gravity(&mut self, gravity: Option<[f32; 3]>) -> Result<Option<EditShown>, VehicleEditError> {
+        if self.train.is_some() {
+            return Err(VehicleEditError::Train);
+        }
+        if self.gravity == gravity {
+            return Ok(None);
+        }
+        let before = Pull::of(self.gravity);
+        self.gravity = gravity;
+        Ok(Some(EditShown::Gravity { before }))
+    }
+
+    pub(super) fn edit_colors(&mut self, colors: [u8; 2]) -> Option<EditShown> {
         (self.colors != colors).then(|| {
             self.colors = colors;
             EditShown::Colors
@@ -1077,6 +1336,7 @@ impl Vehicle {
     /// After a change of its handling or model: a top speed below `before` keeps `before` bounding its movement for
     /// `TOP_SPEED_SLOWDOWN`, while the vehicle slows down; one that did not drop leaves that window as it is.
     pub(super) fn slow_down_from(&mut self, before: f32, now: Instant) {
+        let now = self.clock.least(now);
         if self.top_speed() < before {
             let held = match self.slowing {
                 Some((held, until)) if now < until => held.max(before),
@@ -1086,7 +1346,8 @@ impl Vehicle {
         }
     }
 
-    fn edit_train(&mut self, edit: TrainEdit) -> Result<Option<EditShown>, VehicleEditError> {
+    fn edit_train(&mut self, edit: TrainEdit, now: Instant) -> Result<Option<EditShown>, VehicleEditError> {
+        let now = self.clock.least(now);
         let t = self.train.as_mut().ok_or(VehicleEditError::NotTrain)?;
         match edit {
             TrainEdit::Speed(speed) => {
@@ -1094,6 +1355,7 @@ impl Vehicle {
                     return Err(VehicleEditError::Derailed);
                 }
                 t.speed = speed;
+                t.run.command(speed.abs() * STEPS_PER_SECOND, now);
                 return Ok(Some(EditShown::Train { speed: Some(speed) }));
             }
             TrainEdit::Direction(clockwise) => {
@@ -1106,11 +1368,15 @@ impl Vehicle {
                 if t.derailed == derailed {
                     return Ok(None);
                 }
-                t.derailed = derailed;
                 t.rerail_pending = !derailed;
-                t.speed = 0.0;
-                // Put back, it stands at the nearest point of its track, which its controller reports next.
-                t.rail = None;
+                if derailed {
+                    t.leave_rails(self.pos[2], now);
+                } else {
+                    // Put back, it stands at the nearest point of its track, which its controller reports next.
+                    t.derailed = false;
+                    t.coast = None;
+                    t.stand();
+                }
             }
             TrainEdit::Derailable(derailable) => {
                 if t.derailable == derailable {
@@ -1123,7 +1389,7 @@ impl Vehicle {
     }
 
     /// `own`: the tuning of the resource vehicle model the vehicle was made as, which its parts and paintjobs follow.
-    fn edit_tuning(
+    pub(super) fn edit_tuning(
         &mut self,
         edit: TuningEdit,
         own: Option<&vehicle_tuning::ModelTuning>,
@@ -1332,7 +1598,9 @@ pub(crate) fn nitro_burning(v: &Vehicle, driver_inactive: bool, now: Instant) ->
     v.tuning.components[vehicle_tuning::NITRO_KIND] != 0
         && v.nitro_level < 0.0
         && match v.tuning.nitro_mode {
-            NitroMode::Charges => v.nitro_lit.is_some_and(|lit| now.duration_since(lit) <= NITRO_BURN_MAX),
+            NitroMode::Charges => v
+                .nitro_lit
+                .is_some_and(|lit| v.clock.least(now).saturating_duration_since(lit) <= NITRO_BURN_MAX),
             NitroMode::Hold => v.occupants[0].is_some() && !driver_inactive,
         }
 }
@@ -1344,6 +1612,7 @@ pub(crate) fn nitro_burning(v: &Vehicle, driver_inactive: bool, now: Instant) ->
 /// (a charge went, or the part).
 pub(super) fn accept_nitro(v: &mut Vehicle, state: &mut VehicleState, pilot: bool, now: Instant) -> bool {
     let mut changed = false;
+    let (least, most) = (v.clock.least(now), v.clock.most(now));
     state.nitro = state.nitro.clamp(-1.0, 1.0);
     if v.tuning.components[vehicle_tuning::NITRO_KIND] == 0 {
         v.nitro_level = 1.0;
@@ -1358,10 +1627,10 @@ pub(super) fn accept_nitro(v: &mut Vehicle, state: &mut VehicleState, pilot: boo
         let burning = state.nitro < 0.0;
         let burnt_out = match v.nitro_lit {
             None if burning => {
-                let refilled = v.nitro_refilled.is_none_or(|at| now >= at);
+                let refilled = v.nitro_refilled.is_none_or(|at| most >= at);
                 if pilot && refilled && v.tuning.nitro > 0 {
                     v.tuning.nitro -= 1;
-                    v.nitro_lit = Some(now);
+                    v.nitro_lit = Some(least);
                     v.nitro_level = state.nitro;
                     changed = true;
                 }
@@ -1371,14 +1640,14 @@ pub(super) fn accept_nitro(v: &mut Vehicle, state: &mut VehicleState, pilot: boo
                 v.nitro_level = state.nitro;
                 false
             }
-            Some(lit) if burning && now.duration_since(lit) <= NITRO_BURN_MAX => {
+            Some(lit) if burning && least.saturating_duration_since(lit) <= NITRO_BURN_MAX => {
                 v.nitro_level = state.nitro;
                 false
             }
             Some(_) => {
                 // Burnt out: it refills from empty.
                 v.nitro_lit = None;
-                v.nitro_refilled = Some(now + NITRO_REFILL_MIN);
+                v.nitro_refilled = Some(most + NITRO_REFILL_MIN);
                 v.nitro_level = if burning { 0.0 } else { state.nitro };
                 true
             }
@@ -1413,10 +1682,20 @@ pub(crate) fn rotation_of_euler(pitch: f32, roll: f32, heading: f32) -> [f32; 4]
     ]
 }
 
-/// The `[pitch, roll, heading]` of rotation `q` in degrees (`rotation_of_euler`); pitch within -90..=90.
+// How near to 1 the height of a nose has to be for it to point straight up or down: within a degree. What is left of its
+// direction there is mostly the rounding of the rotation on the wire.
+const VERTICAL: f32 = 0.9999;
+
+/// The `[pitch, roll, heading]` of rotation `q` in degrees (`rotation_of_euler`); pitch within -90..=90. Straight up or down
+/// roll and heading turn about the same axis: the roll is 0 and the heading has it all.
 pub(crate) fn euler_of_rotation(q: &[f32; 4]) -> [f32; 3] {
     let [x, y, z, w] = *q;
     let fwd_z = 2.0 * (y * z + w * x);
+    if fwd_z.abs() > VERTICAL {
+        let right = [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z)];
+        let pitch = fwd_z.clamp(-1.0, 1.0).asin().to_degrees();
+        return [pitch, 0.0, right[1].atan2(right[0]).to_degrees()];
+    }
     let right_z = 2.0 * (x * z - w * y);
     let up_z = 1.0 - 2.0 * (x * x + y * y);
     [
@@ -1559,6 +1838,8 @@ impl Roster {
             siren: false,
             siren_rev: 0,
             damage_proof: spec.damage_proof,
+            gravity: None,
+            ghost: None,
             relay_seq: 0,
             health_rev: 0,
             damage_rev: 0,
@@ -1569,6 +1850,8 @@ impl Roster {
             pose_rev: 0,
             frozen: false,
             mode_frozen: false,
+            serviced: false,
+            home: None,
             last_driver: None,
             towed_by: None,
             train: vehicle_models::is_train(base).then_some(Train {
@@ -1579,6 +1862,8 @@ impl Roster {
                 rerail_pending: false,
                 rail: None,
                 derailable: true,
+                run: RailRun::default(),
+                coast: None,
             }),
             remote: None,
             rc_detonation: true,
@@ -1599,6 +1884,7 @@ impl Roster {
                 model: self.model_handling(base),
             },
             mover: MoveCheck::new(spec.pos, self.now),
+            clock: GameClock::new(self.now),
             hit_ledger: HitLedger::default(),
             path: PathSpeed::default(),
             frames_from: None,
@@ -1613,6 +1899,10 @@ impl Roster {
             slowing: None,
             pulled_up_until: None,
             light_until: None,
+            sideways_until: None,
+            flies_until: None,
+            hops_until: None,
+            flight_top: None,
         });
         (id, self.reconcile_streaming())
     }
@@ -1633,6 +1923,7 @@ impl Roster {
         for c in self.clients.values_mut() {
             c.player.vehicle_seqs.remove(&id);
             c.player.vehicle_params.remove(&id);
+            c.player.vehicle_gravity_changes.forget(id);
             c.flood.vehicle_frames.remove(&id);
         }
         out.extend(self.reconcile_streaming());
@@ -1757,18 +2048,19 @@ impl Roster {
                     let reach = vehicle_models::reach(car.model)?;
                     (add(car.pos, along_car(car.forward, carrier.offset)), reach)
                 };
-                (pos, v.path_speed(now), reach)
+                (pos, v.path_speed(now).min(CARRIER_MAX_SPEED), reach)
             }
             CarrierKind::Object => {
                 let held = self
                     .objects
                     .carrier(carrier.id, offset, now.checked_sub(CARRIER_LAG).unwrap_or(now))?;
                 let mut parents = ObjectParents::default();
-                let mut speed = held.speed;
+                // The server moves objects in real time.
+                let mut speed = held.speed.min(CARRIER_MAX_SPEED) / c.player.clock.speed().slowest;
                 if let Some(id) = held.vehicle {
                     let v = self.vehicles.get(id).filter(|v| !self.moves_itself(v, c.player.id))?;
                     parents.vehicles.insert(id, ParentPlace::new(v.pos, v.scope, v.rot));
-                    speed += v.path_speed(now);
+                    speed += v.path_speed(now).min(CARRIER_MAX_SPEED);
                 }
                 let place = self.objects.world_place(carrier.id, &parents, now)?;
                 if place.scope != c.player.scope || !c.shown_objects.contains_key(&carrier.id) {
@@ -1778,8 +2070,7 @@ impl Roster {
                 (pos, speed, held.reach)
             }
         };
-        let speed = speed.min(CARRIER_MAX_SPEED);
-        let slack = CARRIER_SLACK + speed * CARRIER_LAG.as_secs_f32();
+        let slack = CARRIER_SLACK + speed * CARRIER_LAG.as_secs_f32() * c.player.clock.speed().fastest;
         let fits = offset <= reach + CARRIER_MARGIN && within(pos, frame.pos, slack) && pos_in_world(pos);
         let boards = c
             .player
@@ -1908,7 +2199,10 @@ impl Roster {
         // A train on its rails stands where its track puts it for the distance it reports, unless this frame derails it:
         // a derailed bit the server does not take frees no position from the track.
         let pilot = v.occupants[0] == Some(player_id) && !driver_inactive;
-        if v.train.is_some_and(|t| !t.derailed && !derail_taken(&t, state, pilot))
+        let derail = v
+            .train
+            .is_some_and(|t| derail_taken(&t, state, pilot, v.clock.least(now)));
+        if v.train.is_some_and(|t| !t.derailed && !derail)
             && !train_tracks::engine_at(state.track, state.rail)
                 .is_some_and(|at| within(at, state.pos, train_tracks::ENGINE_REACH))
         {
@@ -1928,7 +2222,15 @@ impl Roster {
             .world_gravities(now)
             .map(|g| g.unwrap_or(DEFAULT_GRAVITY))
             .fold(f32::INFINITY, f32::min);
-        let climb = v.climb(known, now);
+        v.note_game_speed(player_id, sender.shown_elements.game_speed(now), now);
+        let earlier = sender.player.vehicle_gravity_changes.earlier(vehicle_id, now);
+        let freedom = v.freedom(earlier, (known, sender.shown_elements.world_properties(now)), now);
+        let coast_world = CoastWorld::of(known, &v.handling);
+        let coast_now = v.clock.least(now);
+        if let Some(coast) = v.train.as_mut().and_then(|t| t.coast.as_mut()) {
+            coast.slow(&coast_world, coast_now);
+        }
+        let ceiling = sender.shown_elements.aircraft_ceiling(now);
         let rate = if pilot || v.remote == Some(player_id) {
             VEHICLE_FRAMES_DRIVEN
         } else {
@@ -1946,9 +2248,14 @@ impl Roster {
         budget.spend(1.0);
         flood.vehicle_frames_total.spend(1.0);
         sender.player.vehicle_seqs.insert(vehicle_id, seq);
+        // Before the movement check: the frame that derails a train is bound as every one after it, from where the train
+        // was on its rails.
+        if derail && let Some(t) = v.train.as_mut() {
+            t.leave_rails(v.pos[2], coast_now);
+        }
         // Past admission: the budget above is what bounds this scan of the world.
         let carrier = if strict_checks {
-            self.vehicle_carrier(vehicle_id, state.pos, climb, now)
+            self.vehicle_carrier(vehicle_id, state.pos, freedom, now)
         } else {
             0.0
         };
@@ -1964,7 +2271,8 @@ impl Roster {
             v.frames_from = Some(player_id);
             // A train the gamemode just set on its track stays held there for its new controller too.
             if !v.mover.warping() {
-                v.mover.place(within_bounds(v.pos, driver_bounds), now);
+                v.mover
+                    .hand_over(within_bounds(v.pos, driver_bounds), v.clock.moment(now));
             }
             v.path.clear();
             v.hit_ledger.reset();
@@ -1979,13 +2287,27 @@ impl Roster {
         if v.frozen {
             (state.pos, state.rot) = (v.pos, v.rot);
             (state.move_speed, state.turn_speed) = ([0.0; 3], [0.0; 3]);
-            v.mover.place(v.pos, now);
+            v.mover.place(v.pos, v.clock.moment(now));
         } else if !strict_checks {
-            v.mover.place(state.pos, now);
+            v.mover.place(state.pos, v.clock.moment(now));
         } else {
-            let moved = v
-                .mover
-                .step(state.pos, true, &vehicle_limits(v, climb, now), carrier, now);
+            // Where it was as well: the movement check below may keep it out of the water it claims.
+            let in_water = ceiling.is_some()
+                && sender
+                    .shown_elements
+                    .sea_levels(SeaWitness::Frame, now)
+                    .any(|sea| [v.pos, state.pos].iter().all(|&at| water::may_be_in_water(at, sea)));
+            let bound = v
+                .flight_bound(ceiling, freedom, state, in_water, now)
+                .filter(|&top| state.pos[2] > top);
+            if let Some(top) = bound {
+                if state.pos[2] - top >= VEHICLE_SPEED_OVERRUN {
+                    suspicion = Some((SuspicionClass::VehicleCeiling, state.pos[2], top));
+                }
+                state.pos[2] = top;
+            }
+            let limits = vehicle_limits(v, freedom, now);
+            let moved = v.mover.step(state.pos, true, &limits, carrier, v.clock.moment(now));
             state.pos = moved.pos;
             let overrun = moved.overrun.max(moved.overrise);
             if moved.jump >= VEHICLE_TELEPORT_OVERRUN {
@@ -1994,12 +2316,16 @@ impl Roster {
                 suspicion = Some((SuspicionClass::VehicleSpeed, overrun, VEHICLE_SPEED_OVERRUN));
             }
         }
+        if let Some(coast) = v.train.as_mut().and_then(|t| t.coast.as_mut()) {
+            coast.moved(state.pos[2], &coast_world);
+            coast.pushed(carrier);
+        }
         // What carries it holds it: a syncer's copy that drifts off goes no further than the link does.
         if let Some((parent, reach)) = link_hold {
             let held = within_reach(state.pos, parent, reach);
             if held != state.pos {
                 state.pos = held;
-                v.mover.place(held, now);
+                v.mover.place(held, v.clock.moment(now));
             }
         }
         // The wheels hold only with the motion they came with: a frame the server held, moved back or froze says nothing
@@ -2082,7 +2408,7 @@ impl Roster {
             v.part_target = state.part.min(vehicle_max_part(v.model));
         }
         v.part = match v.part_slew.as_mut() {
-            Some(slew) => slew.step(v.part, v.part_target, now),
+            Some(slew) => slew.step(v.part, v.part_target, v.clock.most(now)),
             None => v.part_target,
         };
         state.part = v.part;
@@ -2133,14 +2459,16 @@ impl Roster {
         if !(hydraulics && tuner) {
             state.hydraulic_axes = [0, 0];
         }
-        let derail = match v.train.as_mut() {
-            Some(t) => accept_train_state(t, state, pilot, claimed == (state.pos, state.move_speed)),
+        match v.train.as_mut() {
+            Some(t) => {
+                let placed = claimed == (state.pos, state.move_speed);
+                accept_train_state(t, state, placed, coast_now);
+            }
             None => {
                 state.flags &= !VEHICLE_FLAG_DERAILED;
                 (state.rail, state.rail_speed, state.track) = (0.0, 0.0, 0);
-                false
             }
-        };
+        }
         let train_state = v.train;
         // A damage-proof vehicle loses nothing (ADR 0134): the relay carries the server's health.
         if !v.wrecked && !v.damage_proof && state.health_rev == v.health_rev && state.health < v.health {
@@ -2173,13 +2501,19 @@ impl Roster {
         })
     }
 
-    // The speed of what carries vehicle `id`, m/s: asked only of a frame that does not fit the vehicle's own limits. Its
-    // tractor or helicopter, a vehicle whose hold or deck it is on, an object under it.
-    pub(super) fn vehicle_carrier(&self, id: u32, claim: [f32; 3], climb: Climb, now: Instant) -> f32 {
+    // The speed of what carries vehicle `id`, m a game second: asked only of a frame that does not fit the vehicle's own
+    // limits, and of every one of a derailed train, whose coast takes the speed of a knock however short. Its tractor or helicopter, a vehicle whose hold or deck it is on, an object under it. Of the vehicles, only a
+    // train on its rails is heavy enough to shove a derailed one along.
+    pub(super) fn vehicle_carrier(&self, id: u32, claim: [f32; 3], freedom: Freedom, now: Instant) -> f32 {
         let Some(v) = self.vehicles.get(id) else {
             return 0.0;
         };
-        if v.mover.fits(claim, &vehicle_limits(v, climb, now), now) {
+        let derailed = |v: &Vehicle| v.train.is_some_and(|t| t.derailed);
+        let wreck = derailed(v);
+        if !wreck
+            && v.mover
+                .fits(claim, &vehicle_limits(v, freedom, now), v.clock.moment(now))
+        {
             return 0.0;
         }
         let vehicle = self
@@ -2187,6 +2521,7 @@ impl Roster {
             .iter()
             .filter(|o| {
                 o.id != id
+                    && (!wreck || o.train.is_some() && !derailed(o))
                     && o.scope == v.scope
                     && (Some(o.id) == v.towed_by
                         || Some(o.id) == v.lifted_by
@@ -2198,7 +2533,9 @@ impl Roster {
             .min(AIRCRAFT_TOP_SPEED);
         let object = self
             .objects
-            .moving_speed_near(v.pos, v.scope, CARRIER_OBJECT_REACH, now);
+            .moving_speed_near(v.pos, v.scope, CARRIER_OBJECT_REACH, now)
+            // The server moves objects in real time.
+            / v.clock.speed().slowest;
         vehicle.max(object)
     }
 
@@ -2267,6 +2604,9 @@ impl Roster {
         if !controls(v, player_id, driver_inactive) {
             return Err(VehicleExplodeError::NotController);
         }
+        if let Some(shown) = shown {
+            v.note_game_speed(player_id, shown.game_speed(self.now), self.now);
+        }
         let (pos, scope, occupants) = (v.pos, v.scope, v.occupants);
         let burning = v.health < VEHICLE_BURN_HEALTH;
         // An RC its driver blew up (the fire key, an RC Bandit's crash) goes at once and is the driver's kill. Without
@@ -2286,9 +2626,14 @@ impl Roster {
                     && self.clients.values().any(|c| {
                         c.player.id == id
                             && c.conn.token == token
-                            && c.player
-                                .combat
-                                .explains_vehicle_explosion(vehicle_id, epoch, pos, scope, burning, now)
+                            && c.player.combat.explains_vehicle_explosion(
+                                vehicle_id,
+                                epoch,
+                                pos,
+                                scope,
+                                burning,
+                                c.player.clock.least(now),
+                            )
                     })
             })
         };
@@ -2434,7 +2779,8 @@ impl Roster {
                 && v.scope == scope
                 && dist2_to_segment(v.pos, start, end) <= VEHICLE_HIT_RADIUS * VEHICLE_HIT_RADIUS
         }) {
-            c.player.combat.record_vehicle_hit(v.id, v.epoch, self.now);
+            let at = c.player.clock.least(self.now);
+            c.player.combat.record_vehicle_hit(v.id, v.epoch, at);
         }
     }
 
@@ -2536,15 +2882,16 @@ impl Roster {
                 v.edit_handling(handling.expect("found the vehicle"), &layers, now)?
             }
             VehicleEdit::Tuning(edit) => v.edit_tuning(edit, own.as_deref())?,
-            VehicleEdit::Train(edit) => v.edit_train(edit)?,
+            VehicleEdit::Train(edit) => v.edit_train(edit, now)?,
             VehicleEdit::DamageProof(proof) => v.edit_damage_proof(proof, now),
+            VehicleEdit::Gravity(gravity) => v.edit_gravity(gravity)?,
         };
         let v = *v;
         Ok(shown.map_or_else(Vec::new, |shown| self.show_edit(&v, shown)))
     }
 
     // What the observers of `v`, just edited, get for the change.
-    fn show_edit(&mut self, v: &Vehicle, shown: EditShown) -> Vec<Send> {
+    pub(super) fn show_edit(&mut self, v: &Vehicle, shown: EditShown) -> Vec<Send> {
         let id = v.id;
         match shown {
             EditShown::Params { doors_set } => self.send_vehicle_params(id, None, doors_set),
@@ -2588,6 +2935,7 @@ impl Roster {
                     colors: v.colors,
                 })
             }
+            EditShown::Gravity { before } => self.send_vehicle_gravity(v, before),
             EditShown::Dirt => {
                 self.enqueue_to_vehicle_observers(id, None, "vehicle dirt", |event_id| Outbound::VehicleDirt {
                     event_id,
@@ -2650,8 +2998,10 @@ impl Roster {
             // the edge.
             v.pos = pos;
             v.moved = true;
-            v.mover.place(within_bounds(pos, driver_bounds), self.now);
+            v.mover
+                .place(within_bounds(pos, driver_bounds), v.clock.moment(self.now));
             v.path.clear();
+            v.flight_top = None;
             (v.move_speed, v.turn_speed) = ([0.0; 3], [0.0; 3]);
             flags |= VEHICLE_TRANSFORM_POS;
         }
@@ -2664,7 +3014,12 @@ impl Roster {
         if let Some(move_speed) = pose.move_speed {
             v.move_speed = move_speed;
             let speed = move_speed.iter().map(|c| c * c).sum::<f32>().sqrt() * STEPS_PER_SECOND;
-            v.mover.kick(speed, self.now);
+            v.mover.kick(speed, v.clock.moment(self.now));
+            v.flight_top = Some(FlightTop::of(
+                v.pos[2],
+                move_speed[2] * STEPS_PER_SECOND,
+                v.clock.least(self.now),
+            ));
             flags |= VEHICLE_TRANSFORM_MOVE;
         }
         if let Some(turn_speed) = pose.turn_speed {
@@ -2713,11 +3068,11 @@ impl Roster {
         let length = train_tracks::length(track).expect("the facade checks the track");
         let distance = distance.rem_euclid(length);
         let pos = train_tracks::engine_at(track, distance).expect("the facade checks the track");
+        t.stand();
         t.rail = Some(RailPlace { distance, track });
-        t.speed = 0.0;
         v.pos = pos;
         v.moved = true;
-        v.mover.warp(within_bounds(pos, driver_bounds), now);
+        v.mover.warp(within_bounds(pos, driver_bounds), v.clock.moment(now));
         v.path.clear();
         (v.move_speed, v.turn_speed) = ([0.0; 3], [0.0; 3]);
         v.pose_rev = v.pose_rev.wrapping_add(1);
@@ -2747,8 +3102,9 @@ impl Roster {
         Ok(self.sync_vehicle_holds())
     }
 
-    /// Brings every vehicle to whether it should be held: by the gamemode or by a frozen driver. Runs with every streaming
-    /// pass, which follows every change of seat, so no way out of a seat leaves a vehicle held. A train is not held.
+    /// Brings every vehicle to whether it should be held: by the gamemode, by a shop or by a frozen driver. Runs with every
+    /// streaming pass, which follows every change of seat, so no way out of a seat leaves a vehicle held. A train is not
+    /// held.
     pub(super) fn sync_vehicle_holds(&mut self) -> Vec<Send> {
         let mut frozen = [false; MAX_PLAYERS];
         for c in self.clients.values().filter(|c| c.player.frozen) {
@@ -2758,7 +3114,10 @@ impl Roster {
             .vehicles
             .iter()
             .filter(|v| v.train.is_none())
-            .map(|v| (v, v.mode_frozen || v.occupants[0].is_some_and(|d| frozen[d as usize])))
+            .map(|v| {
+                let by_driver = v.occupants[0].is_some_and(|d| frozen[d as usize]);
+                (v, v.mode_frozen || v.serviced || v.home.is_some() || by_driver)
+            })
             .filter(|(v, want)| v.frozen != *want)
             .map(|(v, want)| (v.id, want))
             .collect();
@@ -2772,6 +3131,7 @@ impl Roster {
         let mut out = if frozen { self.unlink(id) } else { Vec::new() };
         let v = self.vehicles.get_mut(id).expect("checked by the caller");
         v.frozen = frozen;
+        v.flight_top = None;
         if frozen {
             (v.move_speed, v.turn_speed) = ([0.0; 3], [0.0; 3]);
             v.hit_ledger.reset();
@@ -2841,6 +3201,32 @@ impl Roster {
     /// or to player `only`, each with its own lock and objective marker. Critical, like `enqueue_to_vehicle_observers`.
     pub(super) fn send_vehicle_params(&mut self, vehicle_id: u32, only: Option<u32>, doors_set: u8) -> Vec<Send> {
         self.send_params_noting(vehicle_id, only, doors_set, false)
+    }
+
+    // The gravity of `v` to everyone it is streamed to; each recipient notes what the one `before` let it do until it
+    // takes the new one, for the movement check of the vehicle it may control.
+    fn send_vehicle_gravity(&mut self, v: &Vehicle, before: Pull) -> Vec<Send> {
+        let now = self.now;
+        let mut out = Vec::new();
+        for addr in self.vehicle_viewers(v.id, None) {
+            let Some(c) = self.clients.get_mut(&addr) else {
+                continue;
+            };
+            let mut event = 0;
+            match c.reliable.enqueue_critical(now, |event_id| {
+                event = event_id;
+                vehicle_gravity_event(event_id, v)
+            }) {
+                Some(pkt) => {
+                    c.player.vehicle_gravity_changes.note(v.id, event, before, now);
+                    out.push(Send::one(addr, pkt));
+                }
+                None => {
+                    warn!(from = %addr, "reliable lane overflowed - vehicle gravity not queued, the link is torn down")
+                }
+            }
+        }
+        out
     }
 
     // `send_vehicle_params`; with `proof_removed`, each recipient notes the event that removed the vehicle's
@@ -2995,17 +3381,27 @@ impl Roster {
         }
         self.vehicle_poses.remove(&id);
         let v = self.vehicles.get_mut(id)?;
+        // Nobody moves the new life, and the show below resets the mode its viewers know.
+        v.ghost = None;
+        // It starts where it was created, not in the shop the last life ended in.
+        if let Some(home) = v.home.take() {
+            v.scope = home;
+        }
+        // Nor is it the one a garage works on.
+        v.serviced = false;
         v.pos = v.spawn_pos;
         v.moved = false;
         v.rotated = false;
-        v.mover.place(v.spawn_pos, self.now);
+        v.mover.place(v.spawn_pos, v.clock.moment(self.now));
         v.path.clear();
         v.hit_ledger.reset();
         v.heading = v.spawn_heading;
         v.health = VEHICLE_FULL_HEALTH;
         // A new life starts at rest: nothing left to slow down from, no climb under way.
         v.slowing = None;
-        (v.pulled_up_until, v.light_until) = (None, None);
+        (v.pulled_up_until, v.light_until, v.sideways_until) = (None, None, None);
+        (v.flies_until, v.hops_until) = (None, None);
+        v.flight_top = None;
         v.burning_since = None;
         v.rot = rotation_of_heading(v.spawn_heading);
         v.move_speed = [0.0; 3];
@@ -3025,7 +3421,7 @@ impl Roster {
         v.searchlight = false;
         v.part = 0;
         v.part_target = 0;
-        v.part_slew = PartSlew::of_model(v.model, self.now);
+        v.part_slew = PartSlew::of_model(v.model, v.clock.most(self.now));
         v.gear = 0;
         v.turret = [0.0; 2];
         v.tuning.nitro = vehicle_tuning::nitro_charges(v.tuning.components[vehicle_tuning::NITRO_KIND]);
@@ -3041,6 +3437,8 @@ impl Roster {
                 speed: 0.0,
                 rerail_pending: false,
                 rail: None,
+                run: RailRun::default(),
+                coast: None,
                 ..*t
             };
         }
@@ -3052,6 +3450,8 @@ impl Roster {
         // So are the params of a player's own (lock, objective marker).
         for c in self.clients.values_mut() {
             c.player.vehicle_params.remove(&id);
+            // Only a frame of the new life counts from now on, and its client took every earlier gravity before the show.
+            c.player.vehicle_gravity_changes.forget(id);
         }
         // The new copy is created bare; its tuning and freeze (kept by the respawn) follow the show.
         out.extend(self.show_again(&v, false));

@@ -29,6 +29,8 @@ A programming mistake raises a Lua error inside the running callback:
 
 - an argument of the wrong type, a missing required field, or a handle of the wrong family
   (`dlmp.destroy_vehicle(pickup)`);
+- anything but `true`, `false` or `nil` where the reference types the parameter or field as `boolean`: `0` and `"false"`
+  raise, and `nil` is `false` or the default of the field;
 - a number with a fractional part where the reference types the parameter as `integer`: `2.0` passes, `2.5` raises,
   as Lua's own `string.rep("x", 2.5)` does;
 - a string outside a fixed set where the API names one (an unknown `priority`, an unknown option field where the

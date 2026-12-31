@@ -24,7 +24,7 @@
 
 /// Wire protocol revision, bumped on any layout change and checked only at handshake: a strict match, unrelated to the
 /// component versions. Older revisions are not supported. The current layout is docs/protocol/README.md.
-pub const PROTOCOL_VERSION: u16 = 261;
+pub const PROTOCOL_VERSION: u16 = 271;
 
 mod combat;
 mod connection;
@@ -57,19 +57,19 @@ pub(crate) use world::{
 pub use combat::{
     DAMAGE_ATTACKER_ACTOR, DAMAGE_ATTACKER_PLAYER, DAMAGE_ATTACKER_WORLD_WEAPON, DAMAGE_MULTIPLIER_COUNT,
     DAMAGE_MULTIPLIER_WEAPONS, DEFAULT_DEATH_POSE, DRIVEBY_FIRST_WEAPON, DRIVEBY_ON_FOOT, DamageReportBody,
-    GAME_DAMAGE_MULTIPLIER, KEY_AIM, KEY_FIRE, MAX_DAMAGE_MULTIPLIER, MAX_DRIVEBY_INTERVAL_MS, MAX_EXPLOSION_TYPE,
-    MAX_EXTINGUISH_RADIUS, MAX_FIRE_SIZE, MAX_MONEY, MAX_PROJECTILE_SPEED, MAX_VITAL_REWARD, MAX_VITAL_SET,
-    MAX_WEAPON_AMMO, MAX_WEAPON_SKILL, MAX_WEAPON_TYPE, MIN_DRIVEBY_INTERVAL_MS, MIN_FIRE_SIZE, MIN_MONEY,
-    MODEL_HUNTER, MODEL_HYDRA, NO_PLAYER, ShotHit, WEAPON_DROWNING, WEAPON_EXPLOSION, WEAPON_EXTINGUISHER, WEAPON_FALL,
-    WEAPON_FLAMETHROWER, WEAPON_FLARE, WEAPON_FREEFALL_BOMB, WEAPON_MOVE_SPEED_MAX, WEAPON_PROPERTIES,
-    WEAPON_PROPERTY_CLIP, WEAPON_PROPERTY_DAMAGE, WEAPON_PROPERTY_ENTRIES, WEAPON_PROPERTY_FIRST_FLAG,
-    WEAPON_PROPERTY_HEAVY, WEAPON_PROPERTY_LOOPS, WEAPON_PROPERTY_RANGE, WEAPON_PROPERTY_RANGES,
-    WEAPON_RAMMED_BY_VEHICLE, WEAPON_ROCKET, WEAPON_ROCKET_HS, WEAPON_RUN_OVER_BY_VEHICLE, WEAPON_SKILL_COUNT,
-    WEAPON_SKILL_POOR, WEAPON_SKILL_PRO, WEAPON_SKILL_STD, WEAPON_SPRAYCAN, damage_multiplier_index,
-    damage_multiplier_ok, extinguish_radius_ok, fire_size_ok, is_area_damage_weapon, is_continuous_damage_weapon,
-    is_death_pose, is_environment_damage_weapon, is_hitscan_weapon, is_melee_weapon, is_projectile_weapon,
-    is_server_projectile_weapon, is_valid_weapon_type, is_vehicle_damage_weapon, is_vehicle_ordnance,
-    projectile_forward_ok, projectile_velocity_ok, weapon_has_properties, weapon_property_tier_ok,
+    GAME_DAMAGE_MULTIPLIER, GLITCH_FAST_FIRE, GLITCH_QUICK_RELOAD, GLITCHES, KEY_AIM, KEY_FIRE, MAX_DAMAGE_MULTIPLIER,
+    MAX_DRIVEBY_INTERVAL_MS, MAX_EXPLOSION_TYPE, MAX_EXTINGUISH_RADIUS, MAX_FIRE_SIZE, MAX_MONEY, MAX_PROJECTILE_SPEED,
+    MAX_VITAL_REWARD, MAX_VITAL_SET, MAX_WEAPON_AMMO, MAX_WEAPON_SKILL, MAX_WEAPON_TYPE, MIN_DRIVEBY_INTERVAL_MS,
+    MIN_FIRE_SIZE, MIN_MONEY, MODEL_HUNTER, MODEL_HYDRA, NO_PLAYER, ShotHit, WEAPON_DROWNING, WEAPON_EXPLOSION,
+    WEAPON_EXTINGUISHER, WEAPON_FALL, WEAPON_FLAMETHROWER, WEAPON_FLARE, WEAPON_FREEFALL_BOMB, WEAPON_MOVE_SPEED_MAX,
+    WEAPON_PROPERTIES, WEAPON_PROPERTY_CLIP, WEAPON_PROPERTY_DAMAGE, WEAPON_PROPERTY_ENTRIES,
+    WEAPON_PROPERTY_FIRST_FLAG, WEAPON_PROPERTY_HEAVY, WEAPON_PROPERTY_LOOPS, WEAPON_PROPERTY_RANGE,
+    WEAPON_PROPERTY_RANGES, WEAPON_RAMMED_BY_VEHICLE, WEAPON_ROCKET, WEAPON_ROCKET_HS, WEAPON_RUN_OVER_BY_VEHICLE,
+    WEAPON_SKILL_COUNT, WEAPON_SKILL_POOR, WEAPON_SKILL_PRO, WEAPON_SKILL_STD, WEAPON_SPRAYCAN,
+    damage_multiplier_index, damage_multiplier_ok, extinguish_radius_ok, fire_size_ok, is_area_damage_weapon,
+    is_continuous_damage_weapon, is_death_pose, is_environment_damage_weapon, is_hitscan_weapon, is_melee_weapon,
+    is_projectile_weapon, is_server_projectile_weapon, is_valid_weapon_type, is_vehicle_damage_weapon,
+    is_vehicle_ordnance, projectile_forward_ok, projectile_velocity_ok, weapon_has_properties, weapon_property_tier_ok,
     weapon_property_value_ok,
 };
 pub use connection::{
@@ -112,8 +112,9 @@ pub use player::{
     SPECIAL_ACTION_CUFFED, SPECIAL_ACTION_DANCE1, SPECIAL_ACTION_DANCE2, SPECIAL_ACTION_DANCE3, SPECIAL_ACTION_DANCE4,
     SPECIAL_ACTION_HANDS_UP, SPECIAL_ACTION_JETPACK, SPECIAL_ACTION_NONE, SPECIAL_ACTION_PHONE, SPECIAL_ACTION_SMOKE,
     SPECIAL_ACTION_SPRUNK, SPECIAL_ACTION_URINATE, SPECIAL_ACTION_WINE, WORLD_SOUNDS, audio_stream_distance_ok,
-    audio_stream_url_ok, audio_stream_url_str_ok, audio_stream_volume_ok, gravity_ok, is_fighting_style, padded_text,
-    set_velocity_ok, sound_ok, sound_state_ok, special_action_holds_item, world_bounds_ok, world_sound_ok,
+    audio_stream_url_ok, audio_stream_url_str_ok, audio_stream_volume_ok, gravity_ok, gravity_vector_ok,
+    is_fighting_style, padded_text, set_velocity_ok, sound_ok, sound_state_ok, special_action_holds_item,
+    world_bounds_ok, world_sound_ok,
 };
 pub use player::{CLOTHING_SLOTS, FIRST_RESOURCE_ITEM, MAX_RESOURCE_ITEMS, outfit_ok, resource_item_number_ok};
 pub use player::{
@@ -124,6 +125,7 @@ pub use player::{Carrier, CarrierKind, MAX_CARRIAGE, MAX_CARRIER_OFFSET};
 pub use player::{DAMAGE_PROOF_ALL, DAMAGE_PROOF_ENVIRONMENT, DAMAGE_PROOF_PLAYERS, damage_proof_ok};
 #[cfg(test)]
 use player::{FrameKeys, PKT_REMOTE_PLAYER_SYNC};
+pub use player::{GHOST_EVERYONE, GHOST_NONE};
 
 /// Whether `image` is a number a resource image of entity textures takes (ADR 0087): any but 0.
 pub fn resource_image_number_ok(image: u16) -> bool {
@@ -216,10 +218,10 @@ pub use vehicles::{
     VEHICLE_PARAM_ALARM, VEHICLE_PARAM_DAMAGE_PROOF, VEHICLE_PARAM_ENGINE, VEHICLE_PARAM_HAS_SIREN,
     VEHICLE_PARAM_LIGHTS, VEHICLE_PARAM_LOCKED, VEHICLE_PARAM_MAGNET, VEHICLE_PARAM_OBJECTIVE, VEHICLE_PARAM_SIREN,
     VEHICLE_PARAM_SMALL_MAGNET, VEHICLE_PLATE_LEN, VEHICLE_ROT_NORM_TOLERANCE, VEHICLE_TRANSFORM_FROZEN,
-    VEHICLE_TRANSFORM_MOVE, VEHICLE_TRANSFORM_POS, VEHICLE_TRANSFORM_RAIL, VEHICLE_TRANSFORM_ROT,
-    VEHICLE_TRANSFORM_TURN, VEHICLE_TUNING_NITRO_HOLD, VEHICLE_TUNING_TAXI_LIGHT, VEHICLE_WHEELS_KNOWN,
-    VehicleDamageStatus, VehicleState, handling_suspension_ok, handling_value_ok, handling_whole, plate_is_valid,
-    vehicle_health_ok, vehicle_max_part, vehicle_state_ok,
+    VEHICLE_TRANSFORM_INTERIOR, VEHICLE_TRANSFORM_MOVE, VEHICLE_TRANSFORM_POS, VEHICLE_TRANSFORM_RAIL,
+    VEHICLE_TRANSFORM_ROT, VEHICLE_TRANSFORM_TURN, VEHICLE_TUNING_NITRO_HOLD, VEHICLE_TUNING_TAXI_LIGHT,
+    VEHICLE_WHEELS_KNOWN, VehicleDamageStatus, VehicleState, handling_suspension_ok, handling_value_ok, handling_whole,
+    plate_is_valid, vehicle_health_ok, vehicle_max_part, vehicle_state_ok,
 };
 pub use world::{
     ACTOR_AIM_NONE, ACTOR_AIM_PLAYER, ACTOR_AIM_POINT, ACTOR_DEAD, ACTOR_FIRING, ACTOR_VULNERABLE, AMMO_CLIP_UNSET,
@@ -249,6 +251,8 @@ pub use world::{
     ANIMATION_REPLACEMENT_ENTRY_LEN, ANIMATION_REPLACEMENTS_BODY_LEN, GAME_ANIM_BLOCK_LEN, GAME_ANIM_CLIP_LEN,
     MAX_ANIMATION_REPLACEMENTS, game_anim_block_str_ok, game_anim_clip_str_ok, put_animation_replacement_entry,
 };
+pub use world::{Ceilings, MAX_CEILING, ceilings_ok};
+pub use world::{GAME_SPEED, MAX_GAME_SPEED, MIN_GAME_SPEED, game_speed_ok};
 pub use world::{
     MAX_SURFACE_PROPERTIES, MAX_SURFACE_WET_GRIP, SURFACE_ADHESIONS, SURFACE_BULLET_EFFECTS,
     SURFACE_PROPERTIES_BODY_LEN, SURFACE_PROPERTIES_ENTRY_LEN, SURFACE_PROPERTIES_PER_PACKET, SURFACE_SKIDMARKS,
@@ -259,7 +263,12 @@ pub use world::{
     MAX_WORLD_WEAPON_INTERVAL_MS, MIN_WORLD_WEAPON_INTERVAL_MS, WORLD_WEAPON_AIM_NONE, WORLD_WEAPON_AIM_PLAYER,
     WORLD_WEAPON_AIM_POINT, WORLD_WEAPON_AIM_VEHICLE, WorldWeaponAim, world_weapon_ok,
 };
+pub use world::{PedestrianLight, TRAFFIC_CYCLE_MS, TrafficLight, TrafficLights};
 pub use world::{WORLD_MARKER_ARROW, WORLD_MARKER_CORONA, WORLD_MARKER_CYLINDER, WORLD_MARKER_RING};
+pub use world::{
+    WORLD_PROPERTIES, WORLD_PROPERTY_CARS_ON_WATER, WORLD_PROPERTY_FLYING_CARS, WORLD_PROPERTY_HIGH_BUNNY_HOP,
+    WORLD_PROPERTY_HIGH_JUMP,
+};
 /// A `ReliableBundle`'s `packet_id`, `event_id` and `count`.
 pub const RELIABLE_BUNDLE_HEADER_LEN: usize = 1 + 4 + 1;
 /// What each packet adds to a `ReliableBundle` besides its own bytes: its `u16` length.
@@ -1571,13 +1580,15 @@ pub enum Outbound {
         password: [u8; MAX_PASSWORD_BYTES],
     },
     // Teleport of the recipient's own player (`pos`, `heading` degrees, `area`); the catalog stays server-side.
-    // With `ground` the client ignores `pos` z and stands the player on the ground under x, y.
+    // With `ground` the client ignores `pos` z and stands the player on the ground under x, y; with `camera_behind` its
+    // camera starts behind the player instead of keeping its direction.
     TeleportPlayer {
         event_id: u32,
         pos: [f32; 3],
         heading: f32,
         area: i32,
         ground: bool,
+        camera_behind: bool,
     },
     // Weapon grant to the recipient's own player. `set_as_current` equips it (never the parachute); others see the
     // held weapon via `Frame`. Facade-validated id and ammo. `rev` = inventory revision after this mutation (ADR 0024),
@@ -1730,6 +1741,27 @@ pub enum Outbound {
     WorldGravity {
         event_id: u32,
         gravity: f32,
+    },
+    // The special properties on in this player's world scope (`WORLD_PROPERTY_*` bits); 0 for the game's own rules.
+    WorldProperties {
+        event_id: u32,
+        properties: u8,
+    },
+    // The flight ceilings of this player's world scope (`ceilings_ok`), each None for the game's own.
+    WorldCeilings {
+        event_id: u32,
+        ceilings: Ceilings,
+    },
+    // How fast the game runs in this player's world scope (`game_speed_ok`), `GAME_SPEED` for the game's own.
+    WorldGameSpeed {
+        event_id: u32,
+        speed: f32,
+    },
+    // How the traffic lights of this player's world scope work, and how far the cycle is now (below `TRAFFIC_CYCLE_MS`).
+    TrafficLights {
+        event_id: u32,
+        lights: TrafficLights,
+        phase_ms: u16,
     },
     // Server-wide draw distances of object models: the first `count` entries of `MODEL_DRAW_DISTANCE_ENTRY_LEN` each
     // (model, meters or `GAME_DRAW_DISTANCE`) replace what the client had for those models. Sent on change and, while any
@@ -2372,6 +2404,18 @@ pub enum Outbound {
         event_id: u32,
         multipliers: [f32; DAMAGE_MULTIPLIER_COUNT],
     },
+    // Server-wide weapon glitches the gamemode allows (`GLITCH_*` bits). Sent on change, and after `ServerHello` while any
+    // is allowed: a fresh connection forbids them all.
+    WeaponGlitches {
+        event_id: u32,
+        allowed: u8,
+    },
+    // Reload the hitscan weapon the recipient's own player holds; no-op when it holds another, its clip is full or
+    // it has nothing to load.
+    ReloadWeapon {
+        event_id: u32,
+        weapon_type: u32,
+    },
     // Server-wide open garage doors: bit `id` set = garage `id` open (`GARAGE_COUNT` bits). `ServerHello` carries it on
     // connect, this packet on change.
     GarageDoors {
@@ -2404,7 +2448,8 @@ pub enum Outbound {
     // vehicle is held still at `pos` / `rot`, or at the copy's own position and rotation for a field it does not carry.
     // `relay_seq` is the vehicle's relay serial when it was built: no `RemoteVehicleFrame` up to it is newer. Its
     // controller echoes `pose_rev` from then on. A train takes only its place on its track: `rail` (meters from the
-    // track start) on `track`, at rest. Also sent after a show of a frozen vehicle or of a train whose place the server
+    // track start) on `track`, at rest. Those aboard also get `interior` when the server moves the vehicle to another
+    // one with them. Also sent after a show of a frozen vehicle or of a train whose place the server
     // knows.
     VehicleTransform {
         event_id: u32,
@@ -2419,6 +2464,7 @@ pub enum Outbound {
         turn_speed: [f32; 3],
         rail: f32,
         track: u8,
+        interior: i32,
     },
     // The gamemode painted `vehicle_id` with `colors` (primary, secondary; 0..=`VEHICLE_MAX_COLOR`), to everyone it is
     // streamed to.
@@ -2432,6 +2478,20 @@ pub enum Outbound {
         event_id: u32,
         vehicle_id: u32,
         dirt: u8,
+    },
+    // The gravity `vehicle_id` falls by (`gravity_vector_ok`), pointing where it pulls, None for its world's (ADR 0143). To
+    // everyone it is streamed to, on a change and after the show of one that has its own.
+    VehicleGravity {
+        event_id: u32,
+        vehicle_id: u32,
+        gravity: Option<[f32; 3]>,
+    },
+    // The ghost mode `vehicle_id` takes from the player who moves it (ADR 0135), None while nobody does: it is then solid
+    // for everyone. To everyone it is streamed to, on a change and after a show.
+    VehicleGhost {
+        event_id: u32,
+        vehicle_id: u32,
+        ghost: Option<u32>,
     },
     // Remove one weapon from the recipient's own player (fists if it was held). `rev` as in `GiveWeapon`, same for every
     // weapon packet below.
@@ -2538,6 +2598,12 @@ pub enum Outbound {
     SetDisabledControls {
         event_id: u32,
         controls: u16,
+    },
+    // Whom the recipient's own player passes through (`GHOST_NONE`, `GHOST_EVERYONE` or a group, ADR 0135); stored, and
+    // sent to others in `PlayerTraits`.
+    SetGhost {
+        event_id: u32,
+        ghost: u32,
     },
     // How the subject's nametag looks to this recipient: the whole state, from the server's copy. It also carries the
     // subject's name, which the relayed frames do not: a show and every rename send it.
@@ -2887,6 +2953,10 @@ impl Outbound {
             | Outbound::BuildingRemoval { event_id, .. }
             | Outbound::WaterLevel { event_id, .. }
             | Outbound::WorldGravity { event_id, .. }
+            | Outbound::WorldProperties { event_id, .. }
+            | Outbound::WorldCeilings { event_id, .. }
+            | Outbound::WorldGameSpeed { event_id, .. }
+            | Outbound::TrafficLights { event_id, .. }
             | Outbound::ModelDrawDistances { event_id, .. }
             | Outbound::ModelHours { event_id, .. }
             | Outbound::ModelPhysics { event_id, .. }
@@ -2956,12 +3026,16 @@ impl Outbound {
             | Outbound::RunClock { event_id, .. }
             | Outbound::DriveByIntervals { event_id, .. }
             | Outbound::DamageMultipliers { event_id, .. }
+            | Outbound::WeaponGlitches { event_id, .. }
+            | Outbound::ReloadWeapon { event_id, .. }
             | Outbound::GarageDoors { event_id, .. }
             | Outbound::VehicleTuning { event_id, .. }
             | Outbound::VehicleHandling { event_id, .. }
             | Outbound::VehicleTransform { event_id, .. }
             | Outbound::VehicleColors { event_id, .. }
             | Outbound::VehicleDirt { event_id, .. }
+            | Outbound::VehicleGravity { event_id, .. }
+            | Outbound::VehicleGhost { event_id, .. }
             | Outbound::TakeWeapon { event_id, .. }
             | Outbound::SetWeaponAmmo { event_id, .. }
             | Outbound::ClearWeapons { event_id, .. }
@@ -2977,6 +3051,7 @@ impl Outbound {
             | Outbound::PlayerTraits { event_id, .. }
             | Outbound::SetHeadless { event_id, .. }
             | Outbound::SetDamageProof { event_id, .. }
+            | Outbound::SetGhost { event_id, .. }
             | Outbound::SetDisabledControls { event_id, .. }
             | Outbound::PlayerNametag { event_id, .. }
             | Outbound::PlayerChatBubble { event_id, .. }

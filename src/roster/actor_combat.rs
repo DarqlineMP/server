@@ -12,9 +12,10 @@ const MAX_BODY_PART: u32 = 9;
 const ACTOR_SHOT_REACH: f32 = 3.0;
 // The pellets one shotgun shot traces at most, each a hit of its own.
 pub(super) const SHOTGUN_PELLETS: u32 = 15;
-// Blows of one attacker on one actor with one weapon count at most once in this time: a swing takes longer. A
-// chainsaw's continuous damage is summed by its client over the same time.
+// Blows of one attacker on one actor with one weapon count at most once in this game time: a swing takes longer. A
+// chainsaw's continuous damage is summed by its client over the same time, but a real one.
 const BLOW_INTERVAL: Duration = Duration::from_millis(200);
+const CHAINSAW_WEAPON: u32 = 9;
 // One explosion takes at most full health and armor twice, as a player's report.
 const BLAST_LOSS_CAP: f32 = 2.0 * MAX_VITAL_SET;
 // One credited tick of fire or spray: the attacker sums its ticks for TICK_REPORT_MIN_INTERVAL.
@@ -97,11 +98,16 @@ impl Roster {
         }
         let now = self.now;
         let attacker = (attacker_id, attacker_token);
+        let GameSpeed { fastest, .. } = self
+            .clients
+            .get(&from)
+            .map_or_else(GameSpeed::default, |c| c.player.clock.speed());
         let (cap, credited_weapon) = if is_melee_weapon(weapon) || (is_hitscan_weapon(weapon) && shot_order == 0) {
             if is_melee_weapon(weapon) && shot_order != 0 {
                 return Rejected("a blow names a shot");
             }
-            if !self.correlate_melee(attacker_id, attacker_token, weapon, pos, scope) {
+            let summed = weapon == CHAINSAW_WEAPON;
+            if !self.correlate_melee(attacker_id, attacker_token, weapon, summed, pos, scope) {
                 return Rejected("out of reach, weapon not held or over the blow cadence");
             }
             let key = HitCreditKey {
@@ -109,7 +115,13 @@ impl Roster {
                 weapon,
                 order: 0,
             };
-            if !self.actors.take_credit(actor, key, 1, BLOW_INTERVAL, now) {
+            let taken = if summed {
+                self.actors.take_credit(actor, key, 1, BLOW_INTERVAL, now)
+            } else {
+                let swung = self.clients.get(&from).map_or(now, |c| c.player.clock.most(now));
+                self.actors.take_blow(actor, key, BLOW_INTERVAL, swung, now)
+            };
+            if !taken {
                 return Rejected("a blow came too soon after the last one");
             }
             self.record_melee_hit(attacker_id);
@@ -141,9 +153,11 @@ impl Roster {
             let key = (actor, 0);
             let vehicles = &self.vehicles;
             let Some(index) = self.clients.get(&from).and_then(|c| {
-                c.player.combat.area_cause(weapon, key, pos, scope, now, |(id, epoch)| {
-                    vehicles.get(id).filter(|v| v.epoch == epoch).map(|v| v.pos)
-                })
+                c.player
+                    .combat
+                    .area_cause(weapon, key, pos, scope, c.player.clock.least(now), |(id, epoch)| {
+                        vehicles.get(id).filter(|v| v.epoch == epoch).map(|v| v.pos)
+                    })
             }) else {
                 return Rejected("no recent accepted cause of the attacker near the actor");
             };
@@ -166,8 +180,17 @@ impl Roster {
             let Some(ac) = self.clients.get_mut(&from) else {
                 return Rejected("no session");
             };
-            let cause = ac.player.combat.strike_area_cause(index, weapon, key, now);
-            (if continuous { TICK_LOSS_CAP } else { BLAST_LOSS_CAP }, cause)
+            let cause = ac
+                .player
+                .combat
+                .strike_area_cause(index, weapon, key, ac.player.clock.least(now));
+            // A tick is summed in real time: a faster game burns more in it.
+            let cap = if continuous {
+                TICK_LOSS_CAP * fastest.max(GAME_SPEED)
+            } else {
+                BLAST_LOSS_CAP
+            };
+            (cap, cause)
         } else {
             return Rejected("not a cause that hurts an actor");
         };
@@ -204,16 +227,13 @@ impl Roster {
         scope: WorldScope,
     ) -> Option<f32> {
         let c = self.clients.get(&from)?;
-        let seated_speed = self
+        let moved = self
             .actors
             .spec(actor)
             .and_then(|s| s.seat)
             .and_then(|s| self.vehicles.get(s.vehicle))
-            .map(|v| v.path_speed(self.now));
-        let reach = ACTOR_SHOT_REACH
-            + seated_speed.map_or(0.0, |speed| {
-                SEATED_VICTIM_REACH + speed.min(MAX_FIRE_SPEED) * SHOT_VICTIM_FRAME_AGE
-            });
+            .map(|v| v.moved_in(SHOT_VICTIM_FRAME_AGE, self.now));
+        let reach = ACTOR_SHOT_REACH + moved.map_or(0.0, |moved| SEATED_VICTIM_REACH + moved);
         let shot = c.player.combat.recent_shots().iter().rev().find(|s| {
             s.order == order
                 && s.weapon == weapon
@@ -251,9 +271,7 @@ impl Roster {
             .distance_to_ray(pos, far, from, now)
             .unwrap_or_else(|| dist2_to_segment(victim_pos, pos, far).sqrt());
         let distance = (0..3).map(|i| (victim_pos[i] - pos[i]).powi(2)).sum::<f32>().sqrt();
-        let reach = SERVER_FIRE_REACH
-            + vc.player.last_speed.min(MAX_FIRE_SPEED) * SHOT_VICTIM_FRAME_AGE
-            + distance * SERVER_FIRE_SPREAD;
+        let reach = SERVER_FIRE_REACH + vc.player.moved_in(SHOT_VICTIM_FRAME_AGE) + distance * SERVER_FIRE_SPREAD;
         off_line <= reach
     }
 
@@ -306,8 +324,13 @@ impl Roster {
             return DamageOutcome::NoMatchingShot;
         }
         let now = self.now;
-        let window = weapons::game_fire_interval(weapon, WEAPON_SKILL_POOR)
-            .map_or(SHOT_CORRELATION_WINDOW, |i| i.mul_f32(SERVER_SHOT_WINDOW_SHARE));
+        let victim_speed = self
+            .clients
+            .get(&victim)
+            .map_or_else(GameSpeed::default, |c| c.player.clock.speed());
+        let window = weapons::game_fire_interval(weapon, WEAPON_SKILL_POOR).map_or(SHOT_CORRELATION_WINDOW, |i| {
+            i.mul_f32(SERVER_SHOT_WINDOW_SHARE / victim_speed.fastest)
+        });
         let pellets = if matches!(weapon, 25..=27) { SHOTGUN_PELLETS } else { 1 };
         let key = HitCreditKey {
             attacker: (victim_id, victim_token),

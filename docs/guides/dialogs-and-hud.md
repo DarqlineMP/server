@@ -1,6 +1,7 @@
 # Dialogs and the HUD
 
-The code on this page comes from the [`demo`](../../resources/demo/) resource and is covered by the server's tests.
+The code on this page comes from the [`demo`](../../resources/demo/) resource and, where noted, from
+[`sandbox`](../../resources/sandbox/); the server's tests cover both.
 
 ## A list dialog
 
@@ -29,6 +30,20 @@ each player and registers a key that players can rebind:
 
 [`dlmp.register_action`](../../resources/.types/dlmp.lua#dlmp.register_action) declares an action and its default key;
 a `player_action` handler then receives press and release events for it.
+
+## Taking over a built-in key
+
+A server with its own HUD may not need the built-in action that shows the HUD stats on Left Alt.
+[`dlmp.set_platform_action_key`](../../resources/.types/dlmp.lua#dlmp.set_platform_action_key) turns the action off or
+moves it to another key, and the same resource can then use Left Alt for an action of its own. The `sandbox` resource
+does this on `/altmenu`:
+
+<<< @/../resources/sandbox/actions.lua#interaction-key
+
+- `engine`, `lights`, `passenger`, `player_list` (Tab) and `radar_zoom_out` (`Z`) work the same way.
+- A key that the player chose for either action stays in place. If the player's own controls use Left Alt, as in the SA
+  Classic layout, the new action has no key until the player binds one in the pause menu.
+- When the resource stops, Left Alt shows the HUD stats again. Other servers are not affected.
 
 ## The kill feed
 

@@ -95,9 +95,9 @@ Decisions: [ADR 0035](../adr/0035-player-streaming-by-world-scope.md),
 - Show and hide are droppable events: when the queue is full, the streaming reconcile (every 1 s) repeats them. Relays
   about the subject stop at once, whatever the queue. A show counts only once its whole snapshot is queued, and waits
   for a hide not yet sent: on the lane a hide always precedes the next show.
-- A seated player is always in its vehicle's scope. A change of `virtual_world` or interior (`TeleportPlayer` to
-  another `area`) first frees the seat: `VehicleOccupancy` exit precedes `TeleportPlayer` in the player's stream, and the
-  client leaves the vehicle instantly on an `area` change. The vehicle stays in its scope. A server-side seating into a
+- A seated player is always in its vehicle's scope. A change of `virtual_world` or a `TeleportPlayer` first frees the
+  seat: `VehicleOccupancy` exit precedes `TeleportPlayer` in the player's stream, and the client leaves the vehicle
+  instantly when it applies the teleport. The vehicle stays where it is. A server-side seating into a
   vehicle of another scope is refused.
 
 ## Packets
@@ -405,7 +405,8 @@ client applied (or dropped by its own rules), in reliable lane order.
 - Throws not echoed by a teleport, a respawn or entering a vehicle are discarded.
 - At most 32 commands may await their echo; beyond that the gamemode's call is refused with "queue full".
 - Gravity below the game's own does not change the allowed rise speed and lengthens the allowed time in the air to
-  `4 s / (g / 0.008)`; at `g <= 0` hovering is unlimited and the rise is held to 12.5 m/s.
+  `4 s / (g / 0.008)`; at `g <= 0` hovering is unlimited and the rise is held to 12.5 m/s. In a world of high jumps
+  ([WorldProperties](world.md#worldproperties-0xdd)) the rise is held to 12.5 m/s at any gravity below the game's.
 
 #### Server reads and events
 
@@ -465,13 +466,14 @@ shown to.
 [u32 damage_group]     // the subject's damage group
 [f32 gravity]          // the subject's body gravity, see SetGravity
 [u8  damage_proof]     // the damage classes the subject is protected from, see SetDamageProof
+[u32 ghost]            // whom the subject passes through, see SetGhost
 [u32 relation_rev]     // revision of the relation
 [u8  teammate]         // 1: the subject is a teammate of THIS recipient
 ```
 
-Total: 36 bytes. A `gravity` outside `|g| <= 0.1` or non-finite, or a `damage_proof` with a bit other than `0x01` and
+Total: 40 bytes. A `gravity` outside `|g| <= 0.1` or non-finite, or a `damage_proof` with a bit other than `0x01` and
 `0x02`, fails decoding. The fields are those of the subject's own `SetSkin`, `SetWalkingStyle`, `SetFightingStyle`,
-`SetHeadless`, `SetGravity` and `SetDamageProof`, which the client checks the same way before applying them to the copy;
+`SetHeadless`, `SetGravity`, `SetDamageProof` and `SetGhost`, which the client checks the same way before applying them to the copy;
 `damage_group` and the relation: see [Damage groups and relations](combat.md#damage-groups-and-relations).
 
 - The server sends the traits after the change, with the next streaming pass, or earlier, right before a
@@ -632,12 +634,15 @@ Server → Client, reliable event lane. Teleports the recipient's own player; th
 [f32 heading]          // heading, degrees
 [i32 area]             // the game's area code (interior) of the destination, 0..=255
 [u8  ground]           // 1: the client ignores z and puts the player on the ground under x, y once its collision loads
+[u8  camera_behind]    // 1: the camera starts behind the player; 0: it keeps the direction it had
 ```
 
-Total: 26 bytes.
+Total: 27 bytes.
 
 - The client drops the packet if a position or heading value is non-finite, the point is outside the world, `area` is
-  outside `0..=255` (the server refuses such a teleport too) or `ground` is neither 0 nor 1.
+  outside `0..=255` (the server refuses such a teleport too) or `ground` or `camera_behind` is neither 0 nor 1.
+- The server sets `camera_behind` for a player who goes through an interior entrance
+  ([ADR 0141](../adr/0141-interior-entrances.md)); a teleport by a resource leaves the camera's direction alone.
 - The client teleports its player, sets the area and waits for the destination's map and collision to load. Latest
   wins: a new teleport overrides one not yet applied.
 - The server does not send it from a death it counts until the first living frame of the respawn
@@ -651,10 +656,11 @@ Total: 26 bytes.
   the point and its frames carry `on_ground = 0`; if it finds none it uses `z` from the packet.
 - For the server, `area` is the destination interior: a teleport also moves the player's interior scope to `area` and
   reconciles streaming (pickups, vehicles and players of the old scope go away, those of the new one arrive; a seated
-  player changing interior is first taken out of the vehicle, see [Player streaming](#player-streaming)). On the wire
+  player is first taken out of the vehicle, see [Player streaming](#player-streaming)). On the wire
   this shows only as the normal streaming changes and, on a scope change, [ScopeChanged](#scopechanged-0x5d).
 
-Example: [`teleport_player.bin`](../fixtures/protocol/teleport_player.bin).
+Examples: [`teleport_player.bin`](../fixtures/protocol/teleport_player.bin),
+[`teleport_player_entrance.bin`](../fixtures/protocol/teleport_player_entrance.bin).
 
 ### SetSkin (0x20)
 
@@ -1008,6 +1014,33 @@ Total: 6 bytes. The client drops a packet with any other bit set. The value repl
 respawn and a skin change; a new connection starts at 0. The server sends it only on a change.
 
 Example: [`set_damage_proof.bin`](../fixtures/protocol/set_damage_proof.bin).
+
+### SetGhost (0xD9)
+
+Server → Client, reliable event lane. Whom the recipient's own player passes through
+([ADR 0135](../adr/0135-ghost-modes.md)). Stored state, sent to observers in `PlayerTraits.ghost`; a vehicle the player
+moves has its own [`VehicleGhost`](vehicles.md#vehicleghost-0xda).
+
+```
+[u8  packet_id = 0xD9]
+[u32 event_id]         // position in the per-recipient reliable stream
+[u32 ghost]            // 0 nobody, 0xFFFFFFFF everyone, any other value a group
+```
+
+Total: 9 bytes. The value replaces the previous one and survives death, respawn and a skin change; a new connection
+starts at 0. The server sends it only on a change.
+
+**Which bodies pass through each other.** A body is a player on foot, with the player's mode, or a vehicle that a player
+moves, with the mode of its `VehicleGhost`; a seated player has no body of its own. Two bodies pass through each other
+when either mode is `0xFFFFFFFF` or both are the same group. The recipient skips the collision of every such pair among
+the bodies it simulates, two remote ones included. Such a player does not climb onto such a vehicle, and rotor blades of
+one do not hurt the other. Everything else stays solid for them: the world, objects, static actors and vehicles nobody
+moves. Bullets, blows and explosions are not affected. When a
+pair that overlaps stops passing through, the recipient keeps skipping its collision until the two are apart, so that
+neither is thrown off the other. For the reports of rams see
+[DamageReport](combat.md#damagereport-0x0b).
+
+Example: [`set_ghost.bin`](../fixtures/protocol/set_ghost.bin).
 
 ### SetFrozen (0x72)
 
@@ -1433,7 +1466,8 @@ Example: [`sound_state.bin`](../fixtures/protocol/sound_state.bin), [`sound_stat
 
 Server → Client, reliable event lane, sent as a critical event (never refused for a full queue). The recipient's own
 `virtual_world` or interior changed. The server sends it on every scope change of the player: a virtual world change, a
-teleport into another interior (after [TeleportPlayer](#teleportplayer-0x15)), and a new respawn grant into another
+teleport into another interior (after [TeleportPlayer](#teleportplayer-0x15)), a move into or out of a mod shop with its
+vehicle (after [VehicleTransform](vehicles.md#vehicletransform-0x54)), and a new respawn grant into another
 interior; what the previous life left behind stays in the scope where it died. The connect spawn does not send it.
 
 ```

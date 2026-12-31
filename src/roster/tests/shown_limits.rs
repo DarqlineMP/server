@@ -53,6 +53,7 @@ fn a_player_is_shown_the_nearest_vehicles_up_to_the_pool_and_its_own_first() {
     let elsewhere = WorldScope {
         virtual_world: 1,
         interior: 0,
+        instance: 0,
     };
     assert_eq!(
         shown_vehicles(

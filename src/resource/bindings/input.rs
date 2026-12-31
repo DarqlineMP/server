@@ -10,7 +10,8 @@ pub(super) fn install(
     dispatch: &SharedDispatch,
 ) -> mlua::Result<()> {
     // dlmp.register_action(name, description, default_key?) -> true | nil, err / dlmp.unregister_action(name) -> true | nil, err.
-    // The declaring resource owns the action until it takes it back or stops.
+    // The declaring resource owns the action until it takes it back or stops. The stock key of a platform action goes only
+    // to the resource that holds that action's key.
     let ctx = dispatch.clone();
     let reg = registries.clone();
     dlmp.set(
@@ -23,6 +24,11 @@ pub(super) fn install(
                     None => return actions::fail(lua, "unknown key name"),
                 },
             };
+            if let Some(freed) = default_key.and_then(PlatformAction::with_stock_key)
+                && reg.borrow().platform_key_held_by_other(id, freed)
+            {
+                return actions::fail(lua, &crate::sdk::ApiError::ActionKeyTaken.to_string());
+            }
             let result = actions::act(lua, &ctx, |api| api.register_action(&name, &description, default_key))?;
             if matches!(result.0, Value::Boolean(true)) {
                 reg.borrow_mut().owned_actions.push((id, name));
@@ -49,11 +55,9 @@ pub(super) fn install(
 
     // dlmp.set_platform_action_key(action, key | false) -> true | nil, err / dlmp.reset_platform_action_key(action) ->
     // true | nil, err. The setter holds the action's key until it resets it or stops; another resource is refused meanwhile.
-    let platform_action = |name: &str| match name {
-        "engine" => Ok(PlatformAction::Engine),
-        "lights" => Ok(PlatformAction::Lights),
-        "passenger" => Ok(PlatformAction::Passenger),
-        _ => Err(mlua::Error::runtime(format!("unknown platform action: {name}"))),
+    // The stock key does not come back while an action of the holder has it.
+    let platform_action = |name: &str| {
+        PlatformAction::by_name(name).ok_or_else(|| mlua::Error::runtime(format!("unknown platform action: {name}")))
     };
     let ctx = dispatch.clone();
     let reg = registries.clone();
@@ -61,12 +65,7 @@ pub(super) fn install(
         "set_platform_action_key",
         lua.create_function(move |lua, (name, key): (String, Value)| {
             let action = platform_action(&name)?;
-            if reg
-                .borrow()
-                .owned_platform_keys
-                .iter()
-                .any(|(r, a)| *r != id && *a == action)
-            {
+            if reg.borrow().platform_key_held_by_other(id, action) {
                 return actions::fail(lua, "that action's key is held by another resource");
             }
             let key = match key {
@@ -99,18 +98,15 @@ pub(super) fn install(
         "reset_platform_action_key",
         lua.create_function(move |lua, name: String| {
             let action = platform_action(&name)?;
-            if reg
-                .borrow()
-                .owned_platform_keys
-                .iter()
-                .any(|(r, a)| *r != id && *a == action)
-            {
+            if reg.borrow().platform_key_held_by_other(id, action) {
                 return actions::fail(lua, "that action's key is held by another resource");
             }
             let result = actions::act(lua, &ctx, |api| api.reset_platform_action_key(action))?;
-            reg.borrow_mut()
-                .owned_platform_keys
-                .retain(|(r, a)| !(*r == id && *a == action));
+            if matches!(result.0, Value::Boolean(true)) {
+                reg.borrow_mut()
+                    .owned_platform_keys
+                    .retain(|(r, a)| !(*r == id && *a == action));
+            }
             Ok(result)
         })?,
     )?;

@@ -23,7 +23,7 @@ use crate::vitals::Vital;
 use crate::weapons::WeaponSlot;
 use crate::weapons::{self, WEAPON_SLOT_COUNT};
 
-use super::body::{PlayerAnimation, SpecialAction, WorldBounds, animation_view};
+use super::body::{GhostMode, PlayerAnimation, SpecialAction, WorldBounds, animation_view};
 use super::camera::CameraView;
 use super::error::ApiError;
 use super::{ServerApi, text_field};
@@ -195,6 +195,8 @@ pub struct PlayerView {
     pub headless: bool,
     /// The damage classes the player is protected from (`set_damage_proof`, `DAMAGE_PROOF_*`).
     pub damage_proof: u8,
+    /// Whom the player and what it drives pass through (`set_ghost`).
+    pub ghost: GhostMode,
     /// The gamemode's say, `set_visible`.
     pub visible: bool,
     /// The gamemode took the player's controls away (`set_frozen`).
@@ -409,6 +411,7 @@ fn view_from(s: PlayerSummary) -> PlayerView {
         fighting_style: s.fight_style,
         headless: s.headless,
         damage_proof: s.damage_proof,
+        ghost: GhostMode::from_wire(s.ghost),
         visible: s.visible,
         frozen: s.frozen,
         disabled_controls: s.disabled_controls,
@@ -624,7 +627,7 @@ impl ServerApi<'_> {
         })?;
         self.check_teleport(id)?;
         self.roster
-            .teleport(id.0, pos, heading, area, false)
+            .teleport(id.0, pos, heading, area, false, None)
             .map_err(ApiError::reliable(id))
     }
 
@@ -644,7 +647,7 @@ impl ServerApi<'_> {
         })?;
         self.check_teleport(id)?;
         self.roster
-            .teleport(id.0, pos, heading, area, true)
+            .teleport(id.0, pos, heading, area, true, None)
             .map_err(ApiError::reliable(id))
     }
 
@@ -673,8 +676,16 @@ impl ServerApi<'_> {
     /// Sets a player's virtual world: server-only, no packet, no move; only which pickups it sees. Returns the stream deltas
     /// (possibly empty).
     pub fn set_virtual_world(&mut self, id: PlayerId, virtual_world: u32) -> Result<Vec<Send>, ApiError> {
+        let mut out = if self.player(id).is_some_and(|p| p.virtual_world != virtual_world) {
+            self.end_visit_of(id)
+        } else {
+            Vec::new()
+        };
         match self.roster.set_virtual_world(id.0, virtual_world) {
-            Some(sends) => Ok(sends),
+            Some(sends) => {
+                out.extend(sends);
+                Ok(out)
+            }
             None => Err(ApiError::PlayerNotFound(id)),
         }
     }

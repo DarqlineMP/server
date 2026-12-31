@@ -133,6 +133,28 @@ fn damage_proofing_is_given_set_and_read_from_lua() {
 }
 
 #[test]
+fn a_vehicles_gravity_is_set_read_and_reset_from_lua() {
+    let mut h = Harness::new();
+    let script = r#"
+            dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
+                local v = assert(dlmp.create_vehicle({ model = 414, x = 1.0, y = 2.0, z = 3.0 }))
+                assert(v:gravity() == nil)
+                assert(dlmp.set_vehicle_gravity(v, 0.0, 0.0078125, 0.0))
+                local x, y, z = v:gravity()
+                assert(x == 0.0 and y == 0.0078125 and z == 0.0)
+                local ok, err = dlmp.set_vehicle_gravity(v, 1.0, 0.0, 0.0)
+                assert(ok == nil and err:find("gravity"), err)
+                assert(not pcall(dlmp.set_vehicle_gravity, v, 0.0, nil, 0.0))
+                assert(dlmp.set_vehicle_gravity(v, nil))
+                assert(v:gravity() == nil)
+                probe("ok")
+            end)
+        "#;
+    let (_id, log) = start_with_probe(&mut h, "vehicle_gravity", script);
+    assert_eq!(*log.borrow(), vec!["ok"]);
+}
+
+#[test]
 fn a_respawn_delay_and_point_are_given_set_and_read_from_lua() {
     let mut h = Harness::new();
     let script = r#"

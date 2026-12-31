@@ -15,19 +15,20 @@ pub(crate) fn parse_vehicle(t: &Table) -> mlua::Result<(VehicleSpec, Option<Worl
         pos: [req::<f32>(t, "x")?, req::<f32>(t, "y")?, req::<f32>(t, "z")?],
         heading: opt::<f32>(t, "heading", 0.0)?,
         colors: [opt::<u8>(t, "color1", 0)?, opt::<u8>(t, "color2", 0)?],
-        clockwise: opt::<bool>(t, "clockwise", true)?,
+        clockwise: super::opt_flag(t, "clockwise")?.unwrap_or(true),
         variant: t
             .get::<Option<Vec<u8>>>("variant")?
             .map(|extras| parse_variant(&extras))
             .transpose()?,
         dirt: t.get::<Option<u8>>("dirt")?,
-        damage_proof: opt::<bool>(t, "damage_proof", false)?,
+        damage_proof: super::opt_flag(t, "damage_proof")?.unwrap_or(false),
     };
     let scoped = t.contains_key("virtual_world")? || t.contains_key("interior")?;
     let scope = if scoped {
         Some(WorldScope {
             virtual_world: opt::<u32>(t, "virtual_world", 0)?,
             interior: opt::<i32>(t, "interior", 0)?,
+            instance: 0,
         })
     } else {
         None

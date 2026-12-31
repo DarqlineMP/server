@@ -116,6 +116,7 @@ impl Session {
         // One instant for both, so a grace edge cannot pass the shot on one table and floor it by another.
         let fired = now;
         let scales = self.roster.shot_scales(from, weapon, props_rev, fired);
+        let on_foot_pace = scales.and_then(|(_, interval)| self.roster.shot_pace(from, weapon, props_rev, interval));
         let floor = self.roster.shot_damage_floor(from, weapon, props_rev, fired);
         let cap = self.roster.shot_loss_cap(from, weapon, props_rev, fired);
         let (sender_id, player_token) = {
@@ -211,12 +212,8 @@ impl Session {
             // for the DamageReport correlation. A seated shooter fires at the mode's drive-by pace, slower or
             // faster than on foot.
             let min_interval = driveby_gate.unwrap_or_else(|| spec.scaled_interval(interval_scale));
-            // The pace it holds on average: the game's own, as the mode changed it.
-            let tier = client.player.weapon_tier(weapon);
-            let pace = match driveby_gate {
-                Some(half) => Some(half * 2),
-                None => weapons::game_fire_interval(weapon, tier).map(|i| i.mul_f32(interval_scale)),
-            };
+            // The pace it holds on average.
+            let pace = driveby_gate.map(|half| half * 2).or(on_foot_pace);
             let view_age = crate::roster::shot_view_age(client);
             if !client.player.accept_shot(
                 order,
@@ -583,9 +580,9 @@ impl Session {
             // Coarse cadence (spam guard; ammo is the hard limiter on foot; dedup is the reliable stream's
             // job). An aircraft fires its rockets in pairs.
             let cadence_ok = if from_vehicle {
-                client.player.combat.accept_ordnance(now)
+                client.player.accept_ordnance(now)
             } else {
-                client.player.combat.accept_throw(MIN_THROW_INTERVAL, now)
+                client.player.accept_throw(MIN_THROW_INTERVAL, now)
             };
             if !cadence_ok {
                 warn!(%from, id = sender_id, "ProjectileCreate rejected: throw cadence - dropped");
@@ -889,6 +886,11 @@ impl Session {
                 // Not a hack on its own: a client learns a team change a moment late.
                 DamageOutcome::FriendlyFire => {
                     debug!(%from, victim = victim_id, attacker_id, weapon, "DamageReport dropped: friendly fire");
+                    None
+                }
+                // Not a hack on its own: a client learns a ghost mode a moment late.
+                DamageOutcome::Ghost => {
+                    debug!(%from, victim = victim_id, attacker_id, weapon, "DamageReport dropped: they pass through each other");
                     None
                 }
                 DamageOutcome::Duplicate => {

@@ -23,7 +23,7 @@ use super::world::LuaObject;
 
 /// The player verbs that are also `dlmp` functions taking the player first, as (`dlmp` name, `Player` method): the method
 /// is the one implementation, the function forwards to it.
-pub(crate) const PLAYER_TWINS: [(&str, &str); 58] = [
+pub(crate) const PLAYER_TWINS: [(&str, &str); 60] = [
     ("add_armor", "add_armor"),
     ("add_health", "add_health"),
     ("apply_animation", "apply_animation"),
@@ -37,6 +37,7 @@ pub(crate) const PLAYER_TWINS: [(&str, &str); 58] = [
     ("kick_player", "kick"),
     ("play_audio_stream", "play_audio_stream"),
     ("play_sound", "play_sound"),
+    ("reload_weapon", "reload_weapon"),
     ("reset_camera", "reset_camera"),
     ("reset_time", "reset_time"),
     ("reset_weather", "reset_weather"),
@@ -53,6 +54,7 @@ pub(crate) const PLAYER_TWINS: [(&str, &str); 58] = [
     ("set_drunk_level", "set_drunk_level"),
     ("set_fighting_style", "set_fighting_style"),
     ("set_frozen", "set_frozen"),
+    ("set_ghost", "set_ghost"),
     ("set_gravity", "set_gravity"),
     ("set_headless", "set_headless"),
     ("set_health", "set_health"),
@@ -217,6 +219,9 @@ impl UserData for LuaPlayer {
             let class = args::damage_proof_class(&class)?;
             actions::read_view(lua, &this.ctx, this.id(), |v| v.damage_proof & class == class)
         });
+        methods.add_method("ghost", |lua, this, ()| {
+            actions::read_view(lua, &this.ctx, this.id(), |v| args::ghost_value(v.ghost))
+        });
         methods.add_method("is_control_enabled", |lua, this, control: String| {
             let controls = args::player_controls(&control)?;
             actions::read_view(lua, &this.ctx, this.id(), |v| v.disabled_controls & controls == 0)
@@ -246,9 +251,12 @@ impl UserData for LuaPlayer {
                 Err(e) => actions::fail(lua, &e.to_string()),
             }
         });
-        methods.add_method("show_replacement", |lua, this, (model, shown): (u32, bool)| {
-            actions::act_deferred(lua, &this.ctx, |api| api.show_replacement(this.id(), model, shown))
-        });
+        methods.add_method(
+            "show_replacement",
+            |lua, this, (model, args::Flag(shown)): (u32, args::Flag)| {
+                actions::act_deferred(lua, &this.ctx, |api| api.show_replacement(this.id(), model, shown))
+            },
+        );
         methods.add_method("is_replacement_shown", |lua, this, model: u32| {
             match dispatch::read(&this.ctx, |api| api.replacement_shown(this.id(), model))? {
                 Ok(shown) => Ok((Value::Boolean(shown), Value::Nil)),
@@ -257,7 +265,7 @@ impl UserData for LuaPlayer {
         });
         methods.add_method(
             "show_retexture",
-            |lua, this, (model, texture, shown): (Option<u32>, String, bool)| {
+            |lua, this, (model, texture, args::Flag(shown)): (Option<u32>, String, args::Flag)| {
                 actions::act_deferred(lua, &this.ctx, |api| {
                     api.show_retexture(this.id(), model, &texture, shown)
                 })
@@ -290,6 +298,15 @@ impl UserData for LuaPlayer {
                 CameraView::Spectate(_) => "spectate".to_string(),
                 CameraView::Free => "free".to_string(),
             })
+        });
+        // The mod shop its vehicle is in, by name; nil outside one.
+        methods.add_method("mod_shop", |lua, this, ()| {
+            match dispatch::read(&this.ctx, |api| {
+                api.player(this.id()).map(|_| api.player_mod_shop(this.id()))
+            })? {
+                Some(shop) => Ok((shop.into_lua(lua)?, Value::Nil)),
+                None => actions::fail(lua, &format!("player {} not found", this.id.0)),
+            }
         });
         methods.add_method("spectate_target", |lua, this, ()| {
             match dispatch::read(&this.ctx, |api| api.player(this.id()).map(|v| v.camera))? {
@@ -660,7 +677,8 @@ impl UserData for LuaPlayer {
         });
         methods.add_method(
             "give_weapon",
-            |lua, this, (weapon, ammo, set_current): (u32, u32, Option<bool>)| {
+            |lua, this, (weapon, ammo, set_current): (u32, u32, Option<args::Flag>)| {
+                let set_current = set_current.map(|args::Flag(on)| on);
                 actions::act(lua, &this.ctx, |api| {
                     api.give_weapon(this.id(), weapon, ammo, set_current.unwrap_or(false))
                 })
@@ -724,6 +742,9 @@ impl UserData for LuaPlayer {
         });
         methods.add_method("set_armed_weapon", |lua, this, weapon: u32| {
             actions::act(lua, &this.ctx, |api| api.set_armed_weapon(this.id(), weapon))
+        });
+        methods.add_method("reload_weapon", |lua, this, ()| {
+            actions::act(lua, &this.ctx, |api| api.reload_weapon(this.id()))
         });
         methods.add_method("set_weapon_skill", |lua, this, (skill, value): (u8, u16)| {
             actions::act(lua, &this.ctx, |api| api.set_weapon_skill(this.id(), skill, value))
@@ -868,31 +889,39 @@ impl UserData for LuaPlayer {
                 None => actions::fail(lua, &format!("player {} not found", this.id().0)),
             }
         });
-        methods.add_method("set_headless", |lua, this, headless: bool| {
+        methods.add_method("set_headless", |lua, this, args::Flag(headless): args::Flag| {
             actions::act(lua, &this.ctx, |api| api.set_headless(this.id(), headless))
         });
-        methods.add_method("set_damage_proof", |lua, this, (class, proof): (String, bool)| {
-            let class = args::damage_proof_class(&class)?;
-            actions::act(lua, &this.ctx, |api| api.set_damage_proof(this.id(), class, proof))
+        methods.add_method("set_ghost", |lua, this, ghost: Value| {
+            let ghost = args::ghost_mode(ghost, lua)?;
+            actions::act(lua, &this.ctx, |api| api.set_ghost(this.id(), ghost))
         });
         methods.add_method(
+            "set_damage_proof",
+            |lua, this, (class, args::Flag(proof)): (String, args::Flag)| {
+                let class = args::damage_proof_class(&class)?;
+                actions::act(lua, &this.ctx, |api| api.set_damage_proof(this.id(), class, proof))
+            },
+        );
+        methods.add_method(
             "set_control_enabled",
-            |lua, this, (control, enabled): (String, bool)| {
+            |lua, this, (control, args::Flag(enabled)): (String, args::Flag)| {
                 let controls = args::player_controls(&control)?;
                 actions::act(lua, &this.ctx, |api| {
                     api.set_controls_enabled(this.id(), controls, enabled)
                 })
             },
         );
-        methods.add_method("set_visible", |lua, this, visible: bool| {
+        methods.add_method("set_visible", |lua, this, args::Flag(visible): args::Flag| {
             actions::act(lua, &this.ctx, |api| api.set_visible(this.id(), visible))
         });
-        methods.add_method("set_nametag_visible", |lua, this, visible: bool| {
+        methods.add_method("set_nametag_visible", |lua, this, args::Flag(visible): args::Flag| {
             actions::act(lua, &this.ctx, |api| api.set_nametag_visible(this.id(), visible))
         });
         methods.add_method(
             "set_nametag_visible_for",
-            |lua, this, (viewer, visible): (AnyUserData, Option<bool>)| {
+            |lua, this, (viewer, visible): (AnyUserData, Option<args::Flag>)| {
+                let visible = visible.map(|args::Flag(on)| on);
                 let viewer = player_arg(&viewer)?;
                 actions::act(lua, &this.ctx, |api| {
                     api.set_nametag_visible_for(this.id(), viewer, visible)
@@ -922,10 +951,10 @@ impl UserData for LuaPlayer {
         methods.add_method("clear_chat_bubble", |lua, this, ()| {
             actions::act(lua, &this.ctx, |api| api.clear_chat_bubble(this.id()))
         });
-        methods.add_method("set_frozen", |lua, this, frozen: bool| {
+        methods.add_method("set_frozen", |lua, this, args::Flag(frozen): args::Flag| {
             actions::act(lua, &this.ctx, |api| api.set_frozen(this.id(), frozen))
         });
-        methods.add_method("set_voice_muted", |lua, this, muted: bool| {
+        methods.add_method("set_voice_muted", |lua, this, args::Flag(muted): args::Flag| {
             actions::act(lua, &this.ctx, |api| api.set_voice_muted(this.id(), muted))
         });
         methods.add_method(
@@ -956,7 +985,7 @@ impl UserData for LuaPlayer {
             let team = team.map(|ud| team_arg(&ud)).transpose()?;
             actions::act(lua, &this.ctx, |api| api.set_player_team(this.id(), team))
         });
-        methods.add_method("set_on_fire", |lua, this, on_fire: bool| {
+        methods.add_method("set_on_fire", |lua, this, args::Flag(on_fire): args::Flag| {
             actions::act(lua, &this.ctx, |api| api.set_on_fire(this.id(), on_fire))
         });
         methods.add_method("set_special_action", |lua, this, action: String| {
@@ -1057,9 +1086,12 @@ impl UserData for LuaTeam {
         methods.add_method("set_color", |lua, this, color: u32| {
             actions::act(lua, &this.ctx, |api| api.set_team_color(this.id, color))
         });
-        methods.add_method("set_friendly_fire", |lua, this, friendly_fire: bool| {
-            actions::act(lua, &this.ctx, |api| api.set_team_friendly_fire(this.id, friendly_fire))
-        });
+        methods.add_method(
+            "set_friendly_fire",
+            |lua, this, args::Flag(friendly_fire): args::Flag| {
+                actions::act(lua, &this.ctx, |api| api.set_team_friendly_fire(this.id, friendly_fire))
+            },
+        );
         methods.add_method("players", |lua, this, ()| {
             match dispatch::read(&this.ctx, |api| api.team_players(this.id))? {
                 Some(ids) => {

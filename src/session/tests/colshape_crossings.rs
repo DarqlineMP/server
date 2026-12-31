@@ -109,6 +109,7 @@ fn a_colshape_counts_only_in_its_scope_and_a_change_of_world_needs_no_frame() {
     let elsewhere = WorldScope {
         virtual_world: 3,
         interior: 0,
+        instance: 0,
     };
     let id = s.api().add_colshape(around(at), elsewhere).expect("valid");
     assert!(crossings(&mut s).is_empty(), "the right place in another world");
@@ -255,6 +256,7 @@ fn a_vehicle_in_another_world_is_outside() {
     let elsewhere = WorldScope {
         virtual_world: 3,
         interior: 0,
+        instance: 0,
     };
     s.api().add_vehicle_scoped(spec, elsewhere).expect("valid");
     let id = add(&mut s, around(at));

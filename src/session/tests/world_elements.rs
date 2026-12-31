@@ -9,11 +9,13 @@ use crate::protocol::{
     MAX_TABLE_CELL_LEN, MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, TABLE_ALIGN_LEFT, TABLE_ALIGN_RIGHT, TABLE_COLUMN_TITLE_LEN,
 };
 use crate::protocol::{MENU_INPUT_BACK, MENU_INPUT_SELECT, MENU_NO_ITEM, ObjectMaterial};
+use crate::protocol::{PedestrianLight, TrafficLight, TrafficLights};
 use crate::protocol::{WORLD_MARKER_ARROW, WORLD_MARKER_CORONA, WORLD_MARKER_CYLINDER};
 use crate::reliable::MAX_PENDING_RELIABLE;
 use crate::sdk::{
     Attach, BlipParams, BuildingRemovalParams, CheckpointParams, DialogParams, GangZoneParams, LabelParams,
-    MaterialLook, ObjectParams, ObjectParentId, SeaLevelParams, TableCell, TableColumn, TableParams, WorldMarkerParams,
+    MaterialLook, ObjectParams, ObjectParentId, SeaLevelParams, TableCell, TableColumn, TableParams,
+    TrafficLightsSetting, WorldMarkerParams,
 };
 
 fn label(pos: [f32; 3]) -> LabelParams {
@@ -112,6 +114,7 @@ fn sea(level: f32, virtual_world: u32) -> SeaLevelParams {
         scope: WorldScope {
             virtual_world,
             interior: 0,
+            instance: 0,
         },
     }
 }
@@ -625,7 +628,7 @@ fn a_blip_on_a_vehicle_outside_the_world_stays_where_the_client_accepts_it() {
 
 #[test]
 fn a_blip_refresh_skips_a_position_outside_the_world() {
-    let mut primitives = crate::world_elements::WorldElements::new();
+    let mut primitives = crate::world_elements::WorldElements::new(Instant::now());
     let spec = crate::world_elements::BlipSpec {
         sprite: 0,
         color: 0xFF0000,
@@ -1695,6 +1698,7 @@ fn a_player_joining_later_gets_the_removals_of_its_scope() {
         scope: WorldScope {
             virtual_world: 7,
             interior: 0,
+            instance: 0,
         },
         ..removal(None, 50.0)
     };
@@ -1714,6 +1718,7 @@ fn a_teleport_brings_the_removals_of_its_destination_ahead_of_itself() {
         scope: WorldScope {
             virtual_world: 0,
             interior: 3,
+            instance: 0,
         },
         ..removal(None, 50.0)
     };
@@ -1759,6 +1764,7 @@ fn a_teleport_brings_every_removal_of_its_destination_ahead_of_itself() {
             scope: WorldScope {
                 virtual_world: 0,
                 interior: 3,
+                instance: 0,
             },
             ..removal(Some(17697), 2.0)
         };
@@ -1786,6 +1792,7 @@ fn the_objects_of_a_landing_leave_room_for_its_removals() {
     let scope = WorldScope {
         virtual_world: 0,
         interior: 3,
+        instance: 0,
     };
     let count = 600;
     for i in 0..count {
@@ -4111,4 +4118,99 @@ fn sea_levels_are_bounded() {
         s.api().set_sea_level(sea(1.0, 0)).expect("room");
     }
     assert_eq!(s.api().set_sea_level(sea(1.0, 0)), Err(ApiError::TooManySeaLevels));
+}
+
+// The `TrafficLights` in `sends`: recipient, lights and phase.
+fn lights_sent(sends: &[Send]) -> Vec<(SocketAddr, TrafficLights, u16)> {
+    sends
+        .iter()
+        .filter_map(|s| match s.packet {
+            Outbound::TrafficLights { lights, phase_ms, .. } => Some((s.to[0], lights, phase_ms)),
+            _ => None,
+        })
+        .collect()
+}
+
+// The `TrafficLights` a player who joins from `a` is sent.
+fn lights_told_on_joining(s: &mut Session, a: SocketAddr) -> Vec<(SocketAddr, TrafficLights, u16)> {
+    let mut sends = s.client_hello(&crate::test_support::hello_of(nm_at(a)), a);
+    s.seal_reliable();
+    let id = sends
+        .iter()
+        .find_map(|send| match send.packet {
+            Outbound::ServerHello { id, .. } => Some(PlayerId(id)),
+            _ => None,
+        })
+        .expect("admitted");
+    let at = s.api().spawn_point();
+    let slot = id.0 as usize;
+    let spawn = s.api().spawn_player(id, at, skin_for(slot), variant_for(slot));
+    spawn.expect("arm the spawn");
+    sends.extend(s.handle(Inbound::RequestSpawn, a));
+    sends.extend(s.tick());
+    s.seal_reliable();
+    lights_sent(&sends)
+}
+
+#[test]
+fn a_joining_player_is_told_where_the_traffic_light_cycle_is() {
+    let mut s = session();
+    let first = lights_told_on_joining(&mut s, addr(1));
+    assert_eq!(first.len(), 1);
+    assert_eq!((first[0].0, first[0].1), (addr(1), TrafficLights::Cycle));
+    s.advance(Duration::from_secs(5));
+    let second = lights_told_on_joining(&mut s, addr(2));
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].2, first[0].2 + 5_000, "where the cycle is by then");
+}
+
+#[test]
+fn traffic_lights_reach_their_scope_and_go_with_it() {
+    let red = TrafficLightsSetting::Fixed {
+        north_south: TrafficLight::Red,
+        east_west: TrafficLight::Red,
+    };
+    let fixed = TrafficLights::Fixed {
+        north_south: TrafficLight::Red,
+        east_west: TrafficLight::Red,
+        pedestrians: PedestrianLight::Walk,
+    };
+    let told = |sends: &[Send]| {
+        lights_sent(sends)
+            .into_iter()
+            .map(|(to, l, _)| (to, l))
+            .collect::<Vec<_>>()
+    };
+    let mut s = session();
+    join(&mut s, addr(1));
+    join(&mut s, addr(2));
+    s.api().set_virtual_world(PlayerId(1), 7).expect("known");
+    let (id, sends) = s.api().set_traffic_lights(red, WorldScope::default()).expect("room");
+    assert_eq!(told(&sends), vec![(addr(1), fixed)], "only its scope");
+    let left = s.api().set_virtual_world(PlayerId(0), 7).expect("known");
+    assert_eq!(told(&left), vec![(addr(1), TrafficLights::Cycle)]);
+    let back = s.api().set_virtual_world(PlayerId(0), 0).expect("known");
+    assert_eq!(told(&back), vec![(addr(1), fixed)]);
+    let sends = s.api().reset_traffic_lights(id).expect("known");
+    assert_eq!(told(&sends), vec![(addr(1), TrafficLights::Cycle)]);
+    assert_eq!(
+        s.api().reset_traffic_lights(id),
+        Err(ApiError::TrafficLightsNotFound(id))
+    );
+}
+
+#[test]
+fn traffic_lights_are_refused_past_their_number() {
+    let mut s = session();
+    let set = |s: &mut Session, virtual_world| {
+        let scope = WorldScope {
+            virtual_world,
+            ..WorldScope::default()
+        };
+        s.api().set_traffic_lights(TrafficLightsSetting::Stopped, scope)
+    };
+    for i in 0..crate::world_elements::MAX_TRAFFIC_LIGHTS as u32 {
+        set(&mut s, i).expect("room");
+    }
+    assert_eq!(set(&mut s, 9999).err(), Some(ApiError::TooManyTrafficLights));
 }

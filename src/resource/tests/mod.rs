@@ -684,12 +684,14 @@ fn player_chat_is_a_builtin_event_and_aggregates_cancel() {
 /// catches itself) ahead of one that lets it through; returns whether each was refused and the events the later handler
 /// still saw.
 fn refusals_under_a_broken_handler(mode: &str) -> (Vec<bool>, Vec<String>) {
+    use crate::sdk::ShopAct;
     let mut h = Harness::new();
     use crate::sdk::{PlayerId, VehicleId};
     let script = r#"
         local mode = "MODE"
         for _, event in ipairs({ "vehicle_start_enter", "vehicle_jack", "vehicle_control", "trailer_attach",
-            "winch_attach", "player_remote_enter", "player_detonate_satchels", "player_stealth_kill",
+            "winch_attach", "mod_shop_enter", "vehicle_mod", "vehicle_paintjob", "vehicle_respray",
+            "player_use_entrance", "player_remote_enter", "player_detonate_satchels", "player_stealth_kill",
             "player_chat", "player_connecting" }) do
             dlmp.add_event_handler(event, dlmp.root, function()
                 if mode == "error" then error("broken") end
@@ -723,6 +725,14 @@ fn refusals_under_a_broken_handler(mode: &str) -> (Vec<bool>, Vec<String>) {
             })
             .expect("vehicle");
     }
+    let shop = |host: &ResourceHost, act| {
+        host.dispatch_shop(&crate::sdk::ShopRequest {
+            vehicle: VehicleId(1),
+            epoch: 0,
+            player: PlayerId(0),
+            act,
+        })
+    };
     let (refused, _sends) = h.run_in_dispatch(|host| {
         vec![
             host.dispatch_vehicle_start_enter(&crate::sdk::VehicleEnterRequest {
@@ -757,6 +767,37 @@ fn refusals_under_a_broken_handler(mode: &str) -> (Vec<bool>, Vec<String>) {
                 vehicle_epoch: 0,
                 heli_epoch: 0,
             }),
+            shop(host, ShopAct::Enter { shop: 0 }),
+            shop(
+                host,
+                ShopAct::Part {
+                    component: 1009,
+                    price: 200,
+                },
+            ),
+            shop(
+                host,
+                ShopAct::Paintjob {
+                    paintjob: 0,
+                    price: 500,
+                },
+            ),
+            shop(
+                host,
+                ShopAct::Colors {
+                    colors: [1, 1],
+                    price: 100,
+                    place: crate::sdk::ShopPlace::Spray(0),
+                },
+            ),
+            host.dispatch_player_use_entrance(&crate::sdk::EntranceUse {
+                player: PlayerId(0),
+                token: 0,
+                passage: crate::entrances::Passage {
+                    entrance: 0,
+                    leaving: false,
+                },
+            }),
             host.dispatch_player_remote_enter(&crate::sdk::RemoteEnterRequest {
                 player: PlayerId(0),
                 vehicle: VehicleId(1),
@@ -779,21 +820,21 @@ fn refusals_under_a_broken_handler(mode: &str) -> (Vec<bool>, Vec<String>) {
 #[test]
 fn a_refusable_event_whose_handler_errors_is_refused_and_the_rest_still_run() {
     let (refused, seen) = refusals_under_a_broken_handler("error");
-    assert_eq!(refused, vec![true; 10]);
+    assert_eq!(refused, vec![true; 15]);
     assert_eq!(seen, REFUSABLE_EVENTS);
 }
 
 #[test]
 fn a_refusable_event_whose_handler_times_out_is_refused_and_the_rest_still_run() {
     let (refused, seen) = refusals_under_a_broken_handler("timeout");
-    assert_eq!(refused, vec![true; 10]);
+    assert_eq!(refused, vec![true; 15]);
     assert_eq!(seen, REFUSABLE_EVENTS);
 }
 
 #[test]
 fn a_refusable_event_whose_handler_catches_its_own_timeout_is_refused() {
     let (refused, seen) = refusals_under_a_broken_handler("caught");
-    assert_eq!(refused, vec![true; 10]);
+    assert_eq!(refused, vec![true; 15]);
     assert_eq!(seen, REFUSABLE_EVENTS);
 }
 
@@ -1165,6 +1206,66 @@ fn a_resource_owns_its_actions_and_platform_keys_until_it_stops() {
 }
 
 #[test]
+fn a_freed_stock_key_belongs_to_the_resource_that_freed_it() {
+    const HUD: &str = r#"
+        dlmp.set_timer(50, 1, function()
+            probe("early " .. tostring(dlmp.register_action("menu", "Menu", "LeftAlt")))
+            probe("off " .. tostring(dlmp.set_platform_action_key("show_hud", false)))
+        end)
+        dlmp.set_timer(150, 1, function()
+            probe("menu " .. tostring(dlmp.register_action("menu", "Menu", "LeftAlt")))
+            probe("reset " .. tostring(dlmp.reset_platform_action_key("show_hud")))
+        end)
+        "#;
+    let mut h = Harness::new();
+    let (hud, log) = start_with_probe(&mut h, "hud", HUD);
+    let (_other, other_log) = start_with_probe(
+        &mut h,
+        "other",
+        r#"
+        dlmp.set_timer(100, 1, function()
+            probe("menu " .. tostring(dlmp.register_action("other_menu", "Menu", "LeftAlt")))
+            probe("move " .. tostring(dlmp.set_platform_action_key("show_hud", "J")))
+            probe("reset " .. tostring(dlmp.reset_platform_action_key("show_hud")))
+        end)
+        dlmp.set_timer(200, 1, function()
+            probe("move after a refused reset " .. tostring(dlmp.set_platform_action_key("show_hud", "J")))
+        end)
+        "#,
+    );
+    let base = h.session.now();
+    for ms in [60, 110, 160, 210] {
+        h.tick_timers(base + Duration::from_millis(ms));
+    }
+    assert_eq!(*log.borrow(), vec!["early nil", "off true", "menu true", "reset nil"]);
+    assert_eq!(
+        *other_log.borrow(),
+        vec!["menu nil", "move nil", "reset nil", "move after a refused reset nil"],
+        "the key is the first resource's"
+    );
+
+    h.run_in_dispatch(|h| h.stop_resource(hud).expect("stops"));
+    assert_eq!(
+        h.session
+            .api()
+            .register_action("late", "", Some(crate::input_actions::Chord::plain(0xA4))),
+        Err(crate::sdk::ApiError::ActionKeyTaken),
+        "the stop gave the key back to the HUD"
+    );
+
+    let (_again, log) = start_with_probe(&mut h, "hud", HUD);
+    let base = h.session.now().max(base + Duration::from_millis(210));
+    for ms in [60, 160] {
+        h.tick_timers(base + Duration::from_millis(ms));
+    }
+    assert_eq!(
+        *log.borrow(),
+        vec!["early nil", "off true", "menu true", "reset nil"],
+        "a restart frees and takes it again"
+    );
+}
+
+#[test]
 fn duplicate_resource_name_is_rejected() {
     let mut h = Harness::new();
     let (_id, _log) = start_with_probe(&mut h, "t", "");
@@ -1285,6 +1386,10 @@ fn lua_stub_documents_exactly_the_bound_api() {
             H.BuildingRemoval = assert(dlmp.remove_buildings({ model = 17697, x = 2494.3, y = -1696.2, z = 17.1, radius = 2 }))
             H.SeaLevel = assert(dlmp.set_sea_level({ level = 10 }))
             H.WorldGravity = assert(dlmp.set_world_gravity({ gravity = 0.004 }))
+            H.WorldProperties = assert(dlmp.set_world_properties({ high_jump = true }))
+            H.WorldCeilings = assert(dlmp.set_world_ceilings({ aircraft = 300 }))
+            H.WorldGameSpeed = assert(dlmp.set_world_game_speed({ speed = 0.5 }))
+            H.TrafficLights = assert(dlmp.set_traffic_lights({ cycle = false }))
             H.Checkpoint = assert(dlmp.create_checkpoint({ player = player, x = 0, y = 0, z = 3 }))
             H.WorldMarker = assert(dlmp.create_world_marker({ x = 0, y = 0, z = 3 }))
             H.Colshape = assert(dlmp.create_colshape({ kind = "sphere", x = 0, y = 0, z = 3, radius = 5 }))

@@ -437,6 +437,20 @@ fn route(session: &mut Session, resources: &mut ResourceHost, event: GameEvent, 
             let refused = dispatch(session, resources, out, |host| host.dispatch_winch_attach(&r));
             out.extend(session.api().resolve_winch_lift(r, !refused));
         }
+        GameEvent::Shop(r) => {
+            // A handler of an event before it may have shut the shop or taken the vehicle away.
+            let refused = !session.api().shop_request_holds(&r)
+                || dispatch(session, resources, out, |host| host.dispatch_shop(&r));
+            out.extend(session.api().resolve_shop(r, !refused));
+        }
+        GameEvent::ModShopLeave(leave) => {
+            dispatch(session, resources, out, |host| host.dispatch_mod_shop_leave(&leave))
+        }
+        GameEvent::EntranceUse(r) => {
+            let refused = !session.api().entrance_use_holds(&r)
+                || dispatch(session, resources, out, |host| host.dispatch_player_use_entrance(&r));
+            out.extend(session.api().resolve_entrance_use(r, !refused));
+        }
         GameEvent::WinchRelease(r) => dispatch(session, resources, out, |host| host.dispatch_winch_detach(&r)),
         // A handler may start another spectate or kick a player a later loss names, so each is checked right before its
         // dispatch.

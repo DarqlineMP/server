@@ -164,6 +164,20 @@ dlmp.add_command_handler("wallow", function(player, weapon, on)
     return true
 end)
 
+dlmp.add_command_handler("glitch", function(player, glitch, on)
+    if on ~= "on" and on ~= "off" then
+        player:send_message("usage: /glitch fast_fire|quick_reload on|off")
+        return true
+    end
+    report(player, dlmp.set_glitch_allowed(glitch, on == "on"))
+    return true
+end)
+
+dlmp.add_command_handler("reload", function(player)
+    report(player, player:reload_weapon())
+    return true
+end)
+
 dlmp.add_event_handler("player_weapon_switch", dlmp.root, function(player, previous, current)
     player:send_message(string.format("weapon %d -> %d", previous, current))
 end)

@@ -27,7 +27,7 @@ pub(super) fn install(
     let ctx = dispatch.clone();
     dlmp.set(
         "set_vehicle_jacking",
-        lua.create_function(move |lua, on: bool| {
+        lua.create_function(move |lua, args::Flag(on): args::Flag| {
             actions::act(lua, &ctx, |api| {
                 api.set_vehicle_jacking(on);
                 Ok(())
@@ -159,7 +159,7 @@ pub(super) fn install(
     let ctx = dispatch.clone();
     dlmp.set(
         "set_vehicle_frozen",
-        lua.create_function(move |lua, (v, frozen): (AnyUserData, bool)| {
+        lua.create_function(move |lua, (v, args::Flag(frozen)): (AnyUserData, args::Flag)| {
             let vid = handles::vehicle_arg(&v)?;
             actions::act(lua, &ctx, |api| api.set_vehicle_frozen(vid, frozen))
         })?,
@@ -230,7 +230,7 @@ pub(super) fn install(
         let ctx = dispatch.clone();
         dlmp.set(
             name,
-            lua.create_function(move |lua, (v, on): (AnyUserData, bool)| {
+            lua.create_function(move |lua, (v, args::Flag(on)): (AnyUserData, args::Flag)| {
                 let vid = handles::vehicle_arg(&v)?;
                 actions::act(lua, &ctx, |api| api.set_vehicle_param(vid, param, on))
             })?,
@@ -253,20 +253,22 @@ pub(super) fn install(
     let ctx = dispatch.clone();
     dlmp.set(
         "set_vehicle_door",
-        lua.create_function(move |lua, (v, door, open): (AnyUserData, String, bool)| {
-            let vid = handles::vehicle_arg(&v)?;
-            let door = args::parse_vehicle_door(&door)?;
-            actions::act(lua, &ctx, |api| {
-                api.set_vehicle_param(vid, VehicleParam::Door(door), open)
-            })
-        })?,
+        lua.create_function(
+            move |lua, (v, door, args::Flag(open)): (AnyUserData, String, args::Flag)| {
+                let vid = handles::vehicle_arg(&v)?;
+                let door = args::parse_vehicle_door(&door)?;
+                actions::act(lua, &ctx, |api| {
+                    api.set_vehicle_param(vid, VehicleParam::Door(door), open)
+                })
+            },
+        )?,
     )?;
 
     // dlmp.set_vehicle_landing_gear_down(vehicle, down) -> true | nil, err
     let ctx = dispatch.clone();
     dlmp.set(
         "set_vehicle_landing_gear_down",
-        lua.create_function(move |lua, (v, down): (AnyUserData, bool)| {
+        lua.create_function(move |lua, (v, args::Flag(down)): (AnyUserData, args::Flag)| {
             let vid = handles::vehicle_arg(&v)?;
             actions::act(lua, &ctx, |api| api.set_vehicle_landing_gear_down(vid, down))
         })?,
@@ -296,7 +298,7 @@ pub(super) fn install(
     let ctx = dispatch.clone();
     dlmp.set(
         "set_vehicle_has_siren",
-        lua.create_function(move |lua, (v, has): (AnyUserData, bool)| {
+        lua.create_function(move |lua, (v, args::Flag(has)): (AnyUserData, args::Flag)| {
             let vid = handles::vehicle_arg(&v)?;
             actions::act(lua, &ctx, |api| api.set_vehicle_has_siren(vid, has))
         })?,
@@ -306,44 +308,70 @@ pub(super) fn install(
     let ctx = dispatch.clone();
     dlmp.set(
         "set_vehicle_damage_proof",
-        lua.create_function(move |lua, (v, proof): (AnyUserData, bool)| {
+        lua.create_function(move |lua, (v, args::Flag(proof)): (AnyUserData, args::Flag)| {
             let vid = handles::vehicle_arg(&v)?;
             actions::act(lua, &ctx, |api| api.set_vehicle_damage_proof(vid, proof))
         })?,
+    )?;
+
+    // dlmp.set_vehicle_gravity(vehicle, x, y, z) -> true | nil, err  (nil in place of the vector = its world's gravity)
+    let ctx = dispatch.clone();
+    dlmp.set(
+        "set_vehicle_gravity",
+        lua.create_function(
+            move |lua, (v, x, y, z): (AnyUserData, Option<f32>, Option<f32>, Option<f32>)| {
+                let vid = handles::vehicle_arg(&v)?;
+                let gravity = match (x, y, z) {
+                    (Some(x), Some(y), Some(z)) => Some([x, y, z]),
+                    (None, None, None) => None,
+                    _ => {
+                        return Err(mlua::Error::RuntimeError(
+                            "a vehicle's gravity is x, y and z, or nil for its world's".into(),
+                        ));
+                    }
+                };
+                actions::act(lua, &ctx, |api| api.set_vehicle_gravity(vid, gravity))
+            },
+        )?,
     )?;
 
     // dlmp.set_vehicle_locked_for(vehicle, player, locked) -> true | nil, err  (locked nil = the vehicle's own lock)
     let ctx = dispatch.clone();
     dlmp.set(
         "set_vehicle_locked_for",
-        lua.create_function(move |lua, (v, p, locked): (AnyUserData, AnyUserData, Option<bool>)| {
-            let vid = handles::vehicle_arg(&v)?;
-            let pid = handles::player_arg(&p)?;
-            actions::act(lua, &ctx, |api| {
-                let params = PlayerVehicleParams {
-                    locked,
-                    ..api.player_vehicle_params(vid, pid)
-                };
-                api.set_player_vehicle_params(vid, pid, params)
-            })
-        })?,
+        lua.create_function(
+            move |lua, (v, p, locked): (AnyUserData, AnyUserData, Option<args::Flag>)| {
+                let locked = locked.map(|args::Flag(on)| on);
+                let vid = handles::vehicle_arg(&v)?;
+                let pid = handles::player_arg(&p)?;
+                actions::act(lua, &ctx, |api| {
+                    let params = PlayerVehicleParams {
+                        locked,
+                        ..api.player_vehicle_params(vid, pid)
+                    };
+                    api.set_player_vehicle_params(vid, pid, params)
+                })
+            },
+        )?,
     )?;
 
     // dlmp.set_vehicle_objective(vehicle, player, on) -> true | nil, err  (the marker over the vehicle, that player only)
     let ctx = dispatch.clone();
     dlmp.set(
         "set_vehicle_objective",
-        lua.create_function(move |lua, (v, p, on): (AnyUserData, AnyUserData, bool)| {
-            let vid = handles::vehicle_arg(&v)?;
-            let pid = handles::player_arg(&p)?;
-            actions::act(lua, &ctx, |api| {
-                let params = PlayerVehicleParams {
-                    objective: on,
-                    ..api.player_vehicle_params(vid, pid)
-                };
-                api.set_player_vehicle_params(vid, pid, params)
-            })
-        })?,
+        lua.create_function(
+            move |lua, (v, p, args::Flag(on)): (AnyUserData, AnyUserData, args::Flag)| {
+                let vid = handles::vehicle_arg(&v)?;
+                let pid = handles::player_arg(&p)?;
+                actions::act(lua, &ctx, |api| {
+                    let params = PlayerVehicleParams {
+                        objective: on,
+                        ..api.player_vehicle_params(vid, pid)
+                    };
+                    api.set_player_vehicle_params(vid, pid, params)
+                })
+            },
+        )?,
     )?;
 
     // dlmp.add_vehicle_component / remove_vehicle_component(vehicle, component) -> true | nil, err
@@ -400,7 +428,7 @@ pub(super) fn install(
     let ctx = dispatch.clone();
     dlmp.set(
         "set_vehicle_taxi_light",
-        lua.create_function(move |lua, (v, on): (AnyUserData, bool)| {
+        lua.create_function(move |lua, (v, args::Flag(on)): (AnyUserData, args::Flag)| {
             let vid = handles::vehicle_arg(&v)?;
             actions::act(lua, &ctx, |api| api.set_vehicle_taxi_light(vid, on))
         })?,
@@ -655,7 +683,7 @@ pub(super) fn install(
         let ctx = dispatch.clone();
         dlmp.set(
             name,
-            lua.create_function(move |lua, (v, on): (AnyUserData, bool)| {
+            lua.create_function(move |lua, (v, args::Flag(on)): (AnyUserData, args::Flag)| {
                 let vid = handles::vehicle_arg(&v)?;
                 actions::act(lua, &ctx, |api| switch(api, vid, on))
             })?,
@@ -707,7 +735,7 @@ pub(super) fn install(
     let ctx = dispatch.clone();
     dlmp.set(
         "set_vehicle_rc_detonation",
-        lua.create_function(move |lua, (v, on): (AnyUserData, bool)| {
+        lua.create_function(move |lua, (v, args::Flag(on)): (AnyUserData, args::Flag)| {
             let vid = handles::vehicle_arg(&v)?;
             actions::act(lua, &ctx, |api| api.set_vehicle_rc_detonation(vid, on))
         })?,

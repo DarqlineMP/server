@@ -51,6 +51,10 @@ handles below.
 | building removal | `dlmp.remove_buildings` | `dlmp.restore_buildings`; the owner's stop | `BuildingRemoval` |
 | sea level | `dlmp.set_sea_level` | `dlmp.reset_sea_level`; the owner's stop | `SeaLevel` |
 | world gravity | `dlmp.set_world_gravity` | `dlmp.reset_world_gravity`; the owner's stop | `WorldGravity` |
+| world properties | `dlmp.set_world_properties` | `dlmp.reset_world_properties`; the owner's stop | `WorldProperties` |
+| world ceilings | `dlmp.set_world_ceilings` | `dlmp.reset_world_ceilings`; the owner's stop | `WorldCeilings` |
+| world game speed | `dlmp.set_world_game_speed` | `dlmp.reset_world_game_speed`; the owner's stop | `WorldGameSpeed` |
+| traffic lights | `dlmp.set_traffic_lights` | `dlmp.reset_traffic_lights`; the owner's stop | `TrafficLights` |
 | checkpoint | `dlmp.create_checkpoint` | `dlmp.destroy_checkpoint`; the owner's stop; the departure of its player | `Checkpoint` |
 | world marker | `dlmp.create_world_marker` | `dlmp.destroy_world_marker`; the owner's stop; the departure of the only player who sees it | `WorldMarker` |
 | colshape | `dlmp.create_colshape` | `dlmp.destroy_colshape`; the owner's stop | `Colshape` |
@@ -79,6 +83,8 @@ limit for one player, within the stream distance; the rest come as they get near
 | building removal | 1024 | 1024 | |
 | sea level | 256 | | |
 | world gravity | 256 | | |
+| world properties | 256 | | |
+| world ceilings | 256 | | |
 | checkpoint | 16 a player | 16 | |
 | world marker | 4096 | 12 cylinders, arrows and rings and 32 coronas | |
 | team, voice channel | 4096 each | | |
@@ -104,7 +110,7 @@ Some things are not elements but still belong to the resource that made them and
 - the UI theme (`dlmp.set_ui_theme`) and the server list's mode and map texts (`dlmp.set_mode_text`,
   `dlmp.set_map_text`), when this resource set them.
 
-Server-wide settings are no one's: the spawn point, vehicle jacking, the RC range, the player list scope, garage doors,
+Server-wide settings are no one's: the spawn point, vehicle jacking, the RC range, the player list scope, garage doors, open mod shops and Pay'n'Sprays,
 weapon properties and allowances, damage multipliers, the drive-by interval and the server password stay as they were
 set after the resource that set them stops. Explosions, fires and projectiles are effects, not elements: there is
 nothing to hold or remove.
@@ -224,6 +230,28 @@ dlmp.add_event_handler("colshape_leave", zone, function(_, player)
     end
 end)
 ```
+
+### Racers that pass through each other
+
+[`player:set_ghost(ghost)`](../../resources/.types/dlmp.lua#Player:set_ghost) lets a player and the vehicle it drives pass
+through every player (`true`) or through the players of the same group (a number); `false` makes it solid again
+([ADR 0135](../adr/0135-ghost-modes.md)). The mode follows the player from vehicle to vehicle and stays through death and
+respawn, so a race sets it when a player joins and clears it when the player leaves:
+
+```lua
+local RACE_GROUP = 1
+
+local function join_race(player)
+    player:set_ghost(RACE_GROUP)
+end
+
+local function leave_race(player)
+    player:set_ghost(false)
+end
+```
+
+The racers still collide with players outside the race. Vehicles that nobody drives are obstacles for everyone, so remove
+a car its driver abandoned on the track.
 
 ## Events with a removed source
 

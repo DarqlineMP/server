@@ -7,6 +7,7 @@ use std::time::Instant;
 use crate::anticheat::SuspicionClass;
 use crate::colshapes::ColshapeForm;
 use crate::dialogs::{FormAnswer, OfferAnswer};
+use crate::entrances::Passage;
 use crate::ids::{
     ActorId, CheckpointId, ColshapeId, DialogId, GangZoneId, MenuId, ObjectId, OfferId, PickupId, PlayerId, RedirectId,
     VehicleId, ViewId, VoiceChannelId, WorldMarkerId, WorldWeaponId,
@@ -15,11 +16,12 @@ use crate::pickups::PickupBehavior;
 use crate::players::PlayerLifeState;
 use crate::protocol::NAME_LEN;
 use crate::roster::EditTarget;
+use crate::shops::ShopPlace;
 use crate::vehicles::VehicleParam;
 use crate::views::{ViewCloseReason, ViewValue};
 
 /// One event for the resources. A refusable one (`VehicleEnter`, `RemoteEnter`, `SatchelDetonation`, `StealthKill`,
-/// `VehicleControl`, `TrailerHitch`, `WinchLift`, `Command`, `Chat`) is resolved right after its dispatch.
+/// `VehicleControl`, `TrailerHitch`, `WinchLift`, `Shop`, `EntranceUse`, `Command`, `Chat`) is resolved right after its dispatch.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GameEvent {
     /// Observe-only connect / disconnect (ADR 0048); a disconnect frees the player's slot when it is taken.
@@ -77,6 +79,9 @@ pub enum GameEvent {
     TrailerUnhitch(TrailerUnhitch),
     WinchLift(WinchLiftRequest),
     WinchRelease(WinchRelease),
+    Shop(ShopRequest),
+    ModShopLeave(ModShopLeave),
+    EntranceUse(EntranceUse),
     SpectateLoss(SpectateLoss),
     PlayerStream(PlayerStreamChange),
     Checkpoint(CheckpointEvent),
@@ -861,6 +866,52 @@ pub struct WinchRelease {
     pub vehicle: VehicleId,
     pub heli: VehicleId,
     pub player: PlayerId,
+}
+
+/// A driver at a mod shop or a Pay'n'Spray, or buying in one (ADR 0140); carried out unless a handler of its event
+/// refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShopRequest {
+    pub vehicle: VehicleId,
+    /// The life it was in, checked again when the request is carried out.
+    pub epoch: u8,
+    pub player: PlayerId,
+    pub act: ShopAct,
+}
+
+/// What a shop is about to do. A price is what the shop shows, for the gamemode to charge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShopAct {
+    /// Let the vehicle into mod shop `shop` (`mod_shop_enter`).
+    Enter { shop: usize },
+    /// Fit a part (`vehicle_mod`).
+    Part { component: u16, price: u32 },
+    /// Apply a paintjob (`vehicle_paintjob`).
+    Paintjob { paintjob: u8, price: u32 },
+    /// Paint the vehicle (`vehicle_respray`).
+    Colors {
+        colors: [u8; 2],
+        price: u32,
+        place: ShopPlace,
+    },
+}
+
+/// A vehicle came out of mod shop `shop`, for `mod_shop_leave`. `player` drove it in; None once it left the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModShopLeave {
+    pub vehicle: VehicleId,
+    pub player: Option<PlayerId>,
+    pub shop: usize,
+}
+
+/// A player on foot walked into the marker of an open interior entrance (ADR 0141); it goes through unless a
+/// `player_use_entrance` handler refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntranceUse {
+    pub player: PlayerId,
+    /// Its session, checked again when the request is carried out.
+    pub token: u32,
+    pub(crate) passage: Passage,
 }
 
 /// How a vehicle died. A drowned vehicle is a wreck like a blown-up one (no entry, no damage

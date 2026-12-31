@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::clock::ClockPolicy;
+use crate::entrances::Passage;
 use crate::spawn::SpawnPolicy;
 
 /// Why `spawn_player` could not arm a connect spawn. `AlreadySpawned` enforces the one-shot contract: the
@@ -38,6 +39,7 @@ pub(crate) struct ServerDeath {
 
 // Counts a frame of `c` that waited out its report, then commits its counted death if the deadline has passed.
 fn commit_due_death(addr: SocketAddr, c: &mut Client, now: Instant) -> Option<ServerDeath> {
+    c.note_game_speed(now);
     let wait = c.death_wait();
     c.player.settle_vitals(wait, now);
     let doom = c.player.doom.filter(|d| now >= d.deadline)?;
@@ -123,6 +125,7 @@ impl Roster {
         // The weapon properties the gamemode set, before the newcomer can fire.
         sends.extend(self.send_weapon_properties(id));
         sends.extend(self.send_connect_damage_multipliers(id));
+        sends.extend(self.send_connect_glitches(id));
         sends.extend(self.send_ui_theme(id));
         // Before any view the gamemode opens on connect: a view needs its run's manifest first.
         sends.extend(self.send_client_resources(id));
@@ -224,6 +227,7 @@ impl Roster {
             return vec![];
         };
         let player_token = subject.conn.token;
+        let started_at = subject.player.clock.least(now);
         subject.player.anim = Some(AnimState {
             lib,
             name,
@@ -232,7 +236,7 @@ impl Roster {
             time_ms: time,
             speed: 1.0,
             progress: 0.0,
-            started_at: now,
+            started_at,
         });
         let mut out = Vec::with_capacity(self.clients.len());
         for (&addr, c) in self.clients.iter_mut() {
@@ -1620,7 +1624,7 @@ impl Roster {
         if let Some(v) = driven.and_then(|(vehicle, _)| self.vehicles.get_mut(vehicle)) {
             let held = within_bounds(v.pos, bounds);
             if held != v.pos {
-                v.mover.place(held, now);
+                v.mover.place(held, v.clock.moment(now));
             }
         }
         Ok(Some(Send::one(addr, pkt)))
@@ -1644,7 +1648,9 @@ impl Roster {
     /// `TeleportPlayer` plus the server scope: the destination `area` becomes `scope.interior` and the last-known position
     /// is seeded to the destination, then streaming is reconciled in the same response. Committed only after the teleport is
     /// queued. Returns the teleport plus streaming deltas.
-    /// With `ground` the client stands the player on the ground under `pos` x, y, and `pos` z only guesses where.
+    /// With `ground` the client stands the player on the ground under `pos` x, y, and `pos` z only guesses where. `through`
+    /// is the entrance that moves it, if one does; its camera turns with it then: a player that holds its forward key would
+    /// walk back into the door otherwise.
     pub(crate) fn teleport(
         &mut self,
         id: u32,
@@ -1652,6 +1658,7 @@ impl Roster {
         heading: f32,
         area: i32,
         ground: bool,
+        through: Option<Passage>,
     ) -> Result<Vec<Send>, ReliableSendError> {
         self.flush_stream_batch(); // the floor still missing is counted against the objects shown
         let now = self.now;
@@ -1665,22 +1672,22 @@ impl Roster {
         let landing_scope = WorldScope {
             virtual_world: c.player.scope.virtual_world,
             interior: area,
+            instance: 0,
         };
         let landing_removals = self
             .world_elements
             .removal_bundles_at(landing_scope, pos, &c.shown_elements);
-        // Entering another interior takes the player out of its seat and its RC first, and both precede the teleport on
-        // its stream. They are critical and take queue room too, so room for all, and for the floor, is checked before
-        // anything changes.
-        let interior_changes = c.player.scope.interior != area;
-        let vacate = seated && interior_changes;
+        // A teleport takes the player out of its seat, and one into another interior off its RC: the vehicle stays where
+        // it is. Both precede the teleport on its stream. They are critical and take queue room too, so room for all, and
+        // for the floor, is checked before anything changes.
+        let interior_changes = c.player.scope != landing_scope;
         let release_rc = driving_rc && interior_changes;
         if c.reliable.droppable_room()
-            < 1 + usize::from(vacate) + usize::from(release_rc) + landing_objects + actor_hides + landing_removals
+            < 1 + usize::from(seated) + usize::from(release_rc) + landing_objects + actor_hides + landing_removals
         {
             return Err(ReliableSendError::QueueFull);
         }
-        let mut sends = if vacate {
+        let mut sends = if seated {
             self.free_seat(id).map(|(_, _, out)| out).unwrap_or_default()
         } else {
             Vec::new()
@@ -1718,13 +1725,19 @@ impl Roster {
                     heading,
                     area,
                     ground,
+                    camera_behind: through.is_some(),
                 }
             })
             .ok_or(ReliableSendError::QueueFull)?;
         // Teleport into `area`'s interior: keep server scope consistent with the physical destination, and seed the
         // last-known position there so the streaming filter reflects where the player lands (same rationale as the
         // join snapshot — no pop-in / no stale visibility until the first PlayerSync).
-        c.player.scope.interior = area;
+        c.player.scope = landing_scope;
+        // Ahead of the streaming pass, which shows it the markers there.
+        match through {
+            Some(passage) => self.world_elements.entrances.pass(id, passage),
+            None => self.world_elements.entrances.forget_put(id, area),
+        }
         if ground {
             c.player.warp_to_ground(pos, event, now);
         } else {
@@ -1746,6 +1759,7 @@ impl Roster {
         let c = self.clients.by_id_mut(id)?;
         let mut sends = Vec::new();
         if c.player.scope.virtual_world != virtual_world {
+            // One on foot in a mod shop stays in its instance until `step_shops` puts it out: it is still in there.
             c.player.scope.virtual_world = virtual_world;
             // Its carrier stays in the world it leaves: the body goes on at the carrier's speed, as off any carrier.
             c.player.settle_carrier(None, None, 0.0, now);

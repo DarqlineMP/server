@@ -3,13 +3,13 @@
 use crate::ids::{PlayerId, VehicleId};
 use crate::protocol::pos_in_world;
 use crate::protocol::{
-    DRIVEBY_ON_FOOT, GAME_DAMAGE_MULTIPLIER, MAX_AREA, MAX_DRIVEBY_INTERVAL_MS, MAX_EXPLOSION_TYPE,
-    MAX_PROJECTILE_SPEED, MAX_WEAPON_AMMO, MAX_WEAPON_SKILL, MAX_WEAPON_TYPE, MIN_DRIVEBY_INTERVAL_MS,
-    WEAPON_PROPERTIES, WEAPON_ROCKET, WEAPON_ROCKET_HS, WEAPON_SKILL_COUNT, damage_multiplier_index,
-    damage_multiplier_ok, extinguish_radius_ok, fire_size_ok, is_server_projectile_weapon, is_valid_weapon_type,
-    weapon_has_properties,
+    DRIVEBY_ON_FOOT, GAME_DAMAGE_MULTIPLIER, GLITCH_FAST_FIRE, GLITCH_QUICK_RELOAD, MAX_AREA, MAX_DRIVEBY_INTERVAL_MS,
+    MAX_EXPLOSION_TYPE, MAX_PROJECTILE_SPEED, MAX_WEAPON_AMMO, MAX_WEAPON_SKILL, MAX_WEAPON_TYPE,
+    MIN_DRIVEBY_INTERVAL_MS, WEAPON_PROPERTIES, WEAPON_ROCKET, WEAPON_ROCKET_HS, WEAPON_SKILL_COUNT,
+    damage_multiplier_index, damage_multiplier_ok, extinguish_radius_ok, fire_size_ok, is_server_projectile_weapon,
+    is_valid_weapon_type, weapon_has_properties,
 };
-use crate::roster::{DetonateError, EffectError, Grant, ProjectileLaunch, STEPS_PER_SECOND, WeaponAction};
+use crate::roster::{DetonateError, EffectError, Grant, ProjectileLaunch, ReloadError, STEPS_PER_SECOND, WeaponAction};
 use crate::send::Send;
 use crate::weapons::{self, WeaponPropertyError};
 use crate::world_scope::WorldScope;
@@ -17,6 +17,17 @@ use crate::world_scope::WorldScope;
 use super::ServerApi;
 use super::error::ApiError;
 use super::lookup::{FindError, FindTarget, find_named};
+
+/// The weapon glitches a gamemode allows or forbids, by the names it uses, each with its bit.
+const GLITCH_NAMES: [(&str, u8); 2] = [("fast_fire", GLITCH_FAST_FIRE), ("quick_reload", GLITCH_QUICK_RELOAD)];
+
+fn glitch_bit(name: &str) -> Result<u8, ApiError> {
+    GLITCH_NAMES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|&(_, bit)| bit)
+        .ok_or(ApiError::UnknownGlitch)
+}
 
 /// A weapon type as `weapon_info` describes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +199,18 @@ impl ServerApi<'_> {
         self.weapon_action(id, WeaponAction::SetArmed { weapon_type })
     }
 
+    /// Makes a living player on foot reload the hitscan weapon it holds, with the game's reload animation and time.
+    pub fn reload_weapon(&mut self, id: PlayerId) -> Result<Send, ApiError> {
+        self.roster.reload_weapon(id.0).map_err(|e| match e {
+            ReloadError::PlayerNotFound => ApiError::PlayerNotFound(id),
+            ReloadError::PlayerNotSpawned => ApiError::PlayerNotSpawned(id),
+            ReloadError::PlayerNotAlive => ApiError::PlayerNotAlive(id),
+            ReloadError::PlayerInVehicle => ApiError::PlayerInVehicle(id),
+            ReloadError::NothingToReload => ApiError::NothingToReload(id),
+            ReloadError::QueueFull => ApiError::ReliableQueueFull,
+        })
+    }
+
     /// Sets one weapon-skill slot (`skill` 0..=10, `value` 0..=1000) and re-broadcasts the `PlayerSkills` snapshot to
     /// everyone. Stored across respawn, valid in PreSpawn or dead. Read back via `PlayerView.skills`.
     pub fn set_weapon_skill(&mut self, id: PlayerId, skill: u8, value: u16) -> Result<Vec<Send>, ApiError> {
@@ -345,6 +368,7 @@ impl ServerApi<'_> {
                 WorldScope {
                     virtual_world: view.virtual_world,
                     interior: view.interior,
+                    instance: 0,
                 }
             }
             None => WorldScope::default(),
@@ -352,6 +376,7 @@ impl ServerApi<'_> {
         let scope = WorldScope {
             virtual_world: scope.virtual_world.unwrap_or(base.virtual_world),
             interior: scope.interior.unwrap_or(base.interior),
+            instance: 0,
         };
         if !(0..=MAX_AREA).contains(&scope.interior) {
             return Err(ApiError::InvalidInterior(scope.interior));
@@ -403,6 +428,17 @@ impl ServerApi<'_> {
     /// The multiplier of damage class `weapon` (1 = the game's own), None for a weapon without one.
     pub fn damage_multiplier(&self, weapon: u32) -> Option<f32> {
         self.roster.damage_multiplier(weapon)
+    }
+
+    /// Allows or forbids a weapon glitch (`GLITCH_NAMES`) server-wide; all are forbidden by default. Forbidden, each client
+    /// holds its own player to the game's fire pace or clip, and the server refuses shots past that pace.
+    pub fn set_glitch_allowed(&mut self, glitch: &str, allowed: bool) -> Result<Vec<Send>, ApiError> {
+        Ok(self.roster.set_glitch_allowed(glitch_bit(glitch)?, allowed))
+    }
+
+    /// Whether the gamemode allows a weapon glitch (`GLITCH_NAMES`).
+    pub fn glitch_allowed(&self, glitch: &str) -> Result<bool, ApiError> {
+        Ok(self.roster.glitches() & glitch_bit(glitch)? != 0)
     }
 
     /// Allows or disallows a grantable weapon server-wide (all allowed by default). A disallowed weapon is taken from

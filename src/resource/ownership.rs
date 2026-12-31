@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use crate::event::EditEntity;
 use crate::sdk::{
     ActorId, ApiError, BlipId, BuildingRemovalId, CheckpointId, ColshapeId, GangZoneId, LabelId, MarkerId, ObjectId,
-    PickupId, SeaLevelId, ServerApi, SoundId, TeamId, VehicleId, VoiceChannelId, WorldGravityId, WorldMarkerId,
-    WorldWeaponId,
+    PickupId, SeaLevelId, ServerApi, SoundId, TeamId, TrafficLightsId, VehicleId, VoiceChannelId, WorldCeilingsId,
+    WorldGameSpeedId, WorldGravityId, WorldMarkerId, WorldPropertiesId, WorldWeaponId,
 };
 use crate::session::Send;
 
@@ -62,6 +62,10 @@ owned_kinds! {
     BuildingRemoval(BuildingRemovalId) => remove_building_removal,
     SeaLevel(SeaLevelId) => reset_sea_level,
     WorldGravity(WorldGravityId) => reset_world_gravity,
+    WorldProperties(WorldPropertiesId) => reset_world_properties,
+    WorldCeilings(WorldCeilingsId) => reset_world_ceilings,
+    WorldGameSpeed(WorldGameSpeedId) => reset_world_game_speed,
+    TrafficLights(TrafficLightsId) => reset_traffic_lights,
     Checkpoint(CheckpointId) => remove_checkpoint,
     WorldMarker(WorldMarkerId) => remove_world_marker,
     Colshape(ColshapeId) => remove_colshape,

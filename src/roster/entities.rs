@@ -1,6 +1,8 @@
 //! Server-owned world entities: pickups, labels, blips, markers, gang zones, checkpoints, objects, actors, colshapes.
 
 use super::*;
+use crate::protocol::{Ceilings, TrafficLights};
+use crate::traffic_lights::TrafficLightsView;
 
 // Touch radius against the player's last server-known position: coarse and jitter-tolerant (the position lags a sync
 // interval; the client detects tighter). A sanity gate, not anti-cheat.
@@ -350,6 +352,114 @@ impl Roster {
         self.world_elements.world_gravity_scope(id)
     }
 
+    pub(crate) fn add_world_properties(&mut self, properties: u8, scope: WorldScope) -> Option<(u32, Vec<Send>)> {
+        let id = self.world_elements.add_world_properties(properties, scope)?;
+        Some((id, self.reconcile_streaming()))
+    }
+
+    pub(crate) fn remove_world_properties(&mut self, id: u32) -> Option<Vec<Send>> {
+        self.world_elements
+            .remove_world_properties(id)
+            .then(|| self.reconcile_streaming())
+    }
+
+    pub(crate) fn replace_world_properties(&mut self, id: u32, properties: u8) -> Option<Vec<Send>> {
+        self.world_elements
+            .replace_world_properties(id, properties)
+            .then(|| self.reconcile_streaming())
+    }
+
+    /// The properties on in `scope`, `WORLD_PROPERTY_*` bits (ADR 0137).
+    pub(crate) fn world_properties(&self, scope: WorldScope) -> u8 {
+        self.world_elements.world_properties(scope)
+    }
+
+    pub(crate) fn world_properties_scope(&self, id: u32) -> Option<WorldScope> {
+        self.world_elements.world_properties_scope(id)
+    }
+
+    pub(crate) fn add_world_ceilings(&mut self, ceilings: Ceilings, scope: WorldScope) -> Option<(u32, Vec<Send>)> {
+        let id = self.world_elements.add_world_ceilings(ceilings, scope)?;
+        Some((id, self.reconcile_streaming()))
+    }
+
+    pub(crate) fn remove_world_ceilings(&mut self, id: u32) -> Option<Vec<Send>> {
+        self.world_elements
+            .remove_world_ceilings(id)
+            .then(|| self.reconcile_streaming())
+    }
+
+    pub(crate) fn replace_world_ceilings(&mut self, id: u32, ceilings: Ceilings) -> Option<Vec<Send>> {
+        self.world_elements
+            .replace_world_ceilings(id, ceilings)
+            .then(|| self.reconcile_streaming())
+    }
+
+    /// The flight ceilings of `scope` (ADR 0138).
+    pub(crate) fn world_ceilings(&self, scope: WorldScope) -> Ceilings {
+        self.world_elements.world_ceilings(scope)
+    }
+
+    pub(crate) fn world_ceilings_scope(&self, id: u32) -> Option<WorldScope> {
+        self.world_elements.world_ceilings_scope(id)
+    }
+
+    pub(crate) fn add_world_game_speed(&mut self, speed: f32, scope: WorldScope) -> Option<(u32, Vec<Send>)> {
+        let id = self.world_elements.add_world_game_speed(speed, scope)?;
+        Some((id, self.reconcile_streaming()))
+    }
+
+    pub(crate) fn remove_world_game_speed(&mut self, id: u32) -> Option<Vec<Send>> {
+        self.world_elements
+            .remove_world_game_speed(id)
+            .then(|| self.reconcile_streaming())
+    }
+
+    /// The game speed of `scope`, None for the game's own (ADR 0139).
+    pub(crate) fn world_game_speed(&self, scope: WorldScope) -> Option<f32> {
+        self.world_elements.world_game_speed(scope)
+    }
+
+    pub(crate) fn replace_world_game_speed(&mut self, id: u32, speed: f32) -> Option<Vec<Send>> {
+        self.world_elements
+            .replace_world_game_speed(id, speed)
+            .then(|| self.reconcile_streaming())
+    }
+
+    pub(crate) fn world_game_speed_scope(&self, id: u32) -> Option<WorldScope> {
+        self.world_elements.world_game_speed_scope(id)
+    }
+
+    pub(crate) fn add_traffic_lights(&mut self, lights: TrafficLights, scope: WorldScope) -> Option<(u32, Vec<Send>)> {
+        let id = self.world_elements.add_traffic_lights(lights, scope)?;
+        Some((id, self.reconcile_streaming()))
+    }
+
+    pub(crate) fn remove_traffic_lights(&mut self, id: u32) -> Option<Vec<Send>> {
+        self.world_elements
+            .remove_traffic_lights(id)
+            .then(|| self.reconcile_streaming())
+    }
+
+    pub(crate) fn replace_traffic_lights(&mut self, id: u32, lights: TrafficLights) -> Option<Vec<Send>> {
+        self.world_elements
+            .replace_traffic_lights(id, lights)
+            .then(|| self.reconcile_streaming())
+    }
+
+    pub(crate) fn traffic_lights_scope(&self, id: u32) -> Option<WorldScope> {
+        self.world_elements.traffic_lights_scope(id)
+    }
+
+    /// What the traffic lights of `scope` show now (ADR 0142).
+    pub(crate) fn traffic_lights_view(&self, scope: WorldScope) -> TrafficLightsView {
+        self.world_elements.traffic_lights_view(scope, self.now)
+    }
+
+    pub(crate) fn stopped_traffic_lights(&self) -> TrafficLights {
+        self.world_elements.stopped_traffic_lights(self.now)
+    }
+
     pub(crate) fn add_checkpoint(&mut self, spec: CheckpointSpec) -> Option<(u32, Vec<Send>)> {
         let player = spec.player;
         let id = self.world_elements.add_checkpoint(spec)?;
@@ -660,9 +770,11 @@ impl Roster {
 
     /// Starts `anim` on actor `id` now, or clears its animation with `None`. None for no such actor.
     pub(crate) fn set_actor_anim(&mut self, id: u32, anim: Option<ActorAnim>) -> Option<Vec<Send>> {
-        let started_at = self.now;
-        let anim = anim.map(|anim| ActorAnim { started_at, ..anim });
-        self.actors.set_anim(id, anim).then(|| self.reconcile_streaming())
+        if !self.actors.set_anim(id, anim, self.now) {
+            return None;
+        }
+        self.run_actor_anims();
+        Some(self.reconcile_streaming())
     }
 
     /// Clears the animation of actor `id`, one that ended by itself too. None for no such actor.
@@ -676,6 +788,7 @@ impl Roster {
         self.clients.by_id(id).map(|c| WorldScope {
             virtual_world: c.player.scope.virtual_world,
             interior,
+            instance: 0,
         })
     }
 
@@ -709,8 +822,18 @@ impl Roster {
         out
     }
 
+    fn run_actor_anims(&mut self) {
+        let (vehicles, world) = (&self.vehicles, &self.world_elements);
+        let speed_of = |vehicle: Option<u32>, scope: WorldScope| {
+            let scope = vehicle.and_then(|id| vehicles.get(id)).map_or(scope, |v| v.scope);
+            world.world_game_speed(scope).unwrap_or(GAME_SPEED)
+        };
+        self.actors.run_anims(speed_of, self.now);
+    }
+
     /// Drops the actor animations that ended by now; the next streaming pass shows those actors without them.
     pub(crate) fn expire_actor_anims(&mut self) {
+        self.run_actor_anims();
         self.actors.expire_anims(self.now);
     }
 
@@ -954,6 +1077,7 @@ impl Roster {
                 scope: WorldScope {
                     virtual_world: c.player.scope.virtual_world,
                     interior,
+                    instance: 0,
                 },
                 streamed_players: &c.player.streamed_players,
                 streamed_vehicles: &c.player.streamed_vehicles,
@@ -986,6 +1110,7 @@ impl Roster {
             scope: WorldScope {
                 virtual_world: c.player.scope.virtual_world,
                 interior,
+                instance: 0,
             },
             streamed_players: &c.player.streamed_players,
             streamed_vehicles: &c.player.streamed_vehicles,
@@ -1248,7 +1373,8 @@ impl Roster {
         self.update_crossings(id, scan);
     }
 
-    /// Records the checkpoint, world marker and colshape crossings of one player from its last server-known position.
+    /// Records the checkpoint, world marker, colshape and entrance crossings of one player from its last server-known
+    /// position.
     pub(crate) fn update_crossings_of(&mut self, id: u32) {
         self.update_crossings(id, true);
     }
@@ -1287,6 +1413,7 @@ impl Roster {
         if scan_colshapes {
             self.scan_player_colshapes(id, ColshapePass::All);
         }
+        self.update_entrance_of(id);
     }
 
     pub(super) fn scan_player_colshapes(&mut self, id: u32, pass: ColshapePass) {
@@ -1319,31 +1446,17 @@ impl Roster {
         self.garage_doors
     }
 
-    /// Opens or shuts garage `id` (validated by the caller) and sends the doors to everyone; nothing goes out when the
-    /// door is already so.
+    /// Opens or shuts garage `id` (validated by the caller) for the gamemode and sends the doors to everyone; nothing goes
+    /// out when the door is already so. The door of an open shop is the shop's (`sync_garage_doors`).
     pub(crate) fn set_garage_open(&mut self, id: u32, open: bool) -> Vec<Send> {
         if id >= GARAGE_COUNT {
             return Vec::new();
         }
-        let doors = if open {
-            self.garage_doors | (1 << id)
+        self.mode_garage_doors = if open {
+            self.mode_garage_doors | (1 << id)
         } else {
-            self.garage_doors & !(1 << id)
+            self.mode_garage_doors & !(1 << id)
         };
-        if doors == self.garage_doors {
-            return Vec::new();
-        }
-        self.garage_doors = doors;
-        let now = self.now;
-        self.clients
-            .iter_mut()
-            .filter_map(|(&addr, c)| {
-                // Critical: a dropped change leaves the door wrong for the rest of the session.
-                let pkt = c
-                    .reliable
-                    .enqueue_critical(now, |event_id| Outbound::GarageDoors { event_id, open: doors })?;
-                Some(Send::one(addr, pkt))
-            })
-            .collect()
+        self.sync_garage_doors()
     }
 }

@@ -90,7 +90,7 @@ fn parse_form_field(t: &Table) -> mlua::Result<FormField> {
             FormFieldKind::Slider { min, max, step, value }
         }
         "checkbox" => FormFieldKind::Checkbox {
-            value: opt::<bool>(t, "value", false)?,
+            value: super::opt_flag(t, "value")?.unwrap_or(false),
         },
         "select" => FormFieldKind::Select {
             options: req::<Vec<String>>(t, "options")?,
@@ -179,7 +179,7 @@ fn parse_menu_level(t: &Table, title: String, depth: usize, budget: &mut usize) 
                 label,
                 value: opt::<String>(&item, "value", String::new())?,
                 description: opt::<String>(&item, "description", String::new())?,
-                disabled: opt::<bool>(&item, "disabled", false)?,
+                disabled: super::opt_flag(&item, "disabled")?.unwrap_or(false),
                 submenu,
             });
         }

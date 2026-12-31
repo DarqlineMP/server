@@ -62,6 +62,8 @@ const PKT_SET_DAMAGE_PROOF: u8 = 0xD7;
 
 const PKT_SET_DISABLED_CONTROLS: u8 = 0xD8;
 
+const PKT_SET_GHOST: u8 = 0xD9;
+
 const PKT_SET_FROZEN: u8 = 0x72;
 
 const PKT_SET_CAMERA: u8 = 0x73;
@@ -457,6 +459,11 @@ pub fn set_velocity_ok(vel: [f32; 3]) -> bool {
     vel.iter().all(|v| v.is_finite()) && vel.iter().map(|v| v * v).sum::<f32>() <= MAX_SET_VELOCITY * MAX_SET_VELOCITY
 }
 
+/// A ghost mode (ADR 0135): the player collides with everyone.
+pub const GHOST_NONE: u32 = 0;
+/// A ghost mode: the player passes through every player. Any other value is a group whose members pass through each other.
+pub const GHOST_EVERYONE: u32 = u32::MAX;
+
 /// Damage protection classes (ADR 0133): damage another player deals.
 pub const DAMAGE_PROOF_PLAYERS: u8 = 0x01;
 /// Damage protection classes: everything else (the world, the player's own weapons, actors and world weapons).
@@ -512,6 +519,12 @@ pub fn control_keys(controls: u16) -> u32 {
 /// Whether a player's gravity is one the client applies.
 pub fn gravity_ok(gravity: f32) -> bool {
     gravity.is_finite() && gravity.abs() <= MAX_GRAVITY
+}
+
+/// Whether a vehicle's gravity vector is one the client applies: no longer than `MAX_GRAVITY`, but for the rounding of its
+/// length.
+pub fn gravity_vector_ok(gravity: [f32; 3]) -> bool {
+    gravity.iter().all(|v| v.is_finite()) && gravity.iter().map(|v| v * v).sum::<f32>().sqrt() <= MAX_GRAVITY * 1.000001
 }
 
 /// Whether world bounds are a rectangle with an area inside the world.
@@ -895,7 +908,7 @@ impl Frame {
 }
 
 /// What the server sets of a player and its observers show on its copy, apart from the frame: model, appearance,
-/// styles, head, damage group, body gravity and damage protection. `PlayerTraits` carries them.
+/// styles, head, damage group, body gravity, damage protection and ghost mode. `PlayerTraits` carries them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerTraits {
     pub skin: u32,
@@ -907,6 +920,8 @@ pub struct PlayerTraits {
     pub gravity: f32,
     /// The classes of damage the player is protected from (`DAMAGE_PROOF_*`).
     pub damage_proof: u8,
+    /// Whom the player passes through (`GHOST_*` or a group).
+    pub ghost: u32,
 }
 
 impl PlayerTraits {
@@ -919,6 +934,7 @@ impl PlayerTraits {
         b.put(self.damage_group);
         b.put(self.gravity);
         b.u8(self.damage_proof);
+        b.put(self.ghost);
     }
 
     fn read(r: &mut Reader) -> Option<PlayerTraits> {
@@ -931,6 +947,7 @@ impl PlayerTraits {
             damage_group: r.u32()?,
             gravity: r.f32().filter(|&g| gravity_ok(g))?,
             damage_proof: r.u8().filter(|&c| damage_proof_ok(c))?,
+            ghost: r.u32()?,
         })
     }
 }
@@ -1090,6 +1107,7 @@ impl Outbound {
                 heading,
                 area,
                 ground,
+                camera_behind,
             } => {
                 let mut b = Writer::new(PKT_TELEPORT_PLAYER);
                 b.put(event_id);
@@ -1097,6 +1115,7 @@ impl Outbound {
                 b.put(heading);
                 b.put(area);
                 b.u8(u8::from(ground));
+                b.u8(u8::from(camera_behind));
                 b.finish()
             }
             Outbound::PlayerWasted {
@@ -1243,6 +1262,12 @@ impl Outbound {
                 let mut b = Writer::new(PKT_SET_HEADLESS);
                 b.put(event_id);
                 b.u8(headless as u8);
+                b.finish()
+            }
+            Outbound::SetGhost { event_id, ghost } => {
+                let mut b = Writer::new(PKT_SET_GHOST);
+                b.put(event_id);
+                b.put(ghost);
                 b.finish()
             }
             Outbound::SetDamageProof { event_id, classes } => {
@@ -1514,6 +1539,7 @@ impl Outbound {
                 let heading = r.f32()?;
                 let area = r.i32()?;
                 let ground = r.flag()?;
+                let camera_behind = r.flag()?;
                 if !pos.iter().all(|v| v.is_finite()) || !heading.is_finite() || !(0..=MAX_AREA).contains(&area) {
                     return None; // reject NaN/Inf teleport point / heading and an area out of range
                 }
@@ -1523,6 +1549,7 @@ impl Outbound {
                     heading,
                     area,
                     ground,
+                    camera_behind,
                 };
                 r.finish(packet)
             }
@@ -1689,6 +1716,14 @@ impl Outbound {
                 let packet = Outbound::SetHeadless {
                     event_id: r.u32()?,
                     headless: r.bool()?,
+                };
+                r.finish(packet)
+            }
+            PKT_SET_GHOST => {
+                let mut r = Reader::new(payload);
+                let packet = Outbound::SetGhost {
+                    event_id: r.u32()?,
+                    ghost: r.u32()?,
                 };
                 r.finish(packet)
             }

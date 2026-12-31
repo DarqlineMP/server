@@ -90,7 +90,7 @@ fn studio_kind(t: &Table, what: &str) -> mlua::Result<u8> {
 
 /// Whether the flag `name` is set in `t`.
 fn studio_flag(t: &Table, name: &str, flag: u8) -> mlua::Result<u8> {
-    Ok(if t.get::<Option<bool>>(name)?.unwrap_or(false) {
+    Ok(if super::opt_flag(t, name)?.unwrap_or(false) {
         flag
     } else {
         0
@@ -137,13 +137,13 @@ pub(crate) fn parse_studio_state(state: Option<Table>) -> mlua::Result<StudioSta
         return Ok(StudioState::default());
     };
     let mut flags = STUDIO_OPEN;
-    if t.get::<Option<bool>>("unsaved")?.unwrap_or(false) {
+    if super::opt_flag(&t, "unsaved")?.unwrap_or(false) {
         flags |= STUDIO_UNSAVED;
     }
-    if t.get::<Option<bool>>("picking")?.unwrap_or(false) {
+    if super::opt_flag(&t, "picking")?.unwrap_or(false) {
         flags |= STUDIO_PICKING;
     }
-    if t.get::<Option<bool>>("play_spawn")?.unwrap_or(false) {
+    if super::opt_flag(&t, "play_spawn")?.unwrap_or(false) {
         flags |= STUDIO_PLAY_SPAWN;
     }
     let mut sources = 0;
@@ -243,8 +243,8 @@ pub(crate) fn parse_studio_rows(t: Table) -> mlua::Result<(StudioRowsHead, Vec<(
                     model,
                     name: studio_text(&row, WHAT, "name", STUDIO_ROW_NAME_LEN)?,
                     depth,
-                    off: row.get::<Option<bool>>("off")?.unwrap_or(false),
-                    broken: row.get::<Option<bool>>("broken")?.unwrap_or(false),
+                    off: super::opt_flag(&row, "off")?.unwrap_or(false),
+                    broken: super::opt_flag(&row, "broken")?.unwrap_or(false),
                 },
             ));
         }
@@ -272,7 +272,7 @@ fn studio_field(f: &Table) -> mlua::Result<StudioItem> {
         "note" => {
             return Ok(StudioItem::Note {
                 group: studio_text(f, WHAT, "group", STUDIO_LABEL_LEN)?,
-                warning: f.get::<Option<bool>>("warning")?.unwrap_or(false),
+                warning: super::opt_flag(f, "warning")?.unwrap_or(false),
                 text: studio_text(f, WHAT, "text", STUDIO_NOTE_LEN)?,
             });
         }
@@ -293,7 +293,7 @@ fn studio_field(f: &Table) -> mlua::Result<StudioItem> {
             value: f.get("value")?,
             min: f.get("min")?,
             max: f.get("max")?,
-            whole: f.get::<Option<bool>>("whole")?.unwrap_or(false),
+            whole: super::opt_flag(f, "whole")?.unwrap_or(false),
             axis: match f.get::<Option<String>>("axis")?.as_deref() {
                 None => 0,
                 Some("x") => 1,
@@ -302,13 +302,13 @@ fn studio_field(f: &Table) -> mlua::Result<StudioItem> {
                 Some(_) => return Err(studio_bad(WHAT, "a field's axis is \"x\", \"y\" or \"z\"")),
             },
         },
-        "toggle" => StudioFieldValue::Toggle(f.get("value")?),
+        "toggle" => StudioFieldValue::Toggle(super::opt_flag(f, "value")?.unwrap_or(false)),
         "text" => StudioFieldValue::Text {
             max_len: f.get("max_len")?,
             value: studio_text(f, WHAT, "value", STUDIO_TEXT_LEN)?,
         },
         "color" => StudioFieldValue::Color {
-            allow_none: f.get::<Option<bool>>("none")?.unwrap_or(false),
+            allow_none: super::opt_flag(f, "none")?.unwrap_or(false),
             value: f.get("value")?,
         },
         "choice" => {
@@ -371,7 +371,7 @@ pub(crate) fn parse_studio_form(form: Option<Table>) -> mlua::Result<(StudioForm
         ("detach", STUDIO_FORM_DETACH),
         ("replace", STUDIO_FORM_REPLACE),
     ] {
-        if t.get::<Option<bool>>(name)?.unwrap_or(false) {
+        if super::opt_flag(&t, name)?.unwrap_or(false) {
             flags |= flag;
         }
     }

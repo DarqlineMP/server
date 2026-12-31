@@ -373,6 +373,7 @@ fn a_server_explosion_reaches_the_spawned_players_of_its_world_only() {
     let other = WorldScope {
         virtual_world: 1,
         interior: 0,
+        instance: 0,
     };
     assert_eq!(
         explosions(&s.api().create_explosion([0.0; 3], 0, other.into(), None).unwrap()).len(),
@@ -410,6 +411,7 @@ fn a_server_explosion_reaches_the_spawned_players_of_its_world_only() {
     let bad_interior = WorldScope {
         virtual_world: 0,
         interior: -1,
+        instance: 0,
     };
     assert_eq!(
         s.api().create_explosion([0.0; 3], 0, bad_interior.into(), None),
@@ -451,6 +453,7 @@ fn a_server_explosion_in_another_world_credits_nobody_here() {
     let other = WorldScope {
         virtual_world: 1,
         interior: 0,
+        instance: 0,
     };
     s.api()
         .set_virtual_world(PlayerId(0), 1)
@@ -618,6 +621,7 @@ fn a_server_projectile_is_refused_unless_the_game_launches_it_so() {
     let other = WorldScope {
         virtual_world: 1,
         interior: 0,
+        instance: 0,
     };
     assert_eq!(
         api.create_projectile(homing(20, car), other.into(), None),
@@ -804,6 +808,7 @@ fn a_server_fire_reaches_the_spawned_players_of_its_world_only() {
     let bad_interior = WorldScope {
         virtual_world: 0,
         interior: 256,
+        instance: 0,
     };
     assert_eq!(
         s.api().create_fire([0.0; 3], 1.0, bad_interior.into(), None),
@@ -843,6 +848,7 @@ fn a_server_fire_in_another_world_credits_nobody_here() {
     let other = WorldScope {
         virtual_world: 1,
         interior: 0,
+        instance: 0,
     };
     s.api()
         .create_fire([3.0, 2.0, 3.0], 1.0, other.into(), Some(PlayerId(0)))
@@ -876,6 +882,7 @@ fn extinguishing_reaches_the_spawned_players_of_its_world_only() {
     let other = WorldScope {
         virtual_world: 1,
         interior: 0,
+        instance: 0,
     };
     let theirs = s
         .api()

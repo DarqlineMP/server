@@ -24,6 +24,8 @@ mod voice;
 mod weapons;
 mod world;
 
+pub(crate) use world::entrance_table;
+
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -45,8 +47,9 @@ use super::dispatch::{self, SharedDispatch, Watchdog};
 use super::elements::{ElementId, LuaElement};
 use super::handles::{
     LuaActor, LuaBlip, LuaBuildingRemoval, LuaCheckpoint, LuaColshape, LuaEffect, LuaGangZone, LuaLabel, LuaMarker,
-    LuaObject, LuaPickup, LuaPlayer, LuaSeaLevel, LuaSound, LuaTeam, LuaVehicle, LuaVoiceChannel, LuaWorldGravity,
-    LuaWorldMarker, LuaWorldWeapon, PLAYER_TWINS,
+    LuaObject, LuaPickup, LuaPlayer, LuaSeaLevel, LuaSound, LuaTeam, LuaTrafficLights, LuaVehicle, LuaVoiceChannel,
+    LuaWorldCeilings, LuaWorldGameSpeed, LuaWorldGravity, LuaWorldMarker, LuaWorldProperties, LuaWorldWeapon,
+    PLAYER_TWINS,
 };
 use super::lua_time::{Call, CallKind};
 use super::marshal;
@@ -62,12 +65,17 @@ use super::registry::{
 use super::{args, handles, tasks};
 
 /// The built-in events a handler can refuse (ADR 0038): an explicit `false`, an error or a timeout refuses them.
-pub(crate) const REFUSABLE_EVENTS: [&str; 10] = [
+pub(crate) const REFUSABLE_EVENTS: [&str; 15] = [
     "vehicle_start_enter",
     "vehicle_jack",
     "vehicle_control",
     "trailer_attach",
     "winch_attach",
+    "mod_shop_enter",
+    "vehicle_mod",
+    "vehicle_paintjob",
+    "vehicle_respray",
+    "player_use_entrance",
     "player_remote_enter",
     "player_detonate_satchels",
     "player_stealth_kill",
@@ -76,7 +84,7 @@ pub(crate) const REFUSABLE_EVENTS: [&str; 10] = [
 ];
 
 /// Accepted built-in event names. Events between resources are named `<resource>:<event>` (ADR 0129).
-pub(crate) const BUILTIN_EVENTS: [&str; 62] = [
+pub(crate) const BUILTIN_EVENTS: [&str; 68] = [
     "resource_start",
     "resource_stop",
     "player_auth",
@@ -139,6 +147,12 @@ pub(crate) const BUILTIN_EVENTS: [&str; 62] = [
     "trailer_detach",
     "winch_attach",
     "winch_detach",
+    "mod_shop_enter",
+    "mod_shop_leave",
+    "vehicle_mod",
+    "vehicle_paintjob",
+    "vehicle_respray",
+    "player_use_entrance",
 ];
 
 const MAX_COMMAND_NAME: usize = 64;
@@ -1027,7 +1041,7 @@ fn install_registration(
                     return fail(lua, &format!("unknown event '{event}'"));
                 }
                 let propagate = match &opts {
-                    Some(o) => o.get::<Option<bool>>("propagate")?.unwrap_or(true),
+                    Some(o) => args::opt_flag(o, "propagate")?.unwrap_or(true),
                     None => true,
                 };
                 let priority = parse_priority(opts.as_ref())?;
@@ -1086,7 +1100,7 @@ fn install_registration(
                 return fail(lua, "the server core holds this command");
             }
             let case_sensitive = match &opts {
-                Some(o) => o.get::<Option<bool>>("case_sensitive")?.unwrap_or(false),
+                Some(o) => args::opt_flag(o, "case_sensitive")?.unwrap_or(false),
                 None => false,
             };
             let priority = parse_priority(opts.as_ref())?;

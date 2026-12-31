@@ -66,7 +66,7 @@ fn legacy_hash(t: &Table) -> mlua::Result<LegacyHash> {
     let hash: mlua::LuaString = req(t, "hash")?;
     let hash = String::from_utf8_lossy(&hash.as_bytes()).into_owned();
     let salt: Option<mlua::LuaString> = t.get("salt")?;
-    let salt_first: Option<bool> = t.get("salt_first")?;
+    let salt_first = crate::resource::args::opt_flag(t, "salt_first")?;
     let algorithm = match scheme.as_str() {
         "bcrypt" if salt.is_some() || salt_first.is_some() => {
             return Err(mlua::Error::runtime("a bcrypt hash holds its own salt"));

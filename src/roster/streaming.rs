@@ -248,7 +248,7 @@ pub(super) struct StreamSubject {
     pub(super) last_seq: u32,
     pub(super) last_shot_order: u32,
     pub(super) skills: [u16; WEAPON_SKILL_COUNT],
-    pub(super) anim: Option<AnimState>,
+    pub(super) anim: Option<(AnimState, Duration)>, // and how long it has played
     pub(super) nametag: Nametag,
     pub(super) clothes: crate::clothing::Outfit,
     pub(super) traits: PlayerTraits,
@@ -765,8 +765,8 @@ pub(super) fn enqueue_player_show(
         out.extend(bubble.map(|pkt| Send::one(addr, pkt)));
     }
     client.player.owed_chat_bubbles.remove(s.id);
-    if let Some(a) = s.anim {
-        let elapsed_ms = now.duration_since(a.started_at).as_millis().min(u32::MAX as u128) as u32;
+    if let Some((a, played)) = s.anim {
+        let elapsed_ms = played.as_millis().min(u32::MAX as u128) as u32;
         let anim = client.reliable.enqueue(now, |event_id| Outbound::ApplyAnimation {
             id: s.id,
             player_token: s.token,
@@ -1347,8 +1347,8 @@ impl ViewerKey {
 const SETTLED_ROOM: usize = MAX_PENDING_RELIABLE / 2;
 
 // Whether a pass with the same world would still have something to send `c` or to wait for: what a change could not
-// send it yet, a camera move or spawn grant under way, a water level, world gravity or body gravity not applied for
-// sure, a zone or form to send again. Read when its reconcile ends and again at the tick, as a change between them may
+// send it yet, a camera move or spawn grant under way, a water level, world gravity, world properties, ceilings, game speed or body
+// gravity not applied for sure, traffic lights not sent, a zone or form to send again. Read when its reconcile ends and again at the tick, as a change between them may
 // leave it owed.
 fn owes(c: &Client, world: &WorldElements) -> bool {
     let p = &c.player;
@@ -1365,8 +1365,14 @@ fn owes(c: &Client, world: &WorldElements) -> bool {
         && p.owed_shows.is_empty()
         && p.camera_move.is_none()
         && c.held_spawn_grant.is_none()
-        && c.shown_elements
-            .settled_with(world.sea_level(p.scope), world.world_gravity(p.scope))
+        && c.shown_elements.settled_with(
+            world.sea_level(p.scope),
+            world.world_gravity(p.scope),
+            world.world_properties(p.scope),
+            world.world_ceilings(p.scope),
+            world.world_game_speed(p.scope),
+            world.traffic_lights(p.scope),
+        )
         && p.gravity.to_bits() == gravity.to_bits())
 }
 
@@ -1479,11 +1485,13 @@ impl Roster {
         self.streaming_pass(PassScope::Changed(part))
     }
 
-    // Ends the spectates whose target is gone from the spectator's world and holds the vehicles of frozen drivers.
+    // Ends the spectates whose target is gone from the spectator's world, holds the vehicles of frozen drivers and gives
+    // every vehicle the ghost mode of the player who moves it.
     fn settle_holds(&mut self) -> Vec<Send> {
         let now = self.now;
         let mut out = self.end_lost_spectates(now);
         out.extend(self.sync_vehicle_holds());
+        out.extend(self.sync_vehicle_ghosts());
         out
     }
 
@@ -1586,7 +1594,7 @@ impl Roster {
                 last_seq: c.player.last_sync_seq.unwrap_or(0),
                 last_shot_order: c.player.combat.relayed_shot_order(),
                 skills: c.player.skills,
-                anim: c.player.current_anim(now),
+                anim: c.player.playing_anim(now),
                 nametag: c.player.nametag,
                 clothes: c.player.clothes,
                 traits: c.player.traits(),

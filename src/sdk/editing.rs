@@ -327,6 +327,7 @@ impl ServerApi<'_> {
                 scope: WorldScope {
                     virtual_world: scope.virtual_world,
                     interior: object.interior,
+                    instance: 0,
                 },
                 scale: object.scale,
                 collision: object.collision,
@@ -369,6 +370,7 @@ impl ServerApi<'_> {
             let scope_of = |interior| WorldScope {
                 virtual_world: scope.virtual_world,
                 interior,
+                instance: 0,
             };
             for label in &document.labels {
                 let (id, v) = api.add_label(LabelParams {
@@ -526,6 +528,7 @@ impl ServerApi<'_> {
             scope: WorldScope {
                 virtual_world,
                 interior: object.interior,
+                instance: 0,
             },
             scale: object.scale,
             collision: object.collision,
@@ -570,6 +573,7 @@ impl ServerApi<'_> {
         let scope = WorldScope {
             virtual_world,
             interior: p.interior,
+            instance: 0,
         };
         self.add_pickup_scoped(spec, scope)
     }
@@ -588,6 +592,7 @@ impl ServerApi<'_> {
         let scope = WorldScope {
             virtual_world,
             interior: v.interior,
+            instance: 0,
         };
         let (id, mut sends) = self.add_vehicle_scoped(spec, scope)?;
         let mut apply = || -> Result<(), ApiError> {

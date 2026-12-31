@@ -3,7 +3,7 @@
 DarqlineMP runs over an encrypted UDP connection on the game's UDP port ([Connection](connection.md#transport)): after
 its handshake, `ClientHello` and `ServerHello` travel in hello frames and every other packet is one datagram, except the
 frames the server relays, which share datagrams ([Packets](connection.md#session-datagrams)). Every multi-byte value is little-endian,
-and every packet starts with `packet_id: u8`. The current wire revision is **`PROTOCOL_VERSION = 261`** (`u16`). The
+and every packet starts with `packet_id: u8`. The current wire revision is **`PROTOCOL_VERSION = 271`** (`u16`). The
 server compares it only during the [handshake](connection.md#handshake), by strict equality: a `ClientHello` with any
 other revision gets no `ServerHello`. The revision is unrelated to the release versions of the client and the server;
 those are not sent on the wire and do not decide compatibility. The connection authenticates and encrypts every packet
@@ -252,6 +252,15 @@ examples.
 | 0xD6 | [VehicleMovingParts](vehicles.md#vehiclemovingparts-0xd6) | Server → Client | [Vehicles](vehicles.md) |
 | 0xD7 | [SetDamageProof](player.md#setdamageproof-0xd7) | Server → Client | [Player](player.md) |
 | 0xD8 | [SetDisabledControls](player.md#setdisabledcontrols-0xd8) | Server → Client | [Player](player.md) |
+| 0xD9 | [SetGhost](player.md#setghost-0xd9) | Server → Client | [Player](player.md) |
+| 0xDA | [VehicleGhost](vehicles.md#vehicleghost-0xda) | Server → Client | [Vehicles](vehicles.md) |
+| 0xDB | [WeaponGlitches](combat.md#weaponglitches-0xdb) | Server → Client | [Combat](combat.md) |
+| 0xDC | [ReloadWeapon](combat.md#reloadweapon-0xdc) | Server → Client | [Combat](combat.md) |
+| 0xDD | [WorldProperties](world.md#worldproperties-0xdd) | Server → Client | [World](world.md) |
+| 0xDE | [WorldCeilings](world.md#worldceilings-0xde) | Server → Client | [World](world.md) |
+| 0xDF | [WorldGameSpeed](world.md#worldgamespeed-0xdf) | Server → Client | [World](world.md) |
+| 0xE0 | [TrafficLights](world.md#trafficlights-0xe0) | Server → Client | [World](world.md) |
+| 0xE1 | [VehicleGravity](vehicles.md#vehiclegravity-0xe1) | Server → Client | [Vehicles](vehicles.md) |
 | 0xFF | [Server query](connection.md#server-query) | Both directions | [Connection](connection.md) |
 
 `0xFF` is outside the revision: the server query keeps its own frozen format, so a launcher of any revision can read it.

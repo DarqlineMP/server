@@ -15,9 +15,48 @@ pub enum PlatformAction {
     Engine = 0,
     Lights = 1,
     Passenger = 2,
+    ShowHud = 3,
+    PlayerList = 4,
+    RadarZoomOut = 5,
 }
 
-pub(crate) const DEFAULT_PLATFORM_KEYS: [u8; PLATFORM_ACTIONS] = *b"KLG";
+impl PlatformAction {
+    const ALL: [Self; PLATFORM_ACTIONS] = [
+        Self::Engine,
+        Self::Lights,
+        Self::Passenger,
+        Self::ShowHud,
+        Self::PlayerList,
+        Self::RadarZoomOut,
+    ];
+
+    /// An action by its Lua name.
+    pub(crate) fn by_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "engine" => Self::Engine,
+            "lights" => Self::Lights,
+            "passenger" => Self::Passenger,
+            "show_hud" => Self::ShowHud,
+            "player_list" => Self::PlayerList,
+            "radar_zoom_out" => Self::RadarZoomOut,
+            _ => return None,
+        })
+    }
+
+    /// The action whose stock key `chord` is; a chord with modifiers is nobody's.
+    pub(crate) fn with_stock_key(chord: Chord) -> Option<Self> {
+        if chord.mods != 0 {
+            return None;
+        }
+        Self::ALL.into_iter().find(|action| action.stock_key() == chord.key)
+    }
+
+    pub(crate) fn stock_key(self) -> u8 {
+        DEFAULT_PLATFORM_KEYS[self as usize]
+    }
+}
+
+pub(crate) const DEFAULT_PLATFORM_KEYS: [u8; PLATFORM_ACTIONS] = [b'K', b'L', b'G', KEY_LEFT_ALT, KEY_TAB, b'Z'];
 
 /// Actions a server may declare at once: the list has to fit a screen, and a newcomer gets one reliable event for each.
 pub(crate) const MAX_INPUT_ACTIONS: usize = 64;
@@ -74,7 +113,7 @@ pub(crate) fn key_by_name(name: &str) -> Option<u8> {
     NAMED_KEYS.iter().find(|(n, _)| *n == name).map(|&(_, k)| k)
 }
 
-// The default keys of the core layer (open chat, player list, the editor's key guide and its Studio, diagnostics, hide
+// The default keys of the core layer (open chat, the editor's key guide and its Studio, diagnostics, hide
 // the interface, screenshot, back in a menu, accept an offer, voice chat, voice into a channel, next voice channel) and
 // the keys taken outside the bindings
 // (F11 switches the window, F12 is the Steam overlay's screenshot): the server cannot take them. The other keys of the
@@ -86,7 +125,6 @@ fn is_core_key(key: u8) -> bool {
             | b'B'
             | b'O'
             | KEY_CAPSLOCK
-            | KEY_TAB
             | KEY_F1
             | KEY_F2
             | KEY_F5
@@ -132,8 +170,8 @@ fn is_game_key(key: u8) -> bool {
     ) || (KEY_LEFT..=KEY_DOWN).contains(&key)
 }
 
-/// Whether a server may offer `key` as a default at all. A stock platform key stays its action's even while that action
-/// is moved or off: the action can always go back, whoever stops, and no two defaults ever share a key.
+/// Whether any server action may have `key` as its default. A stock platform key is not among these: only a script
+/// action may take it, and only while its platform action is moved or off.
 pub(crate) fn key_is_free_for_server(key: u8) -> bool {
     key_is_bindable(key) && !is_core_key(key) && !is_game_key(key) && !DEFAULT_PLATFORM_KEYS.contains(&key)
 }
@@ -214,6 +252,31 @@ mod tests {
         assert!(!key_is_bindable(0x03), "VK_CANCEL is no mouse button");
         assert!(!key_is_bindable(0x6C), "VK_SEPARATOR");
         assert!(!key_is_bindable(0xDF), "VK_OEM_8");
+    }
+
+    #[test]
+    fn a_stock_key_names_its_platform_action() {
+        for (slot, action) in PlatformAction::ALL.into_iter().enumerate() {
+            assert_eq!(action as usize, slot, "the wire order");
+            assert_eq!(
+                PlatformAction::with_stock_key(Chord::plain(action.stock_key())),
+                Some(action)
+            );
+            assert!(key_is_bindable(action.stock_key()));
+        }
+        assert_eq!(PlatformAction::with_stock_key(Chord::plain(b'U')), None);
+        assert_eq!(
+            PlatformAction::with_stock_key(Chord {
+                key: b'Z',
+                mods: MOD_CTRL
+            }),
+            None
+        );
+        assert_eq!(
+            PlatformAction::by_name("chat"),
+            None,
+            "a core action is not the server's"
+        );
     }
 
     #[test]

@@ -48,6 +48,11 @@ pub(crate) fn fits(vehicle_model: u16, component: u16) -> bool {
     own.iter().any(|&c| c == component || Some(c) == partner)
 }
 
+/// Whether the game lists parts for `vehicle_model` itself, on top of what every car takes.
+pub(crate) fn has_own_parts(vehicle_model: u16) -> bool {
+    model(vehicle_model).is_some_and(|(class, own)| class <= MAX_PARTS_CLASS && !own.is_empty())
+}
+
 /// Every part a vehicle of `vehicle_model` takes.
 pub(crate) fn compatible_components(vehicle_model: u16) -> Vec<u16> {
     (MIN_VEHICLE_COMPONENT..=MAX_VEHICLE_COMPONENT)

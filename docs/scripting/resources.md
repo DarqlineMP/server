@@ -312,6 +312,9 @@ base = 3095                    # a game object model it behaves as
   with two 2048 x 2048 images of their own each): in a
   scene whose shown models need more, some objects, vehicles or skins appear only once others leave. Keep large
   images for models that are few or far apart.
+- A player whose game could not load a model does not see its objects, and sees its vehicles and skins as their base.
+  The game keeps trying while one is near, so the model appears once the cause passes, with nothing to do for a script.
+  A vehicle the player drives changes when they get out.
 - When the resource stops, every object of its models goes, whichever resource made it. A reload of its models keeps
   them; see [Reloading models](#reloading-models).
 

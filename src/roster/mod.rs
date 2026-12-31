@@ -33,6 +33,7 @@ use crate::event::{
     VehicleSyncerChange, WorldMarkerEvent,
 };
 use crate::event::{EventStream, GameEvent};
+use crate::game_clock::{GameClock, GameSpeed, Moment};
 #[cfg(not(test))]
 use crate::handshake::random_nonzero;
 use crate::hud::{HudOwner, HudPacket, HudState, HudTarget};
@@ -54,10 +55,10 @@ use crate::protocol::{
     ANIM_NAME_LEN, CAMERA_FIXED, CAMERA_FREE, CAMERA_OWN, CAMERA_SPECTATE, CAMERA_SPECTATE_VEHICLE,
     CHAT_BUBBLE_TEXT_LEN, CHAT_LEN, CHAT_SEGMENTS, ChatSegment, DEFAULT_DEATH_POSE, DEFAULT_FIGHTING_STYLE,
     DIALOG_BODY_LEN, DIALOG_BUTTON_LEN, DIALOG_FORM, DIALOG_TABLE, DIALOG_TITLE_LEN, DRIVEBY_ON_FOOT,
-    DRIVEBY_WEAPON_COUNT, FRAME_KEYS, Frame, GARAGE_COUNT, HANDLING_PROPERTIES, HANDLING_SUSPENSION_LOWER,
-    HANDLING_SUSPENSION_UPPER, JET_ANGLE_MAX, JET_STRAFE_MAX, KEEPALIVE_NO_RTT, KEY_AIM, KEY_FIRE, MAX_MONEY,
-    MAX_PARACHUTE_STAGE, MAX_SPECIAL_ACTION, MAX_VEHICLE_DIRT, MAX_WEAPON_AMMO, MIN_MONEY, NAME_LEN,
-    NAMETAG_DEFAULT_DISTANCE, NAMETAG_TEXT_LEN, NO_AIM_TARGET, NO_PLAYER, OCCUPANCY_DENY, OCCUPANCY_ENTER,
+    DRIVEBY_WEAPON_COUNT, FRAME_KEYS, Frame, GAME_SPEED, GARAGE_COUNT, GHOST_EVERYONE, GHOST_NONE, HANDLING_PROPERTIES,
+    HANDLING_SUSPENSION_LOWER, HANDLING_SUSPENSION_UPPER, JET_ANGLE_MAX, JET_STRAFE_MAX, KEEPALIVE_NO_RTT, KEY_AIM,
+    KEY_FIRE, MAX_MONEY, MAX_PARACHUTE_STAGE, MAX_SPECIAL_ACTION, MAX_VEHICLE_DIRT, MAX_WEAPON_AMMO, MIN_MONEY,
+    NAME_LEN, NAMETAG_DEFAULT_DISTANCE, NAMETAG_TEXT_LEN, NO_AIM_TARGET, NO_PLAYER, OCCUPANCY_DENY, OCCUPANCY_ENTER,
     OCCUPANCY_EXIT, OCCUPANCY_JACKED, OCCUPANCY_WARP, Outbound, PLATFORM_ACTIONS, PLAYER_COLOR_DEFAULT,
     PLAYER_LIST_PING_MAX_ROWS, Ray, Relation, SPECIAL_ACTION_BEER, SPECIAL_ACTION_CUFFED, SPECIAL_ACTION_JETPACK,
     SPECIAL_ACTION_NONE, SPECIAL_ACTION_URINATE, SPECIAL_ACTION_WINE, ShotHit, ShotRewind, TUNING_UNSET, UiTheme,
@@ -66,11 +67,11 @@ use crate::protocol::{
     VEHICLE_FLAG_WATER_CANNON, VEHICLE_GEAR_POSITION, VEHICLE_GEAR_UP, VEHICLE_PARAM_ALARM, VEHICLE_PARAM_DAMAGE_PROOF,
     VEHICLE_PARAM_ENGINE, VEHICLE_PARAM_HAS_SIREN, VEHICLE_PARAM_LIGHTS, VEHICLE_PARAM_LOCKED, VEHICLE_PARAM_MAGNET,
     VEHICLE_PARAM_OBJECTIVE, VEHICLE_PARAM_SIREN, VEHICLE_PARAM_SMALL_MAGNET, VEHICLE_PLATE_LEN,
-    VEHICLE_TRANSFORM_FROZEN, VEHICLE_TRANSFORM_MOVE, VEHICLE_TRANSFORM_POS, VEHICLE_TRANSFORM_RAIL,
-    VEHICLE_TRANSFORM_ROT, VEHICLE_TRANSFORM_TURN, VEHICLE_TUNING_NITRO_HOLD, VEHICLE_TUNING_TAXI_LIGHT,
-    VehicleDamageStatus, VehicleState, WEAPON_EXPLOSION, WEAPON_EXTINGUISHER, WEAPON_FLAMETHROWER,
-    WEAPON_FREEFALL_BOMB, WEAPON_PROPERTIES, WEAPON_PROPERTY_DAMAGE, WEAPON_ROCKET_HS, WEAPON_SKILL_COUNT,
-    WEAPON_SKILL_STD, WEAPON_SPRAYCAN, is_area_damage_weapon, is_continuous_damage_weapon,
+    VEHICLE_TRANSFORM_FROZEN, VEHICLE_TRANSFORM_INTERIOR, VEHICLE_TRANSFORM_MOVE, VEHICLE_TRANSFORM_POS,
+    VEHICLE_TRANSFORM_RAIL, VEHICLE_TRANSFORM_ROT, VEHICLE_TRANSFORM_TURN, VEHICLE_TUNING_NITRO_HOLD,
+    VEHICLE_TUNING_TAXI_LIGHT, VehicleDamageStatus, VehicleState, WEAPON_EXPLOSION, WEAPON_EXTINGUISHER,
+    WEAPON_FLAMETHROWER, WEAPON_FREEFALL_BOMB, WEAPON_PROPERTIES, WEAPON_PROPERTY_DAMAGE, WEAPON_ROCKET_HS,
+    WEAPON_SKILL_COUNT, WEAPON_SKILL_STD, WEAPON_SPRAYCAN, is_area_damage_weapon, is_continuous_damage_weapon,
     is_environment_damage_weapon, is_hitscan_weapon, is_melee_weapon, is_vehicle_damage_weapon, is_vehicle_ordnance,
     special_action_holds_item,
 };
@@ -85,7 +86,8 @@ use crate::protocol::{MENU_INPUT_BACK, MENU_INPUT_HOVER, MENU_INPUT_SELECT, MENU
 use crate::protocol::{
     TRAIN_MAX_SPEED, VEHICLE_DOOR_OPEN, VEHICLE_FLAG_HANDBRAKE, VEHICLE_FLAG_HELD, VEHICLE_FLAG_HOP_JUMP,
     VEHICLE_FLAGS_MASK, VEHICLE_FULL_HEALTH, VEHICLE_LIGHTS_MASK, VEHICLE_MAX_DOOR_STATE, VEHICLE_MAX_MOVE_SPEED,
-    VEHICLE_PANELS, VEHICLE_WHEELS_KNOWN, damage_status_ok, handling_suspension_ok, vehicle_max_part, vehicle_state_ok,
+    VEHICLE_PANELS, VEHICLE_WHEELS_KNOWN, WORLD_PROPERTY_FLYING_CARS, WORLD_PROPERTY_HIGH_BUNNY_HOP,
+    WORLD_PROPERTY_HIGH_JUMP, damage_status_ok, handling_suspension_ok, vehicle_max_part, vehicle_state_ok,
 };
 use crate::protocol::{camera_point_ok, gang_zone_area_ok, pickup_pos_in_world, pos_in_world};
 use crate::rate_limit::RateLimit;
@@ -93,7 +95,9 @@ use crate::reliable::{Lanes, MAX_PENDING_RELIABLE, RELIABLE_STALL_LIMIT, Reliabl
 use crate::send::Send;
 use crate::sounds::{SoundEntity, SoundLimit, SoundSpec, Sounds};
 use crate::spawn::SpawnPoint;
+use crate::traffic_lights::TRAFFIC_LIGHTS_RESYNC_INTERVAL;
 use crate::train_tracks;
+use crate::vehicle_gravity::{Climb, Pull, VehicleGravityChanges};
 use crate::vehicle_handling;
 use crate::vehicle_models;
 use crate::vehicle_tuning;
@@ -123,8 +127,10 @@ mod damage;
 mod deadlines;
 pub(crate) use deadlines::DeathWatch;
 use deadlines::IdDeadlines;
+mod derailment;
 mod draw_distances;
 mod entity_textures;
+mod ghosts;
 mod hud_pages;
 mod idle;
 pub(crate) use entity_textures::{EntityKey, EntitySurface, SurfaceLayer, TextureTarget};
@@ -135,6 +141,7 @@ mod animations;
 pub(crate) use animations::AnimationReplacement;
 mod edit;
 mod entities;
+mod entrances;
 mod input;
 mod lane;
 mod looks;
@@ -147,6 +154,7 @@ mod players;
 mod redirect;
 pub(crate) use redirect::RedirectError;
 pub(crate) mod screens;
+pub(crate) mod shops;
 mod streaming;
 mod studio;
 mod surface_effects;
@@ -178,6 +186,7 @@ pub(crate) use damage::*;
 pub(crate) use draw_distances::*;
 pub(crate) use edit::*;
 pub(crate) use entities::*;
+use ghosts::vehicle_ghost_event;
 pub(crate) use hud_pages::HudError;
 pub(crate) use input::*;
 pub(crate) use model_handling::*;
@@ -195,8 +204,9 @@ pub(crate) use ui::*;
 pub(crate) use vehicles::*;
 use views::ResourceVehicle;
 pub(crate) use views::ViewError;
+pub(crate) use weapon_rules::ReloadError;
 #[cfg(test)]
-pub(crate) use weapon_rules::WEAPON_PROPERTY_REV_GRACE;
+pub(crate) use weapon_rules::{GLITCH_CHANGE_GRACE, WEAPON_PROPERTY_REV_GRACE};
 
 /// The connected-client registry. Owns id allocation, token issuance and the cross-player / lifecycle
 /// operations; per-client domain mutations live on `Connection` / `PlayerState`.
@@ -211,6 +221,8 @@ pub(crate) struct Roster {
     wall: (Instant, u64),
     // When a running clock was last resynced to every client (`step_world`).
     last_clock_resync: Instant,
+    // When the clients were last told the phase of the traffic lights (`step_world`).
+    last_traffic_lights_resync: Instant,
     clients: Clients,
     // Who each player and vehicle is streamed to.
     viewers: Viewers,
@@ -250,6 +262,9 @@ pub(crate) struct Roster {
     driveby_intervals: [u16; DRIVEBY_WEAPON_COUNT],
     // Server-wide open garage doors, bit per garage id; all shut by default.
     garage_doors: u64,
+    // Those of them the gamemode opened; an open shop's door is open besides.
+    mode_garage_doors: u64,
+    shops: shops::Shops,
     // The weather every player sees unless it has its own (ADR 0010).
     world_weather: u8,
     // Server-wide draw distances of object models, by model (ADR 0085); every client draws the models by them.
@@ -280,6 +295,9 @@ pub(crate) struct Roster {
     weapon_properties_history: VecDeque<(u16, WeaponPropertyTable, Instant)>,
     // Server-wide damage multipliers the gamemode set; every victim's client scales the game's damage by them.
     damage_multipliers: DamageMultiplierTable,
+    // Server-wide weapon glitches the gamemode allows (`GLITCH_*` bits), and when it last forbade fast fire.
+    glitches: u8,
+    fast_fire_forbidden_at: Option<Instant>,
     // Server-wide weapons the gamemode disallowed, bit per weapon id: nobody holds one, nothing that names one is accepted.
     disallowed_weapons: u64,
     // The built-in UI look the gamemode set; a newcomer gets it on connect.
@@ -401,8 +419,8 @@ fn rtt_wire_ms(rtt: Option<Duration>) -> u16 {
 impl Roster {
     /// The world's own step, once per tick: due pickups come back, vehicles idle for their respawn delay respawn, crossings and waypoints are told, objects move, timed
     /// actor animations end, the streaming of the viewers of `part` follows all of it and spawn grants held for their
-    /// floor go out; static pickup latches clear for players who left; a running clock is resynced to everyone every
-    /// `CLOCK_RESYNC_INTERVAL`.
+    /// floor go out; static pickup latches clear for players who left; a running clock and the traffic lights are resynced to
+    /// everyone every `CLOCK_RESYNC_INTERVAL` and `TRAFFIC_LIGHTS_RESYNC_INTERVAL`.
     pub(crate) fn step_world(&mut self, clock: &ClockPolicy, part: TickPart) -> Vec<Send> {
         self.reactivate_due_pickups();
         let mut sends = self.respawn_idle_vehicles();
@@ -425,6 +443,18 @@ impl Roster {
             let (h, m) = clock.current(now, self.unix_now());
             sends.extend(self.run_clock_all(h, m, clock.minute_ms(), /* critical */ false));
         }
+        if now.duration_since(self.last_traffic_lights_resync) >= TRAFFIC_LIGHTS_RESYNC_INTERVAL {
+            self.last_traffic_lights_resync = now;
+            for (&addr, c) in self.clients.iter_mut() {
+                self.world_elements.resync_traffic_lights(
+                    &mut c.shown_elements,
+                    &mut c.reliable,
+                    addr,
+                    now,
+                    &mut sends,
+                );
+            }
+        }
         sends
     }
 }
@@ -437,6 +467,7 @@ impl Roster {
             frame_share: 1,
             wall: (now, 0),
             last_clock_resync: now,
+            last_traffic_lights_resync: now,
             clients: Clients::default(),
             viewers: Viewers::default(),
             deaths: DeathWatch::default(),
@@ -462,6 +493,8 @@ impl Roster {
             player_list_scope: PlayerListScope::default(),
             driveby_intervals: [DRIVEBY_ON_FOOT; DRIVEBY_WEAPON_COUNT],
             garage_doors: 0,
+            mode_garage_doors: 0,
+            shops: shops::Shops::default(),
             world_weather: DEFAULT_WEATHER,
             model_draw_distances: BTreeMap::new(),
             model_handlings: Vec::new(),
@@ -477,6 +510,8 @@ impl Roster {
             weapon_properties_rev: 0,
             weapon_properties_history: VecDeque::new(),
             damage_multipliers: DamageMultiplierTable::default(),
+            glitches: 0,
+            fast_fire_forbidden_at: None,
             disallowed_weapons: 0,
             ui_theme: UiTheme::default(),
             hud_root: HudState::default(),
@@ -484,7 +519,7 @@ impl Roster {
             next_input_action: 1,
             platform_keys: DEFAULT_PLATFORM_KEYS,
             rc_range: RC_DEFAULT_RANGE,
-            world_elements: WorldElements::new(),
+            world_elements: WorldElements::new(now),
             objects: Objects::default(),
             actors: Actors::default(),
             effects: Effects::default(),
@@ -814,6 +849,7 @@ impl Roster {
                 last_pos: [0.0; 3],
                 strict_checks: self.strict_checks,
                 mover: MoveCheck::new([0.0; 3], self.now),
+                clock: GameClock::new(self.now),
                 history: PositionHistory::default(),
                 airborne: None,
                 seat_speed: None,
@@ -916,6 +952,7 @@ impl Roster {
                 frozen: false,
                 disabled_controls: 0,
                 frozen_by_mode: false,
+                entrances_held: Some(Vec::new()),
                 camera: Camera::Own,
                 camera_move: None,
                 edit: None,
@@ -924,7 +961,9 @@ impl Roster {
                 team: None,
                 damage_group: NO_DAMAGE_GROUP,
                 damage_proof: DamageProof::default(),
+                ghost: GHOST_NONE,
                 vehicle_proof_removals: VehicleProofRemovals::default(),
+                vehicle_gravity_changes: VehicleGravityChanges::default(),
                 special_action: SPECIAL_ACTION_NONE,
                 special_rev: 0,
                 special_uses: 0,
@@ -933,6 +972,7 @@ impl Roster {
                 own_gravity: None,
                 gravity: DEFAULT_GRAVITY,
                 gravity_live: DEFAULT_GRAVITY,
+                high_jump_until: None,
                 physics_rev: 0,
                 physics_echo: 0,
                 physics_pending: VecDeque::new(),
@@ -1523,6 +1563,10 @@ impl Roster {
             building_removals: primitives.building_removals,
             sea_levels: primitives.sea_levels,
             world_gravities: primitives.world_gravities,
+            world_properties: primitives.world_properties,
+            world_ceilings: primitives.world_ceilings,
+            world_game_speeds: primitives.world_game_speeds,
+            traffic_lights: primitives.traffic_lights,
             checkpoints: primitives.checkpoints,
             colshapes: self.colshapes.len(),
             teams: self.teams.len(),

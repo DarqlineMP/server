@@ -1,4 +1,4 @@
--- The caller's vitals, damage protection, position, virtual world, wanted level and money.
+-- The caller's vitals, damage protection, ghost mode, position, virtual world, wanted level and money.
 
 local find_player = require("util").find_player
 local report = require("util").report
@@ -18,6 +18,23 @@ dlmp.add_command_handler("proof", function(player, class, on)
         report(player, player:set_damage_proof(class, on == "1"))
     else
         player:send_message("usage: /proof <players|environment|all> <0|1>")
+    end
+    return true
+end)
+
+-- /ghost [on | off | <group>] [id] lets the caller, or player `id`, and what it drives pass through everyone or a group.
+dlmp.add_command_handler("ghost", function(player, mode, id)
+    local ghost = tonumber(mode)
+    if mode == "on" or mode == "off" then
+        ghost = mode == "on"
+    end
+    if ghost == nil then
+        player:send_message("usage: /ghost <on | off | group> [id]")
+        return true
+    end
+    local target = find_player(player, id, player)
+    if target then
+        report(player, target:set_ghost(ghost))
     end
     return true
 end)

@@ -655,6 +655,40 @@ fn damage_proof_is_set_per_class_and_read_back() {
 }
 
 #[test]
+fn a_ghost_mode_is_set_for_everyone_or_a_group_and_read_back() {
+    let mut h = Harness::new();
+    connect(&mut h.session, host_addr(1));
+    spawn_player(&mut h.session, host_addr(1), 0);
+    let (_id, log) = start_with_probe(
+        &mut h,
+        "t",
+        r#"
+            dlmp.set_timer(50, 1, function()
+                local p = dlmp.get_player(0)
+                assert(p:ghost() == false)
+                assert(p:set_ghost(true) == true)
+                assert(p:ghost() == true)
+                assert(dlmp.set_ghost(p, 12) == true)
+                assert(p:ghost() == 12)
+                local ok, err = p:set_ghost(0)
+                assert(ok == nil and err:find("ghost group 0 out of range", 1, true), err)
+                for _, wrong in ipairs({ "race", "12", -1, 1.5, {} }) do
+                    assert(not pcall(p.set_ghost, p, wrong), "a wrong value raises")
+                end
+                assert(not pcall(p.set_ghost, p), "nil raises")
+                assert(p:ghost() == 12)
+                assert(p:set_ghost(false) == true)
+                assert(p:ghost() == false)
+                probe("done")
+            end)
+            "#,
+    );
+    let base = h.session.now();
+    h.tick_timers(base + Duration::from_millis(60));
+    assert_eq!(*log.borrow(), vec!["done"]);
+}
+
+#[test]
 fn controls_are_disabled_one_by_one_and_read_back() {
     let mut h = Harness::new();
     connect(&mut h.session, host_addr(1));

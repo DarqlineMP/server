@@ -1,3 +1,4 @@
+use super::shots::dist;
 use super::*;
 use crate::sdk::{NitroMode, VehicleDamage};
 
@@ -1063,7 +1064,14 @@ fn a_train_derails_from_its_drivers_frame_only_at_speed() {
         90.0
     );
 
+    // A speed its driver only claims derails nothing either: the train has not moved.
+    vehicle_frame(&mut s, addr(1), train, rail(1.2, false));
+    let sends = vehicle_frame(&mut s, addr(1), train, rail(1.2, true));
+    assert!(train_states(&sends).is_empty());
+    assert!(!derailed(&mut s));
+
     // Fast enough: derailed, and everyone it is streamed to hears it, the driver too.
+    speed_up(&mut s, train);
     vehicle_frame(&mut s, addr(1), train, rail(1.2, false));
     let sends = vehicle_frame(&mut s, addr(1), train, rail(1.2, true));
     let mut told = train_states(&sends);
@@ -1078,9 +1086,11 @@ fn a_train_derails_from_its_drivers_frame_only_at_speed() {
 
     // The gamemode can; a derailed frame sent before the driver's copy took that does not derail it again.
     s.api().set_train_derailed(crate::sdk::VehicleId(train), false).unwrap();
+    speed_up(&mut s, train);
     let sends = vehicle_frame(&mut s, addr(1), train, rail(1.2, true));
     assert!(train_states(&sends).is_empty());
     assert!(!derailed(&mut s));
+    speed_up(&mut s, train);
     vehicle_frame(&mut s, addr(1), train, rail(1.2, false));
     vehicle_frame(&mut s, addr(1), train, rail(1.2, true));
     assert!(derailed(&mut s), "back on its rails, the copy derails it again");
@@ -1100,6 +1110,168 @@ fn a_train_derails_from_its_drivers_frame_only_at_speed() {
     elsewhere.rail = STATION_RAIL;
     assert!(vehicle_frame(&mut s, addr(1), train, elsewhere).is_empty());
     assert!(!vehicle_frame(&mut s, addr(1), train, rail(0.5, false)).is_empty());
+}
+
+// The gamemode sets the train to a speed that derails it on a curve.
+fn speed_up(s: &mut Session, train: u32) {
+    s.api().set_train_speed(VehicleId(train), 216.0).expect("on its rails");
+}
+
+// A strict world where player 0 drives a train along the station's track for `secs` at `speed` m/s by its frames.
+// Returns the train and the last frame, whose number is `secs * 10 + 1`.
+fn driven_along_the_track(speed: f32, secs: u32) -> (Session, u32, VehicleState) {
+    let (mut s, _, _) = strict_pair(station_at(STATION_RAIL));
+    let train = train_at_station(&mut s, 538, &[addr(1), addr(2)]);
+    s.api()
+        .put_player_in_vehicle(PlayerId(0), VehicleId(train), 0)
+        .expect("driver");
+    let mut st = on_rails(STATION_RAIL, 0);
+    st.pose_rev = s.api().vehicle_pose_rev(VehicleId(train)).expect("vehicle");
+    let mut seq = 0;
+    for i in 0..=secs * 10 {
+        seq += 1;
+        s.advance(Duration::from_millis(100));
+        let distance = STATION_RAIL + speed * i as f32 * 0.1;
+        (st.pos, st.rail) = (station_at(distance), distance);
+        st.rail_speed = speed / 50.0;
+        st.move_speed = [-speed / 50.0, 0.0, 0.0];
+        vehicle_frame_seq(&mut s, addr(1), train, seq, st);
+    }
+    assert!(suspicions(&mut s).is_empty());
+    (s, train, st)
+}
+
+// As `driven_along_the_track`, then its driver reports a derail. Returns the number of the last frame too.
+fn driven_off_its_rails(speed: f32, secs: u32) -> (Session, u32, u32, VehicleState) {
+    let (mut s, train, mut st) = driven_along_the_track(speed, secs);
+    let seq = secs * 10 + 2;
+    st.flags = crate::protocol::VEHICLE_FLAG_DERAILED;
+    s.advance(Duration::from_millis(100));
+    vehicle_frame_seq(&mut s, addr(1), train, seq, st);
+    (s, train, seq, st)
+}
+
+#[test]
+fn a_train_derails_at_the_speed_its_way_along_the_track_shows() {
+    for (speed, derails) in [(60.0, true), (25.0, false), (0.0, false)] {
+        let (mut s, train, _, mut st) = driven_off_its_rails(speed, 4);
+        let on = |s: &mut Session| s.api().vehicle(VehicleId(train)).unwrap().train.unwrap().derailed;
+        assert_eq!(on(&mut s), derails, "at {speed} m/s");
+        // Whatever speed it claims now.
+        st.rail_speed = crate::protocol::TRAIN_MAX_SPEED;
+        s.advance(Duration::from_millis(100));
+        vehicle_frame_seq(&mut s, addr(1), train, 1000, st);
+        assert_eq!(on(&mut s), derails, "at {speed} m/s");
+    }
+}
+
+#[test]
+fn a_derailed_train_coasts_to_a_stop_whatever_its_driver_claims() {
+    let (mut s, train, mut seq, mut st) = driven_off_its_rails(60.0, 4);
+    let from = s.api().vehicle(VehicleId(train)).unwrap().pos;
+    let pos = |s: &mut Session| s.api().vehicle(VehicleId(train)).unwrap().pos;
+    let mut drive = |s: &mut Session, secs: u32, speed: f32| {
+        for _ in 0..secs * 10 {
+            seq += 1;
+            s.advance(Duration::from_millis(100));
+            st.pos[0] -= speed * 0.1;
+            vehicle_frame_seq(s, addr(1), train, seq, st);
+        }
+    };
+    // It slides on at the speed it had.
+    drive(&mut s, 2, 60.0);
+    assert!(suspicions(&mut s).is_empty(), "the game slides it so");
+    assert!(dist(pos(&mut s), from) > 115.0);
+    // A driver that goes on at that speed is held back, then left with a nudge.
+    drive(&mut s, 60, 60.0);
+    assert!(suspicions(&mut s).contains(&(0, "vehicle_speed")));
+    let slid = dist(pos(&mut s), from);
+    assert!(slid < 1500.0, "{slid}");
+    let stopped = pos(&mut s);
+    drive(&mut s, 10, 60.0);
+    let crept = dist(pos(&mut s), stopped);
+    assert!(crept < 60.0, "{crept}");
+}
+
+// The frame that takes a train off its rails is held to its coast already, whatever a pause before it saved up.
+#[test]
+fn the_frame_that_derails_a_train_carries_it_no_further_than_its_coast() {
+    for off in [[-600.0, 0.0, 0.0], [0.0, 600.0, 0.0], [0.0, 0.0, 420.0]] {
+        let (mut s, train, mut st) = driven_along_the_track(60.0, 4);
+        let from = s.api().vehicle(VehicleId(train)).unwrap().pos;
+        s.advance(Duration::from_secs(3));
+        st.pos = [0, 1, 2].map(|i| from[i] + off[i]);
+        st.flags = crate::protocol::VEHICLE_FLAG_DERAILED;
+        vehicle_frame_seq(&mut s, addr(1), train, 1000, st);
+        let v = s.api().vehicle(VehicleId(train)).unwrap();
+        assert!(v.train.unwrap().derailed);
+        let went = dist(v.pos, from);
+        assert!(went < 260.0, "{went} toward {off:?}");
+    }
+}
+
+// A run long over derails nothing, though no frame came since.
+#[test]
+fn a_train_that_went_fast_long_ago_does_not_derail() {
+    let (mut s, train, mut st) = driven_along_the_track(60.0, 4);
+    s.advance(Duration::from_secs(11));
+    st.flags = crate::protocol::VEHICLE_FLAG_DERAILED;
+    vehicle_frame_seq(&mut s, addr(1), train, 1000, st);
+    assert!(!s.api().vehicle(VehicleId(train)).unwrap().train.unwrap().derailed);
+}
+
+// A wreck at the station pulled along at 60 m/s with another vehicle beside it for 10 s, how far it got.
+fn wreck_beside(model: u16) -> f32 {
+    let (mut s, train, mut seq, mut st) = driven_off_its_rails(0.0, 1);
+    s.api().set_train_derailed(VehicleId(train), true).expect("derailed");
+    let from = s.api().vehicle(VehicleId(train)).unwrap().pos;
+    let beside = vehicle_of(&mut s, model, from);
+    s.api()
+        .put_player_in_vehicle(PlayerId(1), VehicleId(beside), 0)
+        .expect("driver");
+    s.tick();
+    for i in 1..=100 {
+        s.advance(Duration::from_millis(100));
+        let distance = STATION_RAIL + 6.0 * i as f32;
+        let mut other = on_rails(distance, 0);
+        (other.rail_speed, other.move_speed) = (1.2, [-1.2, 0.0, 0.0]);
+        vehicle_frame_seq(&mut s, addr(2), beside, i, other);
+        seq += 1;
+        st.pos = station_at(distance);
+        vehicle_frame_seq(&mut s, addr(1), train, seq, st);
+    }
+    dist(s.api().vehicle(VehicleId(train)).unwrap().pos, from)
+}
+
+#[test]
+fn only_a_train_on_its_rails_shoves_a_derailed_one_along() {
+    let shoved = wreck_beside(538);
+    assert!(shoved > 500.0, "{shoved}");
+    // The nudge, the burst, and what the slope the track goes down there gives it.
+    let beside_a_car = wreck_beside(411);
+    assert!(beside_a_car < 200.0, "{beside_a_car}");
+}
+
+#[test]
+fn a_train_the_gamemode_derails_at_rest_goes_nowhere() {
+    let (mut s, train, seq, mut st) = driven_off_its_rails(0.0, 1);
+    s.api().set_train_derailed(VehicleId(train), true).expect("derailed");
+    let from = s.api().vehicle(VehicleId(train)).unwrap().pos;
+    for i in 1..=100 {
+        s.advance(Duration::from_millis(100));
+        st.pos[0] -= 20.0;
+        vehicle_frame_seq(&mut s, addr(1), train, seq + i, st);
+    }
+    let went = dist(s.api().vehicle(VehicleId(train)).unwrap().pos, from);
+    assert!(went < 100.0, "{went}");
+    // Put back on its rails, it is bound by its track again.
+    s.api()
+        .set_train_derailed(VehicleId(train), false)
+        .expect("on its rails");
+    s.api()
+        .set_train_position(VehicleId(train), STATION_RAIL, Some(STATION_TRACK))
+        .expect("on its track");
+    assert_eq!(s.api().vehicle(VehicleId(train)).unwrap().pos, station_at(STATION_RAIL));
 }
 
 #[test]
@@ -1240,6 +1412,7 @@ fn only_its_driver_derails_a_train() {
         .vehicle_syncer(VehicleId(train))
         .map(|p| p.0)
         .expect("an empty train near players has a syncer");
+    speed_up(&mut s, train);
     let rail = |speed: f32, derailed: bool| {
         let mut st = on_rails(STATION_RAIL, 0);
         st.rail_speed = speed;
@@ -1277,6 +1450,7 @@ fn a_derail_the_server_refuses_frees_no_position_from_the_track() {
         .vehicle_syncer(VehicleId(train))
         .map(|p| p.0)
         .expect("an empty train near players has a syncer");
+    speed_up(&mut s, train);
     let lifted = |derailed: bool| {
         let mut st = on_rails(STATION_RAIL, 0);
         st.rail_speed = 1.2;
@@ -1319,6 +1493,7 @@ fn a_derail_the_server_refuses_frees_no_position_from_the_track() {
 
     // A derail slower than the game's is refused too, from the driver of a train that may derail.
     s.api().set_train_derailable(VehicleId(train), true).unwrap();
+    s.api().set_train_speed(VehicleId(train), 90.0).unwrap();
     vehicle_frame(&mut s, addr(1), train, on_rails(STATION_RAIL, 0));
     let mut slow = lifted(true);
     slow.rail_speed = 0.5;
@@ -1328,6 +1503,7 @@ fn a_derail_the_server_refuses_frees_no_position_from_the_track() {
 
     // A derail the server takes frees the train from its track at once.
     s.advance(Duration::from_secs(1)); // the driver's frame budget refills
+    speed_up(&mut s, train);
     vehicle_frame(&mut s, addr(1), train, fast);
     vehicle_frame(&mut s, addr(1), train, lifted(true));
     let view = s.api().vehicle(VehicleId(train)).unwrap();
@@ -1463,6 +1639,7 @@ fn a_train_kept_on_its_rails_refuses_its_drivers_derail() {
     join(&mut s, addr(2)); // id 1, an observer
     let train = train_at_station(&mut s, 537, &[addr(1), addr(2)]);
     enter(&mut s, addr(1), 1, train, 0);
+    speed_up(&mut s, train);
     let fast = |derailed: bool| {
         let mut st = on_rails(STATION_RAIL, 0);
         st.rail_speed = 1.2;
@@ -3090,20 +3267,7 @@ fn vehicle_params_reach_everyone_lock_refuses_entry_and_only_the_driver_controls
 // A vehicle of `model` at the default spawn, streamed to every join().token'd player.
 fn vehicle_at_spawn(s: &mut Session, model: u16) -> u32 {
     let pos = s.api().spawn_point().pos;
-    s.api()
-        .add_vehicle(crate::vehicles::VehicleSpec {
-            model,
-            pos,
-            heading: 0.0,
-            colors: [1, 1],
-            clockwise: true,
-            variant: None,
-            dirt: None,
-            damage_proof: false,
-        })
-        .expect("valid vehicle")
-        .0
-        .0
+    vehicle_of_at(s, model, pos)
 }
 
 // The (recipient, params) of every VehicleParams of `vid` in `sends`, by recipient.
@@ -4977,4 +5141,35 @@ fn a_newly_streamed_vehicle_carries_its_occupants() {
     sync_pos(&mut s, 3, addr(2), spawn);
     let sends = s.tick();
     assert!(occupancy(&sends).contains(&(addr(2), 0, 0, OCCUPANCY_WARP)));
+}
+
+// The way the game shows it: a train rolls into a wreck for a moment, and the wreck slides on alone.
+#[test]
+fn a_short_knock_sends_a_wreck_sliding() {
+    let (mut s, train, mut seq, mut st) = driven_off_its_rails(0.0, 1);
+    s.api().set_train_derailed(VehicleId(train), true).expect("derailed");
+    let from = s.api().vehicle(VehicleId(train)).unwrap().pos;
+    let other = vehicle_of(&mut s, 538, from);
+    s.api()
+        .put_player_in_vehicle(PlayerId(1), VehicleId(other), 0)
+        .expect("driver");
+    s.tick();
+    let mut distance = STATION_RAIL;
+    for i in 1..=40 {
+        s.advance(Duration::from_millis(100));
+        // Within reach for half a second.
+        if i <= 5 {
+            let mut frame = on_rails(STATION_RAIL + 4.0 * i as f32, 0);
+            (frame.rail_speed, frame.move_speed) = (0.8, [-0.8, 0.0, 0.0]);
+            vehicle_frame_seq(&mut s, addr(2), other, i, frame);
+        } else if i == 6 {
+            s.api().remove_vehicle(VehicleId(other)).expect("gone");
+        }
+        distance += 3.0;
+        seq += 1;
+        st.pos = station_at(distance);
+        vehicle_frame_seq(&mut s, addr(1), train, seq, st);
+    }
+    let slid = dist(s.api().vehicle(VehicleId(train)).unwrap().pos, from);
+    assert!(slid > 110.0, "{slid}");
 }

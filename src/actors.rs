@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 
 use crate::clothing::Outfit;
 use crate::footprints::{Footprint, Footprints, Kind};
+use crate::game_clock::GameClock;
 use crate::grid::Placed;
 use crate::id_hash::IdMap;
 use crate::objects::ParentPlace;
 use crate::protocol::{
     ACTOR_AIM_NONE, ACTOR_AIM_PLAYER, ACTOR_AIM_POINT, ACTOR_DEAD, ACTOR_FIRING, ACTOR_VULNERABLE, ANIM_FLAG_FREEZE,
-    ANIM_NAME_LEN, CLOTHING_SLOTS, NO_PLAYER, Outbound, resource_item_number_ok,
+    ANIM_NAME_LEN, CLOTHING_SLOTS, GAME_SPEED, MIN_GAME_SPEED, NO_PLAYER, Outbound, resource_item_number_ok,
 };
 use crate::reliable::ReliableEndpoint;
 use crate::roster::rotation_of_heading;
@@ -112,7 +113,7 @@ pub(crate) struct ActorAnim {
     pub(crate) delta: f32,
     pub(crate) flags: u8,
     pub(crate) time_ms: u32,
-    /// Set by the roster when the animation is stored.
+    /// On the actor's game clock, set when the animation is stored.
     pub(crate) started_at: Instant,
 }
 
@@ -176,6 +177,8 @@ struct HitCredit {
     count: u32,
     at: Instant,
     window: Duration,
+    // For a blow, when it came on its attacker's game clock.
+    swung: Option<Instant>,
 }
 
 impl HitCredit {
@@ -190,6 +193,8 @@ struct Actor {
     life: ActorLife,
     credits: Vec<HitCredit>,
     anim: Option<ActorAnim>,
+    // The game time of its world (ADR 0139) since `anim` started, which it plays on.
+    clock: Option<GameClock>,
     // Told apart from `rev`: a client restarts the animation only when this one changes.
     anim_rev: u32,
     // A holder of an older one is shown the actor again.
@@ -219,6 +224,7 @@ impl Actors {
             life: ActorLife::default(),
             credits: Vec::new(),
             anim: None,
+            clock: None,
             anim_rev: 0,
             rev: 1,
         });
@@ -318,6 +324,8 @@ impl Actors {
             // A new animation revision: a viewer that gets the death and the respawn in one frame restarts it too.
             if let Some(anim) = &mut actor.anim {
                 anim.started_at = now;
+                let speed = actor.clock.map_or(GAME_SPEED, |c| c.speed().slowest);
+                actor.clock = Some(GameClock::at_speed(speed, now));
                 actor.anim_rev = actor.anim_rev.wrapping_add(1);
             }
         }
@@ -354,7 +362,50 @@ impl Actors {
                     count: 1,
                     at: now,
                     window,
+                    swung: None,
                 });
+                true
+            }
+        }
+    }
+
+    /// Takes one blow at actor `id` at `swung` on its attacker's game clock, at most one in `interval` of that clock
+    /// whatever speeds it runs at. False for no such actor, too soon, or a full book.
+    pub(crate) fn take_blow(
+        &mut self,
+        id: u32,
+        key: HitCreditKey,
+        interval: Duration,
+        swung: Instant,
+        now: Instant,
+    ) -> bool {
+        let Some(actor) = self.items.iter_mut().find(|a| a.id == id) else {
+            return false;
+        };
+        actor.credits.retain(|c| c.live(now));
+        let credit = HitCredit {
+            key,
+            count: 1,
+            at: now,
+            // The longest `interval` may last on the server's clock.
+            window: interval.div_f32(MIN_GAME_SPEED),
+            swung: Some(swung),
+        };
+        let full = actor.credits.len() >= ACTOR_HIT_CREDITS;
+        match actor.credits.iter_mut().find(|c| c.key == key) {
+            Some(c)
+                if c.swung
+                    .is_some_and(|last| swung.saturating_duration_since(last) <= interval) =>
+            {
+                false
+            }
+            Some(c) => {
+                *c = credit;
+                true
+            }
+            None if full => false,
+            None => {
+                actor.credits.push(credit);
                 true
             }
         }
@@ -372,10 +423,7 @@ impl Actors {
 
     /// The animation still playing at `now`.
     pub(crate) fn anim(&self, id: u32, now: Instant) -> Option<Option<ActorAnim>> {
-        self.items
-            .iter()
-            .find(|a| a.id == id)
-            .map(|a| a.anim.filter(|anim| !anim.expired(now)))
+        self.items.iter().find(|a| a.id == id).map(|a| a.playing(now))
     }
 
     /// Changes actor `id` under a new revision. False for no such actor.
@@ -432,12 +480,16 @@ impl Actors {
         }
     }
 
-    /// Sets or clears the animation of actor `id`. False for no such actor.
-    pub(crate) fn set_anim(&mut self, id: u32, anim: Option<ActorAnim>) -> bool {
+    /// Sets or clears the animation of actor `id`, which starts now. False for no such actor.
+    pub(crate) fn set_anim(&mut self, id: u32, anim: Option<ActorAnim>, now: Instant) -> bool {
         let Some(actor) = self.items.iter_mut().find(|a| a.id == id) else {
             return false;
         };
-        actor.set_anim(anim);
+        actor.set_anim(anim.map(|anim| ActorAnim {
+            started_at: now,
+            ..anim
+        }));
+        actor.clock = anim.map(|_| GameClock::new(now));
         true
     }
 
@@ -451,11 +503,20 @@ impl Actors {
         Some(had)
     }
 
+    /// Runs each animation at the game speed `speed_of` gives for the vehicle its actor sits in, or for the actor's scope.
+    pub(crate) fn run_anims(&mut self, speed_of: impl Fn(Option<u32>, WorldScope) -> f32, now: Instant) {
+        for actor in &mut self.items {
+            if let Some(clock) = &mut actor.clock {
+                clock.set(speed_of(actor.spec.seat.map(|s| s.vehicle), actor.spec.scope), now);
+            }
+        }
+    }
+
     /// Drops the timed animations that ended by `now` under a new revision: a viewer that started one late, after a
     /// delayed show, is shown the actor without it.
     pub(crate) fn expire_anims(&mut self, now: Instant) {
         for actor in &mut self.items {
-            if actor.anim.is_some_and(|anim| anim.expired(now)) {
+            if actor.anim.is_some() && actor.playing(now).is_none() {
                 actor.set_anim(None);
             }
         }
@@ -657,14 +718,20 @@ impl Actor {
         self.rev = self.rev.wrapping_add(1);
     }
 
+    // `now` on the clock the animation plays by.
+    fn anim_time(&self, now: Instant) -> Instant {
+        self.clock.map_or(now, |c| c.least(now))
+    }
+
     fn playing(&self, now: Instant) -> Option<ActorAnim> {
-        self.anim.filter(|anim| !anim.expired(now))
+        self.anim.filter(|anim| !anim.expired(self.anim_time(now)))
     }
 
     fn show(&self, event_id: u32, now: Instant) -> Outbound {
         let anim = self.playing(now);
         let elapsed_ms = anim.map_or(0, |a| {
-            now.duration_since(a.started_at).as_millis().min(u128::from(u32::MAX)) as u32
+            let played = self.anim_time(now).saturating_duration_since(a.started_at);
+            played.as_millis().min(u128::from(u32::MAX)) as u32
         });
         Outbound::ActorState {
             event_id,
@@ -826,13 +893,36 @@ mod tests {
             time_ms: 1000,
             started_at: start,
         };
-        assert!(actors.set_anim(id, Some(anim)));
+        assert!(actors.set_anim(id, Some(anim), start));
         let later = start + Duration::from_millis(1000);
         assert!(actors.anim(id, start).unwrap().is_some());
         assert!(actors.anim(id, later).unwrap().is_none());
         anim.flags = ANIM_FLAG_FREEZE;
-        assert!(actors.set_anim(id, Some(anim)));
+        assert!(actors.set_anim(id, Some(anim), start));
         assert!(actors.anim(id, later).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_animation_plays_at_the_game_speed_of_its_world() {
+        let mut actors = Actors::default();
+        let id = actors.add(spec(0.0)).unwrap();
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let anim = ActorAnim {
+            lib: [0; ANIM_NAME_LEN],
+            name: [0; ANIM_NAME_LEN],
+            delta: 4.0,
+            flags: 0,
+            time_ms: 1000,
+            started_at: start,
+        };
+        actors.set_anim(id, Some(anim), start);
+        actors.run_anims(|_, _| 0.5, start);
+        assert!(actors.anim(id, after(1900)).unwrap().is_some(), "half speed");
+        // 500 ms played by then, the rest at twice the speed.
+        actors.run_anims(|_, _| 2.0, after(1000));
+        assert!(actors.anim(id, after(1200)).unwrap().is_some());
+        assert!(actors.anim(id, after(1250)).unwrap().is_none());
     }
 
     #[test]
@@ -849,13 +939,14 @@ mod tests {
             time_ms: 1000,
             started_at: start,
         };
-        actors.set_anim(timed, Some(anim));
+        actors.set_anim(timed, Some(anim), start);
         actors.set_anim(
             frozen,
             Some(ActorAnim {
                 flags: ANIM_FLAG_FREEZE,
                 ..anim
             }),
+            start,
         );
         let rev = |actors: &Actors, id: u32| actors.items.iter().find(|a| a.id == id).map(|a| (a.rev, a.anim_rev));
         let before = (rev(&actors, timed), rev(&actors, frozen));

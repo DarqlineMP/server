@@ -1,8 +1,7 @@
 # Resources ship models as glTF files the server compiles and numbers, and clients load them on demand
 
-Status: Accepted (2026-11-30); revised 2026-12-11: numbers and loading at scale, compiled images, budgets, reload and
-levels of detail for every kind of resource model; MikkTSpace tangents without quadratic time. Vehicle and ped models
-add their own rules in [ADR 0079](0079-resource-vehicles.md) and [ADR 0080](0080-resource-peds.md).
+Status: Accepted (2026-11-30); revised 2026-12-29: a client tries a failed load again. Vehicle and ped models add their
+own rules in [ADR 0079](0079-resource-vehicles.md) and [ADR 0080](0080-resource-peds.md).
 
 ## Context
 
@@ -163,6 +162,10 @@ Further facts shaped the design:
   detail change only how a model looks. A client that could not load an object model does not create its objects: it
   does not draw them and does not collide with them. A client refuses a model whose model file or image file it cannot
   build or that breaks a rule.
+- **A failed load is not final.** A full disk or a file another program holds passes, and a player should not have to
+  rejoin for it. A client tries a model that failed to load again, at growing intervals, while an entity of it is shown;
+  only a model or image file that breaks a rule waits for a reload. Until a try succeeds, a vehicle or a ped keeps
+  showing its base, so a try that fails again changes nothing on the screen.
 
 ## Consequences
 

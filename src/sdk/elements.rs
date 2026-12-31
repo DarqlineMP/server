@@ -6,16 +6,18 @@ use std::collections::HashSet;
 use crate::colshapes::{ColshapeForm, MAX_POLYGON_POINTS};
 use crate::ids::{
     BlipId, BuildingRemovalId, CheckpointId, ColshapeId, GangZoneId, LabelId, MarkerId, PlayerId, SeaLevelId,
-    VehicleId, WorldGravityId, WorldMarkerId,
+    TrafficLightsId, VehicleId, WorldCeilingsId, WorldGameSpeedId, WorldGravityId, WorldMarkerId, WorldPropertiesId,
 };
 use crate::object_models::is_object_model;
 use crate::protocol::{
-    ATTACH_NONE, ATTACH_PLAYER, ATTACH_VEHICLE, HUD_COLOR_THEME, LABEL_TEXT_LEN, MARKER_TEXT_LEN, MAX_BLIP_SIZE,
-    MIN_BLIP_SIZE, UI_COLOR_MAX, blip_ok, building_removal_ok, checkpoint_ok, gang_zone_ok, gravity_ok, label_ok,
-    marker_ok, sea_level_ok, world_marker_ok,
+    ATTACH_NONE, ATTACH_PLAYER, ATTACH_VEHICLE, Ceilings, HUD_COLOR_THEME, LABEL_TEXT_LEN, MARKER_TEXT_LEN,
+    MAX_BLIP_SIZE, MIN_BLIP_SIZE, TrafficLight, TrafficLights, UI_COLOR_MAX, WORLD_PROPERTIES, blip_ok,
+    building_removal_ok, ceilings_ok, checkpoint_ok, game_speed_ok, gang_zone_ok, gravity_ok, label_ok, marker_ok,
+    sea_level_ok, world_marker_ok,
 };
 use crate::protocol::{gang_zone_area_ok, pos_in_world};
 use crate::send::Send;
+use crate::traffic_lights::{self, TrafficLightsView};
 use crate::world_elements::{
     Attach, BlipSpec, BuildingRemovalSpec, CheckpointSpec, GangZoneSpec, LabelSpec, MarkerSpec, WorldMarkerSpec,
 };
@@ -118,6 +120,44 @@ pub struct SeaLevelParams {
 pub struct WorldGravityParams {
     pub gravity: f32,
     pub scope: WorldScope,
+}
+
+/// World properties to set: the `WORLD_PROPERTY_*` bits on in `scope`, every other one off (ADR 0137).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorldPropertiesParams {
+    pub properties: u8,
+    pub scope: WorldScope,
+}
+
+/// Flight ceilings to set for `scope`, each None for the game's own (ADR 0138).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorldCeilingsParams {
+    pub ceilings: Ceilings,
+    pub scope: WorldScope,
+}
+
+const CEILINGS_RANGE: &str = "a ceiling is 0 to 3000 m";
+
+/// A game speed to set: how fast everything in `scope` runs (ADR 0139).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorldGameSpeedParams {
+    pub speed: f32,
+    pub scope: WorldScope,
+}
+
+const GAME_SPEED_RANGE: &str = "a game speed is 0.1 to 3";
+
+/// How the traffic lights of a world scope are to work (ADR 0142).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrafficLightsSetting {
+    /// The server's cycle.
+    Cycle,
+    /// The lights the server's cycle shows at the moment of the call, kept, those of pedestrians too.
+    Stopped,
+    Fixed {
+        north_south: TrafficLight,
+        east_west: TrafficLight,
+    },
 }
 
 /// A checkpoint of one player to create. `kind` is a `CHECKPOINT_*`; `next` is where a race checkpoint points.
@@ -566,6 +606,182 @@ impl ServerApi<'_> {
     /// The scope a world gravity was set for, None once it is reset.
     pub fn world_gravity_scope(&self, id: WorldGravityId) -> Option<WorldScope> {
         self.roster.world_gravity_scope(id.0)
+    }
+
+    /// Sets the special properties of the scope (`WORLD_PROPERTY_*` bits, the rest off) until these are reset; later ones
+    /// set for the same scope take over while they exist.
+    pub fn set_world_properties(
+        &mut self,
+        params: WorldPropertiesParams,
+    ) -> Result<(WorldPropertiesId, Vec<Send>), ApiError> {
+        let (id, sends) = self
+            .roster
+            .add_world_properties(params.properties & WORLD_PROPERTIES, params.scope)
+            .ok_or(ApiError::TooManyWorldProperties)?;
+        Ok((WorldPropertiesId(id), sends))
+    }
+
+    /// Gives world properties `id` a new set, which applies as the latest set for their scope (ADR 0092: a resource's new
+    /// value replaces its own).
+    pub fn replace_world_properties(&mut self, id: WorldPropertiesId, properties: u8) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .replace_world_properties(id.0, properties & WORLD_PROPERTIES)
+            .ok_or(ApiError::WorldPropertiesNotFound(id))
+    }
+
+    pub fn reset_world_properties(&mut self, id: WorldPropertiesId) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .remove_world_properties(id.0)
+            .ok_or(ApiError::WorldPropertiesNotFound(id))
+    }
+
+    /// The special properties on in a world scope, `WORLD_PROPERTY_*` bits.
+    pub fn world_properties(&self, scope: WorldScope) -> u8 {
+        self.roster.world_properties(scope)
+    }
+
+    /// The scope world properties were set for, None once they are reset.
+    pub fn world_properties_scope(&self, id: WorldPropertiesId) -> Option<WorldScope> {
+        self.roster.world_properties_scope(id.0)
+    }
+
+    /// Sets how high jetpacks and aircraft fly in the scope until these are reset; later ones set for the same scope
+    /// take over whole while they exist.
+    pub fn set_world_ceilings(
+        &mut self,
+        params: WorldCeilingsParams,
+    ) -> Result<(WorldCeilingsId, Vec<Send>), ApiError> {
+        if !ceilings_ok(&params.ceilings) {
+            return Err(ApiError::InvalidPrimitive(CEILINGS_RANGE));
+        }
+        let (id, sends) = self
+            .roster
+            .add_world_ceilings(params.ceilings, params.scope)
+            .ok_or(ApiError::TooManyWorldCeilings)?;
+        Ok((WorldCeilingsId(id), sends))
+    }
+
+    /// Gives world ceilings `id` new values, which apply as the latest set for their scope (ADR 0092: a resource's new
+    /// value replaces its own).
+    pub fn replace_world_ceilings(&mut self, id: WorldCeilingsId, ceilings: Ceilings) -> Result<Vec<Send>, ApiError> {
+        if !ceilings_ok(&ceilings) {
+            return Err(ApiError::InvalidPrimitive(CEILINGS_RANGE));
+        }
+        self.roster
+            .replace_world_ceilings(id.0, ceilings)
+            .ok_or(ApiError::WorldCeilingsNotFound(id))
+    }
+
+    pub fn reset_world_ceilings(&mut self, id: WorldCeilingsId) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .remove_world_ceilings(id.0)
+            .ok_or(ApiError::WorldCeilingsNotFound(id))
+    }
+
+    /// The flight ceilings of a world scope.
+    pub fn world_ceilings(&self, scope: WorldScope) -> Ceilings {
+        self.roster.world_ceilings(scope)
+    }
+
+    /// The scope world ceilings were set for, None once they are reset.
+    pub fn world_ceilings_scope(&self, id: WorldCeilingsId) -> Option<WorldScope> {
+        self.roster.world_ceilings_scope(id.0)
+    }
+
+    /// Sets how fast the game runs in the scope (`GAME_SPEED` is the game's own, `MIN_GAME_SPEED` to `MAX_GAME_SPEED`)
+    /// for everything the game plays there, until this one is reset; a later one set for the same scope takes over while
+    /// it exists. What the server times (object moves, the world clock, timers) stays in real time.
+    pub fn set_world_game_speed(
+        &mut self,
+        params: WorldGameSpeedParams,
+    ) -> Result<(WorldGameSpeedId, Vec<Send>), ApiError> {
+        if !game_speed_ok(params.speed) {
+            return Err(ApiError::InvalidPrimitive(GAME_SPEED_RANGE));
+        }
+        let (id, sends) = self
+            .roster
+            .add_world_game_speed(params.speed, params.scope)
+            .ok_or(ApiError::TooManyWorldGameSpeeds)?;
+        Ok((WorldGameSpeedId(id), sends))
+    }
+
+    /// Gives world game speed `id` a new value, which applies as the latest set for its scope (ADR 0092: a resource's new
+    /// value replaces its own).
+    pub fn replace_world_game_speed(&mut self, id: WorldGameSpeedId, speed: f32) -> Result<Vec<Send>, ApiError> {
+        if !game_speed_ok(speed) {
+            return Err(ApiError::InvalidPrimitive(GAME_SPEED_RANGE));
+        }
+        self.roster
+            .replace_world_game_speed(id.0, speed)
+            .ok_or(ApiError::WorldGameSpeedNotFound(id))
+    }
+
+    pub fn reset_world_game_speed(&mut self, id: WorldGameSpeedId) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .remove_world_game_speed(id.0)
+            .ok_or(ApiError::WorldGameSpeedNotFound(id))
+    }
+
+    /// The game speed of a world scope, None for the game's own.
+    pub fn world_game_speed(&self, scope: WorldScope) -> Option<f32> {
+        self.roster.world_game_speed(scope)
+    }
+
+    /// The scope a world game speed was set for, None once it is reset.
+    pub fn world_game_speed_scope(&self, id: WorldGameSpeedId) -> Option<WorldScope> {
+        self.roster.world_game_speed_scope(id.0)
+    }
+
+    fn traffic_lights_of(&self, setting: TrafficLightsSetting) -> TrafficLights {
+        match setting {
+            TrafficLightsSetting::Cycle => TrafficLights::Cycle,
+            TrafficLightsSetting::Stopped => self.roster.stopped_traffic_lights(),
+            TrafficLightsSetting::Fixed { north_south, east_west } => traffic_lights::fixed(north_south, east_west),
+        }
+    }
+
+    /// Sets how the traffic lights of `scope` work until this setting is reset; a later one made for the same scope
+    /// takes over while it exists. Without any the lights run the server's cycle.
+    pub fn set_traffic_lights(
+        &mut self,
+        setting: TrafficLightsSetting,
+        scope: WorldScope,
+    ) -> Result<(TrafficLightsId, Vec<Send>), ApiError> {
+        let lights = self.traffic_lights_of(setting);
+        let (id, sends) = self
+            .roster
+            .add_traffic_lights(lights, scope)
+            .ok_or(ApiError::TooManyTrafficLights)?;
+        Ok((TrafficLightsId(id), sends))
+    }
+
+    /// Gives setting `id` new lights, which apply as the latest set for its scope (ADR 0092: a resource's new value
+    /// replaces its own).
+    pub fn replace_traffic_lights(
+        &mut self,
+        id: TrafficLightsId,
+        setting: TrafficLightsSetting,
+    ) -> Result<Vec<Send>, ApiError> {
+        let lights = self.traffic_lights_of(setting);
+        self.roster
+            .replace_traffic_lights(id.0, lights)
+            .ok_or(ApiError::TrafficLightsNotFound(id))
+    }
+
+    pub fn reset_traffic_lights(&mut self, id: TrafficLightsId) -> Result<Vec<Send>, ApiError> {
+        self.roster
+            .remove_traffic_lights(id.0)
+            .ok_or(ApiError::TrafficLightsNotFound(id))
+    }
+
+    /// What the traffic lights of a world scope show at this step.
+    pub fn traffic_lights(&self, scope: WorldScope) -> TrafficLightsView {
+        self.roster.traffic_lights_view(scope)
+    }
+
+    /// The scope traffic lights were set for, None once they are reset.
+    pub fn traffic_lights_scope(&self, id: TrafficLightsId) -> Option<WorldScope> {
+        self.roster.traffic_lights_scope(id.0)
     }
 
     pub fn remove_building_removal(&mut self, id: BuildingRemovalId) -> Result<Vec<Send>, ApiError> {

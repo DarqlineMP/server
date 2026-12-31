@@ -90,6 +90,7 @@ fn an_effect_is_played_by_distance_and_scope_and_hidden_on_removal() {
         scope: WorldScope {
             virtual_world: 0,
             interior: 3,
+            instance: 0,
         },
         ..effect(at)
     };

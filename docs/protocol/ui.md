@@ -428,7 +428,8 @@ Example: [`ui_theme.bin`](../fixtures/protocol/ui_theme.bin).
 
 Server → Client, reliable event lane, critical: the default keys of the platform actions, server-wide
 ([ADR 0037](../adr/0037-key-binding-layers.md)). Sent to every connection on a change, and to a new connection on
-joining if they are not the stock keys. The client starts every new connection with the stock keys `K`, `L`, `G`.
+joining if they are not the stock keys, before the declared actions. The client starts every new connection with the
+stock keys: `K`, `L`, `G`, LeftAlt, Tab, `Z`.
 
 ```
 [u8  packet_id = 0x62]
@@ -436,15 +437,21 @@ joining if they are not the stock keys. The client starts every new connection w
 [u8  engine]     // key code (see ActionDeclare), 0 = the action is off
 [u8  lights]
 [u8  passenger]
+[u8  show_hud]       // show the HUD stats
+[u8  player_list]    // held
+[u8  radar_zoom_out]
 ```
 
-Total: 8 bytes. An action that is off does not fire, even for a player who chose their own key for it. The client
+Total: 11 bytes. An action that is off does not fire, even for a player who chose their own key for it. The client
 rejects a code not in the key list.
 
 The server refuses (`dlmp.set_platform_action_key` returns `nil, err`) a core key, a stock key of the game's controls,
 the stock key of another platform action, another platform action's current key and the default key of a declared
-action. The stock keys `K`, `L`, `G` stay reserved for their actions even while those are moved or off, so moving an
-action back to its stock key is always allowed. Setting the current value again succeeds and sends nothing.
+action. The stock key of an action that is moved or off can become the default key of a declared action, but only of
+the resource that moved the action or turned it off. The platform action returns to its stock key only after that
+declared action is withdrawn: `dlmp.reset_platform_action_key` returns `nil, err` until then, and a resource that stops
+sends [ActionRemove](#actionremove-0x64) before PlatformKeys. A key held down while it changes owner is not a press for
+its new owner. Setting the current value again succeeds and sends nothing.
 
 Example: [`platform_keys.bin`](../fixtures/protocol/platform_keys.bin).
 
@@ -488,11 +495,14 @@ Esc cannot be bound. A server declares at most 64 actions.
 
 The client rejects a packet with a code not in the list, invalid `default_mods`, a name outside its alphabet or a
 control character in the description. The server refuses (`dlmp.register_action` returns `nil, err`) a name in use and,
-without modifiers, a core key (`T`, `Y`, `B`, `O`, CapsLock, Tab, F1, F2, F5, F7, F8, F11, F12, Backspace), a stock key of the game's controls
+without modifiers, a core key (`T`, `Y`, `B`, `O`, CapsLock, F1, F2, F5, F7, F8, F11, F12, Backspace), a stock key of the game's controls
 (`Q`, `W`, `E`, `R`, `A`, `S`, `D`, `F`, `G`, `H`, `Z`, `X`, `C`, `V`, `N`, `M`, `1`, `2`, `3`, Enter, Space, LeftShift,
-LeftCtrl, LeftAlt, the arrow keys, MouseLeft, MouseRight, MouseMiddle) or a platform action's stock or current key (`K`, `L`, `G` by default); it also
-refuses the same key and modifiers as another action's default. The client does not assign a default key that is taken
-on that client (the player rebound a control to it): the action stays without a key until the player chooses one.
+LeftCtrl, LeftAlt, the arrow keys, MouseLeft, MouseRight, MouseMiddle) or a platform action's stock or current key, except
+a stock key that the same resource freed ([PlatformKeys](#platformkeys-0x62)); it also refuses the same key and modifiers
+as another action's default. The client does not assign a default key that is taken on that client (the player rebound a
+control to it): the action stays without a key until the player chooses one. The control that the game itself has on a
+platform action's stock key with a QWERTY keyboard does not count as taking it: both react to the key, as they do for the
+platform action.
 
 Example: [`action_declare.bin`](../fixtures/protocol/action_declare.bin).
 

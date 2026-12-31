@@ -408,6 +408,7 @@ fn spawn_and_teleport_decode_reject_an_area_out_of_range() {
                 heading: 0.0,
                 area,
                 ground: false,
+                camera_behind: false,
             },
         ] {
             assert_eq!(Outbound::decode(&p.encode()), None, "{p:?}");
@@ -681,6 +682,54 @@ fn extinguish_fire_rejects_a_radius_out_of_range_and_a_point_outside_the_world()
 }
 
 #[test]
+fn world_properties_reject_an_unknown_bit() {
+    let all = Outbound::WorldProperties {
+        event_id: 1,
+        properties: WORLD_PROPERTIES,
+    };
+    let mut bytes = all.encode();
+    assert_eq!(Outbound::decode(&bytes), Some(all));
+    bytes[5] = WORLD_PROPERTIES + 1;
+    assert_eq!(Outbound::decode(&bytes), None);
+}
+
+#[test]
+fn world_ceilings_reject_a_height_out_of_range_and_an_unknown_bit() {
+    let pkt = |jetpack, aircraft| Outbound::WorldCeilings {
+        event_id: 1,
+        ceilings: Ceilings { jetpack, aircraft },
+    };
+    for ok in [pkt(None, None), pkt(Some(0.0), None), pkt(None, Some(MAX_CEILING))] {
+        assert_eq!(Outbound::decode(&ok.encode()), Some(ok));
+    }
+    for bad in [-1.0, MAX_CEILING + 1.0, f32::NAN] {
+        assert_eq!(Outbound::decode(&pkt(Some(bad), None).encode()), None);
+        assert_eq!(Outbound::decode(&pkt(None, Some(bad)).encode()), None);
+    }
+    let mut bytes = pkt(None, None).encode();
+    bytes[5] = 1 << 2;
+    assert_eq!(Outbound::decode(&bytes), None);
+}
+
+#[test]
+fn a_world_game_speed_out_of_range_is_rejected() {
+    let pkt = |speed| Outbound::WorldGameSpeed { event_id: 1, speed };
+    for ok in [MIN_GAME_SPEED, 1.0, MAX_GAME_SPEED] {
+        assert_eq!(Outbound::decode(&pkt(ok).encode()), Some(pkt(ok)));
+    }
+    for bad in [
+        0.0,
+        -1.0,
+        MIN_GAME_SPEED - 0.01,
+        MAX_GAME_SPEED + 0.01,
+        f32::NAN,
+        f32::INFINITY,
+    ] {
+        assert_eq!(Outbound::decode(&pkt(bad).encode()), None, "{bad}");
+    }
+}
+
+#[test]
 fn stealth_kill_request_roundtrips() {
     let pkt = Inbound::StealthKillRequest {
         event_id: 7,
@@ -891,6 +940,7 @@ fn outbound_roundtrips() {
                 damage_group: 7,
                 gravity: 0.004,
                 damage_proof: 3,
+                ghost: 5,
             },
             relation: Relation { rev: 9, teammate: true },
         },
@@ -1024,6 +1074,15 @@ fn outbound_roundtrips() {
         Outbound::SetHeadless {
             event_id: 13,
             headless: true,
+        },
+        Outbound::SetGhost {
+            event_id: 13,
+            ghost: GHOST_EVERYONE,
+        },
+        Outbound::VehicleGhost {
+            event_id: 13,
+            vehicle_id: 7,
+            ghost: None,
         },
         Outbound::SetDamageProof {
             event_id: 13,
@@ -1357,8 +1416,9 @@ fn action_packets_decode_strictly() {
 
     let mut keys = vec![PKT_PLATFORM_KEYS];
     keys.extend_from_slice(&[0; 4]);
-    keys.extend_from_slice(&[b'K', 0, b'G']);
+    keys.extend_from_slice(&[b'K', 0, b'G', 0, 0x09, b'J']);
     assert!(Outbound::decode(&keys).is_some());
+    assert!(Outbound::decode(&keys[..10]).is_none(), "short");
     keys[5] = 0x1B; // Esc is nobody's to bind
     assert!(Outbound::decode(&keys).is_none());
 }
@@ -2974,6 +3034,28 @@ fn a_shown_extra_is_one_of_six_or_none() {
 }
 
 #[test]
+fn a_vehicle_gravity_past_the_strongest_or_beside_the_worlds_drops_the_packet() {
+    let packet = |set: u8, gravity: [f32; 3]| {
+        let mut bytes = Outbound::VehicleGravity {
+            event_id: 42,
+            vehicle_id: 7,
+            gravity: Some(gravity),
+        }
+        .encode();
+        bytes[9] = set;
+        Outbound::decode(&bytes)
+    };
+    assert!(packet(1, [0.0, 0.0, MAX_GRAVITY]).is_some());
+    assert!(packet(1, [MAX_GRAVITY / 3f32.sqrt(); 3]).is_some());
+    assert_eq!(packet(1, [0.08, 0.0, 0.08]), None);
+    assert_eq!(packet(1, [0.100005, 0.0, 0.0]), None);
+    assert_eq!(packet(1, [f32::NAN, 0.0, 0.0]), None);
+    assert!(packet(0, [0.0; 3]).is_some());
+    assert_eq!(packet(0, [0.0, 0.008, 0.0]), None);
+    assert_eq!(packet(2, [0.0, 0.008, 0.0]), None);
+}
+
+#[test]
 fn a_dirt_level_past_the_dirtiest_drops_the_packet() {
     for name in ["vehicle_sync", "vehicle_dirt"] {
         let fixture = format!("{}/docs/fixtures/protocol/{name}.bin", env!("CARGO_MANIFEST_DIR"));
@@ -3167,4 +3249,26 @@ fn a_colshape_shape_carries_a_polygons_points_in_parts_and_nothing_else_does() {
     let mut short = shape(COLSHAPE_POLYGON, floor, roof, 3, 0, vec![[0.0; 2]; 3]).encode();
     short.pop();
     assert_eq!(Outbound::decode(&short), None, "a point cut short");
+}
+
+#[test]
+fn traffic_lights_reject_unknown_codes_half_a_cycle_and_a_phase_past_the_cycle() {
+    let good = Outbound::TrafficLights {
+        event_id: 1,
+        lights: TrafficLights::Cycle,
+        phase_ms: TRAFFIC_CYCLE_MS - 1,
+    }
+    .encode();
+    assert!(Outbound::decode(&good).is_some());
+    let with = |at: usize, value: &[u8]| {
+        let mut bytes = good.clone();
+        bytes[at..at + value.len()].copy_from_slice(value);
+        Outbound::decode(&bytes)
+    };
+    assert!(with(5, &[2, 2, 2]).is_some());
+    assert_eq!(with(5, &[6, 6, 6]), None, "an unknown code");
+    assert_eq!(with(5, &[2, 2, 1]), None, "no pedestrian light is yellow");
+    assert_eq!(with(5, &[2]), None, "one way fixed, the other on the cycle");
+    assert_eq!(with(5, &[2, 2]), None, "the ways fixed, the pedestrians on the cycle");
+    assert_eq!(with(8, &TRAFFIC_CYCLE_MS.to_le_bytes()), None);
 }

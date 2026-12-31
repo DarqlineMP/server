@@ -593,6 +593,11 @@ impl Registries {
             .collect()
     }
 
+    /// Whether a resource other than `id` holds the key of `action`.
+    pub(crate) fn platform_key_held_by_other(&self, id: ResourceId, action: PlatformAction) -> bool {
+        self.owned_platform_keys.iter().any(|(r, a)| *r != id && *a == action)
+    }
+
     /// Whether the resource holds anything server-owned (entities, the UI theme) that a stop must undo.
     pub(crate) fn owns_entities(&self, id: ResourceId) -> bool {
         self.owned.holds_any(id)

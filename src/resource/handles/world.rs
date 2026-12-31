@@ -147,7 +147,7 @@ impl UserData for LuaObject {
                 None => (Value::Nil, format!("object {} not found", this.id.0)).into_lua_multi(lua),
             }
         });
-        methods.add_method("set_broken", |lua, this, on: bool| {
+        methods.add_method("set_broken", |lua, this, args::Flag(on): args::Flag| {
             actions::act(lua, &this.ctx, |api| api.set_object_broken(this.id, on).map(|(_, v)| v))
         });
         methods.add_method("has_collision", |lua, this, ()| {
@@ -156,7 +156,7 @@ impl UserData for LuaObject {
                 None => (Value::Nil, format!("object {} not found", this.id.0)).into_lua_multi(lua),
             }
         });
-        methods.add_method("set_collision", |lua, this, on: bool| {
+        methods.add_method("set_collision", |lua, this, args::Flag(on): args::Flag| {
             actions::act(lua, &this.ctx, |api| {
                 api.set_object_collision(this.id, on).map(|(_, v)| v)
             })
@@ -435,7 +435,7 @@ impl UserData for LuaActor {
                 None => (Value::Nil, format!("actor {} not found", this.id.0)).into_lua_multi(lua),
             }
         });
-        methods.add_method("set_vulnerable", |lua, this, vulnerable: bool| {
+        methods.add_method("set_vulnerable", |lua, this, args::Flag(vulnerable): args::Flag| {
             actions::act(lua, &this.ctx, |api| api.set_actor_vulnerable(this.id, vulnerable))
         });
         methods.add_method("is_firing", |lua, this, ()| {
@@ -444,7 +444,7 @@ impl UserData for LuaActor {
                 None => (Value::Nil, format!("actor {} not found", this.id.0)).into_lua_multi(lua),
             }
         });
-        methods.add_method("set_firing", |lua, this, firing: bool| {
+        methods.add_method("set_firing", |lua, this, args::Flag(firing): args::Flag| {
             actions::act(lua, &this.ctx, |api| api.set_actor_firing(this.id, firing))
         });
         methods.add_method("weapon", |lua, this, ()| {
@@ -794,7 +794,7 @@ impl UserData for LuaWorldWeapon {
                 None => this.gone(lua),
             }
         });
-        methods.add_method("set_firing", |lua, this, firing: bool| {
+        methods.add_method("set_firing", |lua, this, args::Flag(firing): args::Flag| {
             actions::act(lua, &this.ctx, |api| api.set_world_weapon_firing(this.id, firing))
         });
         methods.add_method("is_firing", |lua, this, ()| {

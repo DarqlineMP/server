@@ -221,11 +221,14 @@ impl UserData for LuaAuthRequest {
             _ => Ok(Value::Nil),
         });
         // `reply(ok, fields)`: whether the request was taken and up to 8 strings for the page.
-        methods.add_method("reply", |lua, this, (ok, fields): (bool, Option<Vec<String>>)| {
-            let fields = fields.unwrap_or_default();
-            actions::act(lua, &this.ctx, |api| {
-                api.reply_auth_request(this.id, this.token, this.request_id, ok, fields)
-            })
-        });
+        methods.add_method(
+            "reply",
+            |lua, this, (crate::resource::args::Flag(ok), fields): (crate::resource::args::Flag, Option<Vec<String>>)| {
+                let fields = fields.unwrap_or_default();
+                actions::act(lua, &this.ctx, |api| {
+                    api.reply_auth_request(this.id, this.token, this.request_id, ok, fields)
+                })
+            },
+        );
     }
 }

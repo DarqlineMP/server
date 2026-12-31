@@ -634,7 +634,7 @@ fn a_newcomer_gets_the_declared_actions_and_only_changed_platform_keys() {
         .set_platform_action_key(PlatformAction::Engine, Some(b'J'))
         .expect("free");
     assert!(moved.iter().any(|send| send.to == vec![addr(1)]
-        && matches!(send.packet, Outbound::PlatformKeys { keys, .. } if keys == *b"JLG")));
+        && matches!(send.packet, Outbound::PlatformKeys { keys, .. } if keys == [b'J', b'L', b'G', 0xA4, 0x09, b'Z'])));
 
     let sends = s.client_hello(
         &crate::session::Hello {
@@ -651,7 +651,33 @@ fn a_newcomer_gets_the_declared_actions_and_only_changed_platform_keys() {
 }
 
 #[test]
-fn a_stock_platform_key_stays_free_for_its_action_to_return() {
+fn a_newcomer_hears_that_a_key_is_free_before_the_action_that_took_it() {
+    use crate::sdk::PlatformAction;
+    let mut s = session();
+    s.api()
+        .set_platform_action_key(PlatformAction::ShowHud, None)
+        .expect("off");
+    s.api()
+        .register_action("menu", "Menu", Some(crate::input_actions::Chord::plain(0xA4)))
+        .expect("freed");
+    let sends = s.client_hello(
+        &crate::session::Hello {
+            version: PROTOCOL_VERSION,
+            name: nm_at(addr(1)),
+            binding: crate::test_support::TEST_BINDING,
+            password_proof: [0; 32],
+            credential: crate::protocol::HelloCredential::NONE,
+        },
+        addr(1),
+    );
+    let at = |wanted: fn(&Outbound) -> bool| sends.iter().position(|send| wanted(&send.packet)).expect("sent");
+    let freed = at(|p| matches!(p, Outbound::PlatformKeys { keys, .. } if *keys == [b'K', b'L', b'G', 0, 0x09, b'Z']));
+    let taken = at(|p| matches!(p, Outbound::ActionDeclare { default_key: 0xA4, .. }));
+    assert!(freed < taken);
+}
+
+#[test]
+fn a_freed_stock_key_goes_to_one_action_at_a_time() {
     use crate::sdk::PlatformAction;
     let mut s = session();
     let mut api = s.api();
@@ -663,18 +689,32 @@ fn a_stock_platform_key_stays_free_for_its_action_to_return() {
         "its own key again: nothing to send"
     );
     api.set_platform_action_key(PlatformAction::Lights, None).expect("off");
-    for key in *b"KL" {
-        assert_eq!(
-            api.register_action("wave", "", Some(crate::input_actions::Chord::plain(key))),
-            Err(ApiError::ActionKeyTaken),
-            "{key:#x}"
-        );
-    }
     assert_eq!(
         api.set_platform_action_key(PlatformAction::Lights, Some(b'K')),
         Err(ApiError::ActionKeyTaken),
-        "another action's stock key"
+        "another platform action's stock key"
     );
+    for (name, action, key) in [
+        ("start", PlatformAction::Engine, b'K'),
+        ("beam", PlatformAction::Lights, b'L'),
+    ] {
+        api.register_action(name, "", Some(crate::input_actions::Chord::plain(key)))
+            .expect("freed");
+        assert_eq!(
+            api.reset_platform_action_key(action),
+            Err(ApiError::ActionKeyTaken),
+            "one press would fire both"
+        );
+        assert_eq!(
+            api.set_platform_action_key(action, Some(key)),
+            Err(ApiError::ActionKeyTaken)
+        );
+        assert_eq!(
+            api.register_action("late", "", Some(crate::input_actions::Chord::plain(key))),
+            Err(ApiError::ActionKeyTaken)
+        );
+        api.unregister_action(name).expect("declared");
+    }
 
     api.register_action("wave", "", Some(crate::input_actions::Chord::plain(b'U')))
         .expect("valid");
@@ -703,7 +743,7 @@ fn a_server_cannot_take_a_key_that_is_not_its_to_give() {
         api.register_action("a", "two\nlines", None),
         Err(ApiError::InvalidActionDescription)
     );
-    for key in [b'T', 0x09, b'F', b'W', b'K'] {
+    for key in [b'T', 0x09, b'F', b'W', b'K', 0xA4, b'Z'] {
         assert_eq!(
             api.register_action("a", "", Some(crate::input_actions::Chord::plain(key))),
             Err(ApiError::ActionKeyTaken),
@@ -1405,13 +1445,6 @@ fn accepted_shot_surfaces_player_weapon_fire() {
 
 // --- Claim checks ---
 
-fn relayed_pos(sends: &[Send]) -> Option<[f32; 3]> {
-    sends.iter().find_map(|snd| match snd.packet {
-        Outbound::RemotePlayerSync { frame, .. } => Some(frame.pos),
-        _ => None,
-    })
-}
-
 #[test]
 fn a_frame_far_from_the_last_flags_a_teleport_and_moves_nothing_the_server_reads() {
     let (mut s, _, _) = strict_pair(ORIGIN);
@@ -1754,6 +1787,130 @@ fn fire_is_held_to_the_game_pace_on_average() {
     // Past the old floor for each shot, but the deagle's loop is near a second: its burst, then refused.
     assert!(fired(&mut s, 1) && fired(&mut s, 2) && fired(&mut s, 3));
     assert!(!fired(&mut s, 4), "faster than the game fires it");
+}
+
+// How many of `n` deagle shots `gap` apart a strict server takes from player 0.
+fn deagle_shots_taken(s: &mut Session, orders: std::ops::Range<u32>, gap: Duration) -> usize {
+    orders
+        .filter(|&order| {
+            s.advance(gap);
+            s.handle(shot(order, 24), addr(1));
+            !drain!(s, WeaponFire).is_empty()
+        })
+        .count()
+}
+
+#[test]
+fn fast_fire_is_taken_only_while_the_gamemode_allows_it() {
+    // The crouch-cut pace measured in game: 583 ms, while the poor deagle's shorter loop is 794 ms.
+    const CUT: Duration = Duration::from_millis(583);
+    let (mut s, _, _) = strict_pair([1.0, 2.0, 3.0]);
+    s.api().give_weapon(PlayerId(0), 24, 1000, true).expect("arm");
+    assert_eq!(s.api().glitch_allowed("fast_fire"), Ok(false), "forbidden by default");
+    let taken = deagle_shots_taken(&mut s, 1..41, CUT);
+    assert!(taken < 36, "forbidden: {taken} of 40");
+
+    s.api().set_glitch_allowed("fast_fire", true).expect("allow");
+    s.advance(Duration::from_secs(5));
+    assert_eq!(deagle_shots_taken(&mut s, 41..81, CUT), 40, "allowed");
+    // Even allowed, not faster than a cut animation reaches the shot.
+    let taken = deagle_shots_taken(&mut s, 81..121, shot_gap());
+    assert!(taken < 25, "past the cut pace: {taken} of 40");
+
+    s.advance(Duration::from_secs(5));
+    s.api().set_glitch_allowed("fast_fire", false).expect("forbid");
+    let grace = (crate::roster::GLITCH_CHANGE_GRACE.as_millis() / CUT.as_millis()) as u32;
+    assert_eq!(
+        deagle_shots_taken(&mut s, 121..121 + grace, CUT),
+        grace as usize,
+        "fired before the client heard of it"
+    );
+    s.advance(Duration::from_secs(5));
+    let taken = deagle_shots_taken(&mut s, 200..240, CUT);
+    assert!(taken < 36, "forbidden again: {taken} of 40");
+}
+
+#[test]
+fn fast_fire_does_not_speed_up_a_weapon_that_reloads_between_shots() {
+    let (mut s, _, _) = strict_pair([1.0, 2.0, 3.0]);
+    s.api().give_weapon(PlayerId(0), 25, 1000, true).expect("arm");
+    s.api().set_glitch_allowed("fast_fire", true).expect("allow");
+    let taken = (1..21)
+        .filter(|&order| {
+            s.advance(Duration::from_millis(500));
+            s.handle(shot(order, 25), addr(1));
+            !drain!(s, WeaponFire).is_empty()
+        })
+        .count();
+    assert!(taken < 15, "{taken} of 20");
+}
+
+#[test]
+fn a_newcomer_gets_the_allowed_glitches_only_while_any_is_allowed() {
+    let mut s = session();
+    let glitches = |sends: &[Send]| -> Vec<u8> {
+        sends
+            .iter()
+            .filter_map(|send| match send.packet {
+                Outbound::WeaponGlitches { allowed, .. } => Some(allowed),
+                _ => None,
+            })
+            .collect()
+    };
+    let hello = |s: &mut Session, a: SocketAddr| {
+        s.client_hello(
+            &crate::session::Hello {
+                version: PROTOCOL_VERSION,
+                name: nm_at(a),
+                binding: crate::test_support::TEST_BINDING,
+                password_proof: [0; 32],
+                credential: crate::protocol::HelloCredential::NONE,
+            },
+            a,
+        )
+    };
+    assert!(glitches(&hello(&mut s, addr(1))).is_empty());
+    let sends = s.api().set_glitch_allowed("quick_reload", true).expect("allow");
+    assert_eq!(glitches(&sends), [crate::protocol::GLITCH_QUICK_RELOAD]);
+    assert!(
+        s.api()
+            .set_glitch_allowed("quick_reload", true)
+            .expect("again")
+            .is_empty()
+    );
+    assert_eq!(
+        glitches(&hello(&mut s, addr(2))),
+        [crate::protocol::GLITCH_QUICK_RELOAD]
+    );
+    assert_eq!(
+        s.api().set_glitch_allowed("wallhack", true),
+        Err(ApiError::UnknownGlitch)
+    );
+}
+
+#[test]
+fn a_forced_reload_needs_a_weapon_with_room_in_its_clip() {
+    let (mut s, _, _) = strict_pair([1.0, 2.0, 3.0]);
+    let nothing = Err(ApiError::NothingToReload(PlayerId(0)));
+    assert_eq!(
+        s.api().reload_weapon(PlayerId(9)).map(|_| ()),
+        Err(ApiError::PlayerNotFound(PlayerId(9)))
+    );
+    assert_eq!(s.api().reload_weapon(PlayerId(0)).map(|_| ()), nothing, "unarmed");
+    s.api().give_weapon(PlayerId(0), 24, 20, true).expect("arm");
+    assert_eq!(s.api().reload_weapon(PlayerId(0)).map(|_| ()), nothing, "a full clip");
+    s.advance(shot_gap());
+    s.handle(shot(1, 24), addr(1));
+    assert!(matches!(
+        s.api().reload_weapon(PlayerId(0)).expect("one round gone").packet,
+        Outbound::ReloadWeapon { weapon_type: 24, .. }
+    ));
+    s.api().set_ammo(PlayerId(0), 24, 3, Some(3)).expect("ammo");
+    assert_eq!(
+        s.api().reload_weapon(PlayerId(0)).map(|_| ()),
+        nothing,
+        "every round is in the clip"
+    );
 }
 
 #[test]
@@ -2524,6 +2681,24 @@ fn a_stealth_kill_the_victim_never_plays_dies_by_the_server_with_its_killer() {
     assert_eq!(wasted_poses(&sends), vec![(addr(1), 1, (4, 87, 352))]);
     let deaths = drain!(s, Death);
     assert_eq!((deaths[0].killer, deaths[0].weapon), (Some(PlayerId(0)), 4));
+}
+
+#[test]
+fn a_stealth_kills_death_delay_follows_a_change_of_the_game_speed() {
+    // 10 s of game time, of which 2 pass at the first speed, then the wait for the report.
+    for (first, then, within, past) in [(2.0, 0.5, 15.0, 5.0), (0.5, 2.0, 3.5, 4.0)] {
+        let mut s = session();
+        let (_, vic) = stealth_pair(&mut s);
+        set_speed(&mut s, first);
+        handle_stealth(&mut s, stealth_request(1, 1, gen_of(vic)), addr(1));
+        s.advance(Duration::from_secs_f32(2.0 / first));
+        set_speed(&mut s, then);
+        s.advance(Duration::from_secs_f32(within));
+        assert!(s.commit_due_deaths().is_empty(), "from {first} to {then}");
+        s.advance(Duration::from_secs_f32(past));
+        let sends = s.commit_due_deaths();
+        assert_eq!(set_healths_to(&sends, addr(2)), vec![0.0], "from {first} to {then}");
+    }
 }
 
 #[test]
@@ -3967,7 +4142,7 @@ fn a_parked_vehicle_rams_nobody() {
     assert!(drain!(s, Damage).is_empty());
 }
 
-fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(super) fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
 }
 
@@ -4007,4 +4182,18 @@ fn shots_and_refused_vehicle_entries_stay_within_the_log_budget_of_their_address
     // A hundred packets: what reaches the log is the address's burst at most, not a line per packet.
     let logged = count.load(Ordering::Relaxed);
     assert!(logged <= 20, "{logged} lines");
+}
+
+#[test]
+fn fast_fire_is_not_for_a_seated_shooter() {
+    const CUT: Duration = Duration::from_millis(583);
+    let (mut s, _, _) = strict_pair([1.0, 2.0, 3.0]);
+    s.api().give_weapon(PlayerId(0), 24, 1000, true).expect("arm");
+    s.api().set_glitch_allowed("fast_fire", true).expect("allow");
+    let vid = infernus_at(&mut s, [1.0, 2.0, 3.0]);
+    s.api()
+        .put_player_in_vehicle(PlayerId(0), VehicleId(vid), 1)
+        .expect("seat the shooter");
+    let taken = deagle_shots_taken(&mut s, 1..41, CUT);
+    assert!(taken < 36, "{taken} of 40");
 }

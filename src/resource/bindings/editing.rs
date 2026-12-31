@@ -283,6 +283,7 @@ impl UserData for LuaMap {
                     scope: WorldScope {
                         virtual_world: this.virtual_world,
                         interior: c.interior,
+                        instance: 0,
                     },
                 };
                 let made = dispatch::access(&this.ctx, |api, sends| {
@@ -609,7 +610,7 @@ impl LuaMap {
 
 fn autosave_opt(opts: Option<Table>) -> mlua::Result<bool> {
     Ok(opts
-        .map(|t| t.get::<Option<bool>>("autosave"))
+        .map(|t| args::opt_flag(&t, "autosave"))
         .transpose()?
         .flatten()
         .unwrap_or(false))
@@ -710,6 +711,7 @@ pub(super) fn install(
                 let scope = WorldScope {
                     virtual_world,
                     interior: 0,
+                    instance: 0,
                 };
                 let loaded = dispatch::access(&ctx, |api, sends| {
                     api.load_map(&document, scope, crate::sdk::EffectOwner(id.0))
@@ -896,7 +898,7 @@ pub(super) fn install(
     dlmp.set(
         "studio_answer",
         lua.create_function(
-            move |lua, (p, key, ok, text): (AnyUserData, String, bool, Option<String>)| {
+            move |lua, (p, key, args::Flag(ok), text): (AnyUserData, String, args::Flag, Option<String>)| {
                 let player = handles::player_arg(&p)?;
                 if !reg.borrow().edit_sessions.contains(&(id, player)) {
                     return fail(lua, "this resource holds no session of the player");

@@ -72,7 +72,7 @@ fn parse_field(name: String, rule: Value) -> mlua::Result<ViewField> {
         }
     };
     let optional = match &table {
-        Some(t) => t.get::<Option<bool>>("optional")?.unwrap_or(false),
+        Some(t) => crate::resource::args::opt_flag(t, "optional")?.unwrap_or(false),
         None => false,
     };
     let kind = match kind_name.as_str() {

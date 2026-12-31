@@ -56,7 +56,7 @@ impl Vehicle {
         }
         self.part = 0;
         self.part_target = 0;
-        self.part_slew = PartSlew::of_model(base, now);
+        self.part_slew = PartSlew::of_model(base, self.clock.most(now));
         self.gear = 0;
         self.turret = [0.0; 2];
         if !same_kind {

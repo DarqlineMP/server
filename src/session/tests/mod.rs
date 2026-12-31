@@ -50,6 +50,7 @@ mod draw_distances;
 mod effects;
 mod entity_textures;
 mod frame;
+mod ghosts;
 mod handshake_protection;
 mod idle;
 mod idle_respawn;
@@ -73,6 +74,7 @@ mod surface_properties;
 mod towing;
 mod variants;
 mod vehicle_damage_proof;
+mod vehicle_gravity;
 mod vehicles;
 mod views;
 mod voice;
@@ -305,6 +307,24 @@ fn stealth_pair(s: &mut Session) -> (u64, u64) {
     );
     s.api().give_weapon(PlayerId(0), 4, 1, true).expect("arm the knife");
     (atk, vic)
+}
+
+// Sets the game speed of the default world, long enough for the clients at addr(1) and addr(2) to run at nothing else.
+fn set_speed(s: &mut Session, speed: f32) {
+    let params = crate::sdk::WorldGameSpeedParams {
+        speed,
+        scope: WorldScope::default(),
+    };
+    s.api().set_world_game_speed(params).expect("room");
+    let ack = |s: &mut Session| {
+        for n in 1..=2 {
+            s.handle(Inbound::ClientAck { ack: u32::MAX }, addr(n));
+        }
+    };
+    ack(s);
+    s.advance(Duration::from_millis(1100));
+    // The first packet past the wait is the one that settles it.
+    ack(s);
 }
 
 fn stealth_request(event_id: u32, target_id: u32, target_token: u32) -> Inbound {
@@ -555,9 +575,13 @@ fn infernus_at_spawn(s: &mut Session) -> u32 {
 }
 
 fn infernus_at(s: &mut Session, pos: [f32; 3]) -> u32 {
+    vehicle_of_at(s, 411, pos)
+}
+
+fn vehicle_of_at(s: &mut Session, model: u16, pos: [f32; 3]) -> u32 {
     s.api()
         .add_vehicle(crate::vehicles::VehicleSpec {
-            model: 411,
+            model,
             pos,
             heading: 0.0,
             colors: [1, 1],
@@ -1069,6 +1093,13 @@ fn suspicions(s: &mut Session) -> Vec<(u32, &'static str)> {
         .iter()
         .map(|f| (f.player.0, f.class.name()))
         .collect()
+}
+
+fn relayed_pos(sends: &[Send]) -> Option<[f32; 3]> {
+    sends.iter().find_map(|snd| match snd.packet {
+        Outbound::RemotePlayerSync { frame, .. } => Some(frame.pos),
+        _ => None,
+    })
 }
 
 const ORIGIN: [f32; 3] = [100.0, 100.0, 20.0];

@@ -772,6 +772,7 @@ fn an_object_claim_needs_the_object_shown_to_the_shooter() {
     let elsewhere = crate::sdk::WorldScope {
         virtual_world: 7,
         interior: 0,
+        instance: 0,
     };
     let (other_world, _) = s
         .api()

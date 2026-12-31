@@ -31,7 +31,8 @@ pub(crate) use dialogs::{
 pub(crate) use editing::{parse_edit, parse_studio_form, parse_studio_rows, parse_studio_state};
 pub(crate) use elements::{
     colshape_form_table, parse_blip, parse_building_removal, parse_checkpoint, parse_colshape, parse_colshape_form,
-    parse_gang_zone, parse_label, parse_marker, parse_sea_level, parse_world_gravity, parse_world_marker,
+    parse_gang_zone, parse_label, parse_marker, parse_sea_level, parse_traffic_lights, parse_world_ceilings,
+    parse_world_game_speed, parse_world_gravity, parse_world_marker, parse_world_properties, traffic_lights_table,
     world_marker_kind_name,
 };
 pub(crate) use hud::{
@@ -39,8 +40,8 @@ pub(crate) use hud::{
     parse_progress, parse_speedometer, parse_status_line, parse_ui_theme, ui_theme_table,
 };
 pub(crate) use players::{
-    damage_proof_class, life_state_name, message_runs, parse_message, parse_spawn, parse_teleport, player_controls,
-    player_name,
+    damage_proof_class, ghost_mode, ghost_value, life_state_name, message_runs, parse_message, parse_spawn,
+    parse_teleport, player_controls, player_name,
 };
 pub(crate) use server::ip_arg;
 pub(crate) use vehicles::{
@@ -75,6 +76,31 @@ pub(crate) fn opt<V: mlua::FromLua>(t: &Table, key: &str, default: V) -> mlua::R
     Ok(t.get::<Option<V>>(key)?.unwrap_or(default))
 }
 
+/// A boolean argument: nil is false, and any other type raises. `bool` of mlua takes everything but nil and false for true,
+/// `0` and `"false"` too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Flag(pub(crate) bool);
+
+impl mlua::FromLua for Flag {
+    fn from_lua(value: mlua::Value, _: &mlua::Lua) -> mlua::Result<Self> {
+        match value {
+            mlua::Value::Nil => Ok(Flag(false)),
+            mlua::Value::Boolean(on) => Ok(Flag(on)),
+            other => Err(mlua::Error::RuntimeError(format!(
+                "expected a boolean, got {}",
+                other.type_name()
+            ))),
+        }
+    }
+}
+
+/// A boolean field, None when it is absent.
+pub(crate) fn opt_flag(t: &Table, key: &str) -> mlua::Result<Option<bool>> {
+    let value = t.get::<Option<Flag>>(key);
+    let value = value.map_err(|_| mlua::Error::RuntimeError(format!("field '{key}' must be a boolean")))?;
+    Ok(value.map(|Flag(on)| on))
+}
+
 /// `{x, y, z, heading = 0, interior = 0}` (heading in degrees) -> SpawnPoint. Used by set_spawn_point, set_respawn,
 /// teleport and the spawn_player override.
 pub(crate) fn parse_point(t: &Table) -> mlua::Result<SpawnPoint> {
@@ -89,6 +115,7 @@ pub(crate) fn parse_scope(t: &Table) -> mlua::Result<WorldScope> {
     Ok(WorldScope {
         virtual_world: opt::<u32>(t, "virtual_world", 0)?,
         interior: opt::<i32>(t, "interior", 0)?,
+        instance: 0,
     })
 }
 
