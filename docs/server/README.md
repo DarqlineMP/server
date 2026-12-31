@@ -2,53 +2,57 @@
 
 ## The server folder
 
-The server uses its working directory as its data folder and does not start unless that folder contains `resources/`.
-Everything it reads and writes is stored next to `resources/`:
+Start the server in a directory that contains `resources/`. The server uses this directory for configuration,
+keys and local storage. If `resources/` is missing, startup fails.
 
 | Path | Contents |
 |---|---|
 | `resources/` | The installed resources, one folder per resource. |
 | `server.toml` | The [configuration](configuration.md). Optional: every setting has a default. |
-| `server_identity.key` | The server's identity key, created on the first start. |
+| `server_identity.key` | The server's private identity key. The server generates it on first startup. |
 | `server_identity.rotation` | The signed record of identity key rotations, written by `rotate-identity`. |
-| `server_secrets.key` | The key that encrypts what resources seal in their storage, created on the first start. |
+| `server_secrets.key` | The encryption key for secrets stored by resources. The server generates it on first startup. |
 | `bans.toml` | The ban list, updated when a resource adds or removes a ban. |
-| `roles.toml` | Who holds which [role](roles.md), updated when a role is given, taken away or ends. |
-| `data/` | Storage for resources that declare `[storage]`. |
+| `roles.toml` | [Role assignments](roles.md). The server updates this file when a role is granted, revoked or expires. |
+| `data/` | Local SQLite databases for resources that declare `[storage]`. |
 
-Back up `server_identity.key`, `server_identity.rotation`, `server_secrets.key`, `roles.toml` and `data/`. An update replaces the
-server binary and never touches these files or `resources/`.
+Back up your configuration, resources, keys, rotation records, bans, role assignments and resource data.
+If you use [an external database](configuration.md), include it in your backup plan.
+Keep the key files private.
 
-On Unix the server creates the key files, `bans.toml` and `roles.toml` readable by its own user only, and `data/` as a directory
-only that user can open. Files and folders that already exist keep their permissions.
+On Unix, the server restricts access to newly created key files, `bans.toml`, `roles.toml` and `data/`
+to the user running the server. It preserves permissions on existing files and directories.
 
 ### Resources run as trusted code
 
-Install only resources you trust as much as the server binary. A resource cannot open files, processes or sockets of
-its own, and it gets a time limit per callback and a memory limit per resource
-([Errors and the sandbox](../scripting/errors-and-sandbox.md)). These limits stop mistakes, not attacks: a resource
-runs inside the server process, shares its memory with the other resources, and acts with the full authority of the
-scripting API over every player. Review a resource from a third party before you put it into `resources/`.
+Review third-party resources before installing them. A resource runs inside the server process and can
+use the scripting API to affect every player. The [Lua sandbox](../scripting/errors-and-sandbox.md)
+limits memory and callback execution time and blocks direct access to files, processes and sockets.
+These safeguards help contain programming errors. A malicious resource can still abuse the scripting API.
 
 ## The identity key
 
-The server signs its responses with the key in `server_identity.key`. A player's launcher remembers the key of each
-server it has joined and rejects a server at the same address that presents a different key. Keep this file when you
-move or reinstall the server; with a new key, returning players' launchers will refuse to connect.
+The server signs its responses with the private key in `server_identity.key`. The launcher remembers
+the public key for each server a player joins. Keep the key file when moving or reinstalling the server.
+If you replace it without a signed rotation record, returning players cannot reconnect automatically.
 
-To replace the key on purpose, for example after a staff change, stop the server and run this in the server folder:
+To rotate the key, stop the server and run this command in the server directory:
 
 ```sh
 darqlinemp-server rotate-identity
 ```
 
-It writes a new `server_identity.key`, keeps the old one as `server_identity.key.old`, and adds a statement to
-`server_identity.rotation` in which the old key hands the identity over to the new one. Returning players see both
-fingerprints once and choose whether to accept the new key
-([Key rotation](../protocol/connection.md#key-rotation)). Keep `server_identity.rotation` with the key file, destroy
-`server_identity.key.old` if the old key may have leaked, and give the new key to remote console operators. A server
-in the DarqlineMP server list needs its [list entry](listing.md) updated as well. A launcher follows at most two rotations: a player
-who was away for three is refused. Without the old key no statement can be made, so a lost key cannot be rotated.
+The command saves the previous key as `server_identity.key.old`, generates a new key and appends a signed
+record to `server_identity.rotation`. Keep the rotation file with the new key. If the old key may have
+leaked, destroy the `.old` copy.
+
+After restarting, give [remote console operators](remote-console.md#connect) **only the new public key**
+from the startup log. Never send them `server_identity.key` or its backup. If the server appears in
+the DarqlineMP server list, update its [listing](listing.md) too.
+
+Returning players see both fingerprints and choose whether to trust the new key. The launcher can verify
+up to two consecutive [rotations](../protocol/connection.md#key-rotation). It rejects a longer chain.
+If you lose the old key, you cannot sign a rotation record.
 
 ## Ports
 
@@ -62,21 +66,23 @@ Open every port in your firewall; with the defaults that is one number for UDP a
 override the configuration:
 `darqlinemp-server [game_port [client_files_port]]`.
 
-The server asks for 4 MiB receive and send buffers on the game port. A step that sends to every player hands the
-system a datagram for each of them at once, and their acknowledgments arrive at once too; a smaller buffer drops some
-of either, and a dropped reliable packet or acknowledgment delays delivery by a resend. Linux caps the buffers at
-`net.core.rmem_max` and `net.core.wmem_max` (208 KiB by default), and the server logs a warning when it gets less. Raise
-the caps on the host, also for a container or a Pterodactyl node:
+The server requests 4 MiB each for the UDP send and receive buffers. Broadcasting updates to all players
+can cause bursts of outgoing packets and incoming acknowledgments. If either buffer fills up, packet loss
+can delay reliable messages until the next retransmission.
+
+Linux limits buffer sizes through `net.core.rmem_max` and `net.core.wmem_max`. The server logs a warning
+if it receives less than requested. To raise these limits, run the following commands on the host,
+including the host of a Docker container or Pterodactyl node:
 
 ```sh
 printf 'net.core.rmem_max = 8388608\nnet.core.wmem_max = 8388608\n' | sudo tee /etc/sysctl.d/90-darqlinemp.conf
 sudo sysctl --system
 ```
 
-Each TCP connection takes an open file. On Linux the server raises its soft limit of open files to the hard limit at
-start and logs a warning when that is below the roughly 3700 its TCP connection limits allow; past it, new connections
-fail before those limits are checked. Raise the hard limit with `ulimit -Hn`, `LimitNOFILE=` in a systemd unit or
-`ulimits: nofile:` in Docker Compose.
+Each TCP connection uses a file descriptor. On Linux, the server raises its soft limit to the hard limit
+at startup and warns if the limit is below roughly 3,700 descriptors. A lower limit can cause connections
+to fail before the server reaches its own connection limits. Check the hard limit with `ulimit -Hn`.
+You can configure it with `LimitNOFILE=` in systemd or `ulimits.nofile` in Docker Compose.
 
 ## Console
 
@@ -88,12 +94,12 @@ The server reads commands from standard input:
 | `status`, `uptime`, `version` | Shows the server version, uptime and current state. |
 | `perf` | Prints a [performance report](#performance-report) for the time since the previous one. |
 | `perf memory` | Prints the live memory of the resources' Lua states (see [Performance report](#performance-report)). |
-| `players` | Lists connected players with their accounts and roles, and their addresses for a holder of `players_ip`. |
+| `players` | Lists connected players, accounts and roles. Operators with `players_ip` also see IP addresses. |
 | `password set <text>`, `password clear` | Sets or removes the join password until the server restarts; `server.toml` is not changed. |
 | `resource list` | Lists installed resources and shows which are running. |
-| `resource start <name>`, `resource stop <name>`, `resource reload <name>` | Starts, stops or restarts a resource. A start or restart reads the resource's files in the background and answers once the resource runs; a restart whose files fail keeps the running resource. |
+| `resource start <name>`, `resource stop <name>`, `resource reload <name>` | Starts, stops or restarts a resource. The server reads files in the background and reports success once the resource is running. If it cannot load the files during a reload, the current resource keeps running. |
 | `role list [<target>]`, `role add <target> <role> <minutes> [reason]`, `role remove <target> <role> [reason]` | Lists and changes the roles of accounts; see [Roles and rights](roles.md#handing-out-roles). |
-| `shutdown [reason]` | Stops all resources, waits for their pending storage writes and exits. A start or restart still reading its files starts nothing and answers that the server is stopping. |
+| `shutdown [reason]` | Stops all resources, waits for their pending storage writes and exits. Pending starts and reloads that are still reading files return an error indicating that the server is shutting down. |
 
 Ctrl-C and SIGTERM trigger the same shutdown as `shutdown`. Resources can register their own commands with
 [`dlmp.add_console_command`](../../resources/.types/dlmp.lua#dlmp.add_console_command).
@@ -113,13 +119,14 @@ Three more commands of the binary, run in the server folder, check resources wit
 
 ## Importing a mapping
 
-`darqlinemp-server import-map <file> <resource> <map>`, run in the server folder, converts a SA:MP or MTA mapping into a
-map of a resource and prints what it left out. See [Importing a mapping](../migration/map-import.md).
+`darqlinemp-server import-map <file> <resource> <map>`, run in the server folder, converts a SA:MP or MTA map into a
+resource map and lists any objects or settings it skipped. See [Importing a mapping](../migration/map-import.md).
 
 ## Importing a model
 
-`darqlinemp-server import-model <dff> <resource> <model>`, run in the server folder, converts a DFF file with its TXD
-and COL files into a model of a resource, adds it to the resource's `resource.toml` and prints what it left out. See
+From the server directory, run `darqlinemp-server import-model <dff> <resource> <model>` to convert a DFF model.
+You can also supply TXD textures and COL collision data. The command updates `resource.toml` and reports
+anything it could not convert. See
 [Importing models](../migration/model-import.md).
 
 ## Performance report
@@ -131,10 +138,10 @@ since the previous one, whichever of the two printed it, and then resets the cou
 
 | Section | Contents |
 |---|---|
-| `window` | Length of the period, players past the auth gate, connections still waiting for the auth resource, running resources, their active timers and the memory their Lua states hold (`lua_kib`), garbage not collected yet included. |
-| `traffic` | Game packets per second received and sent, in bytes and packets as the game hands them to its connections, and the average and largest bytes and packets per second sent to one connection. A sent packet counts once it left the socket. Server list answers and packets to addresses that are not connected at report time count toward the totals only. |
-| `wire` | What the game port put on the network: UDP payload bytes and datagrams per second received and sent, with the encryption's overhead, handshakes, closes and voice, the average and largest bytes and average datagrams per second sent to one connection (its game packets and voice frames), the game packets dropped in the period because the socket did not take them after waiting up to 5 ms for room, or they did not fit one datagram (`dropped`), the frames not sent because the socket's send buffer had no room for them past the quarter kept for reliable packets (`shed`), and the game packets the queue to the server loop dropped for a full share (`in_dropped`; see the protocol's [connection's share](../protocol/connection.md#session-datagrams)). |
-| `load` | How busy the server is: the share of the time the loop's steps take, or the busiest sender's work if that is more, smoothed over about half a second, now and at its highest in the period (`busy`, `busy_max`), and the frame share now and at its highest: each viewer gets one in so many frames of a player or vehicle while the server is behind (`frame_share`, `frame_share_max`; 1 is every frame). The load also paces the [join line](../protocol/connection.md#the-join-line). |
+| `window` | Reporting period, authenticated players, connections awaiting authentication, running resources, active timers and Lua memory in KiB (`lua_kib`), including memory awaiting garbage collection. |
+| `traffic` | Incoming and outgoing game traffic in packets and bytes per second, plus average and peak outgoing rates per connection. Outgoing packets count once the socket sends them. Server list responses and traffic to addresses no longer connected at report time contribute only to the totals. |
+| `wire` | UDP payload bytes and datagrams per second in both directions, including encryption overhead, handshakes, connection teardown and voice. Per-connection figures cover game packets and voice frames and show average and peak outgoing byte rates and the average outgoing datagram rate. `dropped` counts game packets too large for one datagram or still blocked after 5 ms. `shed` counts skipped frames when only the quarter of the send buffer reserved for reliable traffic remains. `in_dropped` counts incoming packets dropped when the [connection's queue share](../protocol/connection.md#session-datagrams) is full. |
+| `load` | Current and peak utilization (`busy`, `busy_max`), smoothed over roughly half a second. The server reports the higher of the main loop's utilization and the busiest sender's. Under load it sends each viewer one in every N player or vehicle frames (`frame_share`, peak `frame_share_max`). A value of 1 means every frame. Load also controls the [join line](../protocol/connection.md#the-join-line). |
 | `step` | One line per kind of work the server loop does: a game packet, a server list query, a part of the tick (ten a second, each for a tenth of the players), the 100 ms reliable tick, a voice pass (every 100 ms, and when a speaker starts), resource timers, storage answers, HTTP answers, a console command, `resource start/stop/reload`, a frame of the control channel and the frames flush (every 10 ms). Each line gives the count and the 50th, 95th and 99th percentile and largest duration in milliseconds, then the part of a step spent handing its datagrams to the senders (95th percentile and largest, in milliseconds) and the number of datagrams a step handed over, one for each packet and recipient (95th percentile and largest). |
 | `send` | The sender threads, which encrypt the loop's datagrams and hand them to the network, each for its share of the connections: their number (one for each core beyond two the server may use, at most four), the largest share of the period one of them was busy (`busy_max`), and how long the loop's datagrams waited from the step that sent them until they left (50th and 99th percentile and largest, in milliseconds). |
 | `lua` | One line per resource that ran Lua code in the period, most time first: the number of calls into its Lua, their total and largest time in milliseconds, and how many took longer than `[metrics] slow_lua_call_ms`. |

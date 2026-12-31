@@ -1,21 +1,19 @@
-# Resources retexture the game's models: one image for one texture of one game model number
+# Replacing individual textures on game models
 
 Status: Accepted (2026-12-03).
 
 ## Context
 
-[ADR 0081](0081-replacing-game-models.md) lets a resource replace a game model with a model of its own: a new mesh, new
-materials and, for an object, a new collision. Often a server wants less than that: the same bin with its own logo, a
-car interior in another color, a skin's clothes in the server's colors, a shop sign with the server's name. Shipping a
-whole model for that means rebuilding a mesh the game already has, and the replacement loses what only the game's model
-has, such as a breakable object's pieces.
+A [model replacement](0081-replacing-game-models.md) supplies a new mesh and materials and can change an
+object's collision geometry. A shop sign with a new name or a car with a different interior color only
+needs a texture change. Rebuilding the entire model could also lose features such as the fragments
+of a breakable object.
 
-Every game model draws its materials from named textures, and many models share a texture: one texture of dirt is on
-every car. The client can give one texture of one model number an image of the server's own on every entity of that
-number: the map's buildings and props, objects placed by the server, weapons, vehicles of any color and peds of any
-variant, including the ones that stand when the image arrives and the ones the game creates later. The other models that
-share the texture keep it. It can also take the image away again. Some textures of peds come in variants: a ped's
-clothes are drawn with one of several textures named after the base one.
+Different models can share a named texture. For example, every car uses the same dirt texture.
+The client can replace a texture for one model ID while leaving other models unchanged. This works
+for buildings, props, server-created objects, weapons, all vehicle colors and all ped variants.
+It applies to existing instances and those created later. The client can restore the original image
+at any time. Some ped materials use several clothing textures named after a common base texture.
 
 ## Decision
 
@@ -36,15 +34,16 @@ clothes are drawn with one of several textures named after the base one.
   them: its texture reaches only the entities wearing that uniformed skin and its image takes the place of the uniform
   drawn there, while a texture of the body model's own number reaches only the entities wearing that model without a
   uniform.
-- **One resource a texture.** A pair of a game model number and a texture name has at most one image at a time. The
-  start of a resource that declares a pair another running resource declares is refused, and the error names both; a
-  manifest that declares one pair twice does not start. Different textures of one model may come from different
-  resources. Different patterns that match one texture are ordered as [ADR 0107](0107-surface-effects.md) says.
-- **Not with a replacement.** A number replaced by a resource model ([ADR 0081](0081-replacing-game-models.md)) draws the
-  replacement's mesh, which has none of the game's textures. The start of a resource that retextures a replaced number,
-  or replaces a retextured one, is refused in either order, and so is a manifest that does both for one number.
-- **What stays the game's.** The merged scenery the game draws far away keeps the game's look, as with replacements. A
-  slot that a script dresses with `Object:set_material` draws what the script set: the script decides that object's look.
+- **One resource per texture.** A model ID and texture name identify a single image. If two resources
+  declare the same pair, the second fails to start and the error names both resources. A duplicate
+  declaration in one manifest also prevents startup. Different resources can override different textures
+  on the same model. [ADR 0107](0107-surface-effects.md) defines the order for overlapping patterns.
+- **Model replacements and texture overrides are mutually exclusive.** A
+  [replacement mesh](0081-replacing-game-models.md) does not use the original textures. A resource fails
+  to start if it declares both operations for one model ID or conflicts with another running resource,
+  regardless of startup order.
+- **Distant scenery and scripted materials.** Merged scenery in the distance retains its original appearance.
+  A script that calls `Object:set_material` overrides the corresponding slot on that object.
 - **Images and budget.** An image follows the limits of a model's image and counts toward the image budget of loaded
   models ([ADR 0074](0074-resource-models.md)). A client loads it when an entity of its number is shown to it
   and unloads it when none has been for 30 seconds, as it does a model, so images of places the player left make room

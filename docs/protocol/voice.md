@@ -1,23 +1,23 @@
 # Voice
 
-Voice chat travels inside the player's [game connection](connection.md#transport): its voice frames carry Opus frames,
-and two packets of the [reliable event lane](README.md#reliable-event-lane) tell the player whether it may transmit and
-which channels it is in. The server relays each frame to the players who may hear it; it does not decode, mix or store
-audio. The reasons for its shape are in [ADR 0051](../adr/0051-server-relayed-voice-chat.md) and
-[ADR 0051](../adr/0051-server-relayed-voice-chat.md). Every multi-byte value is little-endian.
+Voice chat uses the player's [game connection](connection.md#transport). Voice frames carry Opus audio.
+Two packets on the [reliable event lane](README.md#reliable-event-lane) tell the client whether the player
+can transmit and which channels they belong to. The server forwards each frame to eligible listeners
+without decoding, mixing or storing audio. See [ADR 0051](../adr/0051-server-relayed-voice-chat.md).
+All multibyte fields use little-endian byte order.
 
 ## The connection
 
 - **Voice frames.** A voice frame is a frame of kind 3 of the game connection ([Session datagrams](connection.md#session-datagrams)):
   one datagram, sealed and replay-protected like a game packet, whose payload is one envelope below. There is no
   other connection, port, ticket or handshake for voice.
-- **Who is in voice.** On a server that relays voice, `ServerHello` says so with `voice` 1. Every connection that joined
-  is in voice: a connection in PreAuth sends and receives no voice frames. A server without voice chat sends `voice`
-  0, ignores voice frames and sends none.
-- **What a player is told.** A connection that joins voice gets its [`VoicePolicy`](#voicepolicy-0xa9) within a
-  tenth of a second, and a new one on every change of `may_transmit`. Its channels come in [`VoiceChannels`](#voicechannels-0xaa) the
-  same way: once it is in a channel, and on every change. A connection knows no channel until it is told one; a new
-  connection learns its channels anew.
+- **Voice availability.** A server with voice chat enabled sends `voice = 1` in `ServerHello`.
+  Only connections that have completed the join process can send or receive voice frames.
+  With voice chat disabled, the server sends `voice = 0` and neither sends nor processes voice frames.
+- **Policy and membership.** The server sends [`VoicePolicy`](#voicepolicy-0xa9) within 100 ms of joining
+  voice chat and whenever `may_transmit` changes. It sends [`VoiceChannels`](#voicechannels-0xaa)
+  when the player joins a channel and whenever membership changes. Each new connection starts with
+  an empty channel list until the first update arrives.
 
 ### VoicePolicy (0xA9)
 
@@ -103,8 +103,8 @@ not an Opus packet of the profile), one that came before the connection joined, 
 
 - the connection may not transmit now, or may not transmit to `channel` (see
   [Who may speak and who hears](#who-may-speak-and-who-hears));
-- `channel` is not 0 and names no channel the player is a member of, as the server's last routing pass saw it: a
-  channel the player was just taken out of, one that was removed, or one it never was in;
+- `channel` is nonzero and the player was not a member of that channel during the last routing pass.
+  This includes deleted channels and channels the player has left or never joined;
 - `sequence` is not after the last frame taken in the stream (a duplicate or a late frame; the comparison is in
   serial-number arithmetic, so the counter may wrap), or is more than 100 ahead of it;
 - `timestamp` is before the last frame taken in the stream, advances by less than 960 for each step of `sequence`

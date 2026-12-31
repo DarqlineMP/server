@@ -1,14 +1,14 @@
 # Example: porting a deathmatch
 
-A small SA:MP deathmatch and its DarqlineMP port, side by side. Both are in
-[`examples/migration-deathmatch`](https://github.com/DarqlineMP/server/tree/main/examples/migration-deathmatch):
-`deathmatch.pwn` is the Pawn game mode, `deathmatch/` is the resource. To run the port, copy `deathmatch/` into the
-server's `resources/` folder, stop the game mode that runs (`resource stop demo`) and start it with
-`resource start deathmatch`.
+Compare the [original deathmatch and its Lua port](https://github.com/DarqlineMP/server/tree/main/examples/migration-deathmatch).
+The Pawn source is in `deathmatch.pwn`. The `deathmatch/` directory contains the DarqlineMP resource.
 
-The mode spawns players in Ganton, Los Santos, with a pistol and a rifle, counts kills, pays for each one and announces
-the first player to reach 10 kills. It has a health and an armor pickup, a kills counter on the screen, and the commands
-`/kill`, `/stats` and `/top`.
+To try the port, copy `deathmatch/` into `resources/`. Stop the current game mode with `resource stop demo`
+if you use the default configuration, then run `resource start deathmatch`.
+
+Players spawn in Ganton, Los Santos, with a pistol and a rifle. Each kill earns money and updates an on-screen
+counter. The game announces the first player to reach 10 kills. The map includes health and armor pickups.
+Players can use `/kill`, `/stats` and `/top`.
 
 ## What changes
 

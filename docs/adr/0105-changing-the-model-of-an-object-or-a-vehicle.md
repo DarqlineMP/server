@@ -1,11 +1,11 @@
-# Objects and vehicles change their model in place
+# Changing object and vehicle models in place
 
 Status: Accepted (2026-12-06); revised 2026-12-17: a vehicle's landing gear and turret reset with its moving part
 
 ## Context
 
 A player changes their model with `player:set_skin` and a static actor with `actor:set_model`, but the model of an
-object or a vehicle could only be read. A gamemode that wanted another model had to remove the element and create a new
+object or a vehicle could only be read. A game mode that wanted another model had to remove the element and create a new
 one. The new element had a new id, so every table, attachment and binding a script kept for the old one broke. A
 vehicle also lost its occupants, its place on the road and its speed.
 
@@ -23,7 +23,7 @@ it tows, lifts or is driven remotely.
   to, its parent and the objects attached to it, and its scale.
 - **Object: reset.** A broken object comes back whole. Material slot looks are removed, because slot numbers belong to a
   model. The call is refused when the new model cannot take the object's scale: a resource model keeps its own size, and
-  a game model must stay within the largest collision and the limit of models at other sizes. The gamemode resets the
+  a game model must stay within the largest collision and the limit of models at other sizes. The game mode resets the
   scale first.
 - **Vehicle: kept.** Position, rotation, speeds, freeze, world scope, spawn point, colors, health, engine, lights, lock,
   doors, alarm, number plate, dirt, the handling properties set on the vehicle itself, its syncer and the occupants of
@@ -57,18 +57,18 @@ it tows, lifts or is driven remotely.
 
 ## Alternatives
 
-- **Removing and creating the element again.** This is what a gamemode had to do before. It changes the id, breaks
+- **Removing and creating the element again.** This is what a game mode had to do before. It changes the id, breaks
   attachments and bindings, and throws the occupants out of a vehicle.
 - **Keeping the whole tuning and the material looks.** Parts, paintjobs and material slots are numbered per model. On
   another model they would show the wrong part or slot, or be refused by every client.
-- **Refusing a change that would drop occupants or links.** The gamemode would need to clear every seat and link first,
+- **Refusing a change that would drop occupants or links.** The game mode would need to clear every seat and link first,
   then put the players back. The server already knows which seats and links the new model keeps.
 - **Changing a vehicle's model in place on the client.** The game builds a vehicle's parts, wheels, seats and physics
   from its model when it creates the vehicle, so a copy is replaced instead.
 
 ## Consequences
 
-- A gamemode upgrades a vehicle, turns a prop into its broken or lit variant, or swaps a placeholder for the real model
+- A game mode upgrades a vehicle, turns a prop into its broken or lit variant, or swaps a placeholder for the real model
   without losing the element or its occupants.
 - MTA's `setElementModel` on a vehicle behaves much the same: the client recreates the vehicle and keeps the occupants.
   Here the server decides what survives the change, and every client shows the same result.

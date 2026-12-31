@@ -4,18 +4,18 @@ Thank you for helping with the DarqlineMP server. Bug reports, fixes, documentat
 
 ## Before you start
 
-- **Bugs:** open an issue with the server version (`version` in the console), what you did, what you expected and what
-  happened, and the server log around it.
-- **Larger changes:** open an issue first and describe the problem you want to solve. The server, the protocol and the
-  closed game client move together, so a change that needs a new packet or field, or a different authority over some
-  state, is planned together with the client; a pull request for it alone cannot be merged.
-- **Security issues** are never reported in public issues: see [SECURITY.md](SECURITY.md).
+- **Bug reports:** include the server version (run `version` in the console), steps to reproduce, the expected
+  result, what happened and the relevant log entries.
+- **Larger changes:** open an issue first and describe the problem. New packets, changes to packet fields
+  and changes to which side controls game state require coordination with the closed-source client.
+  We cannot merge those changes in isolation.
+- **Security issues:** follow [SECURITY.md](SECURITY.md) to report vulnerabilities privately.
 
 ## Pull requests
 
-- Keep one change per pull request, with a test when the change is in Rust (`cargo test` runs them all) and a clear
-  description of what changes for a server owner or a resource author.
-- Run the checks CI runs:
+- Focus each pull request on one change and explain how it affects server owners or resource authors.
+  Include tests for Rust changes.
+- Run the following CI checks locally.
 
   ```sh
   cargo fmt --check
@@ -24,7 +24,7 @@ Thank you for helping with the DarqlineMP server. Bug reports, fixes, documentat
   stylua --check resources
   ```
 
-- A change to the PostgreSQL storage also runs its integration tests against each supported version. With Docker,
+- For PostgreSQL storage changes, run the integration tests against every supported version. With Docker,
   [`scripts/postgres-for-tests.sh`](scripts/postgres-for-tests.sh) starts a server and prints its connection string:
 
   ```sh
@@ -33,8 +33,7 @@ Thank you for helping with the DarqlineMP server. Bug reports, fixes, documentat
   scripts/postgres-for-tests.sh stop 16
   ```
 
-- A change to the MySQL and MariaDB storage runs its integration tests against each supported release of both
-  products in the same way, with [`scripts/mysql-for-tests.sh`](scripts/mysql-for-tests.sh):
+- For MySQL or MariaDB storage changes, test each supported release of both products using [`scripts/mysql-for-tests.sh`](scripts/mysql-for-tests.sh):
 
   ```sh
   export DLMP_TEST_MYSQL=$(sh scripts/mysql-for-tests.sh start mariadb 11.8)
@@ -42,8 +41,8 @@ Thank you for helping with the DarqlineMP server. Bug reports, fixes, documentat
   sh scripts/mysql-for-tests.sh stop mariadb 11.8
   ```
 
-- A change to the game connection (`game/`) or to how the server reads the network also runs the fuzz targets in
-  [`fuzz/`](fuzz/fuzz_targets) for a while each. They need Linux, stable Rust and
+- If you change the game connection (`game/`) or how the server reads network data, run each fuzz target in
+  [`fuzz/`](fuzz/fuzz_targets) on Linux. You need stable Rust and
   [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz); without a sanitizer they build on the stable toolchain:
 
   ```sh
@@ -52,24 +51,26 @@ Thank you for helping with the DarqlineMP server. Bug reports, fixes, documentat
   cargo fuzz run -s none session_datagram -- -max_total_time=600
   ```
 
-  A crash is fixed together with a test that repeats it. The game connection's known-answer vectors,
-  [`docs/fixtures/protocol/game_connection.txt`](docs/fixtures/protocol/game_connection.txt), come from an
-  implementation of their own in [`scripts/game_connection_vectors.py`](scripts/game_connection_vectors.py)
-  (`uv run scripts/game_connection_vectors.py` writes them); `cargo test` checks the crate against them.
+  Include a regression test with each crash fix. An independent implementation in
+  [`scripts/game_connection_vectors.py`](scripts/game_connection_vectors.py) generates the
+  [game connection test vectors](docs/fixtures/protocol/game_connection.txt).
+  Run `uv run scripts/game_connection_vectors.py` to regenerate them. Run `cargo test` to check the crate against them.
 
-- Write code comments and documentation in US English. A comment says what the code cannot: the reason for a
-  non-obvious choice, an invariant, a trap. Update the documentation in `docs/` when behavior changes.
+- Write comments and documentation in US English. Use comments to explain design decisions, invariants
+  and pitfalls. Update the documentation when behavior changes.
+- Read each changed page from the reader's perspective. Check instructions and examples against the
+  implementation, verify links and use consistent terminology.
 - New dependencies need a reason; their licenses must pass `cargo deny check` ([`deny.toml`](deny.toml)).
 
-This repository is published from the maintainer's development repository. An accepted pull request is squash-merged
-here and carried over there; later updates arrive as release commits.
+The maintainer publishes releases from a separate development repository. Accepted pull requests are
+squash-merged here and then applied to that repository.
 
 ## Contributor License Agreement
 
-Before your first pull request can be merged you sign the DarqlineMP Contributor License Agreement: the CLA Assistant
-bot comments on the pull request with a link, and signing takes one click with your GitHub account. You keep the
-copyright to your contribution; the agreement gives the project a license to use it, including under other licenses
-and in other parts of DarqlineMP. It is one agreement for all DarqlineMP repositories.
+Before we can merge your first pull request, sign the DarqlineMP Contributor License Agreement.
+Follow the link in the CLA Assistant comment and sign in with GitHub. One agreement covers all DarqlineMP
+repositories. You retain copyright and grant the project a license to use your contribution, including
+under other licenses and in other parts of DarqlineMP.
 
 ## License of contributions
 

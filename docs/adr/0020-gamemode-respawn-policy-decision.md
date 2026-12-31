@@ -1,4 +1,4 @@
-# The gamemode decides respawn delay and point for each death
+# Game modes choose the respawn delay and location after each death
 
 Status: Accepted (2026-06-27)
 
@@ -15,7 +15,7 @@ the server answers with [RespawnPlayer](../protocol/player.md#respawnplayer-0x0d
 
 ## Decision
 
-- **The gamemode hears the death.** Every committed death raises the observe-only Lua event
+- **The game mode receives a death event.** Every committed death raises the observe-only Lua event
   `player_death(victim, killer, weapon, body_part)` ([ADR 0029](0029-damage-event-and-death-attribution.md)), exactly
   once per life: the commit is idempotent, so a duplicate or late report raises nothing.
 - **It answers with a per-death decision.** `player:set_respawn{delay_ms, x, y, z, heading, interior}` (facade
@@ -26,7 +26,7 @@ the server answers with [RespawnPlayer](../protocol/player.md#respawnplayer-0x0d
   cannot leak from one life into the next, and no cleanup at the next death is needed.
 - **The core defaults stay as the fallback.** Without a decision the player is eligible 3 s after the death commit and
   respawns at the spawn policy point. With one, eligibility waits `delay` from the death commit (not from the call) and
-  the grant carries the decided point. A gamemode that does nothing keeps the game playable.
+  the grant carries the decided point. A game mode that does nothing keeps the game playable.
 - **The point is fixed at the first grant.** The first grant resolves the point once (the decision, else the policy),
   stores it with the player and consumes the decision. A repeated request while the respawn is still unconfirmed gets
   the same grant at the stored point: no new generation and no second
@@ -36,11 +36,11 @@ the server answers with [RespawnPlayer](../protocol/player.md#respawnplayer-0x0d
 
 ## Consequences
 
-- No wire change: `RespawnPlayer` and `PlayerSpawned` already carried a server-chosen point; the gamemode only changes
+- No wire change: `RespawnPlayer` and `PlayerSpawned` already carried a server-chosen point; the game mode only changes
   where it comes from.
 - The delay is enforced by the client's repeating request, not by a server timer: the core needs no scheduler, and a
   respawn happens at the first request after the delay.
-- A gamemode that wants a persistent per-player spawn (a class, a team base) sets it at every death; a per-player spawn
+- A game mode that wants a persistent per-player spawn (a class, a team base) sets it at every death; a per-player spawn
   in the policy is a separate future extension.
 
 ## Alternatives considered
@@ -48,7 +48,7 @@ the server answers with [RespawnPlayer](../protocol/player.md#respawnplayer-0x0d
 - **Per-player storage in the spawn policy.** Rejected: a respawn decision belongs to one death and is consumed by its
   grant, while a per-player spawn in the policy would be a persistent choice with another lifetime. Mixing them would
   put transient per-death state into the policy.
-- **Ask the gamemode at grant time.** Rejected: the core would call back into the gamemode on the request path, against
+- **Ask the game mode at grant time.** Rejected: the core would call back into the game mode on the request path, against
   the direction of the server facade ([ADR 0009](0009-server-domain-facade-shape.md)), where resources act on the core
   and the core only raises events.
 - **Allow the call at any time.** Rejected: a decision set on a living player would wait for some later death and apply

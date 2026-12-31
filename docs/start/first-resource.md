@@ -1,19 +1,20 @@
 # Your first resource
 
-A resource is a folder under `resources/` that contains a manifest and Lua scripts. This page walks through `hello`, a
-resource bundled with the server that greets each player who joins and adds a `/heal` command.
+The server includes a sample resource called [`hello`](../../resources/hello/). It greets players when they join
+and adds a `/heal` command. Open the two files below to follow along. If you installed the server without
+the sample, create `resources/hello/` and save the examples there.
 
 ## The manifest
 
-Create `resources/hello/resource.toml`. `name` must match the folder name; the `scripts` run in order in the
-resource's own Lua VM.
+Open `resources/hello/resource.toml`. The resource name must match the folder name.
+The server runs the scripts in the order listed, in a Lua VM dedicated to this resource.
 
 <<< @/../resources/hello/resource.toml
 
 ## An event handler
 
-Create `resources/hello/server.lua`. An event handler runs every time the server raises its event; passing `dlmp.root`
-as the source subscribes to the event for every player.
+Open `resources/hello/server.lua`. The first handler runs when a player connects.
+Using `dlmp.root` as the event source lets the handler greet every player.
 
 <<< @/../resources/hello/server.lua#welcome
 
@@ -22,19 +23,18 @@ as the source subscribes to the event for every player.
 
 ## A command
 
-A player command is a chat line that starts with `/`. The handler receives the player and the words that follow the
-command name, each as a string.
+The second handler goes in the same file. When a player types `/heal 50` in chat, the server passes
+the player handle and the string `"50"` to the handler. With no argument, the command sets health to 100.
 
 <<< @/../resources/hello/server.lua#heal
 
-Two conventions in this handler apply to the whole API:
+The script checks whether the health change succeeded and tells the server it handled the command.
 
-- An action that the server can refuse returns `true` on success, or `nil` and an error message. `/heal 500` fails
-  because health cannot exceed 200, and the player sees the reason. Passing an argument of the wrong type is a bug in
-  the script and raises an error instead; [Errors and the sandbox](../scripting/errors-and-sandbox.md) explains the
-  difference.
-- Returning `true` marks the command as handled. Otherwise the server tries the next handler, and if no handler takes
-  the command, the player sees `Unknown command`.
+- `player:set_health` returns `true` on success or `nil` and an error message on failure. Try `/heal 500`.
+  Health cannot exceed 200, so the script displays the error. Passing the wrong type to the API raises
+  a Lua error. See [Errors and the sandbox](../scripting/errors-and-sandbox.md).
+- The command handler returns `true` even if the health change fails. This stops the server from trying
+  other handlers for `/heal`. If no handler accepts a command, the server displays `Unknown command`.
 
 ## Run it
 
@@ -44,15 +44,19 @@ While the server is running, start the resource from the server console:
 resource start hello
 ```
 
-After editing the script, run `resource reload hello` to load the change; the reload starts from a clean state. To
-start the resource with the server, add it to the startup list in `server.toml`:
+Join the server or reconnect to see the greeting. Type `/heal 50` in chat while your character is alive.
+The reply should be `Health set to 50.` The command sets health to 50 even if you started with more.
+
+After editing the script, run `resource reload hello` in the server console. Reloading resets the resource's Lua state.
+To start `hello` automatically, add it to the existing `startup` list under `[resources]` in `server.toml`.
+With the default resources, the result looks like this:
 
 ```toml
 [resources]
 startup = ["accounts", "demo", "hello"]
 ```
 
-Then join the server and type `/heal 50`.
+On the next server start, you can skip `resource start hello`.
 
 ## Editor support
 

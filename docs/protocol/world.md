@@ -1,16 +1,20 @@
 # World
 
-Server-owned world state shown to each client: pickups, time of day and weather, garage doors, 3D labels, checkpoints,
-world markers, radar blips, gang zones, removals of the game's buildings, the sea level, the gravity, the special properties of a world, its flight ceilings, its traffic lights, draw distances, hours and physical properties of object models, the textures of
-vehicles, players and actors, colshape outlines, objects, static actors, visual effects and map waypoints. All of it is server-authoritative; the client
-reports only pickup touches, its map waypoint and the sea levels it applied. "World bounds" on this page means |x|, |y| ≤ 6650 and z from −200 to
-4000.
+The server manages the world state visible to each player. This includes time, weather, gravity, water levels,
+traffic lights, flight ceilings, garage doors, buildings, model properties, textures and animations.
+The server also streams pickups, labels, checkpoints, markers, blips, gang zones, colshape outlines, objects,
+actors, effects, weapons and waypoints. Clients report pickup interactions, map waypoints and applied water levels.
 
-Every Server → Client packet here travels on the [reliable event lane](README.md#reliable-event-lane): its `event_id`
-is the position in the per-recipient stream, acknowledged with the shared
-[ClientAck (0x0E)](connection.md#clientack-0x0e). The per-player primitives (Label3D, Checkpoint, WorldMarker, Blip, GangZone,
-ColshapeShape, ObjectState, ActorState, EffectState) share one `active` contract: `active = 1` shows the primitive or replaces its shown state,
-`active = 0` hides it and only the id matters. Scope (virtual world and interior) is never on the wire.
+On this page, **world bounds** means |x|, |y| ≤ 6650 and −200 ≤ z ≤ 4000.
+
+Every server-to-client packet on this page uses the [reliable event lane](README.md#reliable-event-lane).
+The `event_id` identifies its position in the recipient's stream. The client acknowledges it with
+[ClientAck](connection.md#clientack-0x0e).
+
+Label3D, Checkpoint, WorldMarker, Blip, GangZone, ColshapeShape, ObjectState, ActorState and EffectState
+use the same visibility rules. With `active = 1`, the client shows the element or replaces its current state.
+With `active = 0`, the client hides it and ignores every field except the element ID for that operation.
+The server filters these elements by virtual world and interior before transmission.
 
 ## Packets
 
@@ -491,14 +495,17 @@ included. When a connection ends, it goes back to the game's own.
 - **Aircraft.** The ceiling holds planes, helicopters, remote-controlled aircraft and the cars of a world of flying cars.
   Above it wings and rotors lose their lift with height, and the vehicle flies on by its inertia.
 
-There is no confirmation packet: the server judges vehicle frames by the highest aircraft ceiling the client may run,
-among the one it acknowledged more than a second ago and all sent since. It takes an aircraft up to 120 m past the
-ceiling and a flying car up to 200 m, and cuts a height above that. A flight that is higher when it comes under the
-ceiling keeps its height for 5 s and then falls at 10 m/s or faster. The check does not apply under a gravity lighter
-than the game's, to a vehicle on a tow or a winch, in the water or frozen, nor below 540 m to one that has wheels on the
-ground or does not move. The jetpack's ceiling is not checked. At most 32 WorldCeilings the client has not acknowledged
-for a second are outstanding; a change past that waits, and the client then receives the ceilings its scope has at that
-moment.
+There is no separate confirmation packet. When validating vehicle frames, the server considers the last
+aircraft ceiling acknowledged more than one second ago and all ceilings sent since then. It uses the highest
+of these values and allows an overshoot of 120 m for aircraft or 200 m for flying cars. The server clamps
+altitudes above these limits. If a new ceiling takes effect below a vehicle already in flight, the server initially allows
+up to 200 m of additional climb. After five seconds, it lowers this temporary bound by 10 m per second
+of game time. See [ADR 0138](../adr/0138-flight-ceilings-by-world-scope.md).
+
+The check excludes vehicles under reduced gravity, on a tow or winch, in water or frozen. Below 540 m,
+it also excludes stationary vehicles and vehicles with wheels on the ground. The server does not check
+jetpack height. Up to 32 `WorldCeilings` updates may be pending per client, including updates acknowledged
+less than a second ago. At that limit the server waits, then sends the current ceilings for the client's scope.
 
 Examples: [`world_ceilings.bin`](../fixtures/protocol/world_ceilings.bin),
 [`world_ceilings_aircraft.bin`](../fixtures/protocol/world_ceilings_aircraft.bin).
@@ -515,19 +522,18 @@ a scope with another one. A new connection starts at 1 and receives the speed of
 [f32 speed]            // seconds of game time per second; 1 = the game's own; 0.1..=3, otherwise the packet fails decoding
 ```
 
-Total: 9 bytes. The client runs everything the game plays at this speed: physics, animations, weapons and effects, its
-copies of other players and their vehicles included. It holds the speed over any change the game makes itself, at 1 too.
-A frame advances the game by up to 60 ms times the speed (60 ms below 1). When a connection ends, the client goes back to
-1.
+Total: 9 bytes. Game speed affects physics, animations, weapons and effects, including the local simulation
+of other players and their vehicles. The client overrides speed changes made by the game even at the default
+speed of 1. Each frame advances game time by at most `60 ms × max(1, speed)`. Disconnecting resets the speed to 1.
 
-Every speed in a frame stays per physics step of 20 ms of game time, so a body covers `speed` times that in real time.
-Times the server sends stay in real time, among them the minute of `RunClock`, the moves of objects, the transitions of
-`SetCamera` and the fire interval of a world weapon. Played times of animations (`elapsed_ms` of `ApplyAnimation` and
-`ActorState`) and their durations are in game time.
+Velocities in frames use a 20 ms physics step in game time. The server uses real time for `RunClock` minutes,
+object movement, `SetCamera` transitions and world weapon firing intervals. Animation durations and
+`elapsed_ms` in `ApplyAnimation` and `ActorState` use game time.
 
-There is no confirmation packet: the server judges what the client sends by the speeds it may run at, the one it
-acknowledged more than a second ago and all sent since. At most 32 WorldGameSpeed the client has not acknowledged for a
-second are outstanding; a change past that waits, and the client then receives the speed its scope has at that moment.
+There is no separate confirmation packet. The server validates client reports against the last game speed
+acknowledged more than one second ago and all speeds sent since then. Up to 32 `WorldGameSpeed` updates
+can be pending during this window. If the limit is reached, the server waits for capacity and sends the
+current speed for the client's scope.
 
 Example: [`world_game_speed.bin`](../fixtures/protocol/world_game_speed.bin).
 
@@ -1132,8 +1138,8 @@ Example: [`effect_state.bin`](../fixtures/protocol/effect_state.bin).
 
 ### WorldWeaponState (0xD5)
 
-Shows, changes and hides a world weapon: a hitscan weapon that stands in the world on its own, with nobody holding it, aims
-and fires as the server says ([ADR 0126](../adr/0126-projectiles-and-world-weapons-of-the-server.md)). Server → Client,
+Creates, updates or hides a world weapon. This standalone hitscan weapon aims and fires under server control
+([ADR 0126](../adr/0126-projectiles-and-world-weapons-of-the-server.md)). Server → Client,
 reliable event lane, per player, with the same `active` contract. A world weapon is shown while the player is spawned, in
 its scope, within 350 units of the player's stream center (as far as the longest range a gamemode gives a weapon), and
 among the 64 nearest. Hides do not wait for queue room, and neither does a change that stops it firing, so a copy never

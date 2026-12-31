@@ -1,13 +1,14 @@
-# The server runs the traffic lights
+# Synchronized traffic lights and per-world overrides
 
 Status: Accepted (2026-12-30)
 
 ## Context
 
-The game takes the phase of its traffic lights from its own timer, which starts with the game. Players at one crossing
-therefore saw different lights, and no game mode could build a rule on them. MTA game modes read and set the lights,
-lock them for a parade or switch them to blinking yellow at night. There is no computer-driven traffic in multiplayer,
-so only players look at the lights. Wire details are on the [world](../protocol/world.md#trafficlights-0xe0) page.
+The game normally starts its traffic light timer at launch. Players arriving at the same intersection
+can therefore see different signals. Game modes that enforce traffic rules need a shared cycle.
+They may also need to hold a signal for a parade or switch to flashing yellow at night.
+In multiplayer, only players use the signals because there is no ambient vehicle traffic.
+Wire details are on the [world](../protocol/world.md#trafficlights-0xe0) page.
 
 ## Decision
 
@@ -35,8 +36,7 @@ so only players look at the lights. Wire details are on the [world](../protocol/
   cycle for lights it mostly does not see, and a delayed packet would show as a late light all the same.
 - **MTA's ten numbered states.** They cover fewer combinations, have no blinking yellow, and mean nothing without a
   table.
-- **A cycle per scope, or one that goes on from where it was stopped.** Each scope would need a phase of its own. The
-  gain is a smooth restart, which nobody looks for at a crossing.
+- **A cycle per scope, or one that goes on from where it was stopped.** Each scope would need a phase of its own. The only benefit would be a smoother transition when the cycle resumes.
 - **Lights per crossing.** The game has no list of crossings, only separate lights that belong to one of two ways.
 
 ## Consequences

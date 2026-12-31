@@ -1,12 +1,13 @@
-# The server runs the game's mod shops and Pay'n'Sprays
+# Server-managed vehicle modifications and resprays
 
 Status: Accepted (2026-12-30); revised 2026-12-31: a changed model ends a visit, and world bounds keep a driver out
 
 ## Context
 
-In SA:MP a driver tunes a car at TransFender and repairs it at Pay'n'Spray, and the game mode hears of it through
-`OnVehicleMod`, `OnVehiclePaintjob`, `OnVehicleRespray` and `OnEnterExitModShop`. Here these garages were shut: a vehicle
-belongs to the server, and a garage that changes it on one client would leave the clients with different vehicles.
+SA:MP exposes vehicle customization and repairs through `OnVehicleMod`, `OnVehiclePaintjob`,
+`OnVehicleRespray` and `OnEnterExitModShop`. In DarqlineMP, the server owns each vehicle.
+Applying a modification or repair only on the driver's client would leave other players with an
+outdated copy of the vehicle.
 
 In the game itself a mod shop belongs to the story: a script drives the car into an interior, shows the menu, moves the
 camera, tries a part on and takes the money. DarqlineMP runs no story scripts. A Pay'n'Spray is part of the engine, but

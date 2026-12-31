@@ -1,9 +1,8 @@
 # Resources
 
-A resource is a folder of Lua scripts and data that the server runs as one unit: a game mode, a library other resources
-call, an auth resource that decides who gets in. Each running resource has its own Lua VM, its own registrations
-(event handlers, commands, timers, exports) and owns what it creates. Starting, stopping and reloading a resource is
-always all of it at once.
+A resource is a directory of Lua scripts and data that the server starts, stops and reloads as a unit.
+It can provide a game mode, a shared library or an authentication service. Each resource runs in its own
+Lua VM and owns its elements, event handlers, commands, timers and exports.
 
 ## Resource folder
 
@@ -40,7 +39,7 @@ scripts = ["server.lua"]
 
 ## Manifest
 
-`resource.toml` is strict: an unknown key or section, a wrong type or a broken rule refuses the resource's start.
+The resource fails to start if `resource.toml` contains unknown keys or sections, incorrect types or invalid values.
 
 | Key | Type | Required | Rules |
 |---|---|---|---|
@@ -52,7 +51,7 @@ scripts = ["server.lua"]
 | `[server] events` | array of strings | no | Events the resource raises for others (see [Events between resources](events.md#events-between-resources)). Names of `[a-z0-9_]`, 1..32 bytes, no duplicates. |
 | `[server] rights` | array of strings | no | Rights the resource checks, which roles grant as `"<resource>:<right>"` (see [Roles and rights](../server/roles.md#rights)). Names of `[a-z0-9_]`, 1..32 bytes, no duplicates, up to 256; the resource needs a name of `[a-z0-9_-]`, 1..31 bytes. |
 | `[client] files` | array of strings | no | Files the resource's views load on clients, and folders (`"ui/"`) of such files; see [Client files and views](#client-files-and-views). |
-| `[client] hud`, `chat` | string, boolean | no | The resource's HUD page, an `.html` file of `[client] files`, and whether it draws the chat in place of the client's; see [HUD pages](#hud-pages). `chat` needs `hud`. Up to 4 running resources have a HUD page, and one of them draws the chat. |
+| `[client] hud`, `chat` | string, boolean | no | Set `hud` to an `.html` file listed in `[client] files`. Set `chat` to replace the built-in chat with that [HUD page](#hud-pages). `chat` requires `hud`. Up to 4 running resources can display HUD pages, and only one can replace chat. |
 | `[models.<name>]` `mesh`, `collision`, `base`, `paintjobs`, `replaces`, `players`, `hours`, `surfaces` | string, string, integer, array of strings, integer, string, array of two integers, table of strings | no; `mesh` and `base` in each model | Object, vehicle and ped models the resource ships; see [Models](#models), [Vehicle models](#vehicle-models) and [Ped models](#ped-models). Up to 1024 models, each named `[a-z0-9_-]`, 1..31 bytes, with the resource's name and the model's together up to 57 bytes; paths as for scripts. `paintjobs` only for a vehicle model. `replaces` names a game model the model replaces; see [Replacing the game's models](#replacing-the-games-models). `players`, `"all"` (the default) or `"chosen"`, only with `replaces`; see [Looks for some players](#looks-for-some-players). `hours` only for an object model; see [Broken looks, hours and moving parts](#broken-looks-hours-and-moving-parts). `surfaces` only for an object model without `collision`; see [Models](#models). |
 | `[textures.<name>]` `model`, `texture`, `image`, `screen`, `players` | integer, string, string, string, string | no; `model`, `texture` and either `image` or `screen` in each texture | Textures of the game's models the resource retextures; see [Retexturing the game's models](#retexturing-the-games-models). Up to 1024 textures, and 2048 among the running resources, each named `[a-z0-9_-]`, 1..31 bytes; `image` a path as for scripts, `screen` one of the resource's `[screens]`; `players` as for a model. |
 | `[images.<name>]` `file` | string | no; `file` in each image | Images scripts give vehicles, players, actors and objects as their textures; see [Textures of one entity](#textures-of-one-entity). Up to 1024 images, and 4096 images and screens among the running resources, each named `[a-z0-9_-]`, 1..31 bytes; `file` a path as for scripts. |
@@ -170,23 +169,22 @@ resources need, such as a player's faction or job, belongs to one resource:
   with the new value, as `accounts` raises `login` and `logout`. A reader that needs the value often can keep its own
   copy from these events.
 
-No value outlives its owner, since a stopped resource takes its tables with it, and the manifests show which resource
-reads whose data.
+Stopping a resource removes its tables. Check the manifests to see which resources read data from each table.
 
 ## Client files and views
 
-A resource can show web pages on players' screens as views. The server keeps all authority: a page shows what the
-resource sends and proposes the actions the resource declared ([ADR 0049](../adr/0049-resource-client-files-and-views.md)).
+A view is a web page that a resource displays in the game. It renders data from the server and can request
+only actions declared by the resource. The server decides whether to perform each action
+([ADR 0049](../adr/0049-resource-client-files-and-views.md)).
 
 - `[client] files` lists every file a client downloads: the files a page may load and the audio files the resource
   plays. A page cannot load an audio file; the resource plays it with `player:play_audio_stream` or `dlmp.create_sound`
   ([ADR 0095](../adr/0095-sounds-placed-in-the-world.md)). Paths, extensions and size limits are in
-  [Resource client files](../protocol/resources.md#resource-client-files). A path or limit violation,
-  or a file behind a link out of the resource folder ([Files and network](errors-and-sandbox.md#files-and-network)),
-  refuses the start.
-- An entry that ends in `/`, such as `"ui/"`, is a folder: every file under it is a client file. The same rules apply
-  to each of them, so a file with another extension or an uppercase letter in its name refuses the start and the error
-  names it. Keep only what the page loads in such a folder.
+  [Resource client files](../protocol/resources.md#resource-client-files). The resource fails to start if a path is invalid,
+  a file exceeds a limit or a link points [outside the resource directory](errors-and-sandbox.md#files-and-network).
+- A trailing slash, as in `"ui/"`, includes every file under that directory. Keep only the files you want to send
+  to clients. An unsupported extension or an uppercase letter in a filename prevents startup.
+  The error identifies the offending file.
 - The server reads and hashes the files when the resource starts and serves that snapshot until the resource stops,
   even if the files on disk change. Every start, a reload included, announces a new generation of the files to the
   players.
@@ -197,10 +195,9 @@ page in a browser.
 
 ### HUD pages
 
-A resource can keep one page on every player's screen while it runs: a logo, counters above the radar, a scoreboard
-strip ([ADR 0123](../adr/0123-resource-hud-pages.md)). Unlike a view, a HUD page takes no input until the resource
-gives it the focus, so the player keeps full control of the game, and it is not opened per player: every client loads
-it once the resource's files arrive.
+A [HUD page](../adr/0123-resource-hud-pages.md) displays a persistent overlay, such as a logo, a scoreboard
+or counters above the radar. Each resource can declare one HUD page. Every client loads it as soon as the
+resource files arrive. By default, the page leaves keyboard and mouse input to the game.
 
 ```toml
 [client]
@@ -208,32 +205,46 @@ files = ["ui/"]
 hud = "ui/hud.html"
 ```
 
-- The page covers the screen with a transparent background and is drawn over the game, under the client's own HUD
-  widgets and chat, views, dialogs and menus. The pages of several resources stack in the order the resources started.
-  The client hides them under the pause menu, while the player hides the interface (F7) and while its HUD widgets are
-  off. A page with `chat = true` stays visible while its chat input is open, except under the pause menu.
-- `dlmp.send_hud(topic, data)` sends a snapshot to every player, `dlmp.send_hud(player, topic, data)` to one. The page
-  gets each topic's latest snapshot through `darqlinemp.on`, as a view does, after every load as well. Later players
-  get the latest snapshots for all players; a player's own snapshots last until the player leaves, and the newer of the
-  two of one topic wins. Up to 8 topics for all players and 8 of each player's own.
-- The page also gets the theme, the voice state and the HUD readout, as a view does. Without the focus its `action`
-  and `setInputRegions` go nowhere, and the resource does not learn whether the page loaded; `secure` never goes
-  anywhere.
-- `dlmp.focus_hud(player, {input?, actions?, layer?}, callbacks?)` gives the page the player's input for a menu or
-  an inventory: the page on the screen becomes the player's view, with no page load, and the call returns its view
-  handle. Input modes, declared actions, revisions, `view:send`, the callbacks and the way out with Esc are those of
-  `dlmp.open_view`. The page learns of the focus through `darqlinemp.onFocus`; each focus starts at revision 0, and
-  `dlmp.send_hud` snapshots do not move it, so keep them on other topics. With `layer = "view"` the page is drawn
-  where a view is while it has the input, over the client's HUD widgets, notifications and chat, so the radar and chat
-  lines do not cover a menu; the default `layer = "hud"` keeps it in its place. A view opened later replaces the
-  focus, and closing the view leaves the page without input in its place. While the page has the input it stays
-  visible on a clean screen (F7). `/hudmenu` in the `sandbox` resource is a working example of both layers.
-- A HUD page that replaces a built-in widget hides it with the theme (`dlmp.set_ui_theme`).
-- `chat = true` makes the HUD page the chat: the client stops drawing its own, hands the page every chat line
-  (`darqlinemp.onChat`) and opens the page's input with the chat key (`darqlinemp.onChatInput`); the page sends what
-  the player types with `darqlinemp.chat` and closes the input with `darqlinemp.closeChat`. Lines go to the server as
-  the client's own input sends them, so `player_chat` and commands do not change. Only one running resource may draw
-  the chat. The [`chat_page`](../../resources/chat_page/) resource is a complete example.
+**Visibility.** The page fills the screen and has a transparent background. Clients draw HUD pages in resource
+startup order, above the game but below built-in HUD widgets, chat, views, dialogs and menus. If you replace
+a built-in widget, hide it in the theme with `dlmp.set_ui_theme`.
+
+The client hides HUD pages when the pause menu is open, when players hide the interface with F7 or when HUD
+widgets are disabled. Focused pages remain visible with F7. A page with `chat = true` also remains visible
+while chat input is open, except under the pause menu.
+
+**Sending updates.** Use `dlmp.send_hud(topic, data)` to update all players or
+`dlmp.send_hud(player, topic, data)` to update one player. The page receives the latest snapshot for each
+topic through `darqlinemp.on`, including after a page reload.
+
+- Each resource can publish up to 8 global topics and 8 additional topics per player.
+- New players receive the latest global snapshots. Per-player snapshots expire when that player disconnects.
+- If a topic has both a global and a personal snapshot, the player receives whichever was sent more recently.
+
+**Focus and input.** The page receives theme, voice and HUD updates even without focus. While unfocused,
+the client ignores `action` and `setInputRegions` calls and sends no load notification to the resource.
+On a HUD page, `secure` requests return `forbidden` even when the page has focus.
+
+Call `dlmp.focus_hud(player, {input?, actions?, layer?}, callbacks?)` to turn the existing page into an
+interactive view, for example to open an inventory. This replaces the player's current view and returns a view
+handle without reloading the page. The page receives focus changes through `darqlinemp.onFocus`.
+If the page has already loaded, `on_ready` runs immediately. Otherwise it runs when loading finishes.
+
+- Input modes, declared actions, callbacks, `view:send` and Esc work as they do with `dlmp.open_view`.
+- Each focus session starts at revision 0. Updates sent with `dlmp.send_hud` leave the view revision unchanged.
+  Use separate topics for HUD updates and `view:send` snapshots.
+- The default `layer = "hud"` keeps the page below built-in HUD widgets, notifications and chat.
+  Use `layer = "view"` to display an interactive menu above them while the page has focus.
+- Closing the view or opening another one returns the page to its original layer without input.
+  Try `/hudmenu` in the `sandbox` resource to compare both layers.
+
+**Custom chat.** Set `chat = true` to replace the built-in chat. Only one running resource can provide chat.
+The client delivers incoming lines through `darqlinemp.onChat` and signals the chat key through
+`darqlinemp.onChatInput`. Call `darqlinemp.chat` to submit text and `darqlinemp.closeChat` to close the input.
+The server processes `player_chat` and commands exactly as it does for built-in chat.
+See [`chat_page`](../../resources/chat_page/) for a complete example.
+
+The following handler updates the online count whenever a player connects.
 
 ```lua
 dlmp.add_event_handler("player_connect", dlmp.root, function()
@@ -268,10 +279,10 @@ base = 3095                    # a game object model it behaves as
 - `collision` is a COL3 file with spheres, boxes and a triangle mesh; only its first model is read, and lines and disks
   are refused. Without it, the mesh named `collision` in the glb is the collision and is not drawn; without that, the
   drawn triangles collide, apart from the broken look, the moving parts and the pieces.
-- `base` is an object model of the game that the model takes its mass from. It must be a plain one: the game does not
-  break it, and it has no damaged look and no time of day.
-- Every triangle, sphere and box of a collision has a surface of the game, which decides how tyres grip it, what a
-  bullet throws up where it hits and whether bullets and the camera pass through
+- `base` specifies the in-game object model that supplies the mass. Choose a model that cannot break,
+  has no damaged variant and is visible at all times of day.
+- Each collision triangle, sphere and box has a surface type. It determines tire grip, bullet impact effects
+  and whether bullets and the camera can pass through the surface
   ([ADR 0110](../adr/0110-collision-surfaces-and-surface-properties.md)); the
   [catalog of surfaces](../catalog/surfaces.md) lists them. A collision file names its own surfaces. The collision
   triangles of the glb take theirs from `surfaces`, a table of glb material names to surface names; a material it
@@ -283,64 +294,65 @@ base = 3095                    # a game object model it behaves as
   inside the file, up to 2048 pixels on a side, an image used both as a color and as a normal or metallic-roughness map
   counting twice) of up to 32 MiB of image data together as the server compiles them (below); a collision file of up
   to 1 MiB, up to 65535 triangles, 1024 spheres and 1024 boxes; every point within 255.99 m of the model's origin on
-  each axis, and no sphere of a radius below 0. A file that breaks a limit, or an image that does not read whole, refuses the start.
-- The server compiles each model into a model file and each of its images into an image file that clients download
-  with the resource's client files; they count toward their limits. A model file is up to 4 MiB, like any client
-  file: it stores 34 bytes a vertex and, without a collision file, the mesh a second time as collision, and a model
-  whose file would pass 4 MiB refuses the start with its name. See
+  each axis. Sphere radii must be nonnegative. The resource fails to start if a file exceeds a limit
+  or the server cannot decode an entire image.
+- The server compiles models and images into separate downloads. Both count toward the resource's client file limits.
+  Each model uses 34 bytes per vertex. If you omit the collision file, the server stores another copy of the mesh
+  for collision detection. If the compiled file exceeds 4 MiB, the resource fails to start and the error identifies
+  the model. See
   [Model files](../protocol/resources.md#model-files).
-- Images are compressed with every mipmap ([ADR 0074](../adr/0074-resource-models.md)), so a detailed image does
-  not shimmer at a distance: color and metallic-roughness images as BC7, normal maps as BC5, at 1 byte a pixel plus a
-  third for the mipmaps. A 2048 x 2048 image takes 5 592 452 bytes to download, often more than its PNG. A side that is
-  not a multiple of 4 is stretched to the next one. Compressing a 2048 x 2048 image takes a fraction of a second on many
-  cores and seconds on a small server: the server keeps
-  what it compiled in `cache/images/` next to `resources/`, so a later start or reload of an unchanged image is fast,
-  and the folder can be deleted at any time.
-- Models that use the same image share it, with nothing to declare: an atlas embedded in ten glbs, or a PNG and a
-  JPEG of the same pixels, is one image file that players download once and hold once, and so is an image that a
-  model, a paintjob, a retextured game model or an entity texture of any running resource also uses. Each model still
-  counts the whole atlas toward its own 32 MiB.
-- `dlmp.get_model("ramp")` gives the model's number for `dlmp.create_object`; `dlmp.get_model("ramp", "other")` gives
-  a model of another running resource. The number holds while the resource runs and can change with its next start:
-  keep the name. `dlmp.get_model_name(number)` gives the model and resource names back, and nil for a model of the
-  game. Objects of a resource model keep their size.
-- At most 3739 resource models run on a server at once; a start past that is refused
-  ([ADR 0074](../adr/0074-resource-models.md)).
-- A player loads a model when an object of it is shown to them and unloads it some time after the last one goes. The
-  images of the models a player holds, object, vehicle and ped models and the images of retextured game models and
-  entity textures together, stay within 256 MiB of image data, an image shared by many counted once (about 45 models
-  with two 2048 x 2048 images of their own each): in a
-  scene whose shown models need more, some objects, vehicles or skins appear only once others leave. Keep large
-  images for models that are few or far apart.
-- A player whose game could not load a model does not see its objects, and sees its vehicles and skins as their base.
-  The game keeps trying while one is near, so the model appears once the cause passes, with nothing to do for a script.
-  A vehicle the player drives changes when they get out.
-- When the resource stops, every object of its models goes, whichever resource made it. A reload of its models keeps
-  them; see [Reloading models](#reloading-models).
+- The server compresses color and metallic-roughness textures as BC7 and normal maps as BC5.
+  [Mipmaps](../adr/0074-resource-models.md) reduce shimmering at a distance. Each texture uses one byte per
+  pixel plus approximately one third for mipmaps. A 2048 × 2048 texture requires a 5,592,452-byte download,
+  often larger than the original PNG. The server stretches each dimension to the next multiple of 4 if needed.
+- Compressing a 2048 × 2048 texture can take a fraction of a second on a machine with many CPU cores or several
+  seconds on a small server. The server caches compiled images in `cache/images/` next to `resources/`
+  to speed up subsequent starts and reloads. You can delete this cache at any time.
+- Clients download and store identical images only once. This includes atlases embedded in multiple GLB files
+  and images with identical decoded pixels, even across different file formats, models, paint jobs, replacement
+  textures and entity textures. Each model still counts the entire atlas toward its own 32 MiB limit.
+- `dlmp.get_model("ramp")` returns the model ID for `dlmp.create_object`. Use `dlmp.get_model("ramp", "other")`
+  to look up a model in another running resource. Store the name because the ID can change when the resource
+  restarts. `dlmp.get_model_name(number)` returns the model and resource names or `nil` for a built-in model.
+  Objects created from resource models retain their original size.
+- The server supports up to 3,739 resource models at once. A resource that would exceed this limit
+  fails to start ([ADR 0074](../adr/0074-resource-models.md)).
+- Clients load a model when an object using it becomes visible and unload it some time after the last instance
+  disappears. Each client has a 256 MiB budget for loaded object, vehicle and ped textures, replacement textures
+  and entity textures. Shared images count once. This budget fits about 45 models with two unique 2048 × 2048
+  textures each. If a scene exceeds the budget, some objects, vehicles or skins appear only after others leave
+  the scene. Reserve large textures for models that rarely appear together.
+- If a client cannot load a model, its objects remain invisible and its vehicles and skins use their base models.
+  The client retries automatically while an instance is nearby. Drivers see the updated vehicle when they exit.
+- Stopping the resource removes every object that uses its models, including objects created by other resources.
+  [Reloading models](#reloading-models) preserves those objects.
 
 ### Reloading models
 
-An edited model reaches the players without a restart of its resource
-([ADR 0074](../adr/0074-resource-models.md)): the server reads `resource.toml` and the files of the models
-again, compiles them as a start does, and puts each model whose compiled file changed in place under the same number.
-The objects, vehicles, players and actors of that model keep standing where they are and take its new look once the
-players have its files; a vehicle a player drives changes for them when they get out.
+You can [update models](../adr/0074-resource-models.md) without restarting the resource. The server rereads
+`resource.toml`, recompiles the models and replaces changed files under their existing model IDs.
+Objects, vehicles, players and actors keep their positions and update their appearance once clients receive
+the files. Drivers see changes to their own vehicle when they exit.
 
-- From the server console: `resource reload_models <name>`; the answer names the models that changed.
-- From a script: `dlmp.reload_models(name, function(changed, err) ... end)`. The files are read off the server's loop,
-  so the call returns at once and the callback gets the list of the names of the models that changed, or `nil` and why
-  the reload failed. Any resource may reload any running resource's models.
-- From the Studio: the map editor puts a Reload button over the models of each resource in its library, a resource
-  with only vehicle or ped models included.
+- **Console.** Run `resource reload_models <name>` to reload models and list the ones that changed.
+- **Lua.** Call `dlmp.reload_models(name, function(changed, err) ... end)` from any resource to reload models
+  from any running resource. The server reads files asynchronously. The callback receives a list of changed
+  model names or `nil` and an error message.
+- **Studio.** Click **Reload** above the resource's models in the library. This also works for resources
+  that contain only vehicles or ped models.
 
-Only the models are read again. The resource keeps running with its scripts and its other files as they were at its
-start; a change to those takes a restart. A reload fails, and the running models stay, when a file breaks a limit, a
-model is added or removed, or a model's `base`, `replaces` or `players` changes, a model that could break no longer
-can or one that could not now can (it breaks with a broken look or pieces), or a vehicle model's paintjobs or frames
-change. An entity texture on a material of a reloaded model
-([Textures of one entity](#textures-of-one-entity)) stays on the material of the same name, wherever the reload puts
-it, and draws nowhere while the model has no material of that name. Each reload adds its new images to the resource's
-client files until the next start, and a reload that would pass their limits fails.
+Scripts and other files keep their original versions until the resource restarts. The server keeps the
+current models and rejects a reload if any of the following conditions apply.
+
+- A file exceeds a limit, or the resource adds or removes a model.
+- A model's `base`, `replaces` or `players` setting changes.
+- A model gains or loses the ability to break into pieces or switch to a damaged appearance.
+- A vehicle's paint jobs or frames change.
+- New images would exceed the resource's client file limits. Images added by earlier reloads still count
+  until the next resource start.
+
+[Per-entity textures](#textures-of-one-entity) follow the material name. If the updated model lacks that
+material, the texture remains hidden until a model with the same material name loads.
 
 ### Broken looks, hours and moving parts
 
@@ -423,10 +435,10 @@ lod_distances = [20.0, 40.0, 80.0]   # optional: meters from which each level dr
   levels.
 - **Vehicle models.** A level hangs on the frames it stands for: a node `lod1`, `lod2` or `lod3` (or `lod1.door`,
   `lod2.001`, ...) right under a frame node carries that frame's coarser mesh, in the model's space like the frame's own
-  mesh. A frame without one draws at that level what it draws at the level before, its full mesh at the first, so a
-  door, a bonnet or a damaged look keeps moving and breaking with its frame at every level. Wheels draw their full mesh
-  at every level, and a point has no mesh; a level under either refuses the start. The server counts the triangles of
-  the whole vehicle at each level against the level before.
+  mesh. If a frame has no mesh for a given level, it reuses the previous level's mesh, starting with the
+  full mesh. Doors, hoods and damaged parts still move and detach with their frames at every level.
+  Wheels always use the full mesh. Points have no mesh. Adding a level under a wheel or point prevents startup.
+  The server compares the total triangle count for the whole vehicle at each level against the level before.
 
 ### Vehicle models
 
@@ -443,7 +455,7 @@ paintjobs = ["models/roadster_flames.png", "models/roadster_stripes.png"]  # opt
 ```
 
 - Every node of the glb is a frame of the base's kind of vehicle and is named after it, but for the
-  [levels of detail](#levels-of-detail) under them; a node with another name refuses the start. The triangles of a node
+  [levels of detail](#levels-of-detail) under them; any other node name prevents the resource from starting. The triangles of a node
   move with its frame. For a car:
 
   | Node | What it is |
@@ -495,8 +507,8 @@ paintjobs = ["models/roadster_flames.png", "models/roadster_stripes.png"]  # opt
   `vehiclelightson128`, `vehicletyres128`, `vehicledash32`, `vehiclesteering128`, `vehiclepoldecals128` and
   `vehiclescratch64`; their
   layouts are those of the same textures in SA Classic. A generic body material in a game texture takes the game's own
-  material of it, with its relief, metal and roughness. A material with both an image and a game texture, or with
-  another name, refuses the start.
+  material of it, with its relief, metal and roughness. The resource fails to start if a material uses both an image and a game texture
+  or has an unsupported name.
 - Vertex normals and tangents are read and computed as for object models, so hard edges and smoothing stay as authored.
 - The lamps light while the vehicle's lights are on (`dlmp.set_vehicle_lights`): `light_fl` and `light_fr` only on a
   model with a `headlights` node, `light_rl` and `light_rr` only on one with a `taillights` node. Each pair of lights
@@ -510,14 +522,13 @@ paintjobs = ["models/roadster_flames.png", "models/roadster_stripes.png"]  # opt
   needs the model's `bump_front`, `bump_rear` or `exhaust_ok`. Nitro, hydraulics, the stereo and wheels go on any
   model. The server refuses a part whose point or frame the model lacks. Part geometry is the game's, built around the
   base's frames: put the model's tuning points and replaced frames where the base has them relative to the part.
-- `collision` is a COL3 file as for object models, with 1 to 128 spheres: a vehicle collides with the world and
-  other vehicles by the spheres of its collision and by its wheels, while its boxes and triangles only stop what hits
-  it, such as players and bullets. Without a collision file the server fills the box around each part's triangles
-  with spheres, about 64 in all; the wheels and the damaged looks get none. A sphere's radius is at least 0.25 m: in a
-  part thinner than that it stands on the part's bottom and sticks out upward, so keep the body's bottom above the
-  road the wheels hold it at. Each sphere and box keeps the part of the vehicle its COL file marks it with (the bonnet,
-  the boot, a bumper, a door, a wing or the windscreen), which a crash into it damages; the spheres the server builds
-  take the part they fill.
+- `collision` accepts a COL3 file with 1 to 128 spheres. Vehicles collide with the world and other vehicles
+  through their spheres and wheels. Boxes and triangles detect hits from players and bullets.
+  Without a collision file, the server generates about 64 spheres across the bounding boxes of the vehicle's
+  parts, excluding wheels and damaged variants. The minimum radius is 0.25 m. On thin parts, spheres align
+  with the bottom and extend above the part. Keep the body clear of the road when the vehicle rests on its wheels.
+  A collision damages the part assigned to the sphere or box in the COL file (hood, trunk, bumper, door,
+  fender or windshield). Generated spheres belong to the part they fill.
 - A trailer hitches at its `hookup` point. Keep its collision clear of the truck around that point, with the floor
   above the hitch and the legs behind the truck's wheels: a trailer that reaches into its truck is pushed away from the
   hitch and comes off it.
@@ -652,8 +663,8 @@ replaces = 420    # a vehicle or ped model replaces its own base
 ```
 
 - An object model replaces an object model of the game that `dlmp.create_object` takes, the map's buildings and props
-  of that number included, or a weapon's model. A vehicle or ped model replaces only its base. A number another model of
-  the resource replaces, or a number of another kind, refuses the start.
+  of that number included, or a weapon's model. A vehicle or ped model replaces only its base. The resource fails to start if the ID belongs to a different
+  model type or another model in the same resource already replaces that ID.
 - While the resource runs, every player who sees the replacement ([Looks for some players](#looks-for-some-players))
   draws each entity of the number as the model once its file has loaded: the
   entities standing then and those that appear later, objects placed at another size included. An object collides by
@@ -698,10 +709,11 @@ image = "textures/poster.png"
   texture the model draws
   as its color, without `T_` and `_BC`, in lower case: [`dlmp.model_textures`](../../resources/.types/dlmp.lua#dlmp.model_textures)
   returns the names a model draws, the [Textures](../catalog/textures.md) catalog lists them, and the Studio's library
-  shows those of the model under the pointer. A name without a `_var<N>` suffix also covers the texture's variants, which peds wear in turns; a variant's
-  own name covers only that variant and takes precedence over the base name. A uniformed skin (306..309) names the
-  textures of the body under its uniform: the image replaces the uniform on the peds wearing that skin only, and a
-  texture of the body's own number leaves uniformed peds as they are.
+  shows those of the model under the pointer. A name without the `_var<N>` suffix
+  matches all variants. An exact variant name applies only to that variant and overrides the base name.
+  Uniformed skins (306..309) use texture names from the body under the uniform. Replacing a texture on a
+  uniformed skin changes the uniform only for characters wearing that skin. Replacing the same texture
+  on the underlying body model leaves uniformed characters unchanged.
 - `image` is a PNG or a JPEG file of the resource, up to 2048 pixels on a side; the server compiles it as a model's
   color image and it becomes a client file of the resource. In place of `image`, `screen` names a screen of the resource:
   the texture shows its page ([Screens](#screens)). Only the color changes: the surface keeps the game's relief, shininess and its color tint, and a vehicle
@@ -748,12 +760,12 @@ car:set_effect("*glass*", "ghost")       -- the windows of this car
 - A name or a pattern is matched against the name of the game's texture a surface draws by default: an image or a
   screen in its place does not change it. A surface that draws an image of a resource's model, the drawn objects,
   vehicles and peds of resources and a game model a resource replaces, matches no name and no pattern.
-- One surface draws one image and one effect. The image of an entity comes first ([Textures of one
-  entity](#textures-of-one-entity)), then one of the surface's model, then one of no model; within each, a texture of the
-  exact name, then one of the base name of a variant, then a pattern. Two different patterns may both cover a surface:
-  then the one of the resource that started later wins, and within one resource the one whose `[textures]` or
-  `[effects]` name sorts first; on one entity, the pattern that sorts first. Every player sees the same choice. Effects
-  are chosen the same way.
+- Each surface displays one image and one effect. The same selection rules apply to both. The client checks
+  [per-entity overrides](#textures-of-one-entity) first, then model-specific entries, then entries without a model.
+  Within each group, an exact texture name takes priority over a variant's base name, followed by a pattern match.
+  If multiple patterns match, the most recently started resource wins. Within a resource, the first entry name
+  in alphabetical order under `[textures]` or `[effects]` wins. For a single entity, the first matching pattern
+  in alphabetical order wins. All players use the same rules.
 - A texture of no model draws an image, not a screen: a player renders the screens nearest to them, which only a model
   places. Its image loads as soon as the player sees the texture and stays while the resource runs.
 - A player's client gives the surfaces of the map their images and effects within a share of each frame, so a pattern
@@ -772,7 +784,7 @@ models for a slow computer, a uniform inside one game mode.
 mesh = "models/infernus_hd.glb"
 base = 411
 replaces = 411
-players = "chosen"   # nobody sees it until a script shows it to them
+players = "chosen"   # scripts control which players see it
 ```
 
 ```lua
@@ -783,9 +795,9 @@ dlmp.add_event_handler("player_connect", dlmp.root, function(player)
 end)
 ```
 
-- `players = "all"`, the default, shows the replacement, texture or effect to every player until a script hides it from
-  one; `players = "chosen"` shows it to nobody until a script shows it to one. `players` on a model without `replaces`,
-  and on an effect without `texture`, refuses the start.
+- `players = "all"` (the default) makes the replacement, texture or effect visible to everyone.
+  A script can hide it from individual players. With `players = "chosen"`, scripts must explicitly enable it
+  for each player. Setting `players` on a model without `replaces` or an effect without `texture` prevents startup.
 - `Player:show_replacement(model, shown)` and `Player:show_retexture(model, texture, shown)` name the game model, and
   the texture's name, as the manifest does, with nil for a texture or an effect of no model; they work for whichever
   running resource declares it, and any resource may call them. `show_retexture` shows or hides the image and the effect of the texture together.
@@ -912,18 +924,15 @@ dlmp.set_screen_camera("lobby", { x = 1479, y = -1638, z = 28, look_x = 1479, lo
   ±100 000 m. A camera screen shows nothing until its camera is placed; the camera stays until it is placed again or the
   resource stops. A script may move the camera every step: players get its latest place, a step later when the network
   is busy.
-- A player's client renders a camera only while the player is in the camera's world and interior, so a camera never
-  shows the entities of another world; elsewhere its surfaces show their own look. The camera shows what that client
-  has loaded: far from the player the map and the entities there are not loaded and do not show.
-- A player's client renders a screen only while a surface that shows it is near: up to four pages and two cameras at
-  once, the nearest first, a page up to 30 frames a second. One camera renders every frame, two by turns, every other
-  frame each. A screen that stops rendering keeps its last frame; one that never rendered shows the surface's own look.
-  A frame takes `width` × `height` × 4 bytes of the [image budget](#models) of loaded models and goes 30 seconds after
-  no surface near the player shows it. A client without a browser shows every surface of a page screen with its own
-  look.
-- Every page near a player costs that player a browser page, and every camera a second render of the scene, about as
-  much as the player's own view: let surfaces that show the same content share one screen. A screen changes only what
-  players see; nothing on it reaches the server.
+- The client renders nearby screens in order of distance, up to four pages and two cameras at once.
+  Pages render at up to 30 frames per second. A single camera renders every frame. Two cameras alternate frames.
+  A paused screen retains its last frame. Before the first frame, or if the client lacks a browser for a page,
+  the surface keeps its original appearance.
+- Each frame uses `width` × `height` × 4 bytes of the [image budget](#models). The client releases it 30 seconds
+  after the last nearby surface using that screen leaves range.
+- Each page requires a browser instance. Each camera renders another view of the scene at roughly the cost
+  of the player's own view. Share one screen across surfaces that display the same content.
+  The client does not send screen content to the server.
 
 ### Effects on surfaces
 
@@ -1000,7 +1009,7 @@ dlmp.set_effect("ghost", { opacity = 1 }, 500)
   [Retexturing the game's models](#retexturing-the-games-models) does, variants included: every entity of the model
   draws the effect over that texture while the resource runs, whatever image draws there. `texture` without `model`
   covers every model and the map's buildings, and may be a [pattern](#texture-name-patterns). An effect without
-  `texture` draws only where scripts put it, and `model` without `texture` refuses the start. `players` works as for a texture ([Looks for some players](#looks-for-some-players)).
+  `texture` draws only where scripts put it, and setting `model` without `texture` prevents startup. `players` works as for a texture ([Looks for some players](#looks-for-some-players)).
 - A pair of a model, or of no model, and a texture has one effect at a time: the start of a resource that declares an
   effect on a pair that an effect of a running resource draws on is refused, and the error names both; nor can one resource declare one
   pair twice. An image and an effect of the same texture may come from different resources. A number a running resource
@@ -1047,7 +1056,7 @@ player:restore_animation()                                                    --
 - `file` is an IFP file of version ANP3 with compressed key frames, as SA mod tools write it and the game's own files
   are, up to 4 MiB. Each clip has a name of 1..23 printable ASCII characters without spaces, unique in the block (letter
   case ignored), and at most one sequence for each of the game's 32 ped bones, named by its bone number; a block holds up
-  to 256 clips and a sequence up to 32 767 key frames. A file that breaks a rule refuses the start, and the error names
+  to 256 clips and a sequence up to 32,767 keyframes. If validation fails, the resource cannot start. The error identifies
   the clip. The block name inside the file is ignored.
 - A script names a block `"<resource>.<block>"` in `lib`; a name without a dot is a block of the game. `apply_animation`
   fails for a block or a clip that no running resource has. A clip moves the bones it has sequences for, so a clip made
@@ -1121,7 +1130,7 @@ dlmp.reset_model_hours(7943)                           -- the neon's own hours a
 - Several resources can set hours for the same model: each holds one value per model, and the hours set last apply.
   `dlmp.reset_model_hours(model)` or the stop of the resource takes its value away, and the hours set before apply
   again, or the model's own. The hours of a resource model also end when the resource that declares it stops. At most
-  1024 values exist at a time over every model and resource.
+  1024 values exist at a time across all models and resources.
 - Only the look changes: collision, streaming and every rule stay as they are.
 
 ### Physical properties of a model
@@ -1166,16 +1175,14 @@ dlmp.reset_model_physics(1220)                             -- the game's boxes a
 - The objects a server places (`dlmp.create_object`, maps) stay fixed and protected whatever the properties.
 - A game model replaced by a resource model ([Replacing the game's models](#replacing-the-games-models)) moves by its
   number's properties.
-- Several resources can set properties for the same model: each holds one value per model, and the properties set last
-  apply whole, without merging with the ones set before. `dlmp.reset_model_physics(model)` or the stop of the resource
-  takes its value away, and the properties set before apply again, or the game's. At most 1024 values exist at a time
-  over every model and resource.
+- Each resource can set one physics profile per model. The latest profile replaces the entire previous profile.
+  Calling `dlmp.reset_model_physics(model)` or stopping the resource removes its profile and restores the previous
+  one or the game's defaults. The server allows up to 1,024 profiles across all models and resources.
 
 ### Surface properties
 
-A script sets what a surface of the game does for every player
-([ADR 0110](../adr/0110-collision-surfaces-and-surface-properties.md)): how tyres grip it, what bullets do on it, how
-characters move on it.
+A script can change [surface properties](../adr/0110-collision-surfaces-and-surface-properties.md)
+for every player, including tire grip, bullet impacts and character movement.
 
 ```lua
 dlmp.set_surface("tarmac", { adhesion = "wet", wet_grip = -1 })                  -- roads that lose all grip in the rain
@@ -1188,25 +1195,24 @@ dlmp.reset_surface("tarmac")                                                    
 
   | Property | Value | Meaning |
   |---|---|---|
-  | `adhesion` | `rubber`, `hard`, `road`, `loose`, `sand` or `wet` | How it slides against other surfaces, tyres included: a car accelerates and holds the road worse on `loose`, `sand` and `wet` |
-  | `wet_grip` | −1 to 1, in steps of 0.01 | How much the grip of tyres changes in full rain: −0.25 takes a quarter of it away, −1 all of it |
-  | `skidmarks` | `normal`, `mud` or `sand` | The marks tyres leave on it |
-  | `bullet_effect` | `none`, `sparks`, `sand`, `wood` or `dust` | What a bullet throws up where it hits; with `none` it leaves no hole or debris either |
+  | `adhesion` | `rubber`, `hard`, `road`, `loose`, `sand` or `wet` | Friction against other surfaces, including tires. Cars accelerate more slowly and have less traction on `loose`, `sand` and `wet` |
+  | `wet_grip` | −1 to 1, in steps of 0.01 | Change in tire grip at maximum rainfall. A value of −0.25 reduces grip by 25%, and −1 removes all grip |
+  | `skidmarks` | `normal`, `mud` or `sand` | Marks left by tires |
+  | `bullet_effect` | `none`, `sparks`, `sand`, `wood` or `dust` | Bullet impact effect. With `none`, bullets leave no holes or debris |
   | `shoot_through` | `true` or `false` | Bullets pass through it |
   | `see_through` | `true` or `false` | The camera passes through it |
   | `steep_slope` | `true` or `false` | Characters cannot jump up it |
   | `climbable` | `true` or `false` | Characters can climb onto it |
 
-  A `wet_grip` between the steps is rounded to the nearest one. An unknown property, a value of the wrong type or out
-  of range fails the call and changes nothing.
-- The game holds one set of properties per surface for the whole world: every collision of the surface takes them, the
-  map's, the objects a server places and the resource models'. A surface the map hardly uses suits properties meant
-  for a resource's own models, which choose it in `surfaces` or in their collision file ([Models](#models)).
-- Every player gets the properties, and those who join later get them before they enter the world.
-- Several resources can set properties for the same surface: each holds one value per surface, and the properties set
-  last apply whole, without merging with the ones set before. `dlmp.reset_surface(surface)` or the stop of the
-  resource takes its value away, and the properties set before apply again, or the game's. At most 1024 values exist
-  at a time over every surface and resource.
+  The server rounds `wet_grip` to the nearest step. If a property is unknown or a value has the wrong type
+  or falls outside the allowed range, the call fails without changing any properties.
+- Changes affect every collision that uses the surface, including the game map, server objects and resource models.
+  For custom behavior, choose a surface that the map rarely uses and specify it in `surfaces` or in
+  the [model's collision file](#models).
+- All players receive the settings. New players receive them before entering the world.
+- Each resource can set one group of properties per surface. The latest group replaces the entire previous group.
+  Calling `dlmp.reset_surface(surface)` or stopping the resource restores the previous settings or the game's defaults.
+  The server allows up to 1,024 groups across all surfaces and resources.
 - The server has no geometry of the world, and none of its own checks depends on surfaces.
 
 ## Settings
@@ -1242,8 +1248,8 @@ local SAY_DISTANCE = dlmp.setting("say_distance")
 - `min` and `max`, both optional and inclusive, bound an `integer` or `number` setting.
 - `description` tells the operator what the setting does.
 - A setting without a value in `server.toml` takes its `default`.
-- A key the resource does not declare, a value of another type or a value outside the range refuses the resource's
-  start, and the error names the setting:
+- The resource fails to start if a setting is undeclared, has the wrong type or falls outside the allowed range.
+  The error identifies the setting. For example,
   `settings: [resources.settings.local_chat] say_distance: must be 1..50, got 80`.
 - The values stay the same while the resource runs. Every start, `resource reload` included, reads the resource's table
   of `server.toml` again, so the operator applies a change with `resource reload <name>`. A reload whose new values do
@@ -1323,41 +1329,46 @@ MariaDB's in [ADR 0070](../adr/0070-mysql-mariadb-storage.md), the tasks in [ADR
 8. `resource_start` is raised on the resource's `dlmp.resource_root`. Its handlers are the first place the resource may
    act on the game: create vehicles, set the spawn point, show widgets.
 
-If any step fails, the start is refused and everything it made is taken back: registrations, the elements its
-`resource_start` handlers created, its client files. A name that is already running cannot start a second time.
+If startup fails, the server removes registrations, elements created by `resource_start` handlers and client files.
+You cannot start a second copy of a running resource.
 
 ### Stop
 
-1. `resource_stop` is raised on the resource's `dlmp.resource_root`. An error in a handler is logged; the stop goes on.
-2. When the resource is the server's auth resource, every player and every waiting connection is disconnected: with it
-   gone, nobody vouches for them ([ADR 0052](../adr/0052-auth-gate-preauth.md)).
-3. Everything the resource owns is removed, including what its `resource_stop` handlers created; see
-   [Elements](elements.md#ownership). Then the objects of its models go, whichever resource made them, players and actors
-   wearing its ped models or clothing items change to the base or the slot's default, and its client files, models and
-   clothing items are withdrawn.
-4. Its event handlers, commands, console commands, timers and exports are revoked. Callbacks and tasks still waiting for
-   storage answers are dropped and never run again; the writes already queued still run.
-5. The VM is dropped, and with it every handle and module the resource held.
+1. The server raises `resource_stop` on `dlmp.resource_root`. It logs any handler errors and continues stopping the resource.
+2. Stopping the [authentication resource](../adr/0052-auth-gate-preauth.md) disconnects all players and
+   pending connections, except during server shutdown.
+3. The server removes [everything the resource owns](elements.md#ownership), including elements created by
+   `resource_stop` handlers. It removes objects that use the resource's models even if another resource created
+   them. Players and actors revert to their base models or default clothing for the affected slots.
+   The server then removes the resource's client files, models and clothing items.
+4. The server unregisters event handlers, player and console commands, timers and exports. It cancels callbacks
+   and tasks waiting for storage results. Queued writes still run.
+5. The server discards the Lua VM, including its handles and modules.
 
 ### Reload
 
-A reload is a stop followed by a fresh start from disk: the manifest, the operator's values of its settings, the scripts
-and the client files are read again, and the new run is a new resource with a new VM. Nothing carries over except what the resource wrote to its storage. If
-the new start fails, the resource stays stopped. To put edited models in place without that, reload only the models
-([Reloading models](#reloading-models)).
+The server first reads the updated manifest, settings, scripts and client files. If it cannot prepare those files,
+the current resource keeps running. After preparation succeeds, the server stops the resource and starts
+a new instance in a fresh Lua VM. Only persistent storage survives. If the new instance fails to start,
+the resource remains stopped.
+
+To update model files without restarting the resource, see [Reloading models](#reloading-models).
 
 ### Server shutdown
 
-The console `shutdown`, Ctrl-C and SIGTERM stop every resource with its `resource_stop`, each one after the resources
-that depend on it, so a `resource_stop` handler can still call its dependencies. The auth resource's stop disconnects
-nobody here. The server then waits until every storage queue is empty and exits.
+The `shutdown` command, Ctrl-C and SIGTERM trigger an orderly shutdown. The server stops each resource before
+its dependencies so that `resource_stop` handlers can still call them. Stopping the authentication resource
+during shutdown skips the usual disconnect step. The server waits for all storage queues to drain before exiting.
 
 ### Startup list and console
 
-`[resources] startup` in `server.toml` names the resources that start with the server, by directory name (default
-`["accounts", "demo"]`: the demo keeps its records by the accounts of `accounts`; the environment variable `DARQLINEMP_RESOURCES_STARTUP` takes a comma-separated list instead). They start in
-dependency order, and one that is missing or fails to start stops the server. The `[auth] resource`, when set, must be
-in this list. The file and its overrides are described in [ADR 0050](../adr/0050-server-config-file.md).
+The `startup` list under `[resources]` in `server.toml` contains resource directory names.
+The default is `["accounts", "demo"]`. The demo uses accounts provided by `accounts`.
+To override the list, set `DARQLINEMP_RESOURCES_STARTUP` to a comma-separated list of names.
+
+The server starts dependencies first. If a listed resource is missing or fails to start, server startup fails.
+Include the authentication resource in this list if you set `resource` under `[auth]`.
+See [ADR 0050](../adr/0050-server-config-file.md) for configuration precedence.
 
 Other installed resources start from the server console:
 

@@ -1,40 +1,39 @@
 # DarqlineMP Protocol
 
-DarqlineMP runs over an encrypted UDP connection on the game's UDP port ([Connection](connection.md#transport)): after
-its handshake, `ClientHello` and `ServerHello` travel in hello frames and every other packet is one datagram, except the
-frames the server relays, which share datagrams ([Packets](connection.md#session-datagrams)). Every multi-byte value is little-endian,
-and every packet starts with `packet_id: u8`. The current wire revision is **`PROTOCOL_VERSION = 271`** (`u16`). The
-server compares it only during the [handshake](connection.md#handshake), by strict equality: a `ClientHello` with any
-other revision gets no `ServerHello`. The revision is unrelated to the release versions of the client and the server;
-those are not sent on the wire and do not decide compatibility. The connection authenticates and encrypts every packet
-([ADR 0066](../adr/0066-encrypted-game-connection.md)); stale-packet protection and strict validation are set out in
-[ADR 0004](../adr/0004-protocol-v2-envelope.md).
+The current protocol revision is **`PROTOCOL_VERSION = 271`** (`u16`). The client and server must use the same
+revision. The server checks it during the [handshake](connection.md#handshake) and rejects an incompatible
+`ClientHello` without sending `ServerHello`. Client and server release numbers are separate from the protocol
+revision and do not determine compatibility.
 
-This specification describes only the current format.
+Game traffic uses an [encrypted UDP connection](connection.md#transport). Each game packet starts with
+`packet_id: u8`. Multibyte fields in game packets use little-endian byte order. After the transport handshake:
 
-Golden examples of every packet live in [`../fixtures/protocol/`](../fixtures/protocol/), one `.bin` file per packet
-(a few packets have extra variants). The server's codec writes them and its tests check that encoding still produces
-the same bytes; every other implementation can check itself against the same files. Each packet section links its
-examples.
+- `ClientHello` and `ServerHello` travel in hello frames.
+- A packet frame carries a single game packet or a [reliable bundle](#reliable-bundle).
+- The server can group multiple player and vehicle updates in a [packets frame](connection.md#session-datagrams).
+
+See [ADR 0066](../adr/0066-encrypted-game-connection.md) for packet authentication and encryption and
+[ADR 0004](../adr/0004-protocol-v2-envelope.md) for validation and stale packet handling.
+
+This specification covers the current format. Each packet description links to one or more
+[binary examples](../fixtures/protocol/). The server tests compare the encoder's output with these files
+byte for byte. You can use them to test other implementations too.
 
 ## Pages
 
 - [Connection](connection.md): handshake, server query, player IDs, disconnect, acks and keepalive, authentication.
-- [Player](player.md): the player's own state and its relay, streaming, spawn and death, the server-applied player
-  state, and sounds.
+- [Player](player.md): player state updates, streaming, spawning, death, server commands and sounds.
 - [Combat](combat.md): shots, projectiles, damage, health and armor, weapons, explosions and fire.
-- [Vehicles](vehicles.md): vehicle state relay, seats, damage, attachments, trains and the server-applied vehicle
-  state.
+- [Vehicles](vehicles.md): vehicle updates, seats, damage, attachments, trains and server commands.
 - [World](world.md): pickups, clock and weather, garage doors, world markers, colshapes, objects, world weapons and
   waypoints.
 - [Chat, HUD and dialogs](ui.md): chat and commands, nametags, the player list, actions, dialogs, menus, offers and HUD
   elements.
 - [Resource files and views](resources.md): resource client files and resource views.
 - [Map editing](editor.md): the in-game map editor and its Studio.
-- [Secure control channel](control-channel.md): the TLS connection next to the game connection, for login requests and
-  the remote console. It has a revision of its own.
-- [Voice](voice.md): the voice frames of the game connection, and the packets that tell a player its voice policy and
-  channels.
+- [Secure control channel](control-channel.md): a separate TLS connection for login requests and remote console
+  commands. This channel has its own protocol revision.
+- [Voice](voice.md): voice frames, transmission permissions and channel membership.
 
 ## Packet IDs
 

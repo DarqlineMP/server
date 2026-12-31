@@ -1,15 +1,15 @@
-# A server offers a player a move to another server; the player agrees and the launcher joins it
+# Player-approved server transfers through the launcher
 
 Status: Accepted (2026-12-15)
 
 ## Context
 
-Server networks and hubs send players between servers: a lobby that lists the modes of a network, a full server that
-points to its twin, a server that moves to a new address. Without a way to do that, the player has to leave, find the
-other server in the launcher and join it by hand.
+A lobby may offer a choice of game modes, a full server may suggest another instance, or a server may
+move to a new address. Without a transfer mechanism, players have to disconnect, find the destination
+in the launcher and join it manually.
 
-A server is not trusted with where a player goes. It can name any address, including a server that claims to be one the
-player knows. The launcher already guards every join the player starts: it checks the identity key a server presents
+A server can suggest any address, including one that impersonates a familiar server.
+The launcher already guards every join the player starts: it checks the identity key a server presents
 against the signed server list and against the key this computer remembers for that address, it asks the player to
 confirm the identity of a server joined for the first time, and it keeps the nickname, the remembered passwords and the
 per-server device credential ([ADR 0053](0053-server-scoped-credential-proof.md)). The client in the game process holds

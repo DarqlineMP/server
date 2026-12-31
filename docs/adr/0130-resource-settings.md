@@ -1,31 +1,28 @@
-# A resource declares its settings, and the operator sets their values in `server.toml`
+# Resource settings and operator overrides in `server.toml`
 
 Status: Accepted (2026-12-18)
 
 ## Context
 
-A resource someone else wrote, such as one from a shared repository, often has numbers and texts an operator wants to
-change: how far chat carries, how many rounds a match has, what a joining player reads. Without a place for them, the
-operator edits the resource's Lua, and every update of the resource undoes the edit. The operator's own file,
-`server.toml` ([ADR 0050](0050-server-config-file.md)), holds only the launch parameters of the host.
+Server operators often need to adjust chat range, the number of rounds in a match or a welcome message.
+Editing a resource's Lua files makes those changes easy to lose during upgrades.
 
-A setting has two owners. The resource knows which settings exist, what type and range each takes and what it does
-without a value from the operator. The operator chooses the values. Neither should be able to break the other silently:
-a value the resource cannot use, or a key that matches no setting, is a mistake the operator must hear about.
+The resource author defines each setting's type, range and default value. The operator chooses overrides
+in [`server.toml`](0050-server-config-file.md). Both need clear errors for invalid values and misspelled keys.
 
 ## Decision
 
 - **The resource declares its settings in `resource.toml`.** Each `[settings.<name>]` table gives `type` (`boolean`,
   `integer`, `number` or `string`), `default`, and `description`, which tells the operator what the setting does. An
   `integer` or `number` setting may give `min` and `max`, inclusive. A name is `[a-z0-9_]`, 1 to 32 bytes, so the
-  operator writes it as a bare TOML key. A default of another type or outside the range, a range on a boolean or a
-  string, `min` above `max`, an empty description or a non-finite number refuses the resource's start like any other
-  manifest error.
-- **The operator sets values in `server.toml`.** `[resources.settings.<resource>]` holds one key per setting the operator
-  changes; a setting without a key takes its default. The server checks at its start that each table names an installed
-  resource by its exact folder name, and the resource's start checks the values: a key the resource does not declare, a value of another type or
-  outside the range refuses the start, and the error names the setting. An integer stands for a `number`; nothing else
-  converts. Settings come from the file only, without environment variables.
+  operator writes it as a bare TOML key. Invalid declarations prevent startup. The default must match the declared type and
+  range. Only numeric settings accept bounds, and `min` cannot exceed `max`. Descriptions cannot be empty,
+  and numbers must be finite.
+- **The operator sets values in `server.toml`.** Each entry under `[resources.settings.<resource>]` overrides
+  one default. At startup, the server verifies that each table names an installed resource by its exact
+  directory name. When the resource starts, it checks for unknown settings, incorrect types and out-of-range
+  values. A validation error identifies the setting and prevents the resource from starting. A `number`
+  accepts integers. No other conversions apply. Environment variables cannot override these settings.
 - **The resource only reads.** `dlmp.setting(name)` returns the value of a declared setting, as a Lua boolean, integer,
   float or string; any other name raises an error. Load-time code may call it, so a resource sets its constants from its
   settings. A resource cannot write a setting or read another resource's.

@@ -1,34 +1,31 @@
-# Damage events, and a death's killer from the last accepted damage
+# Damage events and kill attribution based on the last accepted hit
 
 Status: Accepted (2026-07-08)
 
 ## Context
 
-The server validates combat, but a gamemode needs two more things for a kill feed and scoring: to see each accepted hit,
-and to know who killed a player with what. The victim's [`DeathReport`](../protocol/player.md#deathreport-0x1b) carries
-only the pose of its death animation, not the attacker; the attacker is known only from the
-[`DamageReport`](../protocol/combat.md#damagereport-0x0b) the victim sent before, which the server already validates
-against an accepted cause (a correlated shot, a melee blow in reach, an area cause). Both choices below are part of the
-public Lua contract.
+To update the kill feed and award points, a game mode needs to know which hits the server accepted
+and who caused each death. The victim's [`DeathReport`](../protocol/player.md#deathreport-0x1b) describes
+the death animation. It does not identify an attacker. The server can use an earlier
+[`DamageReport`](../protocol/combat.md#damagereport-0x0b) after checking it against a known cause,
+such as a shot, a melee attack within reach or an explosion.
 
-This builds on the server-owned weapon inventory of
-[ADR 0024](0024-server-owned-weapon-inventory-reconciliation.md). The causes of explosion and fire damage are in
-[ADR 0033](0033-area-damage-cause-correlation.md), the killer of a destroyed vehicle in
-[ADR 0034](0034-vehicle-kill-attribution.md), teammates in [ADR 0039](0039-friendly-fire-damage-group.md), and the
-server's own count of health and death in [ADR 0045](0045-server-vital-ledger.md); none of them changes the events
-described here.
+This decision builds on [server-managed inventories](0024-server-owned-weapon-inventory-reconciliation.md).
+The event signatures also apply to [explosions and fire](0033-area-damage-cause-correlation.md),
+[vehicle destruction](0034-vehicle-kill-attribution.md) and [friendly fire](0039-friendly-fire-damage-group.md).
+[ADR 0045](0045-server-vital-ledger.md) explains how the server tracks health and determines when a player dies.
 
 ## Decision
 
-- **The last damage of the life names the killer.** Every accepted damage report stamps the victim's last damage
-  `{attacker (id and generation token) or none, weapon, body_part}`. When a death is committed, the killer is whoever
-  dealt the last accepted damage of the current life, with its weapon and body part. The attacker is checked against the
-  live roster: if it left, its id was reused, or it is now the victim's teammate, the death has no killer. A pending
-  stealth kill and the short-lived vehicle killer record of ADR 0034 take precedence over the last damage. With no
-  damage in this life the death has no killer, `weapon` is the one of the `DeathReport` pose and `body_part` is 0. The
-  wire does not change: the server already knows everything from packets it validates.
-- **The last damage lives for one life.** The respawn grant clears it; it goes away with the player on disconnect and
-  id reuse. A death does not clear it: the commit reads it.
+- **Kill attribution uses the last accepted damage report.** For each victim, the server records the
+  attacker's ID and generation token (if present), weapon and body part. When the victim dies, the server
+  checks that the attacker is still connected, the ID still belongs to the same player and the attacker
+  is not currently a teammate. If any check fails, the server assigns no killer. Pending stealth kills
+  and the temporary vehicle kill record from ADR 0034 take precedence over this rule.
+  Without a qualifying report or override, the death has no killer, `weapon` comes from the
+  `DeathReport` pose and `body_part` is 0. No extra packet fields are required.
+- **The record lasts for one life.** The server reads it when processing the death and clears it on
+  respawn or disconnect. A new player who receives a reused ID never inherits the previous player's record.
 - **`player_damage(victim, attacker|nil, weapon, body_part, amount)`** is raised exactly once for each accepted damage
   report; a rejected, duplicate or stale report raises nothing. Its source is the victim. `amount` is the total loss of
   health and armor the victim reported (always > 0). `weapon` is the credited weapon: for explosions and fire it is the

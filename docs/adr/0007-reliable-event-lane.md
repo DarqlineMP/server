@@ -1,4 +1,4 @@
-# Discrete events travel on one reliable, ordered lane per connection and direction
+# Reliable, ordered events in each direction
 
 Status: Accepted (2026-06-17); revised 2026-12-11: bundles, an adaptive timeout and loss detection from the acks.
 

@@ -1,4 +1,4 @@
-# Player commands are a packet of their own, handled by resources and answered with server messages
+# Player commands use a dedicated packet and resource handlers
 
 Status: Accepted (2026-06-25); revised 2026-12-18: the core takes `/rcon`, a console line under the player's role
 ([ADR 0132](0132-player-roles-and-rights.md))

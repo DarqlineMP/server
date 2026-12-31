@@ -1,8 +1,8 @@
 # Chat, HUD and dialogs
 
-Chat, player commands and server messages; nametags, chat bubbles and the player list; the server-wide UI theme; input
-actions; dialogs, tables, forms, menus and offers; objective markers and HUD widgets. Every packet on this page travels on
-the [reliable event lane](README.md#reliable-event-lane).
+This page covers chat and commands, server messages, nametags, chat bubbles, the player list, UI themes,
+input actions, dialogs, tables, forms, menus, offers, objective markers and HUD widgets.
+Every packet uses the [reliable event lane](README.md#reliable-event-lane).
 
 ## Delivery
 
@@ -401,13 +401,15 @@ drawn while the player is in an interior, and it shows an altitude bar beside it
 at the top to the end color at the bottom and back. The bit has no effect while the component is hidden. The client reads the values from
 its own game state only to show them; they are not sent to the server and the server does not act on them.
 
-With `hud_show` on demand, whoever draws them, the health, armor, breath and money are hidden until the player presses
-the client's Show HUD stats key (Left Alt by default; the player can rebind it): they then fade in over 0.2 s, stay
-for 5 s and fade out over 0.6 s. A change of health or armor of half a point or more brings the bars in the same way,
-a change of money brings the money, and the breath stays while the player is under water. The weapon with its ammo
-shows while the player holds a weapon other than fists. The wanted stars show while the player is wanted, whatever
-`hud_show` says. In the game's arrangement the clock comes and goes with the money. The key and the timers are the
-client's: nothing about them goes to the server.
+When `hud_show` is set to on demand, both HUD renderers hide health, armor, breath and money by default.
+Pressing **Show HUD stats** (Left Alt by default) fades them in over 0.2 s, keeps them visible for 5 s
+and fades them out over 0.6 s. Players can rebind the key.
+
+A health or armor change of at least half a point also reveals the bars. A change in the player's balance
+reveals the money display. The breath bar stays visible underwater. The weapon and ammo appear whenever
+the player holds a weapon other than fists. Wanted stars remain visible while the player is wanted regardless
+of `hud_show`. In the game's layout, the clock follows the money display. The client handles the key
+and timers locally.
 
 `radar_zoom`, `radar_zoom_out` and `radar_rotation` act on the radar whoever draws it. The radar sees `radar_zoom`
 percent as far as the game would: on foot, and further at speed in a vehicle, as the game widens it. The game's own key

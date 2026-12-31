@@ -1,4 +1,4 @@
-# A secret session token, a public generation and per-address limits
+# Session tokens, public generations and per-address limits
 
 Status: Accepted (2026-11-02); revised 2026-12-11: the return-address cookie, the per-packet `session_token` and the
 signed refusals gave way to the encrypted connection of [ADR 0066](0066-encrypted-game-connection.md).
@@ -39,7 +39,7 @@ cannot hold the server's queue for a session.
 
 ## Consequences
 
-- A handle of a player who left answers `nil, err`; a gamemode that relied on reusing handles must take the new one.
+- A handle of a player who left answers `nil, err`; a game mode that relied on reusing handles must take the new one.
 - Per-IP limits are by address: a NAT with more players behind it than the limit allows hits them, and the operator
   raises the limits for such a setup.
 

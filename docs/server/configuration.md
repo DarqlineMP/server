@@ -1,14 +1,14 @@
 # Configuration
 
-The server reads [`server.toml`](../../server.toml) once at startup, from the folder that contains `resources/`; only
-`[resources.settings]` is read again, whenever a resource starts. The copy in the repository is the reference: it lists
-every setting with its default value, valid range and environment variable.
+The server reads [`server.toml`](../../server.toml) from the directory containing `resources/` at startup.
+It rereads `[resources.settings]` whenever a resource starts. The sample file lists defaults, valid ranges
+and environment variables.
 
-- A missing file or key uses the default value.
-- Environment variables (`DARQLINEMP_*`) override the file, and ports given on the command line override both.
-- An unknown key, a value of the wrong type or a value out of range prevents the server from starting, so a typo never
-  goes unnoticed. The values in `[resources.settings]` are the exception: they are checked when their resource starts,
-  as described below.
+- Missing settings use their defaults, even if the entire file is missing.
+- Environment variables (`DARQLINEMP_*`) override file settings. Command-line ports take precedence over both.
+- Unknown keys, incorrect types and out-of-range values prevent startup. The server checks individual
+  resource settings when the corresponding resource starts.
+
 - `name` is the server name shown in the launcher's server list. `language`, `website` and `discord` add the
   server's languages, website and Discord invite to its panel there (empty by default, which shows nothing). A link
   that is not `https://` to a domain name, or a Discord link that is not an invite, prevents the server from starting.
@@ -33,8 +33,8 @@ every setting with its default value, valid range and environment variable.
   default) sets how strongly; see [Occlusion](../protocol/voice.md#occlusion). A
   game mode can mute single players with `player:set_voice_muted`, give a player's voice its own distance with
   `dlmp.set_voice_distance` and put players into team or radio channels with `dlmp.create_voice_channel`.
-- `[roles.<name>]` defines the roles of staff: their rights, rank, the roles each includes and may hand out, and
-  whether it waits for a second factor; see [Roles and rights](roles.md). Who holds which role is kept in `roles.toml`.
+- `[roles.<name>]` defines a staff role's rights, rank, included roles, roles it can grant and any second-factor
+  requirement. The server stores [role assignments](roles.md) in `roles.toml`.
 - `[[operators]]` lists who may use the [remote console](remote-console.md) and the roles each acts with. Without an
   entry the remote console is closed; an entry with the former `allow` key prevents the server from starting.
 - `[resources] startup` lists the resources that start with the server; see
@@ -56,7 +56,7 @@ every setting with its default value, valid range and environment variable.
 
 ## Storage on PostgreSQL
 
-Give the server a database of its own and one role that owns it and may create roles:
+Create a dedicated database and give the database owner permission to create roles.
 
 ```sql
 CREATE ROLE darqlinemp LOGIN CREATEROLE PASSWORD 'a long random password';
@@ -80,15 +80,16 @@ ca_file = "postgres-ca.pem"
 DARQLINEMP_STORAGE_POSTGRES_PASSWORD='a long random password' ./darqlinemp-server
 ```
 
-- At start the server checks the version (16 or later), that the role has `CREATEROLE` and owns the database, and
-  takes `CREATE` and `TEMPORARY` on the database and `CREATE` on its schemas away from `PUBLIC`. A failed check stops
-  the server, and so does a schema of another owner that lets `PUBLIC` create objects; the error names the `REVOKE` to
-  run.
-- Each resource with storage gets a schema named after it and two roles, `<user>.<resource>.owner` for its migrations
-  and `<user>.<resource>` for its requests; `pg_hba.conf` must let them log in with a password, like the server role.
-  The server comments the roles it makes and refuses to start a resource whose role name is taken by another role.
-  The server gives them new random passwords at every start and keeps them only in memory. A resource can reach only
-  the rows of its own schema.
+- At startup, the server checks that PostgreSQL is version 16 or later and the configured role owns the database
+  and has `CREATEROLE`. It revokes `CREATE` and `TEMPORARY` on the database and `CREATE` on its schemas from `PUBLIC`.
+  If a schema owned by another role permits `PUBLIC` to create objects, startup fails. The error shows
+  the required `REVOKE` command.
+- Each resource that uses storage gets a schema with its name and two roles. The server uses
+  `<user>.<resource>.owner` for migrations and `<user>.<resource>` for queries. Configure `pg_hba.conf`
+  to allow password authentication for these roles and the server role.
+- The server marks the roles it creates with comments. A conflicting role name prevents the resource from starting.
+  The server generates fresh random passwords at each startup and holds them in memory. Resources can access
+  only the data in their own schemas.
 - Roles belong to the whole PostgreSQL cluster: two servers on one cluster need different server roles.
 - `tls = "verify"` needs the CA certificate that signed the database's certificate in `ca_file`; `tls = "off"` is for a
   database on the same host or a private network.
@@ -103,8 +104,9 @@ Newer releases speak the same protocol and are expected to work, but are not tes
 MySQL protocol, such as Percona Server, TiDB or Vitess, are not supported: they may accept the connection and still
 differ in SQL, types or transactions.
 
-Give the server a database of its own and one user that may create users and owns every database whose name starts
-with that database's name and an underscore. As an administrator:
+As a database administrator, create a dedicated database and a user that can create other users.
+Grant it privileges on the main database and all resource databases, whose names start with
+the main database name followed by an underscore.
 
 ```sql
 CREATE USER 'darqlinemp'@'%' IDENTIFIED BY 'a long random password';
@@ -131,13 +133,14 @@ ca_file = "mysql-ca.pem"
 DARQLINEMP_STORAGE_MYSQL_PASSWORD='a long random password' ./darqlinemp-server
 ```
 
-- `backend = "mysql"` covers both products. The server finds out at start which one it reached, and resources see it
-  as `dlmp.db.backend`, `"mysql"` or `"mariadb"`, and take the migrations of that name.
-- At start the server checks the version, that the user has `CREATE USER` and may grant on the databases
-  `darqlinemp\_%`, and makes three tables of its own in `darqlinemp`: the users and databases it made and the
-  migrations it applied. A
-  failed check stops the server, and the error names the missing `GRANT`. On MySQL, `partial_revokes` must be off, as
-  it turns the wildcard of that grant into a literal character.
+- Use `backend = "mysql"` for both products. At startup the server detects the database engine and selects
+  the matching migrations. Resources can read `dlmp.db.backend` to determine whether the engine is
+  `"mysql"` or `"mariadb"`.
+- The server checks the database version, the `CREATE USER` privilege and the ability to grant permissions on
+  `darqlinemp\_%`. A failed check stops startup and the error identifies the missing grant. On MySQL, disable
+  `partial_revokes` so the wildcard in the grant works as intended.
+- The server creates three tables in `darqlinemp` to track the users and databases it creates and the migrations
+  it applies.
 - Each resource with storage gets the database `darqlinemp_<resource>` and two users, `darqlinemp.<resource>.owner`
   for its migrations and `darqlinemp.<resource>` for its requests, at host `%`. A user name is at most 32 bytes, so
   the server database's name and the resource's name together have at most 25. The server refuses to start a resource
@@ -149,8 +152,8 @@ DARQLINEMP_STORAGE_MYSQL_PASSWORD='a long random password' ./darqlinemp-server
 - `CREATE USER` lets its holder change other accounts: on MySQL every account without the `SYSTEM_USER` privilege,
   on MariaDB every account. Keep the server user's password as safe as an administrator's, or give the server an
   instance of its own.
-- Two servers on one instance need server databases whose names do not start one another's, such as `dlmp_a` and
-  `dlmp_b`.
+- If two servers share an instance, choose database names such as `dlmp_a` and `dlmp_b` so neither name
+  is a prefix of the other.
 - `tls = "verify"` needs the CA certificate that signed the database's certificate in `ca_file`; `tls = "off"` is for a
   database on the same host or a private network.
 - A resource whose database is gone while its migrations are recorded does not start: restore the database from a

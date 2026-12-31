@@ -1,16 +1,17 @@
 # Vehicles
 
-The vehicle models [`dlmp.create_vehicle`](../../resources/.types/dlmp.lua#dlmp.create_vehicle) accepts as `model`,
-with the name of each. The filter also matches the name of the model's file, such as `landstal`.
-[`dlmp.vehicle_model_info`](../../resources/.types/dlmp.lua#dlmp.vehicle_model_info) gives the same names with the type and seats of
-each model, and [`dlmp.find_vehicle_model`](../../resources/.types/dlmp.lua#dlmp.find_vehicle_model) finds a model by its name.
+Pass a model ID to [`dlmp.create_vehicle`](../../resources/.types/dlmp.lua#dlmp.create_vehicle).
+Search by vehicle name or model filename, such as `landstal`.
+[`dlmp.vehicle_model_info`](../../resources/.types/dlmp.lua#dlmp.vehicle_model_info) returns the name, vehicle
+type and seating information. Use [`dlmp.find_vehicle_model`](../../resources/.types/dlmp.lua#dlmp.find_vehicle_model)
+to look up a model by name.
 
-A vehicle is shown in the first color pair of its model; set another with `color1` and `color2` or
+Each preview uses the model's first color pair. To change it, set `color1` and `color2` or call
 [`dlmp.set_vehicle_colors`](../../resources/.types/dlmp.lua#dlmp.set_vehicle_colors).
 
-Some models have extras, alternative parts of the body such as a van's signs or a golf cart's bags
-([`dlmp.vehicle_extras`](../../resources/.types/dlmp.lua#dlmp.vehicle_extras) counts them). A vehicle shows at most two,
-the same on every client: picked at random by the model's rules unless `variant` or
-[`dlmp.set_vehicle_variant`](../../resources/.types/dlmp.lua#dlmp.set_vehicle_variant) gives them.
+Some models have optional parts, such as signs on a van or bags on a golf cart.
+[`dlmp.vehicle_extras`](../../resources/.types/dlmp.lua#dlmp.vehicle_extras) returns the number of available extras.
+All players see the same combination of up to two extras. The server selects them randomly according to the model's
+rules unless you specify `variant` or call [`dlmp.set_vehicle_variant`](../../resources/.types/dlmp.lua#dlmp.set_vehicle_variant).
 
 <Catalog kind="vehicle" />

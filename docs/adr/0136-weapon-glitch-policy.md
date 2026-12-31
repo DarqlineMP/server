@@ -1,36 +1,36 @@
-# The server allows or forbids weapon glitches; clients hold every player to the policy, and the server checks the fire pace by it
+# Server policy for rapid fire and instant reload glitches
 
 Status: Accepted (2026-12-22); revised 2026-12-31: fast fire is for a shooter on foot
 
 ## Context
 
-The game lets a player shoot more than the weapon does. Crouching or standing up right after a shot cuts the fire
-animation, and the next shot comes sooner: players know this as the C-bug. A Desert Eagle fires every 0.8 s, and about
-every 0.6 s with it. Switching to another weapon and back fills the clip without a reload. Some servers forbid both, and
-others build their duels around them, so the choice belongs to the gamemode.
+Crouching or standing immediately after firing interrupts the shooting animation and lets a player
+fire again sooner. This technique, known as the C-bug, reduces the interval between Desert Eagle shots
+from 0.8 seconds to about 0.6 seconds. Switching weapons and switching back can also refill a magazine
+without a reload. Some duel modes rely on these behaviors, while others prohibit them.
 
-Until now the server refused shots past the game's own pace, and the client did not know. A player who used the C-bug saw
-and heard shots that nobody else received. The quick reload worked for everyone and could not be switched off.
+If the server alone enforces the firing interval, the shooter sees and hears shots that other players
+never receive. Clients need to know which rules the server enforces.
 
 ## Decision
 
 - **Two glitches, server-wide.** `dlmp.set_glitch_allowed(glitch, allowed)` switches `fast_fire` and `quick_reload` for the
   whole server, like the other weapon rules (`dlmp.set_weapon_property`, `dlmp.set_weapon_allowed`). The setting stays
   when the resource stops.
-- **Both are forbidden by default.** The server already refused fast fire, and a gamemode that wants either glitch says
-  so.
-- **The client keeps the pace, not the keys.** While fast fire is forbidden, a player may still crouch at any moment. The
-  client only holds back the next shot of the same weapon until the fire loop of the last one would have ended. It does the
-  same to its copies of other players, so their fire animation keeps the pace of their shots.
-- **A weapon keeps its clip.** While the quick reload is forbidden, a weapon comes back with the clip it was put away with.
-  A reload that was running when the weapon was put away still completes.
-- **The server checks the average pace by the policy.** While fast fire is forbidden, it is the game's fire interval. While
-  it is allowed, it is the weapon's fire time: a cut animation starts over and cannot reach the shot sooner. Only a
-  shooter on foot can crouch, so a seated one keeps the pace it had. A weapon with
-  one round in its clip keeps the game's interval, because it reloads between shots. For 5 s after fast fire is forbidden
-  the server still takes the faster pace, for shots fired before the client learned of the change.
-- **The client reports its clip, and the server does not check it for a quick reload.** Refills are bounded by the ammo the
-  server owns and by the fire pace.
+- **Both glitches are disabled by default.** Game modes must explicitly enable each one.
+- **The client enforces the firing interval.** With `fast_fire` disabled, players can still crouch.
+  The client delays the next shot from the same weapon until the previous firing animation would have
+  finished. It applies the same timing to remote players so animations stay in sync with shots.
+- **The weapon retains its ammunition count.** With `quick_reload` disabled, switching weapons preserves
+  the number of rounds left in the magazine. A reload already in progress still completes.
+- **The server checks the average firing rate.** With `fast_fire` disabled, the server uses the normal
+  interval between shots. When enabled, it uses the weapon's firing time, the earliest point at which a
+  restarted animation can produce a shot. Seated shooters cannot crouch, so their normal interval still
+  applies. Single-shot weapons also keep the normal interval because they reload after each shot.
+  For five seconds after disabling `fast_fire`, the server accepts the higher rate to allow for shots
+  fired before clients received the change.
+- **Clients report the magazine count.** The server does not check this count for quick reloads.
+  It enforces the total ammunition limit and firing rate.
 
 ## Alternatives
 

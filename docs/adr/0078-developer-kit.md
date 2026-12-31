@@ -1,17 +1,16 @@
-# Resources are tested without the game: a headless world and a developer MCP server
+# Headless resource tests and a development MCP server
 
 Status: Accepted (2026-12-02); revised 2026-12-12: a virtual player shows views and answers offers
 
 ## Context
 
-A resource author checks a change by starting the server, joining with the game and playing the case through. That
-is slow for a person and impossible for a coding agent, which can edit files and run commands but cannot play. The game
-client is not the place to add automation: a command channel or a developer mode in the client would ship to every
-player and give cheats a ready-made interface, so the client gets no such tool.
+Testing a small change by starting the server, launching the game and playing through a scenario is slow.
+It also limits what automated tools can verify. Adding a command channel or developer mode to the game
+client would expose that interface to every player and create opportunities for cheating.
 
-The server already has what a test needs. Every server step has one time that only the loop moves
-([ADR 0046](0046-server-step-time.md)), the loop is a library type ([ADR 0063](0063-server-loop-in-the-library.md)),
-and the server's own tests drive the session and the resource host without sockets.
+The server already provides the necessary controls for headless tests. The loop advances a
+[single timestamp per step](0046-server-step-time.md), the [loop itself is a library](0063-server-loop-in-the-library.md)
+and existing server tests can run sessions and resources without opening network sockets.
 
 ## Decision
 

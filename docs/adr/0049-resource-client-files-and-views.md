@@ -1,4 +1,4 @@
-# Resources ship web pages as views; the server keeps all authority
+# Resource web views with server-side validation
 
 Status: Accepted (2026-11-06); revised 2026-12-05: the cache is kept per server, `[client].files` takes folders, the
 manifest travels over HTTP with its hash in the session, and a reload of models announces a new manifest; revised
@@ -21,18 +21,17 @@ download over it would hold up chat messages and deaths until it finishes.
 
 ### Files
 
-- A resource lists its client files explicitly in `resource.toml` as `[client].files`. Paths, allowed extensions with
-  their fixed MIME types and the limits (4096 files, 4 MiB per file, 256 MiB per resource) are in
-  [Resource client files](../protocol/resources.md#resource-client-files). A violation refuses the resource's start
-  (fail-closed).
-- **Audio files** (`mp3`, `aac`, `m4a`, `wav`, `flac`, `wma`, up to 16 MiB each, a whole music track) are client files
-  like the rest and download with them when the player connects. The resource plays them as audio streams
-  ([ADR 0095](0095-sounds-placed-in-the-world.md)); the client plays one once every file of the start has arrived, so
-  the first sound waits for the start, as its views do, rather than adding a second way to download.
-- An entry that ends in `/` is a folder and stands for every file under it, so that the output of a build tool does not
-  have to be listed by hand. The server resolves folders when the resource starts, into the same explicit list under
-  the same rules: a file in the folder that breaks them refuses the start by name instead of being left out, so the
-  folder never holds a file the players do not get. Clients and the wire see only the resulting list.
+- A resource lists its client files explicitly in `resource.toml` as `[client].files`. For allowed paths, extensions, MIME types and
+  size limits by file type, see
+  [Resource client files](../protocol/resources.md#resource-client-files). Invalid files prevent the resource from starting.
+- **Audio files** (`mp3`, `aac`, `m4a`, `wav`, `flac`, `wma`) can be up to 16 MiB each.
+  Clients download them with the other files when they connect. The resource plays them as
+  [audio streams](0095-sounds-placed-in-the-world.md). As with views, playback waits until the client
+  has downloaded all files for that resource generation.
+- A trailing slash (`/`) means the entry includes every file under that directory. This lets authors include
+  an entire build output directory. At startup, the server expands each directory into a list of files
+  and validates every entry. If a file fails validation, startup fails and the error identifies the file.
+  Clients receive only the expanded list.
 - On start and reload the server reads the files, hashes them with SHA-256 and keeps the bytes in memory: it serves
   exactly what it announced, even if the files on disk change. Every start of a resource gets a new `generation` from a
   counter shared by the whole server process. A reload of the start's models

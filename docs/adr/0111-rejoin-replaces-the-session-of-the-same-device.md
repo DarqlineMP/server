@@ -1,4 +1,4 @@
-# A rejoin that proves the same device credential replaces the lingering session
+# Reconnecting with the same device credential replaces a stale session
 
 Status: Accepted (2026-12-08)
 
@@ -68,7 +68,7 @@ new connection belongs to the same player before it ends the old session.
   connections hold the name, and every auth resource would have to get the check right. A careless resource would let
   anyone end a player's session by name. Rejected.
 - **Resuming the old session on the new connection.** By the time the client connects again it has torn down its world
-  and session, so there is nothing to resume on its side. The gamemode would also never learn that the player was gone.
+  and session, so there is nothing to resume on its side. The game mode would also never learn that the player was gone.
   Rejected.
 - **A shorter timeout.** Players would still be refused within the shorter window, and a short outage would drop
   players who could have stayed. Rejected.

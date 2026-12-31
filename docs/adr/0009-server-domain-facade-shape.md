@@ -1,26 +1,26 @@
-# Gamemode code acts through a flat, id-based server facade
+# A flat, ID-based server API for game modes
 
 Status: Accepted (2026-06-24); a player verb need not have a `dlmp` function, and one that has forwards to the method
 
 ## Context
 
-The server core has two parts that gamemode code must not touch directly. `Session` is the wire plane: it decodes
-incoming packets, makes the decisions they call for and returns the packets to send. `Roster` holds the world state
-(connections, players, pickups, vehicles) and is private to the crate. Operator console commands and Lua resources still
-need to act on that state in domain terms: list players, set a wanted level, create a pickup, kick someone.
+Game modes need to list players, set wanted levels, create pickups and kick players. They should be able
+to do this without depending on either of the server's two internal components. `Session` decodes incoming
+packets, decides how to handle them and returns outbound packets. `Roster` stores connections, players,
+pickups and vehicles and is private to the crate.
 
 `Session` already carried a few such actions, so it was tempting to declare it the facade. Doing so would bind Lua to
-the wire plane, and the line between "what the network asked for" and "what the gamemode decided" would disappear. This
+the wire plane, and the line between "what the network asked for" and "what the game mode decided" would disappear. This
 builds on the reliable event lane of [ADR 0007](0007-reliable-event-lane.md), which carries most of the facade's
 packets.
 
 ## Decision
 
 - **The facade is its own type, `ServerApi` (`src/sdk/`).** It borrows the roster and the server-owned policies
-  (spawn, clock, bans) for one batch of actions; `Session::api()` hands it out. Actions initiated by the gamemode live
+  (spawn, clock, bans) for one batch of actions; `Session::api()` hands it out. Actions initiated by the game mode live
   only on the facade. `Session` keeps its inbound decisions and does not route them through the facade, because they
-  are not gamemode actions. The roster stays crate-private, so `ServerApi` is the only public way to change the world.
-  What a refusable request comes to after the gamemode's handlers is resolved on the facade as well
+  are not game mode actions. The roster stays crate-private, so `ServerApi` is the only public way to change the world.
+  What a refusable request comes to after the game mode's handlers is resolved on the facade as well
   ([ADR 0064](0064-refusable-request-resolution-on-the-facade.md)).
 - **The shape is flat and id-based.** Functions take typed ids (`PlayerId`, `PickupId`, `VehicleId`, ...):
   `players()`, `player(id)`, `set_wanted(id, level)`, `kick(id, reason)`. A typed id is the handle; no object holds a

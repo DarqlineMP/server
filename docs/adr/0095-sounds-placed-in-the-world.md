@@ -1,11 +1,11 @@
-# Sounds placed in the world are elements, and a game sound can follow an entity
+# Sound elements and audio attached to entities
 
 Status: Accepted (2026-12-04); revised 2026-12-13: a sound plays a URL or an audio file of its resource, and a file
 needs no consent.
 
 ## Context
 
-Gamemodes coming from MTA attach sounds to elements: a radio playing from a car, a boombox carried by a player, music
+Game modes coming from MTA attach sounds to elements: a radio playing from a car, a boombox carried by a player, music
 coming from a building. Everyone near the source hears it, and the sound moves with the source. The platform had only
 per-player commands: `player:play_sound` plays one of the game's sounds at a point or in the interface, and
 `player:play_audio_stream` plays one stream per player at a point or everywhere. A command is stored nowhere, so the
@@ -48,7 +48,7 @@ frame and stops it when the entity is deleted.
   ([From MTA](../migration/mta.md)). A sound that only some players hear needs one sound per player.
 - A created sound is not always heard: the player may have turned streams off or not allowed the host, or the
   resource's files may still be downloading. The server is not told.
-- A gamemode that ships its music as files plays it to every player at once, with no question first, but every player
+- A game mode that ships its music as files plays it to every player at once, with no question first, but every player
   downloads it on connect, within the limits of client files.
 - A sound on an entity that a client has not yet created is silent there until the entity appears.
 - Pause, seek and a change of volume have no counterpart yet.

@@ -1,4 +1,4 @@
-# Resources set how far a model draws, for every player
+# Shared draw distances for individual models
 
 Status: Accepted (2026-12-03); the limit of 1024 models added with the implementation (2026-12-03); one holder kept as the exception to [ADR 0092](0092-values-several-resources-set.md) (2026-12-04)
 

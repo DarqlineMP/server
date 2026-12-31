@@ -1,4 +1,4 @@
-# Players own every key; servers declare actions, not keys
+# Servers define actions and players choose key bindings
 
 Status: Accepted (2026-10-26); revised 2026-12-14: the player binds each game control to up to two keys or mouse buttons
 on the Key bindings tab, which also offers the SA Classic layout; revised 2026-12-30: the HUD stats, player list and

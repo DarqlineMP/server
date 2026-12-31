@@ -1,4 +1,4 @@
-# Resources ship models as glTF files the server compiles and numbers, and clients load them on demand
+# Server compilation and on-demand loading of glTF models
 
 Status: Accepted (2026-11-30); revised 2026-12-29: a client tries a failed load again. Vehicle and ped models add their
 own rules in [ADR 0079](0079-resource-vehicles.md) and [ADR 0080](0080-resource-peds.md).
@@ -43,7 +43,7 @@ Further facts shaped the design:
 - **Declaration.** A resource lists its models in `resource.toml`: a name, the glb file, the optional col file, and a
   game model the new model takes its behavior from (for an object, mass and other physical properties).
 - **Compiled on the server.** The server parses every model's files when the resource starts, and a file that breaks a
-  limit refuses the start, so a broken model fails once on the server rather than on every client. It compiles each
+  limit prevents startup. The server catches invalid models before distributing them to clients. It compiles each
   model into one model file of a flat binary format: triangles, materials, image references and collision in game axes.
   Model files are client files of the resource ([ADR 0049](0049-resource-client-files-and-views.md)). The client never
   parses glTF or COL3, and it checks the model file again as hostile input: the file comes from the network.

@@ -1,25 +1,26 @@
 # DarqlineMP Server
 
-The open-source game server of DarqlineMP, a multiplayer platform for Grand Theft Auto: San Andreas – The Definitive
-Edition. The server owns the game state: players, vehicles, weapons, health and the world. Game modes are Lua
-resources that run inside it. The game client is a separate, closed-source program; it talks to this server over the
-protocol documented in [`docs/protocol/`](docs/protocol/README.md).
+DarqlineMP is a multiplayer platform for Grand Theft Auto: San Andreas – The Definitive Edition.
+This repository contains the open-source server and sample Lua game modes. The server manages players,
+vehicles, weapons and the game world. The closed-source client communicates with the server over
+[the DarqlineMP protocol](docs/protocol/README.md).
 
-DarqlineMP is in alpha. The protocol and the Lua API still change between releases, and a client only connects to a
-server of the same protocol revision.
+DarqlineMP is in alpha. The Lua API and protocol may change between releases.
+The client and server must use the same protocol revision.
 
 ## Running a server
 
-You need Rust (the version in `rust-version` of [`Cargo.toml`](Cargo.toml) or newer) on Windows or Linux.
+For release downloads, Docker and Pterodactyl, see [Hosting](docs/server/README.md).
+To build from source on Windows or Linux, install the Rust version specified by
+`rust-version` in [Cargo.toml](Cargo.toml) or newer. From the repository root, run `cargo build --release --locked`.
 
-```sh
-cargo build --release --locked
-target/release/darqlinemp-server            # Linux; game port 23277 (UDP), client files on TCP 23277
-.\target\release\darqlinemp-server.exe      # Windows, in PowerShell
-```
+| Platform | Start command |
+|---|---|
+| Linux | `./target/release/darqlinemp-server` |
+| Windows (PowerShell) | `.\target\release\darqlinemp-server.exe` |
 
-[Run a server](docs/start/README.md) covers building it from source and joining it; [Hosting](docs/server/README.md) the files the server
-keeps, its identity key, ports and console; [`server.toml`](server.toml) lists every setting.
+See [Run a server](docs/start/README.md) to connect to your server and [Configuration](docs/server/configuration.md)
+to change the defaults in [server.toml](server.toml).
 
 ## Writing game modes
 
@@ -27,32 +28,30 @@ A game mode is one or more Lua resources in `resources/<name>/`, each with a `re
 resources are a good starting point:
 
 - `hello` is the example from [Your first resource](docs/start/first-resource.md).
-- `demo` is a freeroam game mode that uses the API the way game modes are meant to.
+- `demo` is the default freeroam game mode.
 - `sandbox` adds chat commands for testing each API feature manually. It gives any player vehicles, weapons and money,
   so do not run it on a public server.
 - `map_editor` is an in-game map editor.
 - `local_chat` limits chat to the players nearby, with whisper, shout and global chat commands. Run it with a game
   mode that does not handle chat itself.
 - `accounts` signs players in with accounts tied to their launcher installation.
-- `model_showcase` places one example of each kind of model a resource can bring: see its
-  [README](resources/model_showcase/README.md).
-- `screen_showcase` shows the resource's own web pages and camera views on surfaces in the world: see its
-  [README](resources/screen_showcase/README.md).
+- [`model_showcase`](resources/model_showcase/README.md) demonstrates custom models, collision, textures and effects.
+- [`screen_showcase`](resources/screen_showcase/README.md) displays web pages and live camera feeds on objects.
 
-The documentation site [docs.darqline.com](https://docs.darqline.com) is built from `docs/`.
+The [documentation site](https://docs.darqline.com) is built from `docs/`. These pages and examples will help
+you get started.
 
-- [`docs/scripting/`](docs/scripting/README.md) explains resources, elements, events, errors and the sandbox;
-  [`docs/guides/`](docs/guides/chat-and-commands.md) walks through the bundled resources;
-  [`docs/migration/`](docs/migration/README.md) maps game modes from other multiplayer platforms to DarqlineMP.
-- [`resources/.types/dlmp.lua`](resources/.types/dlmp.lua) is the API reference, written as Lua Language Server
-  annotations; [`.luarc.json`](.luarc.json) configures the language server to use it.
-- [`resources/view_preact/`](resources/view_preact/README.md) is a template for a resource view built with Vite,
-  TypeScript and Preact; [`resources/.types/darqlinemp.d.ts`](resources/.types/darqlinemp.d.ts) types the page API.
-- [`examples/web-auth-provider/`](examples/web-auth-provider/README.md) is a minimal web sign-in provider for the
-  `accounts` resource.
-- [`examples/migration-deathmatch/`](docs/migration/example.md) is a small Pawn game mode and its port to a resource.
-- [`examples/zone-capture/`](docs/guides/testing.md) is a small game mode with headless tests, the example of the
-  testing and coding agent guides.
+- [Lua scripting](docs/scripting/README.md) covers resources, elements, events, errors and the sandbox.
+- [Guides](docs/guides/chat-and-commands.md) walk through the bundled resources.
+- [Migration](docs/migration/README.md) explains how to port game modes from other platforms.
+- [Lua API definitions](resources/.types/dlmp.lua) provide editor completions and type checks.
+  [`.luarc.json`](.luarc.json) configures the Lua Language Server to use them.
+- [`view_preact`](resources/view_preact/README.md) is a Vite, TypeScript and Preact template for resource views.
+  [`darqlinemp.d.ts`](resources/.types/darqlinemp.d.ts) defines the page API.
+- [`web-auth-provider`](examples/web-auth-provider/README.md) demonstrates web sign-in with the `sandbox` resource.
+- [`migration-deathmatch`](docs/migration/example.md) compares a Pawn game mode with its Lua port.
+- [`zone-capture`](docs/guides/testing.md) includes headless tests and serves as the example in the testing
+  and coding agent guides.
 
 ## Repository layout
 

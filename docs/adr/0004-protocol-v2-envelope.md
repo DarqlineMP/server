@@ -1,21 +1,21 @@
-# A protocol envelope: revision check, stale-packet protection and strict decoding
+# Packet validation, protocol revisions and stale datagrams
 
 Status: Accepted (2026-06-15); revised 2026-12-11: the per-packet session token gave way to the encrypted connection of
 [ADR 0066](0066-encrypted-game-connection.md).
 
 ## Context
 
-DarqlineMP speaks raw, fixed-layout UDP. Without an envelope around the packets, several classes of bugs are open
-before any gameplay packet is written:
+DarqlineMP uses fixed-layout packets over UDP. The protocol needs to handle several failure cases
+before the server can safely process gameplay data:
 
 - an incompatible build connects and sends bytes the server tries to interpret;
 - a client is known only by its address, so a stray or old datagram from that address passes as valid state;
 - UDP reorders packets, so a late `PlayerSync` rolls a player back to an older snapshot;
 - a delayed packet about a player who has left can bring that player back, and once the `player_id` is reused it can be
   mistaken for the new owner;
-- a lazy decoder pads short packets with zeros and lets NaN or infinity reach the game.
+- a permissive decoder pads short packets with zeros and lets NaN or infinity reach the game.
 
-Combat packets and everything after them rely on these being impossible, so the envelope comes first.
+Combat and other gameplay systems rely on these checks.
 
 ## Decision
 

@@ -1,9 +1,8 @@
 # Roles and rights
 
-Staff on a server, such as administrators, moderators, helpers and builders, hold roles that you define in
-`server.toml`. A role is a set of rights, and a right names one action: running `resource stop`, banning a player for
-good, editing a map. The server checks a right at the moment of the action, and resources ask the server too, so a chat
-resource, a map editor and an admin panel from different authors all follow the same roles.
+Define staff roles in `server.toml`. Each role grants rights to perform specific actions, such as stopping a
+resource, permanently banning a player or editing a map. The server checks rights when someone performs an action.
+Resources can use the same checks, so your chat commands, map editor and admin panel can share one policy.
 [ADR 0132](../adr/0132-player-roles-and-rights.md) explains the design.
 
 ## Defining roles
@@ -33,14 +32,14 @@ rights = ["map_editor:edit"]
 | Key | Meaning |
 |---|---|
 | `rights` | The rights the role grants; `"*"` grants every right. Up to 1024. |
-| `includes` | Roles whose rights and grants this role has too, along with those of the roles they include. The definitions may not form a cycle. |
+| `includes` | This role inherits rights and grants from all included roles, including nested ones. Cycles are invalid. |
 | `rank` | 1..100: the role is a staff level. Only a role with a higher rank may include it. |
-| `grants` | The roles a holder may hand out and take away; `"*"` means every role. |
-| `confirm` | The role acts only in a session the auth resource has confirmed, for example after a second factor (see [A second factor](#a-second-factor)). A role that includes such a role waits as well. |
+| `grants` | Roles the holder can grant or revoke. `"*"` covers every role. |
+| `confirm` | The holder must [confirm the session](#a-second-factor) to use the role's permissions. Roles that include this role also require confirmation. |
 
-A role without a rank, such as `builder`, adds rights without making its holder outrank anybody, and it passes its
-rights only to a role that includes it. A role is named `[a-z0-9_-]`, 1..32 bytes; up to 128 roles may be defined.
-A change to `[roles]` takes effect at the next start.
+An unranked role such as `builder` grants permissions without changing the holder's rank. Only roles that
+include it inherit its rights. You can define up to 128 roles. Each name must contain 1–32 bytes from
+`[a-z0-9_-]`. Restart the server to apply changes to `[roles]`.
 
 ## Rights
 
@@ -67,17 +66,15 @@ declare. The bundled resources declare these:
 
 ## Who holds roles
 
-- **Players, by account.** The [auth resource](configuration.md) names each player's account when it lets the player
-  in; the bundled `accounts` resource gives every profile a random key. A guest, and every player on a server without
-  an auth resource, holds no role. An account holds at most one role with a rank and any number of roles without one;
-  every connection of the account holds them.
-- **Operators of the [remote console](remote-console.md).** An `[[operators]]` entry names its `roles`, at most one of
-  them with a rank. They act without a confirmation and change with the configuration.
-- **The local console** on the server's standard input holds every right, may hand out every role and outranks
-  everybody.
+- **Players** share their account's roles across all connections. The [authentication resource](configuration.md)
+  assigns an account at login. The bundled `accounts` resource generates a random key for each profile.
+  Guests and players on servers without an authentication resource have no roles.
+- **[Remote console operators](remote-console.md)** use the roles listed in their `[[operators]]` entry.
+  These assignments come from the server configuration and require no session confirmation.
+- **The local console** has every right, can grant every role and outranks every user.
 
-A holder's rights are the union of the rights of all its roles, and its rank is that of its role with a rank, or 0.
-One person outranks another when their rank is higher than the rank of the other's account.
+Each account or operator can hold at most one ranked role. Permissions combine across all assigned roles.
+An unranked user has rank 0. To outrank another account, your rank must be strictly higher than theirs.
 
 ## Handing out roles
 
@@ -102,33 +99,34 @@ account 9f86d081884c7d659a2feaa0c55ad015:
   helper for good by=console reason="passed the trial"
 ```
 
-An issuer may give or take away a role only if the role is in the issuer's grants and the issuer outranks the target
-account. A role with a rank needs an issuer of a higher rank than that role. Giving an account a role with a rank
-replaces the role with a rank it held, so the issuer must be allowed to take that one away as well. Nobody changes
-their own roles. A grant does not have to be among the issuer's own rights: whoever writes `grants` decides what each
-role may hand out.
+To grant or revoke a role, you must outrank the target account and have the role in your `grants` list.
+For a ranked role, your rank must also exceed the role's rank. Assigning a ranked role replaces any existing
+ranked role, so you need permission to revoke the old one too. You cannot change your own roles.
+
+The `grants` list controls which roles you can assign. You can grant a role even if you lack some of its rights.
 
 ### Time-limited roles
 
-A role given for some minutes ends by itself in the first server step after its time, even across restarts; the change
-is announced and logged like any other, with the server as the issuer. The server keeps no earlier role to return to:
-a moderator promoted to administrator for a week has no role with a rank when the week is over. To lend rights for a
-time, give a role without a rank.
+A temporary role expires on the first server step after its deadline, even if the server restarted in the meantime.
+The server logs and announces the change under its own name. Expiration does not restore a previous role.
+For example, a moderator promoted to administrator for a week loses both ranks when the week ends.
+To grant extra rights temporarily while keeping the original rank, assign a role without a rank.
 
 ## A second factor
 
-A role with `confirm` acts only in a session that the auth resource has confirmed with `confirm_roles()`, on its pending
-connection before it accepts it or on the player later, for example after the player enters a one-time code. The
-account holds the role from the moment it is given, and its rank protects the account at once, but its rights, grants
-and rank count for what the player does only after the confirmation. The confirmation lasts until the session ends:
-every new connection starts unconfirmed. The auth resource hears `player_role_change` with `"granted"` when a session
-that is not confirmed gets such a role, and can ask the player then. When and how to confirm is the auth resource's
-policy; the bundled `accounts` resource confirms nobody.
+A role marked `confirm` protects the account from lower-ranked users as soon as it is assigned.
+The holder can use its rights, grants and rank only after the authentication resource calls `confirm_roles()`.
+Confirmation lasts for the current session. Each new connection requires a fresh confirmation.
+
+The authentication resource can call `confirm_roles()` on a pending connection before accepting it or on the
+connected player after verifying a one-time code. If an unconfirmed player receives a role during a session,
+the resource can prompt for a code when it receives `player_role_change` with `"granted"`.
+The bundled `accounts` resource does not confirm roles.
 
 ## The role list
 
-The server keeps who holds which role in `roles.toml`, next to `resources/`, and writes the whole file before a change
-takes effect. When the write fails, the change is refused and nothing is announced.
+The server stores role assignments in `roles.toml` next to `resources/`. It writes the file before applying
+each change. If the write fails, the server rejects the change without announcing it.
 
 ```toml
 auth_resource = "accounts"
@@ -286,15 +284,12 @@ The issuer carries the methods of authority: `kind()`, `name()`, `player()`, `ac
 the `role` console command. The rights, grants and rank an issuer acts with are read at every call: a role taken away
 after the request no longer counts.
 
-**Trust.** Resources are code you installed: any of them can kick, ban or change the server password, and the issuer
-does not confine them. What the issuer guarantees is that a role changes only while a resource handles the request of
-a person who may hand it out or take it away, and that an audit entry names a person only while a resource handles
-that person's request. `dlmp.audit` checks no rights: a resource checks the right for an action before it records the
-action. The resource that handles the request answers for what it makes of it, so install staff tools only from authors
-you trust, as with any resource.
+**Trust.** Only install resources you trust. Any resource can kick players, ban them or change the server password.
+The issuer identifies whose request the resource is handling. Role changes require an issuer with permission to grant
+or revoke that role. Audit records can name a user only while the resource is handling that user's request.
 
-Rights apply to people, not to resources: any resource can call any function of the API, and no function changes a
-role without an issuer.
+`dlmp.audit` records an action without checking permissions. The resource must check the user's rights
+before performing the action and logging it.
 
 ## Staff tools
 
@@ -314,10 +309,9 @@ Staff tools are resources built on these rights rather than rights systems of th
       end
   end
   ```
-- **Duty.** Whether a staff member is on duty is state of the staff resource: it keeps the shift and checks it together
-  with the right (`on_duty[player:id()] and player:has_right("staff:respond")`). Console commands and other resources do
-  not see the shift. A role that holders would give themselves for a shift is not a substitute: it would outlive the role
-  that allowed it when that role is taken away or ends.
+- **Duty.** Track shifts in the staff resource and check both duty status and permission
+  (`on_duty[player:id()] and player:has_right("staff:respond")`). Other resources and console commands
+  cannot see that local state. A self-assigned shift role could remain active after the role that authorized it expires.
 - **Limits on punishments.** A moderation resource checks rights and ranks (`player:outranks(target)`), keeps its
   counters, such as bans per hour, in its storage, and builds reports and statistics from the `audit` event.
 - **A second factor.** Mark staff roles with `confirm`; the auth resource asks for a code at sign-in, or when

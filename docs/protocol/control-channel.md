@@ -1,29 +1,28 @@
 # Secure control channel
 
-The control channel is a TLS 1.3 connection over TCP to the port that [`ServerHello`](connection.md#serverhello-0x02)
-announces as `control_port`. It carries bounded requests and their replies, such as a password a player types into a
-login form or an operator's console line. It carries no game state, chat, files or media. The reasons for its shape are in
-[ADR 0062](../adr/0062-secure-control-channel.md).
+The secure control channel uses TLS 1.3 over TCP. [`ServerHello`](connection.md#serverhello-0x02) advertises
+its port in `control_port`. The channel carries requests and replies for operations such as password login and
+remote console commands. Game state, chat, files and media use other transports.
+See [ADR 0062](../adr/0062-secure-control-channel.md) for the design.
 
-The channel has a revision of its own, **`VERSION = 1`**, independent of the game protocol's revision. Every
-multi-byte value is little-endian.
+The control channel has its own revision, **`VERSION = 1`**, independent of the game protocol.
+All multibyte fields use little-endian byte order.
 
-| Role | Who opens it | Consumer it may ask |
+| Role | Client | Allowed consumer |
 |---|---|---|
-| player | a game client, bound to its game connection | [`auth`](#auth-consumer-1) |
-| operator | a console client with an operator's token | [`operator`](#operator-consumer-2) |
+| player | Game client bound to a game connection | [`auth`](#auth-consumer-1) |
+| operator | Console client with an operator token | [`operator`](#operator-consumer-2) |
 
 ## Transport
 
 - **TLS 1.3 only.** A client that offers an older version gets a fatal `protocol_version` alert. There is no plain-text
   mode and nothing to fall back to.
 - **ALPN `darqlinemp-control`.** A handshake that agrees on another application protocol, or on none, is closed.
-- **The certificate is the server identity.** The server presents one self-signed X.509 certificate whose
-  subject public key is its Ed25519 [identity key](connection.md#server-identity), the key of the game connection's
-  certificate and of the query answers. A client accepts the certificate only if that public key equals the key it already trusts for this
-  server, and checks the handshake signature with it. The names and dates in the certificate mean nothing and are not
-  checked.
-- **No session resumption.** Every connection does the full handshake.
+- **Server identity.** The server presents one self-signed X.509 certificate. Its Ed25519 public key is the
+  [identity key](connection.md#server-identity) used to verify signatures on the game handshake and server query
+  responses. The client checks that the public key matches the key it trusts for this server and verifies the
+  TLS handshake signature with that key. The client ignores certificate names and validity dates.
+- **No session resumption.** Every connection requires a full handshake.
 - **The port may be shared.** `control_port` may be the TCP port of the
   [client files](resources.md#resource-client-files). The server tells the two apart by the first byte a connection
   sends: `0x16` starts a TLS handshake, anything else is an HTTP request. A connection that sends nothing for 3 seconds
@@ -217,9 +216,9 @@ A connection whose peer takes no frame for 10 seconds, or lets 32 frames queue u
 
 ## Auth consumer (1)
 
-Consumer version 1. Only a player channel may ask it. Requests go to the server's
-[auth resource](../scripting/events.md#secure-requests) and to nobody else; without a configured auth resource, or
-while it is not running or has no handler, the reply is `unavailable`.
+Consumer version 1. Only player connections can use this consumer. The server routes requests exclusively
+to the [authentication resource](../scripting/events.md#secure-requests). It replies with `unavailable` if
+the resource is missing, stopped or has no handler.
 
 Request body:
 

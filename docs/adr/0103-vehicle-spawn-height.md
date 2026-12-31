@@ -1,4 +1,4 @@
-# A vehicle's spawn height is the bottom of its collision
+# Vehicle spawn height relative to the collision model
 
 Status: Accepted (2026-12-05); revised 2026-12-06: a frozen copy is held where and as it stands on its wheels, and
 the relay of a frozen vehicle that has not moved carries no pose.
@@ -12,11 +12,11 @@ collision bottom is and falls onto its wheels. The same height therefore suits e
 whose wheels hang far below its origin.
 
 The server streams a vehicle with its current position, though. Once a player has driven or pushed the vehicle, or the
-gamemode has moved it, that position is the vehicle's origin, not its spawn point. A client that streamed such a
+game mode has moved it, that position is the vehicle's origin, not its spawn point. A client that streamed such a
 vehicle in raised it again: a car landed back on the ground, but a trailer or a boat fell from up to 2 m every time it
 came into range.
 
-Treating `z` as the origin everywhere was the alternative. It would make the gamemode know how far each model's bottom
+Treating `z` as the origin everywhere was the alternative. It would make the game mode know how far each model's bottom
 lies below its origin, which differs between models and between a resource model and its base, and it would break
 coordinates carried over from SA:MP scripts.
 
@@ -31,7 +31,7 @@ coordinates carried over from SA:MP scripts.
 - A `VehicleTransform` of a vehicle that has not moved carries no position, a freeze and the editor's restored pose
   included: each copy keeps the vehicle where its show placed it, and a frame of the frozen vehicle does not mark it as
   moved.
-- Such a packet carries a rotation only when the gamemode set one. The server's rotation of a vehicle that has not
+- Such a packet carries a rotation only when the game mode set one. The server's rotation of a vehicle that has not
   moved is level at its heading, while the game stands each copy on the ground, tilted on a slope; a freeze at the
   server's rotation would level the copy, sinking one axle into the ground and lifting the other. Carrying only the
   heading was the alternative; it was rejected because a copy cannot turn to a new heading on a slope without placing

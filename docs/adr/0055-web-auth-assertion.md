@@ -1,4 +1,4 @@
-# Web login: an in-game form posts to the server's auth site over HTTPS, and the core verifies a signed JWT
+# Web login over HTTPS with server-side JWT verification
 
 Status: Accepted (2026-11-09); amended 2026-11-27: an https site must resolve to public addresses
 

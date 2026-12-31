@@ -1,10 +1,10 @@
-# Resources ship character animations and replace the game's on one player or actor
+# Custom animations and per-character animation replacements
 
 Status: Accepted (2026-12-04); revised 2026-12-29: a client tries a block whose file was not there again
 
 ## Context
 
-Gamemodes play the game's animations by block and name with `apply_animation`. They also need movement the game does
+Game modes play the game's animations by block and name with `apply_animation`. They also need movement the game does
 not have: a dance of their own, a gesture for a role, a seated pose for a prop, a walk or an idle that marks a character.
 MTA covers this with `engineLoadIFP`, which loads a block of clips on each client, and `engineReplaceAnimation`, which
 makes one ped play a loaded clip wherever the game would play one of its own.
@@ -26,7 +26,7 @@ does not shrink them. A client reuses the room of a removed block for a later on
 
 - **Files.** A resource declares animation blocks in `resource.toml` as `[animations.<name>]` with an IFP file of
   version ANP3 whose key frames are compressed, as the game's own files are. The server checks each file when the
-  resource starts and refuses the start when one breaks a rule: clip names unique within the block (letter case
+  resource starts. Validation enforces the following rules: clip names unique within the block (letter case
   ignored) and of 1..23 printable ASCII characters without spaces, as animation names are; every sequence on a bone of
   the game's ped skeleton, each bone once per clip; sizes and counts within the limits below. Each block becomes a client file of the resource. The block name inside
   the file is ignored; the declared name is the one Lua uses.
@@ -65,14 +65,14 @@ does not shrink them. A client reuses the room of a removed block for a later on
   own reader. A glTF importer can convert to the same block later without changing this contract.
 - **A bare block name for the calling resource.** The game registers some block names only while it runs, so the server
   could not tell every collision at start. A dot never appears in a game block name.
-- **Replacing a clip for every ped.** One player's walk or one guard's idle is the case gamemodes ask for; a resource
+- **Replacing a clip for every ped.** One player's walk or one guard's idle is the case game modes ask for; a resource
   that wants a clip on every character can replace it on each.
 - **Loading a block when a ped first plays it.** Blocks are small, and loading at the resource's start lets every clip
   start on the frame the server asks for it.
 
 ## Consequences
 
-- Dances, gestures, poses, walks and idles of a gamemode's own play on every player, actor and resource skin, seen alike
+- Dances, gestures, poses, walks and idles of a game mode's own play on every player, actor and resource skin, seen alike
   by every player.
 - A replacing clip is drawn on the bones it animates; one made for a full body overrides a partial game clip on every
   bone.

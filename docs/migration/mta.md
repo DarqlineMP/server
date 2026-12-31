@@ -1,29 +1,29 @@
 # From MTA
 
-This page maps every server-side function and event of MTA: San Andreas to DarqlineMP. MTA and DarqlineMP both run Lua
-resources with a manifest, events and exports, so server-side resources port with few structural changes. Read
-[Moving a game mode](README.md) first for what works differently.
+Use the tables below to find DarqlineMP equivalents for MTA: San Andreas server functions and events.
+Both platforms use Lua resources, manifests, events and exports. Start with [Moving a game mode](README.md)
+for an overview of the differences.
 
-- **No client scripts.** Client-side Lua, its GUI, DX drawing and `triggerClientEvent` have no equivalent. Use the
-  built-in dialogs, menus and HUD widgets, or a [view](../guides/views.md): an HTML page of your resource that exchanges
-  actions and data with your server code. This page lists every client-side `engine` function in
-  [Models and textures](#models-and-textures), and other client-side functions only where the server has a
-  counterpart.
-- **Elements are typed handles.** Instead of one `setElementPosition(element, ...)` for every element type, each type
-  has its own calls: `player:teleport`, `dlmp.set_vehicle_position`, `object:set_position`. There is no element tree and
-  no element data.
+- **Client scripts.** DarqlineMP runs Lua on the server. For client-side GUI, DX drawing and `triggerClientEvent`,
+  consider built-in dialogs, menus, HUD widgets or a [view](../guides/views.md) that exchanges messages with
+  the server. [Models and textures](#models-and-textures) covers client-side `engine` functions. Other
+  client-side functions appear only when there is a server equivalent.
+- **Typed handles.** Choose a method for each element type, such as `player:teleport`,
+  `dlmp.set_vehicle_position` or `object:set_position`. The [element tree](../scripting/elements.md#the-element-tree)
+  routes events. Scripts cannot rearrange it. Keep [element data](../scripting/resources.md#data-on-players-and-entities)
+  in the resource that owns it.
 - **`cancelEvent()` becomes a return value.** A handler cancels a cancelable event by returning `false`.
 - **Manifest.** `meta.xml` becomes [`resource.toml`](../scripting/resources.md#manifest); `<script type="server">` is
   `[server] scripts`, `<export>` is `[server] exports`, `<include>` is `[server] dependencies`.
-- **Roles in place of the ACL, and no built-in accounts.** The bundled `accounts` resource gives each launcher
-  installation a stable account, and a game mode keeps its profiles in its database. Rights come from
-  [roles](../server/roles.md) that `server.toml` defines and the console hands out to accounts: a role is a set of
-  rights such as `"map_editor:sessions"`, roles include each other, and an account holds one role with a rank and any
-  number without. Resources ask `player:has_right`; there are no ACL objects, groups or resource rights to manage.
+- **Accounts and permissions.** The bundled `accounts` resource assigns a stable account to each launcher
+  installation. Store player profiles in your game mode's database. Define [roles](../server/roles.md) in
+  `server.toml` and assign them to accounts through the console. Roles can grant rights such as
+  `"map_editor:sessions"` and include other roles. An account can have at most one ranked role and any
+  number of unranked roles. Resources check permissions with `player:has_right`. There are no ACL objects,
+  groups or resource rights to manage.
 
-"None" means DarqlineMP has no such call; the note says what to do instead, and [Feature status](features.md) says
-whether it is planned. If a tool or an AI assistant ports the mode, review the result like your own code. If an entry
-says "none", adapt the part of your game mode that uses that function or event.
+Review any automatically converted code. When a row says “none,” the API has no direct equivalent.
+Check the suggested alternative and [feature status](features.md), then adapt the part of your game mode that uses that function or event.
 
 ## Events
 
@@ -54,14 +54,14 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `onPlayerStealthKill` | `player_stealth_kill`; return `false` to stop the kill before either player plays it |
 | `onPlayerDetonateSatchels` | `player_detonate_satchels` |
 | `onPlayerProjectileCreation` | `player_projectile_create` |
-| `onExplosion` | none: explosions of the game are part of the damage the server confirms |
+| `onExplosion` | None. The server processes explosion damage as part of damage validation. |
 | `onPlayerTarget` | none: `player:target()` reads the target |
 | `onPlayerVoiceStart`, `onPlayerVoiceStop` | `player_voice` |
 | `onPlayerTeleport` | none: the server moves players itself |
 | `onElementInteriorChange` | `player_interior_change` |
 | `onElementDimensionChange` | none: `player:set_virtual_world` is the only way a world changes |
 | `onElementStartSync`, `onElementStopSync` | `vehicle_syncer` for vehicles |
-| `onElementDestroy` | none: `dlmp.destroy_...` is the resource's own call; a stopped resource takes its elements |
+| `onElementDestroy` | None. Track calls to `dlmp.destroy_...` within the resource. The server removes its elements when it stops. |
 | `onElementDataChange` | an event that the resource owning the value declares and raises when it changes the value: [Data on players and entities](../scripting/resources.md#data-on-players-and-entities) |
 | `onElementModelChange` | none |
 | `onElementAttach`, `onElementDetach` | none |
@@ -71,8 +71,8 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `onPlayerTeamChange` | none: teams change only by `player:set_team` |
 | `onPlayerMute`, `onPlayerUnmute` | none: `player:set_voice_muted` mutes voice; chat muting is the game mode's in `player_chat` |
 | `onPlayerLogin`, `onPlayerLogout`, `onAccountCreate`, `onAccountDataChange`, `onAccountNameChange`, `onAccountRemove` | `player_auth` and the exports of the bundled `accounts` resource |
-| `onBan`, `onUnban`, `onPlayerBan` | none: bans are the resource's own calls |
-| `onPlayerACInfo`, `onPlayerModInfo`, `onPlayerChangesProtectedData`, `onPlayerChangesWorldSpecialProperty`, `onPlayerTriggerInvalidEvent`, `onPlayerTriggerEventThreshold` | `player_suspicion`: the server reports what it refused |
+| `onBan`, `onUnban`, `onPlayerBan` | None. Track ban and unban calls in the resource. |
+| `onPlayerACInfo`, `onPlayerModInfo`, `onPlayerChangesProtectedData`, `onPlayerChangesWorldSpecialProperty`, `onPlayerTriggerInvalidEvent`, `onPlayerTriggerEventThreshold` | `player_suspicion` reports rejected actions |
 | `onPlayerNetworkStatus` | `player_pause` while the client is not sending |
 | `onPlayerScreenShot` | none: a server cannot take a player's screenshot ([Feature status](features.md#scripting-and-the-server)) |
 | `onDebugMessage`, `onShutdown` | none; `resource_stop` runs on shutdown |
@@ -89,7 +89,7 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `getEventHandlers`, `isElementCallPropagationEnabled`, `setElementCallPropagationEnabled` | none; `opts.propagate` of `dlmp.add_event_handler` |
 | `addCommandHandler`, `removeCommandHandler` | `dlmp.add_command_handler` and `dlmp.remove_command_handler` for players, `dlmp.add_console_command` for the console |
 | `executeCommandHandler`, `getCommandHandlers` | call the handler function directly |
-| `setTimer(fn, ms, times, ...)` | [`dlmp.set_timer(ms, times, fn, ...)`](../../resources/.types/dlmp.lua#dlmp.set_timer): `times` 0 runs until cancelled |
+| `setTimer(fn, ms, times, ...)` | [`dlmp.set_timer(ms, times, fn, ...)`](../../resources/.types/dlmp.lua#dlmp.set_timer): set `times` to 0 to repeat until canceled |
 | `killTimer`, `isTimer`, `getTimerDetails` | `timer:cancel()`, `timer:is_active()`, `timer:remaining_ms()` |
 | `resetTimer`, `setTimerPaused`, `isTimerPaused` | `timer:reset()`, `timer:pause()` and `timer:resume()`, `timer:is_paused()` |
 | `getTimers` | none: keep your own list |
@@ -122,7 +122,7 @@ says "none", adapt the part of your game mode that uses that function or event.
 | MTA | DarqlineMP |
 |---|---|
 | `getPlayerAccount`, `getAccount`, `getAccountByID`, `getAccountID`, `getAccountName`, `getAccounts`, `getAccountPlayer`, `getAccountIP`, `getAccountSerial`, `getAccountType`, `getAccountsByData`, `getAccountsByIP`, `getAccountsBySerial`, `isGuestAccount`, `addAccount`, `removeAccount`, `logIn`, `logOut`, `setAccountName`, `setAccountPassword`, `setAccountSerial` | the bundled `accounts` resource: one account per launcher installation, through its exports and `player_auth`; a password sign-in is the game mode's, with `dlmp.hash_password` and `dlmp.verify_password` |
-| `getAccountData`, `setAccountData`, `getAllAccountData`, `copyAccountData` | a table of the resource's database keyed by the account id |
+| `getAccountData`, `setAccountData`, `getAllAccountData`, `copyAccountData` | Store account data in a table in the resource's database, keyed by account ID. |
 | `getPlayerSerial` | the account id of the `accounts` resource |
 | `getPlayerIP` | `player:ip()`; inside `player_disconnect` it returns `nil, err`, so read the address earlier if the disconnect handler logs it |
 | `kickPlayer`, `banPlayer` | `player:kick(reason)`, `player:ban(reason, seconds)` |
@@ -170,7 +170,7 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `getPlayerCount`, `getAlivePlayers`, `getDeadPlayers`, `getRandomPlayer` | `dlmp.players()` and `player:is_alive()` |
 | `spawnPlayer` | `player:spawn(args)`; `player:set_respawn(args)` decides where a death respawns |
 | `killPed` | `player:set_health(0)` |
-| `cancelEvent()` in `onClientPlayerDamage` (god mode, a safe zone, spawn protection) | [`player:set_damage_proof(class, true)`](../../resources/.types/dlmp.lua#Player:set_damage_proof) on the server, with `"players"` (damage another player deals), `"environment"` (everything else) or `"all"`: the player's game refuses such damage before it applies; a stealth kill on it is refused and it survives the explosion of its vehicle. There is no per-hit decision: set the protection when the condition starts and clear it when it ends |
+| `cancelEvent()` in `onClientPlayerDamage` (god mode, a safe zone, spawn protection) | [`player:set_damage_proof(class, true)`](../../resources/.types/dlmp.lua#Player:set_damage_proof) on the server, with `"players"` (damage another player deals), `"environment"` (everything else) or `"all"`: the client blocks the selected damage types. Full protection also prevents stealth kills and death from a vehicle explosion. Enable protection before the first hit and clear it when the condition ends. |
 | `setElementCollidableWith`, `isElementCollidableWith` between players and their vehicles | [`player:set_ghost(true)`](../../resources/.types/dlmp.lua#Player:set_ghost) to pass through everyone, `player:set_ghost(group)` to pass through the players of one group, `player:ghost()`; the vehicle the player drives takes the mode. There is no setting for a single pair of elements, and none for objects, actors and vehicles nobody drives |
 | `isPedDead` | `not player:is_alive()`; `actor:is_dead()` |
 | `getPedArmor`, `setPedArmor` | `player:armor()`, `player:set_armor(value)` |
@@ -189,8 +189,8 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `isPedDucked`, `isPedOnGround`, `isPedOnFire`, `setPedOnFire` | `player:is_ducked()`, `player:is_on_ground()`, `player:is_on_fire()`, `player:set_on_fire` |
 | `isPedHeadless`, `setPedHeadless` | `player:is_headless()`, `player:set_headless` |
 | `isPedFrozen`, `setPedFrozen` | `player:set_frozen(frozen)`, `player:is_frozen()` |
-| `toggleControl`, `toggleAllControls`, `isControlEnabled` | [`player:set_control_enabled(control, enabled)`](../../resources/.types/dlmp.lua#Player:set_control_enabled), `player:is_control_enabled(control)`. The controls are `fire` (melee included), `aim` (`aim_weapon`), `weapon_switch` (`next_weapon`, `previous_weapon`), `enter_exit` (`enter_exit`, `enter_passenger`), `sprint`, `jump`, `crouch`, `vehicle_fire` (`vehicle_fire`, `vehicle_secondary_fire`) and `all` for `toggleAllControls`; the server also refuses the shots, blows and vehicle entries of disabled controls. Movement (`forwards`, `backwards`, `left`, `right`) stops only with `player:set_frozen`; other controls have no counterpart |
-| `setControlState` | none: the server does not press a player's controls; move the player with `player:teleport` or `player:set_velocity` |
+| `toggleControl`, `toggleAllControls`, `isControlEnabled` | [`player:set_control_enabled(control, enabled)`](../../resources/.types/dlmp.lua#Player:set_control_enabled), `player:is_control_enabled(control)`. The controls are `fire` (melee included), `aim` (`aim_weapon`), `weapon_switch` (`next_weapon`, `previous_weapon`), `enter_exit` (`enter_exit`, `enter_passenger`), `sprint`, `jump`, `crouch`, `vehicle_fire` (`vehicle_fire`, `vehicle_secondary_fire`) and `all` for `toggleAllControls`; the server also rejects shots, melee attacks and vehicle entry attempts when their controls are disabled. Movement (`forwards`, `backwards`, `left`, `right`) stops only with `player:set_frozen`; other controls have no counterpart |
+| `setControlState` | None. The server cannot simulate key presses. Move the player with `player:teleport` or `player:set_velocity` |
 | `getControlState` | `player:keys()` lists the held controls and `player_key_change` reports each change; the names are MTA's with `forwards` → `forward`, `backwards` → `backward`, `aim_weapon` → `aim`, `vehicle_look_left` → `look_left`, `vehicle_look_right` → `look_right`, `vehicle_look_behind` → `look_behind`, and `sprint`, `jump`, `walk`, `crouch`, `fire`, `enter_exit`, `look_behind`, `handbrake`, `horn` and `vehicle_fire` as they are; nitro is its own control, `nitro`; other controls have no counterpart. A control is reported wherever the player is, as the player bound it |
 | `isPedWearingJetpack`, `setPedWearingJetpack` | `player:special_action()`, `player:set_special_action("jetpack")` |
 | `isPedChoking`, `setPedChoking` | none |
@@ -202,19 +202,19 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `getValidPedModels` | the [skin catalog](../catalog/skins.md) |
 | `createPed` | `dlmp.create_actor(spec)`: a character that stands, plays animations, aims and fires, sits in a vehicle, and takes damage and dies once `actor:set_vulnerable(true)`; `onPedDamage` and `onPedWasted` map to `actor_damage` and `actor_death` (observe-only) |
 | `bindKey`, `unbindKey`, `isKeyBound`, `getFunctionsBoundToKey`, `getKeyBoundToFunction` | [`dlmp.register_action`](../../resources/.types/dlmp.lua#dlmp.register_action) and `player_action`; the player can bind the action to another key |
-| `showCursor`, `isCursorShowing` | a dialog, a menu or a view takes the mouse on its own |
+| `showCursor`, `isCursorShowing` | Dialogs, menus and interactive views manage the cursor automatically. |
 | `forcePlayerMap`, `isPlayerMapForced`, `isPlayerScoreboardForced` | none |
 | `setPlayerHudComponentVisible`, `showPlayerHudComponent` | `dlmp.set_game_hud_visible(player, component, visible)` for one player or `dlmp.root`; the theme's `game_hud` sets the same for the whole server. Components: `radar`, `health`, `armor`, `breath`, `money`, `weapon` (with its ammo), `wanted`, `zone_name`, `vehicle_name`, `clock`. The radio station name cannot be hidden. `game_hud = { health = "core" }` draws a component with the built-in widget in the theme's colors; a [view](../scripting/resources.md#client-files-and-views) draws its own from `darqlinemp.onHud` |
 | `setPlayerBlurLevel`, `getPlayerBlurLevel` | none |
 | `setPlayerMuted`, `isPlayerMuted` | `player:set_voice_muted(muted)`, `player:is_voice_muted()` for voice; chat muting in `player_chat` |
 | `setPlayerVoiceBroadcastTo`, `setPlayerVoiceIgnoreFrom`, `isVoiceEnabled` | voice channels: [`dlmp.create_voice_channel`](../../resources/.types/dlmp.lua#dlmp.create_voice_channel), `channel:add_player`, `dlmp.set_voice_distance` |
 | `getPlayerAnnounceValue`, `setPlayerAnnounceValue` | none |
-| `redirectPlayer` | [`dlmp.redirect_player(player, {host, port, password}, on_answer)`](../../resources/.types/dlmp.lua#dlmp.redirect_player): the player agrees on the client's card first, and the launcher joins the other server with its identity checks; `on_answer` gets `"accept"` or `"decline"`. An empty `host` is the address the player joined this server by; the port is required |
+| `redirectPlayer` | [`dlmp.redirect_player(player, {host, port, password}, on_answer)`](../../resources/.types/dlmp.lua#dlmp.redirect_player): the client prompts the player for consent. If accepted, the launcher verifies the destination server's identity before connecting. `on_answer` receives `"accept"` or `"decline"`. An empty `host` is the address the player joined this server by; the port is required |
 | `takePlayerScreenShot` | none, and not planned ([Feature status](features.md#scripting-and-the-server)): watch the player with `player:spectate(target)` and handle `player_suspicion` |
 | `playSoundFrontEnd`, `playMissionAudio`, `preloadMissionAudio` | `player:play_sound(sound, x, y, z)`; only the ids of the [sound catalog](../catalog/sounds.md) |
 | `playSFX3D` attached to an element | `player:play_sound(sound, entity)`; only the world sounds of the [sound catalog](../catalog/sounds.md) |
 | `playSound3D`, `playSound` attached with `attachElements`, `setSoundMaxDistance`, `setSoundVolume`, `stopSound` | [`dlmp.create_sound`](../../resources/.types/dlmp.lua#dlmp.create_sound) with `url` or `file`, `attach_to`, `distance` and `volume`, `dlmp.destroy_sound`; created on the server for every player near it, the 4 nearest each; a change of distance or volume is a new sound |
-| `playSound` of a file of the resource (`playSound("music.mp3")`) | [`player:play_audio_stream("music.mp3")`](../../resources/.types/dlmp.lua#Player:play_audio_stream) from the server, with the file in `[client].files`; it plays without a question, under the player's stream settings. In a page (`<audio>` in a CEF browser) a sound does not play: the page sends an action, and the resource plays the file |
+| `playSound` of a file of the resource (`playSound("music.mp3")`) | [`player:play_audio_stream("music.mp3")`](../../resources/.types/dlmp.lua#Player:play_audio_stream) from the server, with the file in `[client].files`; playback respects the player's stream settings and requires no prompt. A view cannot play sound through `<audio>`. Send an action to the resource and play the file from Lua. |
 | `detonateSatchels` | `dlmp.detonate_satchels(player)` |
 
 ## Camera
@@ -241,7 +241,7 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `createWeapon`, `fireWeapon`, `setWeaponState`, `getWeaponState`, `setWeaponTarget`, `getWeaponTarget`, `getWeaponFiringRate`, `setWeaponFiringRate`, `resetWeaponFiringRate` | [`dlmp.create_weapon(spec)`](../../resources/.types/dlmp.lua#dlmp.create_weapon) on the server, `weapon:fire()`, `weapon:set_firing(on)` and `weapon:is_firing()` (firing or ready; it never reloads), `weapon:aim_at(player \| vehicle \| x, y, z)`, `weapon:stop_aiming()` and `weapon:aim_target()`, `weapon:fire_interval()` and `weapon:set_fire_interval(ms \| nil)`. Every client fires its own copy and the player hit confirms the damage; `player_damage` gives the weapon as its last argument |
 | `getWeaponAmmo`, `setWeaponClipAmmo`, `getWeaponClipAmmo`, `getWeaponFlags`, `setWeaponFlags`, `getWeaponOwner`, `setWeaponOwner` | none: a world weapon has unlimited rounds and no clip, no flags and no owner client; it fires bullets only (launch rockets and grenades with `dlmp.create_projectile`) |
 | `createProjectile` | [`dlmp.create_projectile(spec)`](../../resources/.types/dlmp.lua#dlmp.create_projectile) on the server: a type, a point, `dx, dy, dz` and `speed` (m/s) for the velocity, a `creator` credited with its damage, a `target` vehicle for a heat-seeking rocket; there is no model or rotation of its own |
-| `getProjectileCreator`, `getProjectileForce`, `getProjectileTarget`, `getProjectileType`, `getProjectileCounter`, `setProjectileCounter` | none: a projectile is not an element; each client flies its own copy |
+| `getProjectileCreator`, `getProjectileForce`, `getProjectileTarget`, `getProjectileType`, `getProjectileCounter`, `setProjectileCounter` | None. Each client simulates the projectile locally. Projectiles have no element handles. |
 | `createExplosion` | `dlmp.create_explosion(spec)` |
 
 ## Vehicles
@@ -267,7 +267,7 @@ says "none", adapt the part of your game mode that uses that function or event.
 | `getVehicleDoorOpenRatio`, `setVehicleDoorOpenRatio` | `vehicle:door(door)`, `dlmp.set_vehicle_door(vehicle, door, open)` |
 | `isVehicleLocked`, `setVehicleLocked` | `vehicle:is_locked()`, `dlmp.set_vehicle_locked`; per player `dlmp.set_vehicle_locked_for` |
 | `getVehicleGravity`, `setVehicleGravity` | `vehicle:gravity()`, `dlmp.set_vehicle_gravity(vehicle, x, y, z)`. The vector is in the units of the world's gravity, not a multiple of it: MTA's `0, 0, -1` is `0, 0, -0.008`. It is set on the server and applies for every player ([ADR 0143](../adr/0143-vehicle-gravity.md)) |
-| `isVehicleDamageProof`, `setVehicleDamageProof` | `vehicle:is_damage_proof()`, `dlmp.set_vehicle_damage_proof(vehicle, proof)`, and `damage_proof` in `dlmp.create_vehicle`; the server also refuses the health loss, damage and explosion a client reports for it ([ADR 0134](../adr/0134-damage-proof-vehicles.md)) |
+| `isVehicleDamageProof`, `setVehicleDamageProof` | `vehicle:is_damage_proof()`, `dlmp.set_vehicle_damage_proof(vehicle, proof)`, and `damage_proof` in `dlmp.create_vehicle`; the server rejects client reports of health loss, damage or explosions for protected vehicles ([ADR 0134](../adr/0134-damage-proof-vehicles.md)) |
 | `isVehicleFuelTankExplodable`, `setVehicleFuelTankExplodable`, `resetVehicleExplosionTime` | none |
 | `getVehicleSirensOn`, `setVehicleSirensOn`, `addVehicleSirens`, `removeVehicleSirens`, `getVehicleSirens`, `getVehicleSirenParams`, `setVehicleSirens` | `vehicle:siren()`, `dlmp.set_vehicle_siren`, `dlmp.set_vehicle_has_siren`, `vehicle:has_siren()`; custom siren lights have no counterpart |
 | `isVehicleTaxiLightOn`, `setVehicleTaxiLightOn` | `vehicle:taxi_light()`, `dlmp.set_vehicle_taxi_light` |
@@ -357,11 +357,11 @@ runs, the server also sets for every player, or for the players the script names
 | `engineSetModelLODDistance`, `engineGetModelLODDistance`, `engineResetModelLODDistance` | `dlmp.set_model_draw_distance(model, meters)`, `dlmp.reset_model_draw_distance(model)` for an object model, for every player ([Draw distance of a model](../scripting/resources.md#draw-distance-of-a-model)); the game's own distance is not readable, so keep the distance you set in your resource's own state |
 | `engineSetModelVisibleTime`, `engineGetModelVisibleTime` | `dlmp.set_model_hours(model, on, off)`, `dlmp.reset_model_hours(model)` for every player: objects of the model follow the hours, the game's map buildings do not ([Hours of a model](../scripting/resources.md#hours-of-a-model)). The hours cannot be read back: when several resources set them, the hours set last apply, so a resource knows only the hours it set itself |
 | `engineLoadIFP`, `engineReplaceAnimation`, `engineRestoreAnimation` | `[animations.<name>]` in `resource.toml` and `lib = "<resource>.<block>"` in `apply_animation`; `player:replace_animation(lib, name, "<resource>.<block>/<clip>")`, `player:restore_animation`, the same on actors, set by the server for every player ([Character animations](../scripting/resources.md#character-animations)) |
-| `engineGetModelPhysicalPropertiesGroup`, `engineSetModelPhysicalPropertiesGroup`, `engineRestoreModelPhysicalPropertiesGroup`, `engineGetObjectGroupPhysicalProperty`, `engineSetObjectGroupPhysicalProperty`, `engineRestoreObjectGroupPhysicalProperties` | `dlmp.set_model_physics(model, properties)`, `dlmp.reset_model_physics(model)` for every player: a game model gets values of its own rather than a group shared with other models, and a model that should move like another one takes that model's values ([Physical properties of a model](../scripting/resources.md#physical-properties-of-a-model)). The server sets the values and stopping the resource takes them back; they cannot be read back. A model of a resource takes its mass from its `base` |
-| `engineGetSurfaceProperties`, `engineSetSurfaceProperties`, `engineResetSurfaceProperties` | `dlmp.set_surface(surface, properties)`, `dlmp.reset_surface(surface)` for every player, with the surface by name from the [catalog of surfaces](../catalog/surfaces.md): `adhesion` (MTA's `adhesiongroup`), `wet_grip` (`wetgrip`), `skidmarks` (`skidmarktype`), `bullet_effect` (`bulleteffect`), `shoot_through` (`shootthrough`), `see_through` (`seethrough`), `steep_slope` (`steepslope`), `climbable` (`canclimb`) ([Surface properties](../scripting/resources.md#surface-properties)). The server sets the values, stopping the resource takes them back, and they cannot be read back. `tyregrip` has no counterpart, since SA DE never reads it; `stairs`, sounds, footsteps, wheel effects, roughness, `glass`, `pavement` and `softlanding` have none until their effect in SA DE is confirmed. A model of a resource takes the surfaces it collides by from its collision ([Models](../scripting/resources.md#models)) |
+| `engineGetModelPhysicalPropertiesGroup`, `engineSetModelPhysicalPropertiesGroup`, `engineRestoreModelPhysicalPropertiesGroup`, `engineGetObjectGroupPhysicalProperty`, `engineSetObjectGroupPhysicalProperty`, `engineRestoreObjectGroupPhysicalProperties` | `dlmp.set_model_physics(model, properties)`, `dlmp.reset_model_physics(model)` for every player: a game model gets values of its own rather than a group shared with other models, and a model that should move like another one takes that model's values ([Physical properties of a model](../scripting/resources.md#physical-properties-of-a-model)). The server applies the settings until the resource stops. The API has no getter. A model of a resource takes its mass from its `base` |
+| `engineGetSurfaceProperties`, `engineSetSurfaceProperties`, `engineResetSurfaceProperties` | `dlmp.set_surface(surface, properties)`, `dlmp.reset_surface(surface)` for every player, with the surface by name from the [catalog of surfaces](../catalog/surfaces.md): `adhesion` (MTA's `adhesiongroup`), `wet_grip` (`wetgrip`), `skidmarks` (`skidmarktype`), `bullet_effect` (`bulleteffect`), `shoot_through` (`shootthrough`), `see_through` (`seethrough`), `steep_slope` (`steepslope`), `climbable` (`canclimb`) ([Surface properties](../scripting/resources.md#surface-properties)). The settings apply until the resource stops. The API has no getter. `tyregrip` has no counterpart, since SA DE never reads it; `stairs`, sounds, footsteps, wheel effects, roughness, `glass`, `pavement` and `softlanding` have none until their effect in SA DE is confirmed. A resource model uses the surfaces in its collision data ([Models](../scripting/resources.md#models)) |
 | `engineGetModelFlags`, `engineSetModelFlags`, `engineGetModelFlag`, `engineSetModelFlag`, `engineResetModelFlags` | none: SA DE draws a model by its materials, and the drawing flags (`draw_last`, `additive`, `no_zbuffer_write`, `dont_receive_shadows`, `disable_backface_culling`) do not change it. A resource model draws translucent or cut out by the `alphaMode` of its glb materials and shows both faces by `doubleSided`; a game model's look changes with surface effects ([ADR 0107](../adr/0107-surface-effects.md)). The flags that say what a model is (road, glass, tree, garage door, tag and the others) stay the game's: a resource model takes them from its `base` |
 | `engineStreamingFreeUpMemory`, `engineStreamingGetUsedMemory`, `engineStreamingSetMemorySize`, `engineStreamingGetMemorySize`, `engineStreamingRestoreMemorySize`, `engineStreamingSetModelCacheLimits`, `engineStreamingSetBufferSize`, `engineStreamingGetBufferSize`, `engineStreamingRestoreBufferSize`, `engineSetAsynchronousLoading` | none: each player's client loads and frees models on its own; the models of resources a player holds stay within 256 MiB of images ([Models](../scripting/resources.md#models)) |
-| `engineStreamingRequestModel`, `engineStreamingReleaseModel`, `engineStreamingGetModelLoadState`, `engineRequestTXD`, `engineFreeTXD`, `enginePreloadWorldArea`, `engineRestream`, `engineRestreamModel`, `engineRestreamWorld` | none: a player's client loads a model when an entity of it is shown to them; [`dlmp.reload_models`](../scripting/resources.md#reloading-models) puts edited models of a resource in place |
+| `engineStreamingRequestModel`, `engineStreamingReleaseModel`, `engineStreamingGetModelLoadState`, `engineRequestTXD`, `engineFreeTXD`, `enginePreloadWorldArea`, `engineRestream`, `engineRestreamModel`, `engineRestreamWorld` | None. The client loads the model when an entity using it becomes visible. [`dlmp.reload_models`](../scripting/resources.md#reloading-models) updates modified resource models |
 | `engineGetPoolCapacity`, `engineGetPoolDefaultCapacity`, `engineGetPoolUsedCapacity`, `engineSetPoolCapacity` | none: the client sizes its own pools |
 | `engineLoadIMG`, `engineAddImage`, `engineRemoveImage`, `engineImageLinkDFF`, `engineImageLinkTXD`, `engineRestoreDFFImage`, `engineRestoreTXDImage`, `engineImageGetFilesCount`, `engineImageGetFiles`, `engineImageGetFile` | none: SA DE has no IMG archives; a resource declares its models in `resource.toml`, and `import-model` converts DFF, TXD and COL files |
 
@@ -383,7 +383,7 @@ runs, the server also sets for every player, or for the players the script names
 | `base64Encode`, `base64Decode` | [`dlmp.base64_encode`](../../resources/.types/dlmp.lua#dlmp.base64_encode) and `dlmp.base64_decode`; pass `true` for the URL-safe alphabet without padding. Decoding is strict and returns `nil, err` for invalid input |
 | `hash`, `sha256` | [`dlmp.sha256`](../../resources/.types/dlmp.lua#dlmp.sha256) for `hash("sha256", data)` and `sha256(data)`, [`dlmp.hmac_sha256(key, data)`](../../resources/.types/dlmp.lua#dlmp.hmac_sha256) for `hash("hmac", data, { algorithm = "sha256", key = key })`. Both return lowercase hex, or the raw bytes; MTA's `sha256` returns uppercase hex, so call `:upper()` on the result to compare it with hashes stored from it. A password hash stored with `sha256` or `hash("sha256")` is checked by [`dlmp.verify_legacy_password`](../../resources/.types/dlmp.lua#dlmp.verify_legacy_password) with `scheme = "sha256"`. MD5, SHA-1, SHA-224, SHA-384 and SHA-512 are not available |
 | `md5`, `teaEncode`, `teaDecode`, `encodeString`, `decodeString`, `generateKeyPair` | none for MD5: `dlmp.sha256` for a checksum, and [`dlmp.verify_legacy_password`](../../resources/.types/dlmp.lua#dlmp.verify_legacy_password) with `scheme = "md5"` for a password hash stored with `md5`; `dlmp.seal` and `dlmp.unseal` for a token the server reads back, `dlmp.random_token` for a secret |
-| `fileGetContents`, `fileOpen`, `fileRead`, `fileClose`, `fileExists`, `fileGetSize`, `fileGetPos`, `fileSetPos`, `fileIsEOF`, `fileGetHash`, `pathIsFile` | [`dlmp.read_file`](../../resources/.types/dlmp.lua#dlmp.read_file)`(path)` returns a whole file of the resource's own folder as a string, or `nil, err` for a missing file, a file over 4 MiB or a path outside the folder ([Data files](../scripting/resources.md#data-files)). There is no file handle: `#text` is the size, `text:sub(i, j)` reads a range, and `dlmp.sha256(text)` is `fileGetHash(file, "sha256")`. The path is relative to the folder, without `:` or `..`, so `":other_resource/file"` has no equivalent |
+| `fileGetContents`, `fileOpen`, `fileRead`, `fileClose`, `fileExists`, `fileGetSize`, `fileGetPos`, `fileSetPos`, `fileIsEOF`, `fileGetHash`, `pathIsFile` | [`dlmp.read_file`](../../resources/.types/dlmp.lua#dlmp.read_file)`(path)` reads an entire file from the resource directory as a string. The call returns `nil, err` if the file is missing, exceeds 4 MiB or lies outside the directory ([Data files](../scripting/resources.md#data-files)). There is no file handle: `#text` is the size, `text:sub(i, j)` reads a range, and `dlmp.sha256(text)` is `fileGetHash(file, "sha256")`. The path is relative to the folder, without `:` or `..`, so `":other_resource/file"` has no equivalent |
 | `fileCreate`, `fileWrite`, `fileFlush`, `fileDelete`, `fileRename`, `fileCopy`, `fileGetPath`, `pathIsDirectory`, `pathListDir` | none: a resource writes no files; keep data in `dlmp.db` and maps with `dlmp.save_map` |
 | `xmlLoadFile`, `xmlLoadString`, `xmlCreateFile`, `xmlSaveFile`, `xmlUnloadFile`, `xmlCopyFile`, `xmlCreateChild`, `xmlDestroyNode`, `xmlFindChild`, `xmlNodeGetAttribute`, `xmlNodeGetAttributes`, `xmlNodeSetAttribute`, `xmlNodeGetChildren`, `xmlNodeGetName`, `xmlNodeSetName`, `xmlNodeGetParent`, `xmlNodeGetValue`, `xmlNodeSetValue` | none: there is no XML parser; ship the data as JSON and read it with [`dlmp.read_file`](../../resources/.types/dlmp.lua#dlmp.read_file) and `dlmp.json.decode` |
 | `print` | `print` |

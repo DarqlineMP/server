@@ -1,4 +1,4 @@
-# Resources set the physical properties of the game's object models, for every player
+# Shared physical properties for built-in object models
 
 Status: Accepted (2026-12-08)
 
@@ -18,12 +18,11 @@ fly further, fences that do not break.
 
 ## Decision
 
-- **Call.** `dlmp.set_model_physics(model, properties)` gives an object model of the game physical properties of its
-  own, and `dlmp.reset_model_physics(model)` gives it the game's back. The model is a game object model that the game
-  moves, that is, one that has a physical record in the game. A model the game never moves (a building's model),
-  vehicle, ped and weapon models, and resource models are refused: the objects of a resource model are always placed by
-  the server.
-- **Properties.** A table of:
+- **API.** `dlmp.set_model_physics(model, properties)` overrides a built-in object model's physics properties.
+  `dlmp.reset_model_physics(model)` restores the game's defaults. The model must have a physics record.
+  The API rejects static buildings, vehicles, peds, weapons and resource models. The server controls
+  the placement of resource objects.
+- **Properties.** The table accepts the following keys:
   - `mass`, in kilograms;
   - `turn_mass`, how hard the object is to turn;
   - `air_resistance`, the share of its speed the object keeps against the air at each step, from 0 to 1;

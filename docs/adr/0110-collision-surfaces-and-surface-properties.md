@@ -1,4 +1,4 @@
-# Resource models give their collision surfaces, and resources set surface properties for every player
+# Collision surfaces and shared surface properties
 
 Status: Accepted (2026-12-08); tyre grip and stairs are not surface properties: SA DE does not read the first, and
 the effect of the second is not confirmed
@@ -18,16 +18,15 @@ wood sounds and shoots like concrete.
 
 ## Decision
 
-- **Surfaces of a glb collision.** `surfaces` in `[models.<name>]` maps names of the glb's materials to names of
-  surfaces. The collision triangles taken from the glb, from the mesh named `collision` or from the drawn triangles,
-  get the surface of their material; a material not in the map gets the default surface. A name of a material that
-  the glb does not have or of a surface that does not exist refuses the start. A COL file keeps the surfaces it
-  names, and the key next to one refuses the start. The key is for object models; vehicles keep the game's surface of
-  a car body.
+- **Collision surfaces in GLB files.** The `surfaces` table in `[models.<name>]` maps material names
+  to surface names. Each collision triangle inherits its material's surface, whether it comes from the
+  `collision` mesh or the visible mesh. Unmapped materials use the default surface. Unknown materials
+  or surfaces prevent startup. A COL file supplies its own surfaces, so declaring `surfaces` alongside it
+  also prevents startup. This setting applies only to objects. Vehicles retain the game's surface for a car body.
 - **Names.** Surfaces are named in lower case after the game's own names (`tarmac`, `grass_short_lush`,
   `wood_solid`, `glass`); the catalog of surfaces lists all of them with what each does in the game.
-- **Surface properties.** `dlmp.set_surface(surface, properties)` gives a surface other properties for every player,
-  and `dlmp.reset_surface(surface)` gives it the game's back. The properties are:
+- **Surface properties.** `dlmp.set_surface(surface, properties)` overrides the surface properties for all players.
+  `dlmp.reset_surface(surface)` restores the game's defaults. The following properties are available:
   - `adhesion`, how it slides against other surfaces, tyres included: `rubber`, `hard`, `road`, `loose`, `sand` or
     `wet`;
   - `wet_grip`, how much of the grip of tyres the rain takes away or adds;

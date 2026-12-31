@@ -1,13 +1,13 @@
-# Resources set the special properties of a world
+# Special movement rules for each world
 
 Status: Accepted (2026-12-22); revised 2026-12-31: a hop throws a bicycle across a slope, and trailers do not fly
 
 ## Context
 
-Stunt and fun servers of MTA turn cars into planes, let them drive on water and make players and bicycles jump high. The
-game has these four behaviors built in, each behind a switch that its physics reads while it steps a body. The client
-steps every body it shows: its own player, the vehicle it drives, and the copies of everyone else's between their
-frames. Wire details are on the [world](../protocol/world.md#worldproperties-0xdd) page.
+Stunt modes may let cars fly or drive on water, raise the height of bicycle hops or let players
+jump higher. The game has a separate physics switch for each behavior. Clients simulate both local
+entities and remote players and vehicles between network updates, so they need consistent settings.
+Wire details are on the [world](../protocol/world.md#worldproperties-0xdd) page.
 
 ## Decision
 
@@ -47,11 +47,11 @@ frames. Wire details are on the [world](../protocol/world.md#worldproperties-0xd
 
 ## Consequences
 
-- A gamemode turns a whole world into a stunt park with one call. It cannot give the properties to one player; it moves
+- A game mode turns a whole world into a stunt park with one call. It cannot give the properties to one player; it moves
   that player to a virtual world of its own.
 - In a world of flying cars the 75 m/s cap holds on the ground too. No car of the game reaches it there, but one that a
-  gamemode gave a faster handling does.
-- A fall from a high jump hurts as any fall from that height does, unless the gamemode protects the player
+  game mode gave a faster handling does.
+- A fall from a high jump hurts as any fall from that height does, unless the game mode protects the player
   ([ADR 0133](0133-damage-protection-of-players.md)).
 - How hard a bicycle hops also depends on the cycling skill and the body of the player, which the client holds and the
   server does not. The bounds allow for the best values.

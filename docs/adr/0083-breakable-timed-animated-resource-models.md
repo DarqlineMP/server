@@ -1,42 +1,38 @@
-# Resource object models break into a look of their own and pieces, show by the hour and move their parts
+# Damage variants, timed visibility and moving parts for custom objects
 
 Status: Accepted (2026-12-03); revised 2026-12-11: broken objects throw pieces. Builds on the object models of
 [ADR 0074](0074-resource-models.md).
 
 ## Context
 
-The game's own object models come in more kinds than a plain mesh. A barrier or a tree has a damaged look that replaces
-it once it breaks; lit windows and night props are drawn only between two hours of the day; windmills, oil pumps and
-doors move parts of themselves. A resource model ([ADR 0074](0074-resource-models.md)) is a single still mesh: the game
-cannot break its objects, and they look the same at noon and at midnight. Maps that want a breakable fence, a sign that
-lights at night or a turning fan of their own have no way to say so.
+A static mesh alone cannot represent many built-in objects. Fences have damaged variants, illuminated
+windows appear only at night, and windmills, oil pumps and doors have moving parts. Map authors need
+the same behaviors for [custom models](0074-resource-models.md).
 
-The client can give a resource model each of these behaviors with the game's own machinery or next to it. It can draw
-a second mesh in place of the first when an object breaks, and keep its collision off as the game does for a broken
-object. It can mark a model as one of the game's timed models, so the game itself creates and removes the model's
-objects as the clock passes the model's hours. It can attach moving parts to an object's engine actor and move them
-every frame.
+The client can display a different mesh and disable collision when an object breaks. For timed models,
+the game creates and removes instances according to the clock. Moving parts attach to the object's
+engine actor and update every frame.
 
 When the game breaks a fence or a pallet of its own, boards fly apart, bounce off each other, fall to the ground and
 disappear a few seconds later, with engine assets made for each such model. The client can build a physics body for any
 mesh it makes at runtime, the box around the mesh, and pieces built that way fly, collide with each other and land on a
 floor that the client places on the ground, without any asset shipped with the game.
 
-What is left to decide is how an author declares these, how pieces fly when the gamemode breaks an object without a
+What is left to decide is how an author declares these, how pieces fly when the game mode breaks an object without a
 point or direction of impact, what the server controls, and what it may cost.
 
 ## Decision
 
 - **Broken look.** A glb may contain a mesh named `broken`: it is not drawn while the object is intact and is drawn
-  instead of the rest of the model once the object breaks. As with the game's objects, only the gamemode breaks an
+  instead of the rest of the model once the object breaks. As with the game's objects, only the game mode breaks an
   object and restores it (`Object:set_broken`); shots, explosions and vehicles do not. A model with a broken look, or
   with pieces, can be broken; any other model cannot. A
   broken object of a resource model has no collision, like any broken object, and the server's hit checks treat it so.
 - **Hours.** A model may declare `hours = [on, off]` in its `[models.<name>]` table, two whole hours from 0 to 23 that
   differ. Each client draws the model's objects while its game clock is at or past `on` and before `off`, wrapping
   through midnight when `off` is smaller; the game creates and removes them as the clock moves. An object keeps its
-  collision all day, as the game's own timed models do: a gamemode that wants an object gone by day removes it. The
-  clock is the one the server sets for each player. A resource may change the hours while it runs
+  collision all day, as the game's own timed models do: a game mode that wants an object gone by day removes it. The
+  clock follows the server's time setting for each player. A resource may change the hours while it runs
   ([ADR 0104](0104-hours-of-time-models.md)).
 - **Moving parts.** A glb may carry animations: the first one plays in a loop on every object of the model. Each node
   that it moves, with the nodes under it, becomes a part that is drawn apart from the rest and moves by the
@@ -70,10 +66,10 @@ point or direction of impact, what the server controls, and what it may cost.
 
 - Authors keep working in one glb exported from common tools: a broken look is a mesh in the same file, a part is an
   animated node, and hours are one line of the manifest.
-- Breaking stays the gamemode's decision on every model, so a resource model breaks in front of every player at once
+- Breaking stays the game mode's decision on every model, so a resource model breaks in front of every player at once
   and a late joiner sees it broken.
 - Parts and pieces are not synchronized between players and never block anything: two players see pieces land in
-  different places, and a gameplay mechanism (a gate, a lift) is still an object that the gamemode moves.
-- The flight of pieces is the same for every break, since the gamemode breaks an object without saying where it was
+  different places, and a gameplay mechanism (a gate, a lift) is still an object that the game mode moves.
+- The flight of pieces is the same for every break, since the game mode breaks an object without saying where it was
   hit. A long thin piece is best modeled along an axis, since it collides as its box.
 - Hours change only what is drawn, so the server's view of the world does not depend on any player's clock.

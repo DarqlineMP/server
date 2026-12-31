@@ -1,18 +1,19 @@
 # Importing a mapping
 
-The server converts a finished SA:MP or MTA mapping into a [map document](../scripting/maps.md): the objects and the
-building removals become entries of `maps/<name>.toml` in a resource, which the Studio opens and `dlmp.load_map`
-places. Everything the import cannot carry over is listed with its line and the reason; nothing is dropped without a
-word.
+Use `import-map` to convert an SA:MP or MTA map into a [map document](../scripting/maps.md).
+The importer writes objects and building removals to `maps/<name>.toml` and reports the source line
+and reason for each entry it skips. Open the map in Studio or load it with `dlmp.load_map`.
 
 ```sh
 darqlinemp-server import-map <file> <resource> <map> [--interior <0..255>]
 ```
 
-Run it in the server folder. `<file>` is a Pawn source or an MTA `.map` file: a file that starts with `<` is read as
-XML, anything else as Pawn. The map is written to `resources/<resource>/maps/<map>.toml`; the command refuses to replace
-a map that exists, and writes nothing when no line of the file can be imported. To edit the result in the Studio, import into the `map_editor` resource and open the map there; when
-it is done, copy the saved file into the `maps/` folder of your game mode.
+Run the command from the server directory. The importer treats files starting with `<` as XML
+(MTA `.map` files) and all other input as Pawn source. It writes `resources/<resource>/maps/<map>.toml`
+only if it can import at least one entry. It never overwrites an existing map.
+
+To edit the result in Studio, import it into `map_editor`. When you finish editing, copy the saved file
+to the `maps/` directory of your game mode.
 
 ```text
 $ darqlinemp-server import-map ~/mappings/garage.pwn map_editor garage

@@ -1,6 +1,6 @@
 # Skins
 
-The character models [`Player:set_skin`](../../resources/.types/dlmp.lua#Player:set_skin) accepts as `model`. Each is
-shown in its variant 1; other variants change clothes and accessories of the same character.
+Pass a model ID to [`Player:set_skin`](../../resources/.types/dlmp.lua#Player:set_skin).
+Each preview shows variant 1. Other variants change the same character's clothing and accessories.
 
 <Catalog kind="skin" />

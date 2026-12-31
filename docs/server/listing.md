@@ -1,44 +1,44 @@
 # Get your server listed
 
-The launcher lists the servers of the DarqlineMP server list, which the project signs. A listed server is shown as
-**Verified**: the launcher joins it only while it presents the identity key in the list, so nobody else can take over
-its name in the list. A server that isn't listed can still be joined by its address.
+The launcher displays servers from the signed DarqlineMP server list. A **Verified** server must present
+the public identity key in its listing before the launcher connects. Players can also connect directly
+to unlisted servers by address.
 
 ## Requirements
 
-- The server answers at the address and port of the request with the identity key of the request.
-- It uses the protocol revision of the client that the launcher installs, so the launcher doesn't show it as
-  incompatible ([Versions and compatibility](README.md#versions-and-compatibility)).
-- The address is a DNS name or an IPv4 address that doesn't change.
-- The name has 1 to 48 characters. It doesn't present the server as DarqlineMP or as run by the DarqlineMP project, and
-  it contains no name of a game, a publisher or another trademark.
-- The operator can be reached through the request or the contact it gives.
+- The server responds at the address and port in your request and presents the public identity key you submitted.
+- The server uses the same [protocol revision](README.md#versions-and-compatibility) as the current game client.
+- Use a DNS name or a static IPv4 address.
+- Choose a name between 1 and 48 characters long. Avoid game names, publisher names and other trademarks.
+  The name must not suggest that DarqlineMP runs your server.
+- Provide a way to contact you through the request or the contact details you include.
 
 ## Requesting a listing
 
-1. Start the server and copy the identity line of its log: `server identity <fingerprint> (key <hex>)`.
-2. Open a [Server listing request](https://github.com/DarqlineMP/releases/issues/new?template=server-listing.yml) with
-   **Add my server** and fill it in.
-3. The request is checked against the requirements by joining the server from the launcher. When the server is in a
-   published list, the issue is closed. Launchers fetch the list when they start and on **Refresh**.
+1. Start the server and copy the startup log line `server identity <fingerprint> (key <hex>)`. It includes
+   the public key. Keep `server_identity.key` private.
+2. Open a [server listing request](https://github.com/DarqlineMP/releases/issues/new?template=server-listing.yml),
+   select **Add my server** and complete the form.
+3. A reviewer connects through the launcher to verify your submission. The issue closes once the updated list
+   is published. Launchers fetch the list on startup and when players select **Refresh**.
 
-For another name, address, language or key, open a request with **Change my server's entry**. The list holds one key
-per server, and the launcher doesn't follow a [key rotation](README.md#the-identity-key) for a listed server: after a
-key change, players can't join until a list with the new key is published. Open the request right after the change.
+To change your server's name, address, language or key, select **Change my server's entry**.
+Only one public key can appear per server. For listed servers the launcher checks that key directly,
+so after [rotating your key](README.md#the-identity-key), request an update immediately.
+Players cannot connect through the listing until the new key appears in the published list.
 
-Change and removal requests are accepted from the GitHub account that requested the listing. A request from another
-account is accepted once the operator confirms it through the contact given in the listing request.
+Use the GitHub account that submitted the original request for changes or removals. If you use another
+account, the operator must confirm the request through the contact details in the original submission.
 
 ## Leaving the list
 
-A server is taken off the list when:
+A server may lose its listing if any of the following applies.
 
-- it doesn't answer or runs an older protocol revision at a daily check on 7 days in a row;
-- it presents a key other than the listed one without a change request from its operator;
-- it no longer meets another requirement, such as the rules for its name;
-- its operator asks for it with **Remove my server**.
+- It fails to respond or runs an older protocol revision at seven consecutive daily checks.
+- It presents a different identity key without a pending change request from its operator.
+- It no longer meets the listing requirements.
+- Its operator requests removal using **Remove my server**.
 
-A server taken off the list can be requested again once the reason is gone. Each list with community servers is valid
-for 30 days, so a server taken off stops being verified within 30 days even for a player whose launcher never fetched a
-newer list. Players who joined it before see it as **Previously verified** and can join it while it presents the same
-key.
+You can reapply once the issue is resolved. Signed community lists expire after 30 days.
+Even if the launcher never downloads a newer list, verification expires within that period.
+Returning players see **Previously verified** and can reconnect if the server still presents the same key.

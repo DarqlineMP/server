@@ -1,17 +1,19 @@
 # Building views
 
-A view is a web page of your resource on a player's screen. The page shows what the resource sends and proposes
-actions; the resource decides what they do. [Client files and views](../scripting/resources.md#client-files-and-views)
-covers the manifest, [`dlmp.open_view`](../../resources/.types/dlmp.lua#dlmp.open_view) the Lua side, and
-[ADR 0049](../adr/0049-resource-client-files-and-views.md) the design. This guide is about the page itself.
+A view is a web page that a resource displays in the game. The page renders data from the server
+and sends action requests back to the resource, which decides how to handle them.
+
+See [Client files and views](../scripting/resources.md#client-files-and-views) for the manifest,
+[`dlmp.open_view`](../../resources/.types/dlmp.lua#dlmp.open_view) for the Lua API and
+[ADR 0049](../adr/0049-resource-client-files-and-views.md) for design details. This guide covers the page itself.
 
 A page can be three hand-written files, as in the [`sandbox`](../../resources/sandbox/) resource, or the output of a
 build tool. The platform does not depend on any framework.
 
-Everything here also applies to a [HUD page](../scripting/resources.md#hud-pages): a page of your resource that stays
-over the game on every player's screen, for a logo, counters or a custom chat, and takes the input only while the
-resource gives it the focus (`dlmp.focus_hud`). The `sandbox` resource has one as well, `ui/hud.html`, shown with
-`/hudpage`, with a menu that `/hudmenu` gives the input.
+A [HUD page](../scripting/resources.md#hud-pages) can display a logo, counters or custom chat on every
+player's screen. Use `dlmp.focus_hud` to make the page interactive. HUD pages have additional restrictions,
+including no support for `secure`. To try the `sandbox` example (`ui/hud.html`), use `/hudpage` to display
+the page and `/hudmenu` to interact with its menu.
 
 ## Start from the template
 
@@ -36,17 +38,17 @@ make it yours, copy the folder, then change `name` in `resource.toml` to the new
 
 ## The page API
 
-The client gives every view page a global `darqlinemp` object before any script of the page runs.
+The client exposes a global `darqlinemp` object before running any scripts on the page.
 
 | Member | Purpose |
 |---|---|
 | `on(topic, handler)` | Calls `handler(data, revision)` with every snapshot the resource sends with `view:send(topic, data)`. |
 | `action(name, fields)` | Proposes an action the resource declared in `dlmp.open_view`. `fields` is a flat object of booleans, numbers and strings. |
-| `revision` | The revision of the last snapshot the page received. Every action carries it, and the server drops an action whose revision the resource has already replaced. |
-| `setInputRegions(rects)` | In a view opened with `input = "regions"`, names the rectangles that take the mouse. |
-| `onTheme(handler)` | Gives the page the colors and font of the client's own interface, at once and on every change. |
-| `onVoice(handler)` | Gives the page the local player's voice state: `idle`, `transmitting` or `muted`. |
-| `onHud(handler)` | Gives the page what the local player's HUD shows, for a page that draws its own HUD. |
+| `revision` | The current view revision, initially 0. The page includes it with every action. The server discards actions with outdated revisions. Only `view:send` advances the revision during HUD focus. |
+| `setInputRegions(rects)` | Defines the rectangles that receive mouse input in a view opened with `input = "regions"`. |
+| `onTheme(handler)` | Calls the handler immediately with the client's UI colors and font and again whenever they change. |
+| `onVoice(handler)` | Reports the local player's voice state as `idle`, `transmitting` or `muted`. |
+| `onHud(handler)` | Provides the local player's HUD data for custom displays. |
 
 [`resources/.types/darqlinemp.d.ts`](../../resources/.types/darqlinemp.d.ts) declares all of it with the limits of each
 call. The template's `tsconfig.json` includes the file; a plain script gets the same checking with two comment lines:
@@ -90,8 +92,8 @@ Inside the client it does nothing.
 1. `npm run build`
 2. `resource reload <name>` in the server console.
 
-The reload closes the open view and announces the new files. A client keeps files by their content, so it downloads
-only the files the build changed. Open the view again to see the new page.
+Reloading closes the view and tells clients which files are available. Clients cache files by content
+and download only the files that changed. Reopen the view to see your changes.
 
 Two things help when a page misbehaves in the game:
 
@@ -121,22 +123,23 @@ A page runs isolated from the game, the network and the player's files. The rule
 - **WebGL 2 works** on the player's graphics card, so a page can draw 3D, for example with three.js. Ship models as
   `.glb` client files and load them by relative URL, for example with three.js `GLTFLoader`.
 
-The same page can be a [screen](../scripting/resources.md#screens) that surfaces in the world show: it renders at the
-screen's size, gets the snapshots of `dlmp.send_screen` through `darqlinemp.on` and the theme through
-`darqlinemp.onTheme`, and gets no input, HUD or voice state; `action` and `secure` go nowhere from it.
+You can also use this page as an [in-world screen](../scripting/resources.md#screens).
+The client renders it at the screen's resolution. It receives `dlmp.send_screen` snapshots through
+`darqlinemp.on` and theme updates through `darqlinemp.onTheme`. Screens receive no input, HUD data or
+voice state. The client ignores `action` calls and rejects `secure` requests with `forbidden`.
 
 ## Files a build may produce
 
-The limits of [Resource client files](../protocol/resources.md#resource-client-files) apply to every file of a declared
-folder, and a file that breaks them refuses the resource's start with its name in the error:
+Keep only files the page needs in the build directory. The server validates every file under a declared
+directory. If a file fails validation, the resource cannot start and the error identifies the file.
 
-- up to 4096 files, 4 MiB each and 256 MiB together;
-- extensions `html`, `js`, `css`, `json`, `png`, `jpg`, `webp`, `svg`, `woff2`, `ttf`, `glb`: turn source maps off or write
-  them elsewhere;
-- names of lowercase letters, digits, `_`, `.` and `-`: name source assets in lowercase, since a bundler copies their
-  names;
-- a path of up to 95 bytes.
+- Limit a resource to 4,096 client files and 256 MiB in total. Web assets such as HTML, scripts, fonts
+  and PNGs have a 4 MiB limit per file. See [Resource client files](../protocol/resources.md#resource-client-files)
+  for supported extensions and the separate limits for compiled images and audio.
+- Disable source maps or write them outside the declared directory.
+- Keep relative paths within 95 bytes. Use lowercase ASCII letters, digits, underscores, periods and hyphens
+  in each path segment. Check source filenames too, since bundlers may preserve them.
 
-Content hashes in file names are unnecessary: the client already caches by content. The template's `vite.config.ts`
-shows the settings for Vite: relative URLs (`base: "./"`), stable names and no inlined assets. Any other bundler works
-with the same settings.
+The client caches files by content, so filenames do not need a content hash.
+The template's `vite.config.ts` uses relative URLs (`base: "./"`), stable filenames and no inline assets.
+Other bundlers work with the same settings.

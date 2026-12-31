@@ -1,26 +1,31 @@
 # Textures
 
-The textures each game model draws, by the names a resource retextures them with: `texture` of
-[`[textures]`](../scripting/resources.md#retexturing-the-games-models) in `resource.toml` and of
+Find a model and click a texture to copy its name. Use the name as `texture` in
+[`[textures]`](../scripting/resources.md#retexturing-the-games-models) in `resource.toml` or pass it to
 [`Vehicle:set_texture`](../../resources/.types/dlmp.lua#Vehicle:set_texture),
-[`Player:set_texture`](../../resources/.types/dlmp.lua#Player:set_texture) and
-[`Actor:set_texture`](../../resources/.types/dlmp.lua#Actor:set_texture). A script gets the same list from
-[`dlmp.model_textures`](../../resources/.types/dlmp.lua#dlmp.model_textures). A [pattern](../scripting/resources.md#texture-name-patterns)
-such as `cardbox*` names every texture of the list it matches.
+[`Player:set_texture`](../../resources/.types/dlmp.lua#Player:set_texture) or
+[`Actor:set_texture`](../../resources/.types/dlmp.lua#Actor:set_texture).
+[`dlmp.model_textures`](../../resources/.types/dlmp.lua#dlmp.model_textures) returns the same list.
+Use a [pattern](../scripting/resources.md#texture-name-patterns) such as `cardbox*` to select multiple textures.
 
-The list holds every model a resource may retexture: the object and weapon models `dlmp.create_object` takes, the
-vehicles and the skins but 0. A name is the game's texture name without `T_` and `_BC`; a base name stands for its
-`_var<N>` variants, which peds wear in turns. A model's names are those of its own mesh and those the map's props and
-buildings of that model draw, which may use meshes of their own. A model listed with none draws no texture of a name,
-or the game draws nothing for it: some ground pieces, rocks and vehicle parts of the game have no look anywhere. A story character's skin lists the character's textures, and a uniformed skin
-those of the body under its uniform: an image on its clothes or skin texture replaces the uniform drawn there. Click a texture to copy its name.
+The catalog covers vehicles, all skins except skin 0, and the object and weapon models accepted by
+`dlmp.create_object`. Texture names omit the game's `T_` prefix and `_BC` suffix.
+The base name also covers the `_var<N>` variants that pedestrians use.
 
-Each texture shows its width and height in pixels, which
-[`dlmp.model_texture_size`](../../resources/.types/dlmp.lua#dlmp.model_texture_size) also returns. The `rect` of an
-effect's [`overlay`](../scripting/resources.md#effects-on-surfaces) is in shares of them: on `cj_sprunk_dirty` of
-the Sprunk machine, 512 × 1024, a square image takes a width share twice its height share, and `mule92adverts256` of
-the Mule, 1024 × 512, holds four adverts of 512 × 256 in two rows. A few textures of the game share a name at
-different sizes, so a model lists the size of the one it draws; where a model's own mesh and a building of it on the
-map draw two of them, the size is that of the mesh.
+- A model lists textures from its own mesh and any alternate meshes used by props and buildings on the map.
+- An empty list means the model has no named textures or no visible geometry. This applies to some terrain,
+  rocks and vehicle parts.
+- Story characters use their own textures. Uniformed characters list textures for the body under the uniform.
+  Replacing a clothing or skin texture can also replace the uniform drawn on it.
+
+Each entry shows the width and height in pixels. You can also query
+[`dlmp.model_texture_size`](../../resources/.types/dlmp.lua#dlmp.model_texture_size).
+When several textures share a name, the catalog shows the dimensions used by that model.
+If the model's mesh and a building use different sizes, the model's mesh takes precedence.
+
+The `rect` field of an [`overlay`](../scripting/resources.md#effects-on-surfaces) uses fractions of the texture's
+width and height. On the Sprunk machine's 512 × 1024 texture (`cj_sprunk_dirty`), a square overlay needs a width
+fraction twice its height fraction. The Mule's 1024 × 512 texture (`mule92adverts256`) fits four 512 × 256 ads
+in two rows.
 
 <TextureList />

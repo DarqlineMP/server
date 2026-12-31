@@ -1,10 +1,12 @@
 # Maps and scenarios
 
-A map is a document in the resource's own folder, `maps/<name>.toml`. The Studio writes it, a game mode loads it into
-a virtual world, and the core checks it every time it is saved, read or loaded. The decisions behind the format are in
-[ADR 0043](../adr/0043-edit-session-and-map-documents.md) and
-[ADR 0077](../adr/0077-map-scenarios-run-in-the-loading-resource.md); the functions are `dlmp.list_maps`, `read_map`,
-`save_map` and `load_map`, the `Map` handle and the `Scenario` it starts in the API reference, [`dlmp.lua`](../../resources/.types/dlmp.lua).
+Studio saves each map in the resource directory as `maps/<name>.toml`. A game mode can load the map
+into a virtual world. The server validates the document whenever it reads, saves or loads it.
+
+See the [API reference](../../resources/.types/dlmp.lua) for `dlmp.list_maps`, `dlmp.read_map`, `dlmp.save_map`,
+`dlmp.load_map`, the `Map` handle and the `Scenario` it starts. [ADR 0043](../adr/0043-edit-session-and-map-documents.md)
+describes the document format. [ADR 0077](../adr/0077-map-scenarios-run-in-the-loading-resource.md) explains
+how scenarios run.
 
 ## The document
 
@@ -41,9 +43,8 @@ map:despawn("getaway")
 
 A scenario declares variables and timers and lists rules. A rule has one trigger (`when`), conditions that must all
 hold (`if`), alternatives of which at least one must hold as well (`any`), the actions that run in order when the
-conditions hold (`do`) and those that run instead when they do not (`else`). A rule fires for a player, the one who
-entered the zone or picked up the pickup; `start`, a shared timer, `move_end` and a signal without a player fire for
-nobody.
+conditions hold (`do`) and those that run instead when they do not (`else`). The player who enters a zone or picks up an item triggers the corresponding rule.
+Triggers such as `start`, shared timers and `move_end` have no associated player. Signals can also omit the player.
 
 ```toml
 [[scenario.var]]
@@ -152,10 +153,12 @@ leaves out its `entity` while its author has not picked one, an undeclared varia
 type leave the map valid, so it can be saved while its author fixes the rule. Such a rule does not run. Only
 `vehicle_enter`, `vehicle_exit` and `in_vehicle` read a missing `entity` as any vehicle.
 
-A block that acts on the rule's player also keeps its rule from running when the trigger always fires for nobody
-(`start`, a shared timer, `move_end`): `in_vehicle`, a `"player"` variable or timer, `message`, `success` and `fail` to
-the player, `give_checkpoint`, `teleport`, `give_weapon`, `set_health` and `attach_bone`. A `signal` rule runs, since a
-signal may carry a player; such a block fails the firing of a signal that carries none.
+A rule is disabled if its trigger can never supply the player required by one of its blocks.
+This applies to `start`, shared timers and `move_end`. Blocks that require a player include `in_vehicle`,
+player-specific variables and timers, `message`, `success` and `fail` targeting a single player,
+`give_checkpoint`, `teleport`, `give_weapon`, `set_health` and `attach_bone`.
+A `signal` trigger can supply a player, so the rule remains enabled. A player-specific block fails only
+for the current invocation if the signal omits the player.
 
 An object runs one movement at a time, so a later `move` or `rotate` of the same object in a rule replaces the earlier
 one at once. A `move` with `rot` moves and turns together; a `move_end` rule starts what comes after a movement.
@@ -182,10 +185,11 @@ scenario:signal("open_vault", player)
   the scenario, from `scenario:join(player)` until `scenario:leave(player)` or the player leaves the server.
 - A `"player"` variable or timer has its own value for each participant and starts over when the player joins again.
   A `"shared"` one is one for the scenario.
-- `success` or `fail` for one player ends that player's part at once, without its `leave` rules: its timers,
-  countdowns, worn objects and checkpoints go, and `on_end(outcome, player)` follows. In a rule that fired for nobody
-  (a signal without a player) it fails that firing. For everyone (`to = "all"`) it stops the
-  scenario and calls `on_end(outcome, nil)`. Rewards, scores and what comes next are the game mode's.
+- For a single player, `success` or `fail` ends participation immediately and skips `leave` rules.
+  The server removes the player's timers, countdowns, worn objects and checkpoints, then calls
+  `on_end(outcome, player)`. A signal without a player causes that invocation to fail.
+  With `to = "all"`, the scenario ends for everyone and calls `on_end(outcome, nil)`.
+  The game mode handles rewards, scores and subsequent actions.
 - A player's HUD shows one countdown, the timer that started last there. A shared timer's countdown also appears for a
   player who joins while it runs. The game mode's `dlmp.show_countdown` uses the same place: it replaces the
   scenario's countdown, and the scenario hides whatever is there when its timer stops or the player's part ends.

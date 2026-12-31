@@ -1,18 +1,16 @@
-# A damage-proof vehicle takes no damage on any copy, and the server takes no loss from it
+# Vehicle damage protection on the server and all clients
 
 Status: Accepted (2026-12-19)
 
 ## Context
 
-A gamemode needs vehicles that cannot be destroyed: cars on show, vehicles of an event, a race in which the cars stay
-whole. A very large health (`set_vehicle_health` takes up to 100000) does not give that: a car still bursts its tyres,
-dents and loses its parts, and every hit still takes health, so a car on its roof or under fire long enough still burns
-and blows up.
+Display vehicles and race cars may need complete protection from damage. Even when
+`set_vehicle_health` sets health to the maximum of 100,000, tires can burst, body panels can dent or detach, and sustained damage can destroy a vehicle.
 
-Only the copy of the player who controls a vehicle (its driver, or its syncer) computes its damage, fire and explosion.
-The server takes the health from that player's frames, and only when it is lower; the visible damage from its damage
-reports, and only when it grows; the explosion from its report, once the server's own view of the vehicle allows it
-([`VehicleExplode`](../protocol/vehicles.md#vehicleexplode-0x3d)). The other copies follow the server.
+The driver's client, or the assigned syncer for an unoccupied vehicle, simulates damage, fire and explosions.
+The server accepts only decreases in health and increases in visible damage. It validates
+[`VehicleExplode`](../protocol/vehicles.md#vehicleexplode-0x3d) against the vehicle's current state.
+Other clients follow the server's updates.
 
 ## Decision
 
@@ -35,7 +33,7 @@ so a copy that becomes the controlling one is already protected. On that copy:
 
 The controlling copy follows the server's damage status like the others and sends no damage reports. An RC does not
 detonate while it is damage-proof: the server tells its driver that detonation is off, so the fire key and an RC
-Bandit's crash do nothing and the RC Tiger fires its minigun instead. The gamemode's detonation setting applies again
+Bandit's crash do nothing and the RC Tiger fires its minigun instead. The game mode's detonation setting applies again
 once the flag is removed.
 
 Not covered:
@@ -58,7 +56,7 @@ copy at the server's health and damage status, with new health and damage revisi
 before it learned of the flag shows nowhere, and its frames of the old health are dropped. A health that burned below 0
 becomes 0. An RC detonation made before the driver's client learned of the flag is refused, and the detonation change
 that comes with the flag hands the RC back to its driver. A vehicle that is already
-burning (health below 250) when the flag comes on goes on burning without blowing up, until the gamemode raises its
+burning (health below 250) when the flag comes on goes on burning without blowing up, until the game mode raises its
 health.
 
 The `vehicle_god_mode` detector does not count a bullet into a damage-proof vehicle, nor, after a removal, a bullet that
@@ -66,7 +64,7 @@ reaches the controlling client before 2 s past its acknowledgement of the remova
 
 ### Commands still apply
 
-The flag covers damage, not the gamemode's commands: `set_vehicle_health` and `set_vehicle_damage_status` set any value
+The flag covers damage, not the game mode's commands: `set_vehicle_health` and `set_vehicle_damage_status` set any value
 they take. A health below 250 makes a damage-proof vehicle burn without blowing up.
 
 ### Lifetime and interface
@@ -81,7 +79,7 @@ they take. A health below 250 makes a damage-proof vehicle burn without blowing 
 
 ## Consequences
 
-- A gamemode can keep a vehicle whole without watching it: no health to restore, no wreck to respawn.
+- A game mode can keep a vehicle whole without watching it: no health to restore, no wreck to respawn.
 - A hostile controlling client cannot damage a damage-proof vehicle for everyone: the server takes neither its lower
   health, nor its damage, nor its explosion.
 - The rider of a damage-proof motorbike, bicycle or quad bike is not thrown off in a crash: the game decides that as part
@@ -96,4 +94,4 @@ they take. A health below 250 makes a damage-proof vehicle burn without blowing 
 - **Only the controlling copy holds the flag.** A copy that takes control would be unprotected until it heard of the
   flag again, and the other copies would take local damage between two checks against the server's status.
 - **Separate flags for health, visible damage and tyres.** No use case needs a vehicle that cannot lose health but can
-  lose its tyres, and every flag is one more rule for the gamemode to keep consistent.
+  lose its tyres, and every flag is one more rule for the game mode to keep consistent.

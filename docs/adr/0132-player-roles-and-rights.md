@@ -1,27 +1,23 @@
-# Players hold roles that the operator defines, and the server answers every rights check
+# Operator-defined roles and server-side permission checks
 
 Status: Accepted (2026-12-18); revised 2026-12-18: the data of a resource's audit entry is plain data that encodes as JSON,
 and an answer to the game names paths relative to the server folder.
 
 ## Context
 
-Every server with players has staff: administrators, moderators, helpers, and on large servers also builders, event
-hosts, support and other departments. Their rights are checked by independent resources from different authors: a chat
-resource mutes, a map editor opens editing sessions, a game mode kicks, an admin panel does all of it and hands out the
-roles. Rights that one resource kept could reach the others only through its exports and events
-([ADR 0129](0129-events-between-resources.md)), so every resource that checks a right would depend by name on whichever
-resource keeps the rights on that server, and every server would write its own rights system.
+Moderators, builders and event hosts often use tools from different authors. A chat resource may let
+moderators mute players, a map editor may restrict editing sessions to builders, and an admin panel may
+manage both permissions. If one resource stored all permissions, every other tool would have to depend
+on its exports or [events](0129-events-between-resources.md).
 
-Until now only console operators had rights. Each `[[operators]]` entry in `server.toml` listed the console commands it
-may run, by the first word of a line, and operators reached the console only over the
-[control channel](0062-secure-control-channel.md). A moderator in the game could not ban a player or open an editing
-session, and no right could tell a temporary ban from a permanent one or reading the resource list from stopping a
-resource.
+For [remote console](0062-secure-control-channel.md) operators in `[[operators]]` in `server.toml`,
+checking only the first word of each command cannot distinguish a temporary ban from a permanent one or listing resources from stopping them.
+Staff also need to perform authorized actions in the game.
 
-The core does not know accounts. Who a player is across visits is the decision of the
-[auth resource](0052-auth-gate-preauth.md): a profile per device, a password account or a web login. The
-[device credential](0053-server-scoped-credential-proof.md) identifies a computer, not a person, and a player name
-identifies nobody, because any client can claim any name.
+The [authentication resource](0052-auth-gate-preauth.md) determines how to recognize a returning player.
+It can use device profiles, password accounts or web login. A
+[device credential](0053-server-scoped-credential-proof.md) identifies a device. Names alone cannot
+establish a player's identity because a client can request any name.
 
 ## Decision
 
@@ -82,28 +78,28 @@ identifies nobody, because any client can claim any name.
 
 ### Accounts and sessions
 
-- **The auth resource names the account.** `pending:accept(account)` gives the connection its account: a key of 1..64
-  printable ASCII characters without spaces. The key names one player for good: the auth resource never gives it to
-  anybody else, even after the account is deleted or its storage is created anew, so a key should be a random token
-  stored with the account rather than a row number. The core keeps the key for the session and compares it, but does not
-  interpret it. A player accepted without an account, and every player on a server without an auth resource, is a guest
-  and holds no role. Every connection of an account holds its roles; whether one account may be connected twice at once
-  is the auth resource's decision.
-- **A role with `confirm` acts only in a session that the auth resource confirmed.** The account holds the role from
-  the moment it is given, and its rank protects the account at once. Its rights, its grants and its rank count for what
-  the player does only after the auth resource confirms the session with `confirm_roles()`, on its pending handle before
-  it accepts the connection or on the player afterwards, for example after a second factor. The confirmation lasts until
-  the session ends: a role given in a confirmed session acts at once, one given in a session that is not confirmed
-  waits, and every connection of an account starts unconfirmed. Confirming a confirmed session again changes nothing and
-  raises no event. Only the auth resource confirms, and when it does so is its policy; it hears `player_role_change`
-  when a player in a session that is not confirmed gets such a role and can ask the player then.
-- **One player outranks another when the first one's rank, from the roles that act in their session, is higher than
-  the rank of the second one's account.**
-- **Roles stay with the accounts of one auth resource.** The server keeps who holds which role in `roles.toml`, next to
-  `resources/` like `bans.toml`, and the file names the auth resource whose accounts it lists. A file that names another
-  auth resource than `[auth] resource` stops the server, because the new resource may give the same key to somebody
-  else. An operator who moves accounts to another auth resource with their keys changes that name in the file; one who
-  empties the auth resource's storage deletes the file.
+- **The authentication resource assigns account keys.** `pending:accept(account)` associates the connection
+  with a key of 1–64 printable ASCII characters excluding spaces. A key must never be reassigned, even after
+  deleting an account or recreating its storage. Use a random token stored with the account to avoid recycling
+  database row IDs. The server stores and compares the key for the session without interpreting it.
+  Players without an account, including all players on servers without an authentication resource, are guests
+  and have no roles. Each connection inherits the account's roles. The authentication resource decides
+  whether to allow simultaneous connections.
+- **Roles marked `confirm` require session confirmation.** The role's rank protects the account immediately.
+  The player can exercise its rights, grants and rank only after the authentication resource calls
+  `confirm_roles()` on the pending connection before acceptance or on the player afterward. It may require
+  a second factor. Only the authentication resource can confirm a session.
+  Every connection starts unconfirmed. Confirmation lasts until disconnect and also covers roles granted
+  later in the session. Repeating confirmation has no effect and raises no event.
+  When an unconfirmed player receives such a role, the authentication resource can use
+  `player_role_change` to prompt for confirmation.
+- **Rank comparisons use the issuer's active roles.** A player outranks another player if the active rank
+  in the first player's session exceeds the rank of the second player's account.
+- **Role assignments belong to one authentication resource.** The server stores assignments in `roles.toml`
+  next to `resources/`, like `bans.toml`, and records which authentication resource issued the account keys. If this name
+  differs from `[auth] resource`, startup fails to prevent accidental reassignment. When migrating accounts
+  with their existing keys, update the resource name in the file. If you clear account storage, remove
+  the corresponding role assignments file.
 - **Operators and the local console are not accounts.** An `[[operators]]` entry names its `roles` from `[roles]`, at
   most one of them with a rank; they give the operator's rights, grants and rank, need no confirmation and change with
   the configuration. The local console on the server's standard input has every right, may hand out every role and
@@ -111,29 +107,29 @@ identifies nobody, because any client can claim any name.
 
 ### Handing out roles
 
-- **Every change goes through one check, one write and one audit entry.** The `role` console command and the Lua
-  methods below call the same server function:
-  - `role list [<target>]` shows the roles and who holds them, or the roles of one account;
-  - `role add <target> <role> <minutes> [reason]` gives a role, for good when `minutes` is 0; giving a role the account
-    holds again replaces its end;
-  - `role remove <target> <role> [reason]` takes it away.
-
-  The target is a connected player's id, or `account:<key>` for an account that may be offline.
-- **Delegation is explicit.** An issuer may give or take away a role only if the role is in the issuer's grants and the
-  issuer outranks the target account; nobody changes their own roles. Only an issuer of a higher rank gives or takes
-  away a role with a rank, and giving an account a role with a rank replaces the one it held, which the issuer must be
-  allowed to take away as well. A grant does not need to be a subset of the issuer's own rights: the operator who writes
-  `grants` decides what each role may hand out.
-- **A role can end by itself.** A role given for a time is kept with its end in `roles.toml` across restarts, and the
-  server takes it away in the first step after that moment; the change is announced and audited as any other, with the
-  server as the issuer. The server keeps no earlier role to return to: a moderator promoted to administrator for a week
-  has no role with a rank when the week is over. To lend rights for a time, give a role without a rank.
-- **A change takes effect when it is stored.** The server rewrites the whole file before the change applies. A missing
-  file is an empty list; a file that cannot be read or parsed, a role that `[roles]` does not define, an account listed
-  twice under one role or holding two roles with a rank stops the server, because starting with an empty list would drop
-  every role on the next write. When the write fails, nothing changes: the call fails, and no event is raised. An end
-  that cannot be written still takes the role away, since the end stays in the file and applies again at the next
-  start.
+- **Console and Lua changes follow the same checks, persistence and audit rules.** Both call the same
+  server function. A target is a connected player's ID or `account:<key>` for any account, including
+  an offline one.
+  - `role list [<target>]` lists roles and their holders, optionally for a single account.
+  - `role add <target> <role> <minutes> [reason]` grants a role or updates its expiration.
+    A duration of 0 makes the assignment permanent.
+  - `role remove <target> <role> [reason]` revokes a role.
+- **Delegation is explicit.** Issuers cannot change their own roles. To grant or revoke a role, the issuer
+  must outrank the target account and have the role in their `grants` list. For a ranked role, the issuer
+  must also outrank the role itself. Assigning a ranked role replaces any existing ranked role, so the issuer
+  also needs permission to revoke the existing one. The operator controls delegation through `grants`.
+  Delegated roles may include rights the issuer does not personally hold.
+- **Temporary roles expire automatically.** Deadlines persist in `roles.toml` across restarts. On the first
+  server step after the deadline, the server revokes the role, announces the change and records itself as
+  the issuer in the audit log. Expiration does not restore a previous role. A moderator promoted to
+  administrator for a week has no rank when the week ends. Use an unranked role to grant temporary
+  rights while preserving the original rank.
+- **Changes normally require a successful write.** The server rewrites the entire file before applying a change.
+  A missing file means no assignments. An unreadable or malformed file, a role missing from `[roles]`, duplicate membership
+  in one role or multiple ranked roles on one account prevent startup. Silently treating these errors as an
+  empty list could erase all assignments on the next write.
+  If a write fails, the request fails without changing assignments or raising events. Expiration is the
+  exception. The role still expires because the deadline remains on disk and takes effect again at startup.
 
 ### Issuers
 
@@ -143,17 +139,16 @@ identifies nobody, because any client can claim any name.
   - while the server dispatches a request that a player made (a command, an answer to a dialog or a menu, an action of a
     view or a HUD page, a key action), that player;
   - elsewhere, `nil`.
-- **Resources are trusted, and the issuer ties their actions to requests.** Resources are code that the operator
-  installed: any of them can kick, ban or change the server password, and the issuer does not confine them. It makes
-  sure that a role changes, or an audit entry names a person, only while a resource handles that person's request; the
-  resource that handles the request answers for what it makes of it.
-- **An issuer lives as long as its request.** It works only in the resource that received the request: in the handler,
-  and in the tasks the handler starts ([ADR 0068](0068-lua-tasks.md)), for at most 60 seconds after the request, which
-  covers storage queries and HTTP requests. Kept anywhere else, such as in a table that a timer or another handler reads
-  later, it fails; a player's issuer also fails once the player leaves, even if a new player gets the same id. Exports
-  and events carry no handles, so an issuer never leaves its resource. The same holds for the local console and for
-  operators. The rights, grants and rank an issuer acts with are read at every call.
-- **The issuer carries the methods of authority.** `issuer:kind()` (`"console"`, `"operator"` or `"player"`),
+- **Resources are trusted.** An installed resource can kick players, ban them or change the server password.
+  The issuer links role changes and audit entries to the person whose request the resource is processing.
+  The resource remains responsible for deciding how to handle the request.
+- **Issuer handles are scoped to a request.** Only the receiving resource can use the handle, inside its
+  handler or in [tasks started by that handler](0068-lua-tasks.md). It expires at most 60 seconds after the
+  request, allowing time for storage and HTTP operations. Saving the handle for a timer or another handler
+  does not extend its validity. A player's handle also expires on disconnect, even if the server reuses the ID.
+  Exports and events cannot transfer handles. The same scope rules apply to the local console and remote
+  operators. The server checks current rights, grants and rank on every call.
+- **Issuer methods.** `issuer:kind()` (`"console"`, `"operator"` or `"player"`),
   `issuer:name()`, `issuer:player()`, `issuer:account()`, `issuer:has_right(right)`, `issuer:outranks(target)`,
   `issuer:grantable_roles()`, `issuer:add_role(target, role, opts)` and `issuer:remove_role(target, role, opts)`, with
   `opts.seconds` for a time-limited role and `opts.reason`. A console command handler reads the issuer to decide what
@@ -161,22 +156,23 @@ identifies nobody, because any client can claim any name.
 
 ### What resources read
 
-- `player:has_right(right)` answers from the roles that act in the player's session at the moment of the call; a
-  resource asks at every action and keeps no copy of the answer. A malformed name, an unknown right of the server and a
-  right that a running resource does not declare raise an error, so a typo fails at once; for a resource that is not
-  running, only the form is checked.
-- `player:outranks(target)`, `player:rank()` (the rank that acts in the session), `player:roles()` and
-  `player:account()`; the target of `outranks` is a player or an account key. Which actions need a higher rank than the
-  target's is the resource's decision.
-- `dlmp.roles()` lists the definitions, with the rights, grants and `confirm` that `includes` adds;
-  `dlmp.role_assignments([account])` lists who holds which role, with the end, who gave it, when and why, for offline
-  accounts as well.
-- `player_role_change(player, role, held, reason)` reaches every resource for every connected player of the account
-  whose role changed, at the point of the change in the [event stream](0048-game-event-stream.md), so the actions that
-  the player sends after it come after it. `reason` is `"granted"`, `"revoked"` or `"expired"` for a change of the
-  account's roles, and `"confirmed"` for each role with `confirm` that starts to act when the auth resource confirms the
-  session; `held` is false only after `"revoked"` and `"expired"`. A resource that granted something lasting on a right,
-  such as an editing session, ends it there, or checks the right at every action of that grant.
+- `player:has_right(right)` checks the roles currently active in the player's session. Check each action
+  separately because roles can change during play. Malformed names, unknown server rights and rights
+  missing from a running resource's declarations raise errors. For a stopped resource, the server only
+  checks the name's syntax.
+- `player:rank()` returns the active rank. `player:outranks(target)` accepts a player or account key.
+  The resource decides which actions require a higher rank. `player:roles()` and `player:account()`
+  expose the player's roles and account.
+- `dlmp.roles()` lists role definitions, including inherited rights, grants and confirmation requirements.
+  `dlmp.role_assignments([account])` lists assignments, including those for offline accounts, with their
+  expiration, issuer, grant time and reason.
+- `player_role_change(player, role, held, reason)` reaches every resource for each connected player on
+  the affected account. The [event stream](0048-game-event-stream.md) delivers the change before any
+  subsequent actions from that player. For account changes, `reason` is `"granted"`, `"revoked"` or
+  `"expired"`. On session confirmation, each role marked `confirm` generates an event with reason
+  `"confirmed"`. Only `"revoked"` and `"expired"` set `held` to false.
+  A resource that grants continuing access, such as a map editing session, should revoke it when the
+  right expires or check the right on every action.
 - **A console command has one right to run it, and its handler checks the rest.**
   `dlmp.add_console_command(name, fn, { right = "<right>" })` names the right, one the resource declares, that lets an
   issuer run the command at all; a command without a right runs only for the local console and holders of `"*"`. A
@@ -189,15 +185,14 @@ identifies nobody, because any client can claim any name.
 
 ### The console from the game
 
-- **`/rcon <line>` runs a console line under the player's rights.** The core takes the command name `rcon` before any
-  resource handler, and `dlmp.add_command_handler` refuses it. The line runs through the same router as the local and
-  remote console ([ADR 0026](0026-operator-control-plane-dispatcher.md)), with the player as the issuer, when the
-  player's rights allow its command, and is refused with a message otherwise. `password` does not run from the game: the
-  client keeps a typed line in its input history.
-- **The answer goes to the session that asked.** It comes back as server messages, one per line, up to 30 lines, and
-  names the paths of the server's machine relative to the server folder, so it never shows where the server lives. An
-  operation that finishes in a later step, such as `resource reload`, answers the session that started it, or nobody if
-  that session has ended; the operation itself was allowed when it started and is not undone.
+- **`/rcon <line>` uses the player's permissions.** The server reserves `rcon`, so resources cannot register
+  it with `dlmp.add_command_handler`. The [console router](0026-operator-control-plane-dispatcher.md)
+  handles the command with the player as issuer and reports permission failures to the player.
+  The `password` command is unavailable in game because the client stores typed commands in its history.
+- **Only the requesting session receives the response.** The server sends up to 30 lines, one server message
+  per line. Paths are relative to the server directory to avoid revealing its absolute location.
+  If an authorized operation such as `resource reload` finishes after the session ends, the server discards
+  the reply. The operation still takes effect.
 
 ### Audit
 

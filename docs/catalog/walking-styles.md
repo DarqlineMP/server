@@ -1,8 +1,8 @@
 # Walking styles
 
-The styles [`Player:set_walking_style`](../../resources/.types/dlmp.lua#Player:set_walking_style) accepts. Each
-picture plays the style's walk; under the name is the animation it plays, by block and name. Several styles share a
-walk and differ in how the player runs, sprints or stands.
+Use [`Player:set_walking_style`](../../resources/.types/dlmp.lua#Player:set_walking_style) to select a style.
+Each preview shows the walk and lists the animation block and name. Styles with the same walk can still use
+different animations for running, sprinting or standing.
 
 [`dlmp.default_walking_style_for_skin`](../../resources/.types/dlmp.lua#dlmp.default_walking_style_for_skin) returns the
 walking style the game gives a skin by default.

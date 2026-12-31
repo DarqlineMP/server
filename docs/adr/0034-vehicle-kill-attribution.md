@@ -1,13 +1,13 @@
-# A destroyed vehicle's killer is the attacker the server can corroborate
+# Attributing vehicle destruction to a verified attacker
 
 Status: Accepted (2026-10-25); revised 2026-12-19: occupants protected from the explosion's class are spared too.
 
 ## Context
 
-Only the player controlling a vehicle blows it up
-([`VehicleExplode`](../protocol/vehicles.md#vehicleexplode-0x3d)). Its occupants die from the explosion itself, not
-from a damage report, and the other copies of the vehicle have no author. Without more, `vehicle_death`, the deaths of
-the occupants, and the damage of the explosion and of the burning wreck all reach the gamemode with no killer.
+Only the client controlling a vehicle reports its explosion
+([`VehicleExplode`](../protocol/vehicles.md#vehicleexplode-0x3d)). The explosion kills its occupants
+without a separate damage report. The server needs a way to identify the attacker responsible for
+`vehicle_death`, the occupants' deaths and damage from the explosion or burning wreck.
 
 This extends [ADR 0033](0033-area-damage-cause-correlation.md): the same journal of causes and the same death
 attribution of [ADR 0029](0029-damage-event-and-death-attribution.md).

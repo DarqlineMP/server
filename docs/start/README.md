@@ -1,12 +1,11 @@
 # Run a server
 
-A DarqlineMP server is a single program plus a `resources/` folder of Lua game modes. It runs on Windows and Linux:
-from a release download, in Docker, under Pterodactyl or built from source. [Hosting](../server/README.md#release-downloads)
-covers the downloads, the Docker image and the Pterodactyl egg; this page builds the server from source.
+This guide shows you how to build a DarqlineMP server from source on Windows or Linux and join it locally.
+For [release downloads](../server/README.md#release-downloads), Docker or Pterodactyl, see [Hosting](../server/README.md).
 
 ## Build and start
 
-You need Rust, at least the version in `rust-version` of [`Cargo.toml`](../../Cargo.toml).
+Install Git and Rust. The minimum Rust version is listed under `rust-version` in [Cargo.toml](../../Cargo.toml).
 
 ```sh
 git clone https://github.com/DarqlineMP/server.git
@@ -14,32 +13,28 @@ cd server
 cargo build --release --locked
 ```
 
-Start it on Linux:
+Start the server from the `server` directory so it can find `resources/`. Choose the command for your platform.
 
-```sh
-target/release/darqlinemp-server            # game port 23277 (UDP), client files on TCP 23277
-target/release/darqlinemp-server 7777       # a different game port
-```
+| Platform | Command |
+|---|---|
+| Linux | `./target/release/darqlinemp-server` |
+| Windows (PowerShell) | `.\target\release\darqlinemp-server.exe` |
 
-or on Windows, in PowerShell:
-
-```powershell
-.\target\release\darqlinemp-server.exe
-.\target\release\darqlinemp-server.exe 7777
-```
-
-The server looks for `resources/` in its working directory, so start it from the repository root or from a folder with
-the same layout (see [Hosting](../server/README.md)). With the default configuration it starts the `demo` resource, a
-freeroam game mode, and the `accounts` library it uses, and logs `listening on` when it is ready for players.
+By default, the server starts `accounts` and the `demo` freeroam game mode. Wait for the log message
+`DarqlineMP server listening on`. It lists the addresses and ports for the game, client files and control channel.
 
 ## Connect to it
 
-Players connect through the DarqlineMP launcher with **Direct connect** and `host:port`, for example `127.0.0.1:23277`
-for a server on the same computer. A client can only connect to a server with the same protocol revision, so run the
-server release that matches your launcher.
+In the DarqlineMP launcher, select **Direct connect** and enter `127.0.0.1:23277` to join from the same computer.
+If you passed a different game port on the command line, use that port instead. For example, if you started
+the server with `./target/release/darqlinemp-server 7777`, enter `127.0.0.1:7777`.
 
-For players on other computers, open the game port for UDP and the client files and control ports for TCP (all three
-are one number unless you configure otherwise).
+Players on other computers need the server's reachable address and game port. Allow UDP traffic for the game
+and TCP traffic for client files and the control channel. All three use port 23277 by default.
+See [Ports](../server/README.md#ports) if you configure them separately.
+
+The game client and server must use the same protocol revision. See [Versions and compatibility](../server/README.md#versions-and-compatibility)
+for help choosing a release.
 
 ## Next steps
 

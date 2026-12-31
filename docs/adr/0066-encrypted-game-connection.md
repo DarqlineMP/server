@@ -1,4 +1,4 @@
-# The game connection is an encrypted UDP protocol without a fingerprint
+# Encrypted UDP game traffic
 
 Status: Accepted (2026-11-26); revised 2026-12-11: AES-256-GCM and an AES packet number mask. The wire is in
 [Connection](../protocol/connection.md).

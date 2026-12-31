@@ -1,10 +1,12 @@
 # Storing data
 
-A resource that declares `[storage]` gets its own database, `dlmp.db`, which the server keeps across restarts: in
-SQLite files in its `data/` folder, or on a [PostgreSQL](../server/configuration.md#storage-on-postgresql),
-[MySQL or MariaDB](../server/configuration.md#storage-on-mysql-and-mariadb) server the operator configures. The
-[`accounts`](../../resources/accounts/) resource used on this page keeps one account per launcher installation; its
-code is covered by the server's tests.
+Declare `[storage]` in the manifest to access persistent storage through `dlmp.db`.
+The server stores data in SQLite files under `data/` by default. Operators can also configure
+[PostgreSQL](../server/configuration.md#storage-on-postgresql),
+[MySQL or MariaDB](../server/configuration.md#storage-on-mysql-and-mariadb).
+
+The examples use the [`accounts`](../../resources/accounts/) resource, which maintains one account per launcher
+installation. The server's test suite covers these examples.
 
 ## Declare the storage
 
@@ -37,11 +39,11 @@ InnoDB tables, the default: the server refuses any other engine.
 
 ## Query it
 
-Every call queues its statement and returns immediately; the result comes in a later server step. A sign-in in
-`accounts` runs up to three queries in turn, so it runs them in a task:
-[`dlmp.async`](../../resources/.types/dlmp.lua#dlmp.async) starts the task, and each
-[`dlmp.db.query_await`](../../resources/.types/dlmp.lua#DlmpDb.query_await) suspends it until its rows arrive. The step
-goes on meanwhile, and so do the other players' sign-ins:
+Each call queues a statement and returns immediately. Results arrive in a later server step.
+The `accounts` resource runs up to three queries in sequence during sign-in.
+[`dlmp.async`](../../resources/.types/dlmp.lua#dlmp.async) starts a task, and each
+[`dlmp.db.query_await`](../../resources/.types/dlmp.lua#DlmpDb.query_await) pauses that task until the result
+arrives. The server continues processing other requests, including sign-ins from other players.
 
 <<< @/../resources/accounts/server.lua
 
@@ -68,7 +70,7 @@ goes on meanwhile, and so do the other players' sign-ins:
 - On PostgreSQL a parameter takes the type the statement needs at its place, and a string is parsed as that type, so
   `{"2026-01-01"}` fills a `timestamptz`. A result column must be a boolean, an integer, a floating-point number, text
   or `bytea`; cast any other type in the SQL (`created_at::text`, `price::float8`).
-- On MySQL and MariaDB the database converts a parameter to the type of its place and fails a value that does not fit.
+- MySQL and MariaDB convert each parameter to the expected type and reject incompatible values.
   There is no boolean type: `true` is stored as 1 and read back as 1. A result column must be an integer, `FLOAT`,
   `DOUBLE`, text, `ENUM`, `SET` or a binary type; cast any other type in the SQL (`CAST(created_at AS CHAR)`,
   `CAST(price AS DOUBLE)`).

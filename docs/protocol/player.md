@@ -1,7 +1,8 @@
 # Player
 
-On-foot movement and state sync of players, player streaming, the life cycle (spawn, death, respawn), and the
-server's commands to a player: teleport, appearance, animations, styles, camera, physics and HUD values.
+This page describes how clients report on-foot movement and how the server streams player state.
+It covers spawning, death, respawning and server commands for teleportation, appearance, animations,
+fighting styles, camera settings, physics and HUD values.
 
 ## Player model
 
@@ -532,12 +533,13 @@ not revive until `RespawnPlayer` arrives.
 [u8  packet_id = 0x0C]
 ```
 
-Total: 1 byte. The server identifies the player by its game connection. A request from a living player, from a
-player that has not completed its connect spawn, or before the server's minimum time dead has passed is ignored, and
-so is one while the player has not acked a [TeleportPlayer](#teleportplayer-0x15) or the `SetHealth` with which the
-server committed its death: the grant reaches the client after both. The request is idempotent: repeats before the
-grant are safe. While a grant is in flight, a repeat sends it again, on average at most once a second with a burst of
-two; the client repeats the request every second.
+Total: 1 byte. The server identifies the player by their game connection. It ignores requests from living
+players, players who have yet to spawn and players whose minimum respawn delay has not elapsed.
+The server also waits for the client to acknowledge any pending [TeleportPlayer](#teleportplayer-0x15)
+or the `SetHealth` command that recorded the death. This ensures both commands precede the respawn grant.
+
+The client repeats the request every second. Repeated requests are safe. If a grant is already in transit,
+the server resends it at most once per second on average, with a burst allowance of two.
 
 Example: [`respawn_request.bin`](../fixtures/protocol/respawn_request.bin).
 

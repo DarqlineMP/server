@@ -1,15 +1,14 @@
 # Lua API reference
 
-Resources interact with the game only through the `dlmp` table and the handles its functions return. This reference is
-generated from [`resources/.types/dlmp.lua`](../../resources/.types/dlmp.lua), the same type stub that provides
-completion and type checking in editors, so the two always match.
+Use the `dlmp` table and the handles its functions return to interact with the game. The API reference
+and your editor's completions and type checks use the same [Lua type definitions](../../resources/.types/dlmp.lua).
 
-- **The dlmp table** pages group the functions by topic, from [Resources](../../resources/.types/dlmp.lua#Dlmp) to
-  [Vehicles](../../resources/.types/dlmp.lua#dlmp.create_vehicle), together with the option tables they accept.
-- **Handles** are the objects that functions return, such as a [`Player`](../../resources/.types/dlmp.lua#Player), a
-  [`Vehicle`](../../resources/.types/dlmp.lua#Vehicle) or a [`Timer`](../../resources/.types/dlmp.lua#Timer). A
-  handle's methods act on its element at the time of the call. Some actions also exist as a `dlmp` function that takes
-  the handle as its first argument.
+- **The dlmp table** groups functions and their options by topic, from
+  [Resources](../../resources/.types/dlmp.lua#Dlmp) to [Vehicles](../../resources/.types/dlmp.lua#dlmp.create_vehicle).
+- **Handles** identify objects such as a [`Player`](../../resources/.types/dlmp.lua#Player),
+  [`Vehicle`](../../resources/.types/dlmp.lua#Vehicle) or [`Timer`](../../resources/.types/dlmp.lua#Timer).
+  Methods access the current state of the object when you call them. Some methods also have a
+  `dlmp` function that accepts the handle as its first argument.
 
 ## Reading an entry
 

@@ -1,4 +1,4 @@
-# Resources replace the game's models with their own, for every player or the players a script chooses
+# Model replacements for all players or selected players
 
 Status: Accepted (2026-12-03); revised 2026-12-11: a replacement, and a texture of
 [ADR 0082](0082-retexturing-game-models.md), is shown to every player or to the players a script chooses.
@@ -18,7 +18,7 @@ game's own model returns. A vehicle or a ped already shows a resource model by b
 every feature of its game base.
 
 Servers also want a look that only some players see: detailed cars for those who ask for them, light models for a
-player on a weak computer, a uniform or a map style only inside one game mode. The choice belongs to the gamemode, which
+player on a weak computer, a uniform or a map style only inside one game mode. The choice belongs to the game mode, which
 keeps a player's settings and knows the mode they are in, and a client that does not show a replacement should not
 spend memory on it.
 
@@ -38,10 +38,10 @@ spend memory on it.
 - **One replacement a number.** A game model number has at most one replacement at a time. The start of a resource
   that replaces a number another running resource replaces is refused, and the error names both
   ([ADR 0092](0092-values-several-resources-set.md)).
-- **Who sees it.** A replacement, and a texture under `[textures]` ([ADR 0082](0082-retexturing-game-models.md)), takes
-  `players = "all"`, the default, or `players = "chosen"`. With `"all"` every player sees it until a script hides it
-  from them; with `"chosen"` nobody does until a script shows it to them. `players` on a model that replaces nothing
-  refuses the start. `Player:show_replacement(model, shown)` and `Player:show_retexture(model, texture, shown)` show or
+- **Visibility.** Replacements and [texture overrides](0082-retexturing-game-models.md) under
+  `[textures]` accept a `players` setting. With the default `players = "all"`, everyone sees the change until a
+  script hides it. With `players = "chosen"`, scripts must explicitly enable the change for each player. Specifying `players`
+  for a model that replaces nothing prevents startup. `Player:show_replacement(model, shown)` and `Player:show_retexture(model, texture, shown)` show or
   hide one for one player, and `Player:is_replacement_shown` and `Player:is_retexture_shown` read the result. A call
   names the game model, and the texture's name, because each has one holder among the running resources, so any
   resource may call it; a call fails when no running resource declares what it names. A choice is the player's state:
@@ -96,7 +96,7 @@ spend memory on it.
 - **One choice for a whole resource.** A resource as a pack that a player takes or leaves is simpler to call, but a
   player could not pick single cars without a resource for each. Rejected.
 - **A world scope in the declaration.** The client would switch looks as the player changes worlds by itself, at the
-  cost of more state on the server and the client; a gamemode does the same with two calls. Rejected.
+  cost of more state on the server and the client; a game mode does the same with two calls. Rejected.
 - **The game's collision for a replacement some players see.** A vehicle's collision is part of its model, and an
   object whose mesh differs from the game's still looks unlike what it collides as. Rejected.
 - **Downloading only the files of what a player sees.** A run's files are one manifest that a client fetches whole, and

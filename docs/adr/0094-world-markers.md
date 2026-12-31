@@ -1,10 +1,10 @@
-# World markers are their own element, apart from checkpoints and objective markers
+# World markers as a distinct element type
 
 Status: Accepted (2026-12-04)
 
 ## Context
 
-Gamemodes coming from MTA place markers in the world: a cylinder at a mission start, an arrow over a door, a ring to fly
+Game modes coming from MTA place markers in the world: a cylinder at a mission start, an arrow over a door, a ring to fly
 through, a glowing corona. Everyone in a world sees them, or one player does, and walking into one starts something.
 
 The platform already had two things called markers. A checkpoint is the race gate of one player, at most 16 per player,

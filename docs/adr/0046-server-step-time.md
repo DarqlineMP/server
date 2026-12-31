@@ -1,4 +1,4 @@
-# Domain code does not read the clock: every server step has one time
+# One timestamp per server step
 
 Status: Accepted (2026-11-05); revised 2026-12-13: resources read the step time (`dlmp.uptime_ms`) and calendar (`dlmp.unix_time`)
 

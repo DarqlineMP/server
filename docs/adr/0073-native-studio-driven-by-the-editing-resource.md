@@ -1,4 +1,4 @@
-# The Studio is a client tool that the editing resource drives with typed data
+# Resource control of the Studio map editor
 
 Status: Accepted (2026-11-29); clarified 2026-12-01: forms gain references, blocks and lines to what they name, scene
 groups gain a kind, and a pick names an entity of any kind

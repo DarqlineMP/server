@@ -1,4 +1,4 @@
-# Login is decided in PreAuth by one auth resource named in the config
+# One authentication resource handles login during PreAuth
 
 Status: Accepted (2026-11-08); revised 2026-12-18: a waiting connection also ends when a rejoin of the same device
 replaces it ([ADR 0111](0111-rejoin-replaces-the-session-of-the-same-device.md)), and the auth resource names the
@@ -65,4 +65,4 @@ Meanwhile, gameplay resources must not see a player whose login is not decided.
 - **A timeout fixed in the core, or left to the resource.** A host with an external second factor could not raise the
   former; a bug in the resource would hold a slot forever with the latter. Rejected.
 - **Refusing without an auth resource through the `gamemode` reason with a text.** A core condition would pose as a
-  gamemode decision. Rejected.
+  game mode decision. Rejected.

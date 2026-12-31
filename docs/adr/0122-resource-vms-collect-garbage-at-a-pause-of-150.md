@@ -1,29 +1,30 @@
-# Resource VMs collect garbage at a pause of 150
+# A garbage collector pause of 150 for resource Lua VMs
 
 Status: Accepted (2026-12-10).
 
 ## Context
 
-Each resource runs in its own Lua 5.4 VM with Lua's incremental garbage collector. The collector starts a cycle when the
-heap reaches its pause, a percentage of what the previous cycle left: 200 by default, so a cycle starts once the heap
-has doubled.
+Each resource runs in a separate Lua 5.4 VM with incremental garbage collection. The pause setting
+determines when the next cycle starts. At the default of 200, the heap must reach twice the size
+it had at the end of the previous cycle.
 
-Every handle the server gives a resource, such as a player, a vehicle or the `dlmp.source` of a callback, is a userdata
-with a finalizer. Lua frees an object with a finalizer one cycle later than other garbage: the cycle that finds it dead
-runs its finalizer and keeps it, and counts it in what it left. When all of the garbage is handles, each cycle leaves
-at least every handle that died since the cycle before, and the next cycle waits until the heap doubles that. The
-collector never catches up, and the heap grows without bound. When only part of the garbage is handles, the heap levels
-off, but the larger that part, the higher it levels off, with no limit as the part nears the whole. Such garbage is
-common: the server makes a `dlmp.source` handle for every callback, and a resource that reads handles from the server
-in a loop makes more.
+Player and vehicle handles, including a callback's `dlmp.source`, are Lua userdata with finalizers.
+When Lua detects an unreachable handle, it runs the finalizer but retains the handle until the next
+collection cycle. The retained memory counts toward the threshold for that next cycle.
 
-The step that ends a cycle runs all at once and walks every object with a finalizer, dead or alive, so it gets longer
-as the heap grows.
+If all garbage consists of handles, each cycle retains the handles discarded since the previous cycle.
+Doubling the threshold each time allows the heap to grow without bound. If only some garbage consists
+of handles, the heap stabilizes at a higher level as the proportion of handles increases.
+The server creates a `dlmp.source` handle for every callback. A resource that retrieves handles in a loop
+can produce many more.
 
-On a test bench with a thousand bots and the bundled resources, the Lua heap grew by 2.4 MiB a minute while its live
-part stayed at 1.2 MiB: from 17 to 73 MiB in 30 minutes, and the server's resident memory from 124 to 215 MiB. The two
-cycles that ended in that time held the server loop for 46 and 88 ms, against a budget of 50 ms for one step, and a
-full collection at the end took 321 ms.
+The final step of each cycle visits every object with a finalizer, including live ones. It runs without
+interruption, so as the heap grows, the server spends longer in that step.
+
+In a 30-minute test with 1,000 simulated players and the bundled resources, the Lua heap grew from
+17 to 73 MiB while live data stayed at 1.2 MiB. The server's resident memory rose from 124 to 215 MiB.
+The two completed cycles blocked the server loop for 46 and 88 ms respectively, against a 50 ms step
+budget. A full collection at the end took 321 ms.
 
 ## Decision
 

@@ -1,4 +1,4 @@
-# Explosion and fire damage is credited to an accepted cause
+# Verifying the source of explosion and fire damage
 
 Status: Accepted (2026-10-25); revised 2026-12-16: a gamemode projectile with a creator is that player's cause.
 
@@ -7,7 +7,7 @@ Status: Accepted (2026-10-25); revised 2026-12-16: a gamemode projectile with a 
 The victim's client sees who caused an explosion (damage 51) or a fire (37) that hurt it, but unlike a bullet there is
 no [`WeaponShot`](../protocol/combat.md#weaponshot-0x09) to check that claim against. Trusting the named attacker as is
 would let a victim credit its death to any player, for example to hand a kill to a teammate. Unchecked, deaths from
-grenades, rockets, satchels, molotovs and flamethrowers could only reach the gamemode with no killer.
+grenades, rockets, satchels, molotovs and flamethrowers could only reach the game mode with no killer.
 
 This extends [ADR 0029](0029-damage-event-and-death-attribution.md): the same `DamageReport`, last damage and events.
 
@@ -18,13 +18,13 @@ This extends [ADR 0029](0029-damage-event-and-death-attribution.md): the same `D
   attacker and weapon and sends it at most every 250 ms; a lethal tick goes at once.
 - The server keeps a journal of each player's accepted causes: a thrown or launched grenade, rocket or molotov, a
   satchel detonation, frames firing a flamethrower, spraycan or extinguisher, and the server-side causes credited to
-  that player (a vehicle explosion of [ADR 0034](0034-vehicle-kill-attribution.md), a gamemode explosion, fire or
+  that player (a vehicle explosion of [ADR 0034](0034-vehicle-kill-attribution.md), a game mode explosion, fire or
   projectile with that creator ([ADR 0126](0126-projectiles-and-world-weapons-of-the-server.md)), a Rhino cannon
   shot). A report is credited by the freshest cause of its class within a time window and a
   distance from the victim. The table of windows and distances is in
   [`DamageReport`](../protocol/combat.md#damagereport-0x0b).
 - `player_damage`, the last damage and `player_death` get the weapon of the cause (16, 19, 20, 21, 39, 18, 37, or 51 for
-  a vehicle explosion, a cannon shot and a gamemode explosion), not the damage class.
+  a vehicle explosion, a cannon shot and a game mode explosion), not the damage class.
 - The attacker must be of the same generation but need not be alive: a grenade outlives its thrower. The cause and the
   victim must be in the same scope.
 - A cause is not reused without limit. One explosion hits a victim at most twice in the game, so it is credited to a

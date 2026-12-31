@@ -10,12 +10,11 @@ callback with the button pressed and the item selected. This is the demo's city 
 
 <<< @/../resources/demo/spawn.lua#city-menu
 
-- `button` is `1` for the first button and `2` for the second; `item` is the selected row, starting at 1. Esc does
-  not answer a dialog: it opens the pause menu, and the dialog stays open behind it.
-- The callback receives the player as its first argument (`who` here); use it rather than the handle you opened the
-  dialog with.
-- A player sees one dialog at a time: a new dialog replaces the current one, and
-  [`dlmp.hide_dialog`](../../resources/.types/dlmp.lua#dlmp.hide_dialog) closes it.
+- `button` is `1` for the first button and `2` for the second. Row numbers in `item` start at 1.
+  Esc opens the pause menu and leaves the dialog open behind it.
+- Use the player handle passed to the callback as its first argument (`who` in this example).
+- Each player can have one dialog open at a time. Opening another dialog replaces the current one.
+  Call [`dlmp.hide_dialog`](../../resources/.types/dlmp.lua#dlmp.hide_dialog) to close it.
 
 Input, password, table and form dialogs use the same call with a different `kind`; see
 [`DialogSpec`](../../resources/.types/dlmp.lua#DialogSpec). Menus, offers and resource views with your own HTML are

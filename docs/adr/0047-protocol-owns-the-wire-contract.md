@@ -1,4 +1,4 @@
-# The protocol module owns the whole wire contract
+# A single protocol module for the wire format
 
 Status: Accepted (2026-11-06)
 
@@ -8,7 +8,7 @@ Besides encoding and decoding, the server's protocol module (`src/protocol/`) ho
 (`HANDLING_RANGES`, `WEAPON_PROPERTY_RANGES`, the `MAX_*` limits), several dozen validators (`gravity_ok`,
 `label_ok`, ...), classes of weapon and damage ids (`is_hitscan_weapon`, `is_melee_weapon`, ...), and the values a
 fresh connection starts with (`DEFAULT_GRAVITY`, `DEFAULT_FIGHTING_STYLE`). They look like gameplay rules, and moving
-them into the domain modules as gamemode rules was proposed.
+them into the domain modules as game mode rules was proposed.
 
 ## Decision
 
@@ -16,7 +16,7 @@ them into the domain modules as gamemode rules was proposed.
   the wire contract. They live in the protocol module next to the packet.
 - The test is: the value is described in the [protocol specification](../protocol/README.md), and either the decoder
   checks it or the client must check it before applying a value received from the network.
-- Only what the server alone knows goes into domain modules: anti-cheat thresholds, timing, damage tables and gamemode
+- Only what the server alone knows goes into domain modules: anti-cheat thresholds, timing, damage tables and game mode
   policy (`weapons`, `vitals`, `anticheat`).
 
 ## Consequences

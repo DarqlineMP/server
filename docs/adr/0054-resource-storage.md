@@ -1,4 +1,4 @@
-# Resource storage is asynchronous SQL in a namespace per resource, with migrations per backend
+# Asynchronous SQL storage and migrations for each resource
 
 Status: Accepted (2026-11-08); revised 2026-12-01: await variants for a task, PostgreSQL, MySQL and MariaDB
 backends, and a migration's hash that ignores line endings.

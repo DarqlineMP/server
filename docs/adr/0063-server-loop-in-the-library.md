@@ -1,4 +1,4 @@
-# The server loop is a library type; the binary only wires it
+# A reusable server loop with a separate executable
 
 Status: Accepted (2026-11-26); revised 2026-12-11: the game socket's send side belongs to sender threads
 ([ADR 0112](0112-overload-sheds-frames-not-players.md))

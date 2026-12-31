@@ -1,4 +1,4 @@
-# Resources remove the game's buildings by model and sphere, per world scope
+# Removing buildings by model and radius in each world
 
 Status: Accepted (2026-11-29)
 

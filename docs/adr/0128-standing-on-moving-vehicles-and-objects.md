@@ -1,13 +1,13 @@
-# A player who stands on a moving vehicle or object names it in its frames
+# Tracking players on moving vehicles and objects
 
 Status: Accepted (2026-12-16)
 
 ## Context
 
-A player's frame carries a world position. In the owner's game a player on a vehicle roof, a train or a moving object
-rides along with it. Other clients put the player's copy at the position of the latest frame, which is up to a frame
-interval old, while their own copy of the vehicle or object has moved on. The copy trails behind the spot it stands
-on and jerks with every frame, the more so the faster the carrier moves.
+A player standing on a train, vehicle roof or moving object travels with it on their own client.
+Other clients receive the player's world position up to one frame late. By then the platform has
+already moved, so the player appears to lag behind and jerk forward with each update.
+The faster the platform moves, the more visible the error becomes.
 
 The movement check ([ADR 0040](0040-held-movement-and-suspicion-event.md)) credited the speed of any vehicle within
 15 m of the player's accepted position, or of a moving object within 60 m. A train's carriages are not server vehicles:

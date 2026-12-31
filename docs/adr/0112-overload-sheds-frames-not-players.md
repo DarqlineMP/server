@@ -1,4 +1,4 @@
-# The server packs frames, seals off its loop and, under overload, sheds frames rather than players
+# Frame batching and load shedding to keep players connected
 
 Status: Accepted (2026-12-08); revised 2026-12-11: frames share datagrams, and sender threads seal and send.
 

@@ -1,10 +1,11 @@
 # Vehicles
 
-Server-owned vehicles: streaming, seats, the driving and syncing of vehicle state, weapons, towing, the helicopter winch,
-trains, remote-controlled vehicles, destruction and damage, and the gamemode's commands for health, parameters, tuning,
-handling, transform and colors. The server owns every vehicle's existence and life; the controlling player (the driver,
-or for a vehicle without a driver its syncer) reports its motion, damage and destruction, and the server checks, stores
-and relays them.
+The server creates vehicles and manages their lifecycle. The driver reports movement, damage and destruction.
+If the vehicle has no driver, its designated syncer sends these reports. The server validates, stores and relays
+the updates.
+
+This page covers streaming, seats, weapons, towing, helicopter winches, trains, remote control and damage.
+It also describes how the server sets vehicle health, parameters, tuning, handling, position, rotation and colors.
 
 ## Packets
 

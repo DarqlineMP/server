@@ -1,8 +1,7 @@
 # Connection
 
-How a client opens the game connection, authenticates the server and gets a session; the server query a launcher sends
-before connecting; player ids, the player limit and every way a session ends; and the keepalive, acknowledgement, kick
-and web auth packets.
+This page covers server queries, authentication, connection setup and player IDs. It also describes session
+limits, acknowledgments, keepalives, disconnects, kicks and web authentication.
 
 ## Transport
 
@@ -79,9 +78,10 @@ A key seals at most 2^28 datagrams, the bound of AES-GCM for packets of at most 
 datagram the socket did not send. An end that has sealed 2^28 − 2^16 datagrams closes the connection with
 [`key_limit`](#close), and seals nothing past 2^28. The rest is room for the close and its repeats.
 
-A session datagram costs 25 bytes: the packet number, the frame byte and the tag. A game packet is therefore at most
-1175 bytes, and a packet frame carries one packet or one [reliable bundle](README.md#reliable-bundle). Nothing resends a
-datagram: the [reliable event lane](README.md#reliable-event-lane) resends its own events.
+Each session datagram has 25 bytes of overhead for the packet number, frame type and authentication tag.
+This leaves up to 1175 bytes for a game packet or [reliable bundle](README.md#reliable-bundle).
+The transport never retransmits datagrams. The [reliable event lane](README.md#reliable-event-lane)
+retransmits individual events or bundles.
 
 | Frame | Name | Payload |
 |---|---|---|
@@ -91,12 +91,13 @@ datagram: the [reliable event lane](README.md#reliable-event-lane) resends its o
 | 3 | voice | One [voice](voice.md#voice-frames) envelope: `ClientVoice` from the client, `ServerVoice` from the server |
 | 4 | packets | Two or more game packets, from the server only (below) |
 
-- **Packets.** The server relays the frames of players and vehicles ([`RemotePlayerSync`](player.md#remoteplayersync-0x04),
-  [`RemoteVehicleFrame`](vehicles.md#remotevehicleframe-0x3b)) at a flush every 10 ms, in one datagram per connection
-  ([ADR 0112](../adr/0112-overload-sheds-frames-not-players.md)): as many frames as fit, oldest first. A packets frame carries two
-  or more game packets of up to 1175 bytes in all, each after its length; a frame that travels alone goes in a packet
-  frame. The client takes them in order, as if each came in a datagram of its own, and drops a packets frame that does
-  not split into two or more packets this way. The server drops a packets frame from a client.
+- **Packets.** Every 10 ms, the server sends up to one datagram per connection containing
+  [`RemotePlayerSync`](player.md#remoteplayersync-0x04) and [`RemoteVehicleFrame`](vehicles.md#remotevehicleframe-0x3b)
+  updates. It packs as many updates as fit, oldest first
+  ([ADR 0112](../adr/0112-overload-sheds-frames-not-players.md)).
+  A single update uses a packet frame. A packets frame contains at least two length-prefixed game packets
+  with a total payload of at most 1175 bytes. The client processes them in order and discards the entire frame
+  if it cannot parse the payload as two or more packets. The server rejects packets frames from clients.
 
   ```
   payload = count × { [u16 len] [len bytes: one game packet] }    // count >= 2, len >= 1

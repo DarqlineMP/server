@@ -1,4 +1,4 @@
-# Resources keep a HUD page on every player's screen
+# Persistent HUD pages for resources
 
 Status: Accepted (2026-12-12); extends [ADR 0049](0049-resource-client-files-and-views.md); revised 2026-12-13: the
 resource may give its HUD page a player's input as a view, in the page's place or where a view is drawn
@@ -22,7 +22,7 @@ state it already shows.
 ## Decision
 
 - **Declaration.** A resource declares one HUD page in `resource.toml`: `[client] hud = "<path>.html"`, a page among
-  its client files. A path that is not one of them refuses the start. At most four running resources may have a HUD
+  its client files. An undeclared path prevents startup. At most four running resources may have a HUD
   page; the start of a fifth fails.
 - **Lifetime.** Every player's client loads the page once the start's client files are verified and keeps it while the
   resource runs. A new start of the resource loads the page of the new start; a stop removes it. A connection waiting
@@ -32,9 +32,9 @@ state it already shows.
   views, dialogs, menus and the client's screens, unless its focus raises it (below). The HUD pages of several
   resources are stacked in the order the resources started, the earliest at the bottom. A resource that replaces a
   built-in widget hides it with the theme ([UiTheme](../protocol/ui.md#uitheme-0x61)), as a view does.
-- **No input by default.** A HUD page takes neither the mouse nor the keyboard, and the player keeps full control of
-  the game; its `action` and `setInputRegions` calls go nowhere, and its `secure` calls never go anywhere. The
-  exceptions are the focus and the chat below.
+- **No input by default.** Players keep control of the game unless the HUD page has focus or the chat
+  input is open. The client ignores `action` and `setInputRegions` calls while the page lacks focus.
+  It rejects `secure` requests from HUD pages even when they have focus.
 - **Focus on the server's request.** `dlmp.focus_hud(player, {input?, actions?, layer?}, callbacks?)` gives the
   resource's HUD page the player's input: it opens a view ([ADR 0049](0049-resource-client-files-and-views.md)) whose
   page is the HUD page the client has loaded already, and returns its view handle. The focus is a view in every other

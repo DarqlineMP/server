@@ -1,9 +1,9 @@
 # Importing models
 
-The server converts a model made for SA Classic, as SA:MP and MTA servers use them, into a
-[resource model](../scripting/resources.md#models): a DFF file with the TXD files of its textures and the COL file of its
-collision become a glb, a COL3 file and a `[models.<name>]` table in the resource's `resource.toml`. The import checks
-the result as the resource's start checks it, and lists everything it could not carry over with the reason.
+Use `import-model` to convert a model from SA Classic for use in a DarqlineMP resource.
+The importer reads the DFF model, TXD textures and COL collision data. It writes a GLB model, a COL3 collision
+file and a [`[models.<name>]` entry](../scripting/resources.md#models) in `resource.toml`.
+It runs the same validation checks as resource startup and explains any omissions.
 
 ```sh
 darqlinemp-server import-model <dff> <resource> <model> [--txd <file>]... [--col <file>] [--base <model>] [--replaces <model>] [--siren <texture>]...

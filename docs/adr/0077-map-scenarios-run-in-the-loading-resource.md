@@ -1,4 +1,4 @@
-# A map's scenario runs in the resource that loaded the map
+# Map scenarios run in the resource that loads the map
 
 Status: Accepted (2026-12-01); clarified 2026-12-01: a rule has OR conditions (Any) and an Else branch
 
@@ -38,8 +38,9 @@ runs therefore decides what it can reach.
   sends a bounded number of signals. A signal belongs to the part of the player that sent it: if `on_signal` ends that
   part or begins a new one, the signal reaches no rules. A loop is reported once per signal name and an exhausted budget
   once per event, like any other rule error.
-- **A rule that cannot have a player is broken.** A trigger that always fires for nobody (the start, a shared timer, an
-  object's stop) turns off a rule whose blocks act on the rule's player, as a missing entity does.
+- **Player-specific blocks require a compatible trigger.** If the trigger can never supply a player
+  (scenario start, a shared timer or the end of an object's movement), the server disables rules that
+  require one, just as it disables rules that reference missing entities.
 - **A broken rule does not stop the scenario.** A rule that names a missing entity is turned off when the instance
   starts, with one log line. An action that fails ends that firing of its rule with a log line, and the next firing
   tries again. Neither stops the instance or the resource.

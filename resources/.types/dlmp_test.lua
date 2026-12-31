@@ -4,14 +4,14 @@
 -- exist in test files only, never in a resource's scripts. A test file has the standard library without `coroutine`, and
 -- its `print` writes to the test's log. Guide: docs/guides/testing.md.
 
----A fresh server for one test: the resource under test and its dependencies are running, nobody is connected, and
----time moves only when the test moves it. Storage starts empty for every test; outbound HTTPS is not available.
+---Each test starts with a fresh server, empty storage and no connected players. The resource under test and
+---its dependencies are running. Time advances only when the test advances it. Outbound HTTPS is unavailable.
 ---@class TestWorld
 local TestWorld = {}
 
----Connects a virtual player as a guest. Its game asks for the spawn at once and is spawned if the resource spawns it
----in `player_connect`; otherwise it keeps asking, as the game does, while time moves. Raises with the server's reason
----when the server or a `player_connecting` handler refuses the connection. The default name is `player<n>`.
+---Connects a virtual player as a guest and immediately requests a spawn. If the resource does not spawn
+---the player in `player_connect`, the player retries as test time advances. Raises an error with the server's
+---reason if the server or a `player_connecting` handler rejects the connection. The default name is `player<n>`.
 ---@param name? string
 ---@return TestPlayer player
 function TestWorld:join(name) end
@@ -118,9 +118,8 @@ function TestPlayer:messages() end
 ---@return string|nil
 function TestPlayer:last_message() end
 
----The view open on the player's screen, or nil. A virtual player has no browser: the page counts as loaded as soon as
----the view opens. `topics` holds the latest complete snapshot of each topic as Lua data; `revision` is the one its
----actions carry.
+---Returns the current view or nil. Virtual players have no browser, so views load immediately.
+---`topics` contains the latest complete snapshot for each topic as Lua data. Actions use `revision`.
 ---@return { resource: string, entry: string, revision: integer, topics: table<string, any> }|nil
 function TestPlayer:view() end
 

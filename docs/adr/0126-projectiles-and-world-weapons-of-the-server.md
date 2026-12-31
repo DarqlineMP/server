@@ -1,24 +1,22 @@
-# The server launches projectiles and stands weapons in the world; every client runs its own copy
+# Server-controlled projectiles and world weapons
 
 Status: Accepted (2026-12-16)
 
 ## Context
 
-Gamemodes need fire that no player holds: an air strike of rockets or bombs, a turret's rocket, a grenade dropped as a
-trap, a gun turret that guards a gate. Players' projectiles and shots are relayed from the client that fired them, and a
-static actor fires only the weapon in its hands ([ADR 0124](0124-actor-health-and-attacker-reported-hits.md)). Nothing
-let the server itself launch a projectile, or fire a weapon nobody holds.
+Game modes need to launch air strikes, drop grenades as traps and place automated turrets.
+Player shots originate on the firing player's client, and a [static actor](0124-actor-health-and-attacker-reported-hits.md)
+can fire only the weapon it holds. Neither mechanism covers a weapon without a shooter.
 
-The server has no physics and no collision world: it cannot fly a projectile or trace a bullet. A client's game can, and
-every client's game must agree on what hurts whom, which [ADR 0033](0033-area-damage-cause-correlation.md) and ADR 0124
-already settle for projectiles and for the shots of server-placed shooters: the victim's client confirms the damage it
-took, and the server checks it against an accepted cause.
+Clients simulate projectile trajectories and bullet collisions. The server has no physics simulation.
+As with [area damage](0033-area-damage-cause-correlation.md) and actor attacks, the victim's client reports
+damage and the server checks it against a known cause.
 
 ## Decision
 
 ### Projectiles
 
-The gamemode launches a projectile of one of the game's types (grenade, teargas, molotov, rocket, heat-seeking rocket,
+The game mode launches a projectile of one of the game's types (grenade, teargas, molotov, rocket, heat-seeking rocket,
 freefall bomb, flare) from a point, in a direction and at a speed, and optionally names a creator and, for a
 heat-seeking rocket, a vehicle to home on. The server sends it to every spawned player of its world, in order with
 explosions and fires, and every client creates it natively with that velocity and orientation. From then on each copy
@@ -26,7 +24,7 @@ flies, homes and blows up on its own.
 
 - With a creator, a spawned player of that world, the projectile is the creator's on every client and becomes the
   creator's cause as a thrown or launched projectile is (ADR 0033): its blast and fire near its flight are credited to the
-  creator, with the projectile's weapon. Since the gamemode can launch it fast and from far, its reach grows with the
+  creator, with the projectile's weapon. Since the game mode can launch it fast and from far, its reach grows with the
   distance it flies at its launch speed, and a bomb, which has no fuse, counts in the column below its start.
 - Without a creator, nobody is credited: its damage is environmental, as an explosion's or a fire's without one.
 - A satchel is not one: it goes off by its thrower's detonator only.
@@ -34,8 +32,8 @@ flies, homes and blows up on its own.
 
 ### World weapons
 
-The gamemode stands a hitscan weapon in the world on its own. It aims at a player, a vehicle or a point, or along its own
-rotation, and fires at its pace while the gamemode says so, and once for each single shot the gamemode fires, with
+The game mode stands a hitscan weapon in the world on its own. It aims at a player, a vehicle or a point, or along its own
+rotation, and fires at its pace while the game mode says so, and once for each single shot the game mode fires, with
 unlimited rounds. It belongs to the resource that created it and goes when that resource stops.
 
 - Every client that is shown the weapon fires its own copy of each shot, at the std skill tier (the game's own fire of a
@@ -56,13 +54,13 @@ unlimited rounds. It belongs to the resource that created it and goes when that 
 
 ## Consequences
 
-- A gamemode builds air strikes, turrets and traps from the game's own projectiles and weapons, and what they hurt
+- A game mode builds air strikes, turrets and traps from the game's own projectiles and weapons, and what they hurt
   reaches it as damage and deaths.
 - Each copy of a projectile or a shot is its client's: a copy may land a little apart from another, and the player hit
   on their own copy is the one who reports. A player can name a world weapon for damage that its line of fire explains,
   as for an actor.
-- A projectile without a creator gives nobody a kill; a gamemode that wants one names a creator.
-- World weapons hold no ammo or clip, and fire only bullets; a gamemode launches rockets and grenades as projectiles.
+- A projectile without a creator gives nobody a kill; a game mode that wants one names a creator.
+- World weapons hold no ammo or clip, and fire only bullets; a game mode launches rockets and grenades as projectiles.
 
 ## Alternatives considered
 
@@ -71,4 +69,4 @@ unlimited rounds. It belongs to the resource that created it and goes when that 
 - **A hidden ped holds the weapon.** It would take a character of every client's pool per weapon, play animations and
   collide, for a weapon that should be only a weapon.
 - **The resource as the attacker.** A resource is not a participant of the fight; naming the world weapon tells the
-  gamemode which of its weapons hit, and a projectile names its creator if the gamemode wants a player credited.
+  game mode which of its weapons hit, and a projectile names its creator if the game mode wants a player credited.

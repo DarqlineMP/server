@@ -1,11 +1,11 @@
-# Gamemodes set a vehicle's drive type, suspension travel and steering flags
+# Vehicle drive type, suspension travel and steering flags
 
 Status: Accepted (2026-12-04); extends the per-vehicle handling of `dlmp.set_vehicle_handling`
 
 ## Context
 
 `dlmp.set_vehicle_handling` sets 21 properties of one vehicle (mass, traction, brakes, suspension force, engine and so
-on) on every copy, on top of its model's values. Gamemodes for drifting, off-road and stunt servers also need the rest of
+on) on every copy, on top of its model's values. Game modes for drifting, off-road and stunt servers also need the rest of
 a car's character: which wheels drive it, how high it rides and how far its wheels travel, how the springs share the
 load between the axles, how much the nose dips under braking, and whether the rear wheels steer. Until now the protocol
 documented these as not settable.
@@ -47,7 +47,7 @@ model as they were, on every client that shows them.
 ## Alternatives
 
 - **Suspension limits per model only.** Simpler, but it raises or lowers every car of the model at once, including
-  cars the gamemode did not mean to change.
+  cars the game mode did not mean to change.
 - **Per-model profiles only.** Covers "all Elegies drift", not "this one Elegy is a drift car". Profiles of models are
   planned separately on top of the per-vehicle properties.
 - **Every handling flag as a property.** Most flags either do nothing in the target build, belong to installed parts or
@@ -59,5 +59,5 @@ model as they were, on every client that shows them.
   while other cars of its model stay as the game made them.
 - The suspension force level can no longer be 0 together with a suspension limit: such a car would have no defined
   ride height.
-- Gamemodes that use MTA's `setVehicleHandling` for `driveType`, the suspension limits, bias and anti-dive find the same
+- Game modes that use MTA's `setVehicleHandling` for `driveType`, the suspension limits, bias and anti-dive find the same
   properties here.

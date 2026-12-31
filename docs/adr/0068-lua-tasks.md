@@ -1,4 +1,4 @@
-# A resource waits for storage in a task the server resumes
+# Resuming Lua tasks after storage operations
 
 Status: Accepted (2026-11-28); revised 2026-12-20: a task also waits for time, in `dlmp.sleep`, and a running task
 counts toward the limit

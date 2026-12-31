@@ -1,4 +1,4 @@
-# The operator console is a typed, socket-free dispatcher over the server facade
+# A typed console dispatcher independent of network transport
 
 Status: Accepted (2026-07-07); revised 2026-12-18: operators also reach the console over the control channel
 ([ADR 0062](0062-secure-control-channel.md)) and players through `/rcon`, the dispatcher is a private module of the
@@ -77,4 +77,4 @@ but no code for consumers that do not exist yet. It builds on the server facade
 - **A boolean success flag or raw log levels as the outcome.** Rejected: future adapters need a shared, typed meaning of
   the result.
 - **Keeping gameplay commands (weapons, wanted level, kick, teleport, time, weather) as core built-ins.** Rejected: they
-  are gamemode policy and belong to resources, which can expose them through `dlmp.add_console_command`.
+  are game mode policy and belong to resources, which can expose them through `dlmp.add_console_command`.

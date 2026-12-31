@@ -1,11 +1,11 @@
-# Resources set the gravity per world scope
+# Independent gravity settings for each world
 
 Status: Accepted (2026-12-04), revised 2026-12-31: a vehicle may have its own gravity
 
 ## Context
 
-Gamemodes change gravity for a whole place: a low-gravity stunt park where cars fly off ramps, a floating arena. Until
-now a gamemode could set gravity only for a player's own body (`player:set_gravity`); vehicles, objects and actors kept
+Game modes change gravity for a whole place: a low-gravity stunt park where cars fly off ramps, a floating arena. Until
+now a game mode could set gravity only for a player's own body (`player:set_gravity`); vehicles, objects and actors kept
 the game's gravity.
 
 The game steps the physics of every simulated thing on the client. A vehicle runs on the client of its driver, or of
@@ -52,7 +52,7 @@ page.
 
 - **The gravity of the vehicle's controller.** It needs no new state, but a vehicle would change its arc in the air
   whenever another player took it over, and a tractor would pull its trailer with its own gravity.
-- **Only a gravity per vehicle.** It keeps a vehicle's fall independent of its controller, but a gamemode would have to set
+- **Only a gravity per vehicle.** It keeps a vehicle's fall independent of its controller, but a game mode would have to set
   every vehicle and object of a low-gravity area one by one, and objects would still fall with the game's gravity.
 
 ## Consequences
@@ -61,7 +61,7 @@ page.
 - The game stops simulating an empty vehicle that stands still. Clients wake such vehicles when the gravity of their
   world changes, so a vehicle left floating in zero gravity falls once the gravity returns. Under a gravity that pulls
   up, parked vehicles rise.
-- A gamemode makes a low-gravity area by setting the world's gravity once; players' bodies follow it unless the gamemode
+- A game mode makes a low-gravity area by setting the world's gravity once; players' bodies follow it unless the game mode
   gave them their own.
 - A thrown satchel charge or molotov flies farther under a light gravity, but the server accepts its damage only within
   the same reach of the throw as before: 60 m for a satchel blast, 80 m for fire. Damage past that reach is not

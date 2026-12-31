@@ -1,43 +1,49 @@
 # Resource files and views
 
-Resources ship client files (HTML, scripts, styles, images, fonts, glTF models, audio) that the client downloads over HTTP and checks
-against a manifest received in the game session, and open views: pages built from those files that receive JSON
-snapshots from the resource and send named actions back. The design is in
-[ADR 0049](../adr/0049-resource-client-files-and-views.md). Screens are pages of the same files that surfaces in the
-world show in place of a texture ([ADR 0108](../adr/0108-pages-and-cameras-on-surfaces.md)): see
-[ResourceScreens](#resourcescreens-0xc3).
+The client downloads resource files over HTTP and checks them against a manifest received through the
+game connection. A resource can open a view built from those files. The view receives JSON snapshots
+and sends named actions back to the resource ([ADR 0049](../adr/0049-resource-client-files-and-views.md)).
+
+A [screen](#resourcescreens-0xc3) displays a page on an in-game surface in place of a texture.
+It uses the same resource files as a view. See [ADR 0108](../adr/0108-pages-and-cameras-on-surfaces.md).
 
 ## Resource client files
 
-A resource declares the files of its views in `resource.toml` as the list `[client].files`. A path is segments of
-`[a-z0-9_.-]` joined by `/`, 1..95 bytes, with no empty, `.` or `..` segment; the extension is one of `html`, `js`,
-`css`, `json`, `png`, `jpg`, `webp`, `svg`, `woff2`, `ttf`, `glb`, `model`, `ifp`, `image`, or of an audio file: `mp3`,
-`aac`, `m4a`, `wav`, `flac`, `wma`. A resource has up to 4096 files, each up to 4 MiB (an `image` file up to 8 MiB, an
-audio file up to 16 MiB) and all together up to 256 MiB; up to 64 running resources have client files, with up to 16 384 files and
-1 GiB together; the resource name is `[a-z0-9_-]`, 1..31 bytes. A violation refuses the resource's start. The server
-reads and hashes the files when the resource starts; every start of a resource gets a `generation`, a counter
-shared by the whole server process, and a reload gets a new one. A reload of the start's models
-([ADR 0074](../adr/0074-resource-models.md)) keeps the generation and gives it a new manifest: see
-[ResourceFiles](#resourcefiles-0x96).
+List client files in `[client].files` in `resource.toml`. Each path consists of segments separated by `/`.
+Segments can contain only `[a-z0-9_.-]`. Empty segments, `.` and `..` are invalid.
 
-An entry of `[client].files` that ends in `/` (`"ui/"`) is a folder: the server replaces it with every file under it,
-at any depth, when the resource starts. The files of a folder follow the rules above, and one that breaks them refuses
-the start; so does a folder with no files, and a file that is listed twice, by name or through a folder. The manifest
-a client receives lists files only.
+| Constraint | Limit |
+|---|---|
+| Resource name | 1–31 bytes, `[a-z0-9_-]` |
+| File path | 1–95 bytes |
+| Files per resource | 4,096 files, 256 MiB total |
+| All running resources with client files | 64 resources, 16,384 files and 1 GiB total |
+| `html`, `js`, `css`, `json`, `png`, `jpg`, `webp`, `svg`, `woff2`, `ttf`, `glb`, `model`, `ifp` | 4 MiB per file |
+| `image` | 8 MiB per file |
+| `mp3`, `aac`, `m4a`, `wav`, `flac`, `wma` | 16 MiB per file |
 
-**HTTP.** The server serves the files over HTTP/1.1 on TCP port `client_files_port` from
-[ServerHello (0x02)](connection.md#serverhello-0x02) (server configuration; by default the same number as the game
-port), at the game server's address. A server that cannot listen on that TCP port does not start.
+A violation prevents the resource from starting. At startup, the server reads and hashes the files and assigns
+the resource a `generation` from a process-wide counter. Reloading the resource assigns a new generation.
+Reloading only its [models](../adr/0074-resource-models.md) updates the manifest without changing the generation.
+See [ResourceFiles](#resourcefiles-0x96).
 
-`GET /<resource>/manifest` returns the manifest of the running start of the resource: one 132-byte entry per file, in
-the order of the start's files, `[u8 path[96]]` NUL-terminated, `[u32 size]`, `[u8 sha256[32]]`, with `Content-Type:
-application/octet-stream`. No client file has this path, which has no extension.
+A trailing slash, as in `"ui/"`, includes all files under that directory recursively. Every file must meet the
+same requirements. Empty directories listed in the manifest and duplicate file entries prevent startup.
+This includes a file listed both explicitly and through a directory. The client receives a list of files only.
 
-`GET /<resource>/<path>` returns exactly the bytes whose hash the manifest declares: `200` with `Content-Type` by
-extension, `Content-Length`, `Accept-Ranges: bytes`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`,
-`Connection: close`. One request per connection. An unknown resource or path and a target with a query get `404`, a
-method other than `GET` gets `405`, and a request that cannot be parsed (including a version other than `HTTP/1.1` or
-`HTTP/1.0`) gets `400`.
+**HTTP.** The server hosts files over HTTP/1.1 at the game server's IP address on the TCP port advertised in
+[`ServerHello`](connection.md#serverhello-0x02) as `client_files_port`. By default this is the same port number
+as the UDP game port. The server cannot start if it cannot bind the TCP port.
+
+`GET /<resource>/manifest` returns the current resource manifest with `Content-Type: application/octet-stream`.
+Each file has one 132-byte entry in manifest order, consisting of a NUL-terminated `[u8 path[96]]`,
+`[u32 size]` and `[u8 sha256[32]]`. The path `manifest` cannot conflict with a client file because it has no extension.
+
+`GET /<resource>/<path>` returns the bytes matching the manifest hash. A successful response includes status `200`,
+`Content-Type` based on the extension, `Content-Length`, `Accept-Ranges: bytes`, `Cache-Control: no-store`,
+`X-Content-Type-Options: nosniff` and `Connection: close`. Each connection handles one request.
+Unknown resources, unknown paths and URLs with query strings return `404`. Methods other than `GET` return
+`405`. Malformed requests and HTTP versions other than `HTTP/1.1` or `HTTP/1.0` return `400`.
 
 | extension | `Content-Type` |
 |---|---|
@@ -83,7 +89,7 @@ method other than `GET` gets `405`, and a request that cannot be parsed (includi
 **Downloads.** The client trusts only what the game session announces: it fetches the manifest first and uses it only
 when its size and SHA-256 are the announced ones, its entries are the announced count and keep the rules of a resource
 (paths, sizes, no path twice), and it checks the size and SHA-256 of every file before using it; the HTTP source is
-untrusted. A manifest that breaks a rule fails the resource start with reason `integrity`. The client:
+untrusted. An invalid manifest causes the client to report `integrity` for that resource instance. The client:
 
 - takes the download endpoint only from an accepted `ServerHello`: the IP is the game session's address, the port is
   `client_files_port`; it downloads nothing before that or after the session ends, and a new connection replaces the
@@ -94,7 +100,7 @@ untrusted. A manifest that breaks a rule fails the resource start with reason `i
   manifest keeps only its status and gives up its place to a new one; the end of the session frees them all;
 - caches files and manifests by hash, separately for each server identity key, within 2 GiB for all servers: a file
   another server sent is downloaded again; downloads up to 2 files at once, a manifest before any file, then first
-  from the resource start with fewer downloads left; one hash is one download;
+  from the resource with fewer downloads remaining; one hash is one download;
 - streams a file into `<hash>.part` with an incremental SHA-256 and renames it to `<hash>` only after the hash matches;
   an interrupted download resumes with `Range: bytes=<received>-`, including in a later session;
 - accepts `200` only with a `Content-Length` (when present) equal to the manifest size, and `206` only in answer to its
@@ -102,13 +108,12 @@ untrusted. A manifest that breaks a rule fails the resource start with reason `i
 - times out on lack of progress (connect 5 s, receive 15 s), not on the total response time;
 - retries a transient failure (no connection, a broken connection, a timeout, any status other than `200`, `206`,
   `503`) with exponential backoff of 1..30 s plus jitter, and a `503` after its `Retry-After` (up to 60 s) plus jitter
-  of up to the same amount; meanwhile the resource start stays `Pending`;
-- marks the resource start `Failed` with reason `download` after 8 consecutive failures without a new byte, after
+  of up to the same amount; the resource instance remains `Pending`;
+- marks the resource instance `Failed` with reason `download` after 8 consecutive failures without a new byte, after
   10 min of `503` without progress, or on a full disk or a failed cache write; with reason `integrity` on a size or hash
-  mismatch of a file downloaded from the start;
-- fetches a resource start that failed with reason `download` again every 60 s while the session lasts, from its
-  manifest on; the start stays `Failed` until all of its files are here, and then its files are used as if it had not
-  failed;
+  mismatch in a file downloaded from the beginning;
+- retries downloads that failed with reason `download` every 60 s until the session ends, starting with the
+  manifest. The status remains `Failed` until all files arrive. The client then uses the files normally;
 - aborts a download at once (by closing the HTTP request) at the end of the session, on a new endpoint, on a new
   `generation` and on the removal of the resource.
 
@@ -118,15 +123,15 @@ A resource's object models ([ADR 0074](../adr/0074-resource-models.md)) reach cl
 the server compiles each model when the resource starts and adds its model file to the manifest at
 `_models/<model name>.model`. [ResourceModels (0xB4)](#resourcemodels-0xb4) tells which file is which model.
 
-A client loads a model when an object of it is shown to it, and unloads it when no object has stood as it for 30 s.
-A model names its images by the SHA-256 of their [image files](#image-files), which are client files of the same start.
-The images of the models a client holds loaded, of every kind (object, [vehicle](#vehicle-model-files) and
-[ped](#ped-model-files) models), and the images of [textures](#resourcetextures-0xb5) and
-[entity textures](#resourceimages-0xba) stay within 268 435 456 bytes of image data together, an image file counting
-its size less its 20-byte header, and once however many of them name it: a model that does not fit waits until models
-of any kind that nothing uses go, longest unused first, and its objects, vehicles or peds wait with it. A client loads
-an image file once, by its SHA-256, for every model, texture and entity texture of any start that names it, and lets it
-go with the last of them.
+The client loads a model when an object using it appears and unloads it after 30 seconds without such an object.
+A model references its [image files](#image-files) by SHA-256. These files belong to the same resource instance.
+The client loads an image only once per hash across all resources and releases it after the last reference disappears.
+
+Images for object, [vehicle](#vehicle-model-files) and [ped](#ped-model-files) models share a 268,435,456-byte
+budget with [textures](#resourcetextures-0xb5) and [entity textures](#resourceimages-0xba). Each distinct
+image counts once at its file size minus the 20-byte header. If a model would exceed the budget, the client
+evicts unused models of any kind, least recently used first. The new model and any objects, vehicles or
+characters that use it wait for enough space.
 
 A client tries a model of any kind, a clothing item, a texture or an entity texture that failed to load again 2 s later,
 doubling the wait after each failure in a row up to 60 s, while something shown uses it. A model or image file that
@@ -173,14 +178,16 @@ Then, in this order and with no padding:
 | pieces | `f32 rotation[4]` (unit quaternion x, y, z, w), `f32 translation[3]`: where the piece's own space stands on the model | 28 |
 | levels | see [Levels of detail](#levels-of-detail) | |
 
-The file ends with the last level, or the last piece without levels, and is up to 4 MiB, like any client file: a model whose file would be larger
-refuses the resource's start. Every point, sphere and box lies within 255.99 m of the origin on each axis, a
-sphere's radius is 0 or more, and `surface` is a surface of the game, 0..178 (the
-[catalog of surfaces](../catalog/surfaces.md) numbers them). Each way materials sample a glb image is an image of its own, of the kind
-its use needs: color (`base_image`, `emissive_image`) or data (`packed_image`) or a normal map (`normal_image`). The
-images of one model have up to 33 554 432 bytes of image data together. The client refuses a model file that breaks
-any rule above or indexes past a section, or whose image is not in the start's manifest or breaks a rule of an image
-file, and then does not create objects of that model.
+The file ends with the last level or, if there are no levels, the last piece. A compiled model larger than
+4 MiB prevents the resource from starting. Each point, sphere and box must lie within 255.99 m of the origin
+on each axis. Sphere radii must be nonnegative. The `surface` field identifies a
+[game surface](../catalog/surfaces.md) from 0 to 178.
+
+Each use of a glTF image requires the appropriate image type. Color (`base_image`, `emissive_image`),
+data (`packed_image`) and normal maps (`normal_image`) use separate images even when they share a source.
+The combined image data for one model cannot exceed 33,554,432 bytes. The client rejects a model if the file
+violates these rules, an index falls outside its section, or an image is invalid or absent from the manifest.
+The client cannot create objects using a rejected model.
 
 A triangle's `group` says which look draws it ([ADR 0083](../adr/0083-breakable-timed-animated-resource-models.md)):
 0 the intact model, 1..`parts` the moving part of that number, whose vertices stand in the part's own space, and
@@ -305,7 +312,7 @@ rule.
 ## Image files
 
 Every image of a model, a [texture](#resourcetextures-0xb5) and an [entity texture](#resourceimages-0xba) reaches
-clients as an image file ([ADR 0074](../adr/0074-resource-models.md)), a client file of the start at
+clients as an image file ([ADR 0074](../adr/0074-resource-models.md)), a client file of the resource at
 `_images/<SHA-256 of the file in hex>.image`. The server compiles it from the author's PNG or JPEG when the resource
 starts: it decodes the image (a PNG of 16 bits a channel comes down to 8), resamples a side that is not a multiple of 4
 up to the next one, builds every mip level down to 1 x 1, averaging color in linear light weighted by alpha and
@@ -476,7 +483,7 @@ they do at full detail.
 
 Every point, frame, sphere and box lies within 32 m of the origin on each axis. The file ends with the last level, or
 the collision without levels, and is up to 4 MiB, like any client file. The client refuses a file that breaks any rule
-above, indexes past a section or names an image file that is not in the start's manifest or breaks a rule of an image
+above, indexes past a section or names an image file that is not in the resource's manifest or breaks a rule of an image
 file; it checks the frame names against the frames of all kinds together and requires `chassis`, while the server checks
 them against the base's kind.
 
@@ -535,7 +542,7 @@ bones and in its materials, which a client draws in place of the full mesh from 
 `[f32 distance]` (above the previous level's, or above 0), then its vertices and triangles laid out as the file's own. The ped animates, holds
 its weapons and takes hits on its body parts by its bones at every level. A clothing item's file has no levels. The file
 ends with the last level, or the last image without levels, and is up to 4 MiB, like any client file. The client refuses
-a file that breaks any rule above or indexes past a section, or whose image is not in the start's manifest or breaks a
+a file that breaks any rule above or indexes past a section, or whose image is not in the resource's manifest or breaks a
 rule of an image file.
 
 ## Clothing item files
@@ -566,11 +573,13 @@ blocks and clips are shared with the game's and never shrink.
 
 ### ResourceFiles (0x96)
 
-The manifest of client files of one resource start, by its hash. Server → Client, reliable event lane, critical. A new
-connection receives one for every running resource with client files right after
-[ServerHello (0x02)](connection.md#serverhello-0x02); everyone else receives it when the resource starts. A new
-`generation` of the same name replaces the manifest. A start whose client part is camera screens alone
-([ResourceScreens](#resourcescreens-0xc3)) has no files and no ResourceFiles.
+Server → Client, critical packet on the reliable event lane. Identifies the manifest of a running resource
+by its hash. The pair `name` and `generation` identifies one resource instance.
+
+Immediately after [ServerHello](connection.md#serverhello-0x02), a new client receives one packet for every
+running resource with client files. Existing clients receive this packet whenever a resource with client files
+starts. A new generation with the same name replaces the previous manifest. Resources that provide only
+[camera screens](#resourcescreens-0xc3) have no client files and do not send `ResourceFiles`.
 
 ```
 [u8  packet_id = 0x96]
@@ -586,28 +595,31 @@ Total: 79 bytes. The client fetches the manifest from `GET /<name>/manifest`
 ([Resource client files](#resource-client-files)) and uses it only when it matches `size` and `sha256` and holds
 `files` entries. The decoder rejects a bad name, `files` outside 1..4096 and a `size` other than `files * 132`.
 
-A ResourceFiles of the same `name` and `generation` as the running start, with another `size` or `sha256`, is a
-reload of the start's models ([ADR 0074](../adr/0074-resource-models.md)). Every file of the manifest before
-it keeps its index in the new one, and so does its path, but for an image file that only the start's models named:
-the file of a model holds the reloaded model, an image file takes the place of one no model names any more or goes at
-the end. Nothing else of the start is announced again: its [ResourceScreens](#resourcescreens-0xc3),
-[ResourceModels](#resourcemodels-0xb4), [ResourceTextures](#resourcetextures-0xb5),
-[ResourceClothes](#resourceclothes-0xb8), [ResourceImages](#resourceimages-0xba) and
-[ResourceAnimations](#resourceanimations-0xbb) name the same entries of the new manifest. The client fetches the new manifest and its files while it keeps reading the start's files from the
-manifest before, and takes the new files all at once when every one of them has arrived. Then a model of the start
-whose file changed loads again under its number, and what stands as it is made again where it stands once it has
-loaded: objects of the model, vehicles of it, which one the local player sits in only after they leave it, and the
-players and actors wearing it. What had failed to load, a model, a texture of a game model, an image of entity
-textures or an animation block, is tried again. A new manifest that is
-refused, or whose files fail, leaves the client with the files before it.
+A `ResourceFiles` packet with the same `name` and `generation` but a different `size` or `sha256` signals a
+[model reload](../adr/0074-resource-models.md). Existing file indices and paths remain stable except for images
+used exclusively by the resource's models. New model data replaces the previous model file. New images
+can reuse slots for images that no model references anymore. Otherwise, they go at the end of the manifest.
+
+The server does not resend [ResourceScreens](#resourcescreens-0xc3), [ResourceModels](#resourcemodels-0xb4),
+[ResourceTextures](#resourcetextures-0xb5), [ResourceClothes](#resourceclothes-0xb8),
+[ResourceImages](#resourceimages-0xba) or [ResourceAnimations](#resourceanimations-0xbb).
+Their references still point to the same entries in the updated manifest.
+
+The client continues using the previous files until it has downloaded the new manifest and all its files.
+It switches to the new files together. If the manifest or any download fails, the previous files remain active.
+
+Changed models reload under their existing IDs. Once a model loads, the client recreates affected objects,
+vehicles, players and actors in place. If the local player occupies an affected vehicle, the client waits
+for them to exit before recreating it. The client also retries failed model, texture, entity image and
+animation block loads.
 
 Example: [`resource_files.bin`](../fixtures/protocol/resource_files.bin).
 
 ### ResourceModels (0xB4)
 
-The models of start `generation` of resource `name`. Server → Client, reliable event lane, critical. It follows the
-start's [ResourceFiles](#resourcefiles-0x96) on the same lane, now and for a new connection, and comes before any
-object of its models. The start's [ResourceRemove](#resourceremove-0x97) withdraws the models; the server removes every
+The models for resource `name`, generation `generation`. Server → Client, reliable event lane, critical. It follows the
+resource's [ResourceFiles](#resourcefiles-0x96) on the same lane, now and for a new connection, and comes before any
+object of its models. The resource's [ResourceRemove](#resourceremove-0x97) withdraws the models; the server removes every
 object and vehicle of them first and dresses every player and actor wearing one of its ped models in the model's base.
 
 ```
@@ -623,28 +635,29 @@ object and vehicle of them first and dresses every player and actor wearing one 
 
 Total: 1070 bytes. Entry: `[u16 model]` the model number; `[u16 base]` the game object model it behaves as, for a
 vehicle model the game vehicle model (400..611) it plays as, for a ped model the game skin (1..311) it plays as;
-`[u16 file]` the index of its model file in the start's manifest, below 4096: a [model file](#model-files) for an
+`[u16 file]` the index of its model file in the resource's manifest, below 4096: a [model file](#model-files) for an
 object model, a [vehicle model file](#vehicle-model-files) for a vehicle model, a [ped model file](#ped-model-files) for
 a ped model; `[u16 replaces]` the game model it replaces ([ADR 0081](../adr/0081-replacing-game-models.md)), 0 for
 none: a game object or weapon model for an object model, its base for a vehicle or ped model. Parts follow each other in
 order of `first` on the lane; the models are announced once all `total` have arrived, and a part out of order drops
 them. The decoder rejects a bad name, `total` outside 1..1024, `count` outside 1..128, `first + count` past `total`, a
 number not listed below, a file index of 4096 or more, a `replaces` that is one of the numbers below and a nonzero
-tail. A model number is the server's for the start only; the next start of the resource can give its models other
-numbers.
+tail. Model IDs are valid for one resource instance. Restarting a resource can change its model IDs.
 
-While the start runs, a client that its [ResourceLooks](#resourcelooks-0xc1) shows a replacement draws every entity of
-the replaced game model as the model once the model's file has loaded:
-the entities standing then and those that appear later, the map's buildings, placed objects, pickups and weapons in a
-hand included. An object of a replaced model, placed or of the map, collides by the model's collision; a weapon has no
-collision. A vehicle of the replaced base is created as the vehicle model where it stands; one the local player sits in
-changes once they leave it, as when the replacement goes. A player or an actor wearing the replaced skin wears the ped
-model. A client whose model file did not arrive or broke a rule shows the game model. A replacement that the start's
-ResourceLooks stops showing, and the start's [ResourceRemove](#resourceremove-0x97), give every entity the game model
-back. A client ignores a `replaces` of a model
-of another kind and of a number a model of a running start replaces already.
+Once a replacement is enabled by [ResourceLooks](#resourcelooks-0xc1) and the model file has loaded, the client
+uses it for existing and future entities. If the file is missing or invalid, the original game model remains visible.
 
-Model numbers resource models take, 3739 in all, numbers no model of the game holds:
+- Map buildings and placed objects use the replacement model's collision geometry. Pickups and weapons held
+  by players also use the replacement model. Weapons have no collision.
+- The client recreates vehicles in place. If the local player occupies a vehicle, replacement or removal
+  waits until they exit.
+- Players and actors using a replaced skin switch to the new character model.
+
+Disabling a replacement in `ResourceLooks` or receiving [ResourceRemove](#resourceremove-0x97) restores
+the original model. The client ignores `replaces` entries for incompatible model types or IDs already
+replaced by another running resource.
+
+The following 3,739 model IDs are available to resources. None are used by game models.
 
 ```
 1194..1206, 1326, 1573, 1699, 2883..2884, 3136..3166, 3176..3177, 3179..3186, 3188..3192, 3194..3213, 3215..3220,
@@ -660,11 +673,11 @@ Example: [`resource_models.bin`](../fixtures/protocol/resource_models.bin).
 
 ### ResourceTextures (0xB5)
 
-The textures of the game's models that start `generation` of resource `name` retextures
+The textures of the game's models replaced by resource `name`, generation `generation`
 ([ADR 0082](../adr/0082-retexturing-game-models.md)). Server → Client, reliable event lane, critical. It follows the
-start's [ResourceModels](#resourcemodels-0xb4) on the same lane, or its [ResourceFiles](#resourcefiles-0x96) for a
-start without models, now and for a new connection. The start's [ResourceRemove](#resourceremove-0x97) withdraws the
-textures. The running starts retexture up to 2048 textures together: a start past it is refused.
+resource's [ResourceModels](#resourcemodels-0xb4) on the same lane, or its [ResourceFiles](#resourcefiles-0x96) for a
+resource without models, now and for a new connection. The resource's [ResourceRemove](#resourceremove-0x97) withdraws the
+textures. All running resources together can replace up to 2,048 textures. Exceeding this limit prevents startup.
 
 ```
 [u8  packet_id = 0xB5]
@@ -679,8 +692,8 @@ textures. The running starts retexture up to 2048 textures together: a start pas
 
 Total: 1134 bytes. Entry: `[u16 model]` the game model, a number below 20000 that is not one of the resource model
 numbers of [ResourceModels](#resourcemodels-0xb4), or 0 for every model of the game and every building of the map;
-`[u16 file]` the index of its image in the start's manifest, below 4096: a color [image file](#image-files), or
-`0x8000 + i`: screen `i` of the start's [ResourceScreens](#resourcescreens-0xc3), `i` below 32; `[u8 len]` and `len`
+`[u16 file]` the index of its image in the resource's manifest, below 4096: a color [image file](#image-files), or
+`0x8000 + i`: screen `i` of the resource's [ResourceScreens](#resourcescreens-0xc3), `i` below 32; `[u8 len]` and `len`
 bytes, the name of the game texture, `[a-z0-9_-]`, or a pattern of names that adds `*` and `?`, 1..63 bytes. A part
 holds as many entries as fit in `entries`: 16 of the longest names, about 50 of the usual ones. Parts
 follow each other in order of `first` on the lane; the textures are announced once all `total` have arrived, and a part
@@ -688,37 +701,36 @@ out of order drops them. The decoder rejects a bad name, `total` outside 1..1024
 `total`, entries that run past `entries`, a bad model number, file index, screen index or texture name, and a nonzero
 byte after the last entry.
 
-While the start runs, a client that its [ResourceLooks](#resourcelooks-0xc1) shows a texture draws the image in place of
-the texture on every entity of the game model that shows it as its color, once the image has loaded: the entities standing then and those that appear later. A texture name without
-a `_var<N>` suffix also stands for the variants `<name>_var<N>` of the texture. A pattern matches a name in which `*`
-stands for any run of characters and `?` for one, and matches a variant when it matches the variant's name or its base
-`<name>`. A name or a pattern is matched against the name of the game's texture a surface draws by default: an image or
-a screen in its place does not change it, and a surface that draws no texture of the game (an image of a resource
-model) matches none. A client loads an image when an entity of its model stands in a level it has loaded, and unloads it
-when none has for 30 s; the image of a texture of every model loads at once and stays while the start runs. Until it
-has loaded, and when it did not arrive or broke a rule, the entities draw the game's texture. A client gives the map's
-buildings their textures within a share of each frame, so a texture of every model reaches the whole map within
-seconds of a level loading.
+Once [ResourceLooks](#resourcelooks-0xc1) enables a texture and its image loads, the client applies it
+to the matching color surfaces of existing and future entities. Matching uses the original game texture name,
+even if an image or screen currently replaces that texture. Surfaces without a game texture cannot match.
 
-A surface draws one texture, the first of these that covers it: a texture of its model, then a texture of every model;
-within each, one named as the texture itself, then one named as the base of its variant, then a pattern. Of two
-patterns that cover a surface alike, the one of the start of the higher `generation` wins, and within a start the one
-announced first.
+A name without a `_var<N>` suffix also matches its variants. In patterns, `*` matches any sequence of characters
+and `?` matches one character. A pattern can match a variant's full name or its base name.
 
-A texture of a screen draws the screen's frame in place of the texture once the screen has one, and the entities of its
-model ask for the screen while one stands in a level the client has loaded
-([ResourceScreens](#resourcescreens-0xc3)); a screen the client does not know, and a screen of model 0, leave the
-game's texture. A client ignores a pair of a model and a texture a running start retextures already. A texture that the
-start's ResourceLooks stops showing, and the start's [ResourceRemove](#resourceremove-0x97), give every entity the game's
-texture back.
+The client loads a model-specific image when an entity using the model appears in a loaded level.
+It unloads the image after 30 seconds without such an entity. Global images load immediately and remain
+loaded while the resource runs. The game texture remains visible until the image loads or if the image is
+missing or invalid. The client updates map buildings over several frames, so global replacements can take
+a few seconds after a level loads.
+
+Model-specific overrides take precedence over global ones. Within each set, an exact name wins, followed by
+a variant's base name, then a pattern. If multiple patterns match equally well, the higher `generation` wins.
+Within a single resource instance, the winning pattern is the one announced first.
+
+A screen replaces a texture once its first frame is available. The client requests the
+[screen](#resourcescreens-0xc3) while a loaded level contains an entity using the model. An unknown screen
+or a screen assigned to model 0 leaves the original game texture visible. The client ignores a model and
+texture pair that another running resource already overrides. Hiding an override through `ResourceLooks`
+or receiving [ResourceRemove](#resourceremove-0x97) restores the original texture.
 
 Example: [`resource_textures.bin`](../fixtures/protocol/resource_textures.bin).
 
 ### ResourceLooks (0xC1)
 
-Which replacements, textures and effects of game models of start `generation` of resource `name` this player sees
+Which replacements, textures and effects of game models for resource `name`, generation `generation` this player sees
 ([ADR 0081](../adr/0081-replacing-game-models.md)). Server → Client, reliable event lane, critical. The
-server sends it for a start that replaces, retextures or puts an effect on a game model, after the start's
+server sends it for a resource that replaces, retextures or puts an effect on a game model, after the resource's
 [ResourceEffects](#resourceeffects-0xcb) or the last part before it, now and for a new connection, and again whenever
 the set for this player changes.
 
@@ -732,24 +744,25 @@ the set for this player changes.
 [u8  effects[32]]      // bit i: the player sees effect i of the start's ResourceEffects on its game model
 ```
 
-Total: 329 bytes. Bit `i` is bit `i % 8` of byte `i / 8`. The decoder rejects a bad name. A client shows none of the
-start's replacements, textures and effects of game models until the first ResourceLooks of the start arrives; each one
-replaces the set before it. A client ignores a bit of a model that replaces nothing, of an effect of no game model, of
-an entry the start did not announce and a ResourceLooks of a start it does not know. A replacement or a texture that
-turns on changes the entities where they stand once it has loaded, an effect as soon as it turns on, and one that turns
-off gives them the game's model, texture or look back as soon as it turns off; a client spreads a change of many
-surfaces, as a declaration of every model makes, over the frames of a few seconds, and does not load a replacement or a
-texture it does not show. The server shows or hides the texture and the effect of one game model's texture together.
+Total: 329 bytes. Bit `i` is bit `i % 8` of byte `i / 8`. The decoder rejects invalid names.
+The client hides all model replacements, textures and effects until it receives the first `ResourceLooks`
+for this resource instance. Each update replaces the previous set. The client ignores unknown instances,
+undeclared entries, models without replacements and effects unrelated to game models.
+
+Enabled replacements and textures apply to existing entities as soon as the files load. Effects apply
+immediately. Disabling an override restores the original appearance. The client spreads large updates
+across several seconds and skips loading hidden replacements and textures. The server toggles a game
+texture override and its associated effect together.
 
 Example: [`resource_looks.bin`](../fixtures/protocol/resource_looks.bin).
 
 ### ResourceClothes (0xB8)
 
-The clothing items of start `generation` of resource `name` ([ADR 0086](../adr/0086-cj-clothing.md)). Server → Client,
-reliable event lane, critical. It follows the start's [ResourceTextures](#resourcetextures-0xb5), or the last of
+The clothing items for resource `name`, generation `generation` ([ADR 0086](../adr/0086-cj-clothing.md)). Server → Client,
+reliable event lane, critical. It follows the resource's [ResourceTextures](#resourcetextures-0xb5), or the last of
 [ResourceModels](#resourcemodels-0xb4) and [ResourceFiles](#resourcefiles-0x96) it has, on the same lane, now and for a
 new connection, and comes before any [PlayerClothes](player.md#playerclothes-0xb7) or
-[ActorState](world.md#actorstate-0xa8) with one of its items. The start's [ResourceRemove](#resourceremove-0x97)
+[ActorState](world.md#actorstate-0xa8) with one of its items. The resource's [ResourceRemove](#resourceremove-0x97)
 withdraws the items; the server first gives every player and actor wearing one the default of its slot.
 
 ```
@@ -764,20 +777,20 @@ withdraws the items; the server first gives every player and actor wearing one t
 ```
 
 Total: 814 bytes. Entry: `[u16 item]` the item number, 1024..2047; `[u8 slot]` its body slot, 0..16 in the order of
-PlayerClothes; `[u8 0]`; `[u16 file]` the index of its [clothing item file](#clothing-item-files) in the start's
+PlayerClothes; `[u8 0]`; `[u16 file]` the index of its [clothing item file](#clothing-item-files) in the resource's
 manifest, below 4096. Parts follow each other in order of `first` on the lane; the items are announced once all `total`
 have arrived, and a part out of order drops them. The decoder rejects a bad name, `total` outside 1..1024, `count`
 outside 1..128, `first + count` past `total`, a bad item number, slot, reserved byte or file index, and a nonzero tail.
-An item number is the server's for the start only; the running starts hold up to 1024 items together.
+An item number is the server's for this resource instance only; the running resources hold up to 1024 items together.
 
 Example: [`resource_clothes.bin`](../fixtures/protocol/resource_clothes.bin).
 
 ### ResourceImages (0xBA)
 
-The images of entity textures of start `generation` of resource `name` ([ADR 0087](../adr/0087-entity-textures.md)).
-Server → Client, reliable event lane, critical. It follows the start's [ResourceClothes](#resourceclothes-0xb8), or
-the last of the start's other parts it has, on the same lane, now and for a new connection, and comes before any
-[EntityTextures](world.md#entitytextures-0xb9) that names one of its images. The start's
+The images of entity textures for resource `name`, generation `generation` ([ADR 0087](../adr/0087-entity-textures.md)).
+Server → Client, reliable event lane, critical. It follows the resource's [ResourceClothes](#resourceclothes-0xb8), or
+the last of the resource's other parts it has, on the same lane, now and for a new connection, and comes before any
+[EntityTextures](world.md#entitytextures-0xb9) that names one of its images. The resource's
 [ResourceRemove](#resourceremove-0x97) withdraws the images; the server takes every texture showing one of them off its
 entity and sends the entity's new set by the next stream pass.
 
@@ -792,14 +805,14 @@ entity and sends the entity's new set by the next stream pass.
 [u8  entries[1024]]    // count entries of 4 bytes, the rest zeros
 ```
 
-Total: 1071 bytes. Entry: `[u16 image]` the image number, not 0; `[u16 file]` the index of the image in the start's
+Total: 1071 bytes. Entry: `[u16 image]` the image number, not 0; `[u16 file]` the index of the image in the resource's
 manifest, below 4096: a color [image file](#image-files). Parts follow each other in
 order of `first` on the lane; the images are announced once all `total` have arrived, and a part out of order drops
 them. The decoder rejects a bad name, `total` outside 1..1024, `count` outside 1..256, `first + count` past `total`, an
-image number 0, a file index of 4096 or more and a nonzero tail. The running starts hold up to 4096 images and
-[screens](#resourcescreens-0xc3) together. The server numbers images and screens 1..65535 in turn from one counter and
-gives a number again only once the numbers have gone round and the image or screen that held it has gone, so a set
-naming an image of a stopped start draws no other start's image by it.
+image number 0, a file index of 4096 or more and a nonzero tail. All running resources together can have up to 4,096 images
+and [screens](#resourcescreens-0xc3). The server assigns both from a single sequence of IDs from 1 to 65535.
+It reuses an ID only after the counter wraps and the original image or screen is gone. This prevents a stale
+reference from displaying another resource's image.
 
 A client loads an image when an entity shown to it uses it and unloads it when none has for 30 s; until it has loaded,
 and when it did not arrive or broke a rule, the entity draws its model's look.
@@ -808,12 +821,12 @@ Example: [`resource_images.bin`](../fixtures/protocol/resource_images.bin).
 
 ### ResourceScreens (0xC3)
 
-The screens of start `generation` of resource `name` ([ADR 0108](../adr/0108-pages-and-cameras-on-surfaces.md)): pages
-of the start's client files and views of cameras the start places, which surfaces show in place of a texture. Server →
-Client, reliable event lane, critical. It follows the start's [ResourceFiles](#resourcefiles-0x96), when the start has
-files, on the same lane, now and for a new connection, and comes before the start's other parts, its
+The screens for resource `name`, generation `generation` ([ADR 0108](../adr/0108-pages-and-cameras-on-surfaces.md)): pages
+of the resource's client files and views of cameras the resource places, which surfaces show in place of a texture. Server →
+Client, reliable event lane, critical. It follows the resource's [ResourceFiles](#resourcefiles-0x96), when the resource has
+files, on the same lane, now and for a new connection, and comes before the resource's other parts, its
 [ScreenData](#screendata-0xc4), its [ScreenCamera](#screencamera-0xca) and any
-[EntityTextures](world.md#entitytextures-0xb9) that names one of its screens. The start's
+[EntityTextures](world.md#entitytextures-0xb9) that names one of its screens. The resource's
 [ResourceRemove](#resourceremove-0x97) withdraws the screens.
 
 ```
@@ -829,19 +842,19 @@ files, on the same lane, now and for a new connection, and comes before the star
 
 Total: 1074 bytes. Entry: `[u16 screen]` the screen's number, not 0, from the numbers of
 [ResourceImages](#resourceimages-0xba); `[u16 width]` and `[u16 height]`, 1..1024 pixels; `[u8 source]` 0 a page, 1 a
-camera; `[u8 page[96]]` an `.html` path of the start's manifest, NUL-terminated, for a page, and zeros for a camera.
+camera; `[u8 page[96]]` an `.html` path of the resource's manifest, NUL-terminated, for a page, and zeros for a camera.
 Parts follow each other in order of `first` on the lane; the screens are announced once all `total` have arrived, and a
 part out of order drops them. Screen `i` is entry `i` of the parts together. The decoder rejects a bad name, `total`
 outside 1..32, `count` outside 1..10, `first + count` past `total`, a screen number 0, a size outside 1..1024, a source
 other than 0 and 1, a page that is not an `.html` client path, a camera with a page, a screen number twice in a part and
-a nonzero tail. A client ignores a screen whose number a running start holds already.
+a nonzero tail. A client ignores a screen whose number a running resource holds already.
 
 A surface shows a screen where a [texture of a game model](#resourcetextures-0xb5) or an
 [entity texture](world.md#entitytextures-0xb9) names it. A client renders a screen only while a surface that shows it
 stands near the player (an entity shown to it, an entity of a game model in a level it has loaded): up to four pages and
 two cameras at once, the nearest first; it chooses them again at most twice a second. A camera renders as
 [ScreenCamera](#screencamera-0xca) describes. A page renders at `width` × `height`
-pixels in a browser of its own: on the start's origin, as a [view](#viewopen-0x98) does, with the client's UI theme and
+pixels in a browser of its own: on the resource's origin, as a [view](#viewopen-0x98) does, with the client's UI theme and
 the latest snapshot of each topic of its screen ([ScreenData](#screendata-0xc4)), and without player input; what it
 would send goes nowhere. It draws up to 30 frames a second into a texture of the screen's size, four bytes a pixel
 without mipmaps, which counts toward the image budget of loaded models; the surfaces draw its frames in place of their
@@ -916,10 +929,10 @@ Example: [`screen_camera.bin`](../fixtures/protocol/screen_camera.bin).
 
 ### ResourceHud (0xCF)
 
-The HUD page of start `generation` of resource `name` ([ADR 0123](../adr/0123-resource-hud-pages.md)): a page of the
-start's client files that every player's client keeps over the game while the start runs. Server → Client, reliable
-event lane, critical. It follows the start's [ResourceFiles](#resourcefiles-0x96) on the same lane, now and for a new
-connection, and comes before the start's [HudData](#huddata-0xd0). The start's [ResourceRemove](#resourceremove-0x97)
+The HUD page for resource `name`, generation `generation` ([ADR 0123](../adr/0123-resource-hud-pages.md)): a page of the
+resource's client files that every player's client keeps over the game while the resource runs. Server → Client, reliable
+event lane, critical. It follows the resource's [ResourceFiles](#resourcefiles-0x96) on the same lane, now and for a new
+connection, and comes before the resource's [HudData](#huddata-0xd0). The resource's [ResourceRemove](#resourceremove-0x97)
 withdraws the page. A connection waiting for sign-in gets none.
 
 ```
@@ -934,8 +947,8 @@ withdraws the page. A connection waiting for sign-in gets none.
 Total: 138 bytes. The decoder rejects a bad name, a page that is not an `.html` client path and an unknown flag. A new
 `ResourceHud` of the same resource replaces its page.
 
-The client loads the page in a browser of its own, on the start's origin as a [view](#viewopen-0x98) does, once the
-start's files are verified, at the size of the game's window, and draws its frames over the game with their
+The client loads the page in a browser of its own, on the resource's origin as a [view](#viewopen-0x98) does, once the
+resource's files are verified, at the size of the game's window, and draws its frames over the game with their
 transparency: over the world and its labels, under the client's own HUD widgets and chat, views, dialogs and menus,
 unless a [ViewOpen](#viewopen-0x98) that gives it the input raises it. The
 pages of several resources stack in the order of their `ResourceHud`, the earliest at the bottom; a client shows at most
@@ -943,7 +956,7 @@ pages of several resources stack in the order of their `ResourceHud`, the earlie
 the recipient's view. It gets the client's UI theme, voice transmit state and HUD readout as a view does, and the latest
 snapshot of each topic of its [HudData](#huddata-0xd0) with revision 0, those that arrived before it loaded included,
 and again after every load. The client hides the page, and the page stops painting, while the pause menu is open, while
-the player hides the interface and while the client's HUD widgets are off. A page that fails to load, a start whose files did not arrive and a client without a browser show
+the player hides the interface and while the client's HUD widgets are off. A page that fails to load, a resource whose files did not arrive and a client without a browser show
 nothing.
 
 With bit 0 of `flags`, once the page has loaded, the client stops drawing its own chat and hands the page every chat
@@ -984,12 +997,12 @@ Example: [`hud_data.bin`](../fixtures/protocol/hud_data.bin).
 
 ### ResourceEffects (0xCB)
 
-The effects of start `generation` of resource `name` ([ADR 0107](../adr/0107-surface-effects.md)): tints, glows,
+The effects for resource `name`, generation `generation` ([ADR 0107](../adr/0107-surface-effects.md)): tints, glows,
 opacity, moving texture coordinates and images over a part of a texture that surfaces draw over their look. Server → Client, reliable event lane,
-critical. It follows the start's other parts on the same lane, now and for a new connection, and comes before the
-start's [ResourceLooks](#resourcelooks-0xc1), any [EffectValues](#effectvalues-0xcc) of its effects and any
-[EntityEffects](world.md#entityeffects-0xcd) that names one of them. The start's [ResourceRemove](#resourceremove-0x97)
-withdraws the effects. The running starts declare up to 1024 effects together: a start past it is refused.
+critical. It follows the resource's other parts on the same lane, now and for a new connection, and comes before the
+resource's [ResourceLooks](#resourcelooks-0xc1), any [EffectValues](#effectvalues-0xcc) of its effects and any
+[EntityEffects](world.md#entityeffects-0xcd) that names one of them. The resource's [ResourceRemove](#resourceremove-0x97)
+withdraws the effects. All running resources together can declare up to 1,024 effects. Exceeding this limit prevents startup.
 
 ```
 [u8  packet_id = 0xCB]
@@ -1011,7 +1024,7 @@ change; `[overlay]` 30 bytes, only when `properties` has `overlay`; `[u8 len]` a
 texture or a pattern of names, as [ResourceTextures](#resourcetextures-0xb5) gives it, or 0 bytes with model 0 for an
 effect of no game model. A part holds as many entries as fit in `entries`: 8 with the longest names, 7 with an overlay as
 well, 17 without a name or an overlay. Parts follow each other in order of `first` on the lane; the effects are announced
-once all `total` have arrived, and a part out of order drops them. Effect `i` of the start is entry `i` of the parts
+once all `total` have arrived, and a part out of order drops them. Effect `i` of the resource is entry `i` of the parts
 together.
 
 `properties` holds bit 0 `tint`, 1 `glow`, 2 `opacity`, 3 `scroll`, 4 `uv_scale`, 5 `uv_offset`, 6 `overlay`; at least
@@ -1032,7 +1045,7 @@ draws over a part of its texture; no EffectValues changes it:
 
 | Offset | Field | Range |
 |---|---|---|
-| 0 | `u16` image, a number of the start's [ResourceImages](#resourceimages-0xba) | not 0 |
+| 0 | `u16` image, a number of the resource's [ResourceImages](#resourceimages-0xba) | not 0 |
 | 2 | `f32` x, y, width and height: the rectangle of the texture the image covers, as shares of the texture's width and height from its top left corner | x and y 0..1, width and height above 0 up to 1 |
 | 18 | `f32` red, green and blue: the tint of the texture around the image | 0..1 |
 
@@ -1042,7 +1055,7 @@ or twice in a part, a bad model number or texture name, no texture with a model 
 outside the rules above, a value that is not finite or outside its range, an overlay of image 0, and a nonzero byte
 after the last entry. The
 server numbers effects 1..65535 in turn and gives a number again only once the numbers have gone round and the effect
-that held it has gone. A client ignores an effect whose number a running start holds already.
+that held it has gone. A client ignores an effect whose number a running resource holds already.
 
 A client draws an effect on a surface with one material of the game the declared properties choose, with the
 textures and color of what the surface draws there, an image or a screen in place of the game's texture included:
@@ -1054,16 +1067,17 @@ place of the game's texture included, and that texture times the tint around it,
 most 2048 pixels a side, 4 bytes a pixel, counted toward the client's budget of loaded images); the image's alpha
 decides where the texture shows through. A client loads the image while a surface draws the effect, as it loads one
 for an entity's texture; the surface draws its texture until the image has loaded and the overlay is made, and a
-surface that draws a screen draws the effect without its overlay. An overlay no surface drew for 30 s goes. While the start
-runs, a client that its ResourceLooks shows an effect of a game model draws it over the texture `name` of that model,
-its variants included, on every entity of the model: the entities standing then and those that appear later. Names,
-patterns, every model and which of several covers a surface follow [ResourceTextures](#resourcetextures-0xb5), apart
-from the textures: a surface draws one texture and one effect. An entity's own effect
+surface that draws a screen draws the effect without its overlay. The client releases overlays after 30 seconds of inactivity.
+
+When `ResourceLooks` enables an effect, it applies to texture `name` and its variants on every existing
+and future entity using that model. Names, patterns, global matches and priority follow the rules for
+[ResourceTextures](#resourcetextures-0xb5). The client selects textures and effects independently.
+Each surface uses one texture and one effect. An entity's own effect
 ([EntityEffects](world.md#entityeffects-0xcd)) takes the place of its model's. An effect a surface cannot draw
 (`scroll` on a skinned mesh) takes no part in the choice for that surface. A slot of an object that its
 [ObjectState](world.md#objectstate-0x8a) material dresses and the merged scenery the game draws far away keep their
 look. A client ignores a pair of a model and a
-texture an effect of a running start draws on already. The start's ResourceRemove gives every surface its look back.
+texture an effect of a running resource draws on already. The resource's ResourceRemove gives every surface its look back.
 
 Example: [`resource_effects.bin`](../fixtures/protocol/resource_effects.bin).
 
@@ -1074,7 +1088,7 @@ value moves on its own: a change by a script moves the values it names from wher
 moves. The server keeps each effect's moves and sends a client the effect's values once its lane has room, the
 longest-waiting change first, so a newer change replaces one that has not left. The packet carries the values as the
 moves have reached them when it leaves, so a client that gets it late draws what the others draw. A new connection gets
-the values of each effect a script changed after the start's [ResourceEffects](#resourceeffects-0xcb).
+the values of each effect a script changed after the resource's [ResourceEffects](#resourceeffects-0xcb).
 
 ```
 [u8  packet_id = 0xCC]
@@ -1097,10 +1111,10 @@ Example: [`effect_values.bin`](../fixtures/protocol/effect_values.bin).
 
 ### ResourceAnimations (0xBB)
 
-The animation blocks of start `generation` of resource `name` ([ADR 0088](../adr/0088-resource-animations.md)). Server →
-Client, reliable event lane, critical. It follows the start's [ResourceImages](#resourceimages-0xba), or the last of the
-start's other parts it has, on the same lane, now and for a new connection, and comes before any
-[AnimationReplacements](world.md#animationreplacements-0xbc) that names one of its blocks. The start's
+The animation blocks for resource `name`, generation `generation` ([ADR 0088](../adr/0088-resource-animations.md)). Server →
+Client, reliable event lane, critical. It follows the resource's [ResourceImages](#resourceimages-0xba), or the last of the
+resource's other parts it has, on the same lane, now and for a new connection, and comes before any
+[AnimationReplacements](world.md#animationreplacements-0xbc) that names one of its blocks. The resource's
 [ResourceRemove](#resourceremove-0x97) withdraws the blocks; the server first stops every animation of their clips on
 players and actors and takes every replacement by one of them off.
 
@@ -1114,21 +1128,22 @@ players and actors and takes every replacement by one of them off.
 ```
 
 Total: 618 bytes. Entry: `[u16 block]` the block number, not 0; `[u16 file]` the index of its
-[animation block file](#animation-block-files) in the start's manifest, below 4096; `[u8 name[32]]` the block's name,
+[animation block file](#animation-block-files) in the resource's manifest, below 4096; `[u8 name[32]]` the block's name,
 `[a-z0-9_-]`, NUL-padded, such that `<resource>.<block>` takes at most 31 bytes. An animation's library names the block
 as `<resource>.<block>` ([ApplyAnimation](player.md#applyanimation-0x2b), [ActorState](world.md#actorstate-0xa8)). The
 decoder rejects a bad name, `count` outside 1..16, a block number 0, a file index of 4096 or more, a bad block name or
-one that makes the library longer than 31 bytes, a number or name twice and a nonzero tail. The running starts hold up
-to 16 blocks and 512 clips together. The server numbers blocks 1..65535 in turn and gives a number again only once the
-numbers have gone round and the block that held it has gone, so a replacement naming a block of a stopped start plays no
-other start's block by it.
+one that makes the library longer than 31 bytes, a number or name twice and a nonzero tail. All running resources together can have up
+to 16 blocks and 512 clips. The server assigns block IDs sequentially from 1 to 65535. It reuses an ID only
+after the counter wraps and the original block is gone. This prevents a stale replacement from selecting
+another resource's animation block.
 
 Example: [`resource_animations.bin`](../fixtures/protocol/resource_animations.bin).
 
 ### ResourceRemove (0x97)
 
-The start `generation` of resource `name` has stopped: its manifest, its screens with their snapshots and cameras, its
-HUD page with its snapshots and an open view of this resource are dropped. Server → Client, reliable event lane, critical, to everyone.
+Server → Client, critical packet on the reliable event lane, sent to every client.
+The resource instance identified by `name` and `generation` has stopped. The client discards the manifest,
+screens, cameras, HUD page and associated snapshots, and closes any open view belonging to that resource.
 
 ```
 [u8  packet_id = 0x97]
@@ -1143,9 +1158,9 @@ Example: [`resource_remove.bin`](../fixtures/protocol/resource_remove.bin).
 
 ### ViewOpen (0x98)
 
-Opens the recipient's view: page `entry` from the client files of start `generation` of resource `name`. One view per
+Opens the recipient's view: page `entry` from the client files for resource `name`, generation `generation`. One view per
 connection; a new one replaces the open one. Server → Client, reliable event lane, critical; allowed in any connection
-state, including PreSpawn. The manifest of that start arrives earlier on the same lane.
+state, including PreSpawn. The manifest of that resource instance arrives earlier on the same lane.
 
 ```
 [u8  packet_id = 0x98]
@@ -1165,7 +1180,7 @@ the manifest, and the browser's output is muted. A resource plays its audio file
 ([AudioStreamPlay](player.md#audiostreamplay-0xa5), [SoundState](player.md#soundstate-0xc0)), under the player's stream
 settings.
 
-With bit 0 of `flags` ([ADR 0123](../adr/0123-resource-hud-pages.md)), `entry` names the start's HUD page from its
+With bit 0 of `flags` ([ADR 0123](../adr/0123-resource-hud-pages.md)), `entry` names the resource's HUD page from its
 [ResourceHud](#resourcehud-0xcf), and the view opens no page of its own: the HUD page the client keeps takes the input
 by `input`, the view's snapshots and actions, and the client answers with [ViewStatus](#viewstatus-0x9b) once that
 page has loaded, at once when it has. The page learns that it has the focus, and starts its revision at 0; snapshots

@@ -1,8 +1,8 @@
 # Events, commands and timers
 
-A resource reacts to the server in three ways: event handlers for what happens in the game, command handlers for what
-players and the operator type, and timers for what is due later. All three run on the server's main loop, one callback
-at a time ([Threading and timing](errors-and-sandbox.md#threading-and-timing)), and are revoked when the resource stops.
+Use event handlers to respond to game events, command handlers to process player and console commands,
+and timers to schedule work. The server runs one callback at a time on its
+[main loop](errors-and-sandbox.md#threading-and-timing) and unregisters all three when the resource stops.
 
 ## Events
 
@@ -16,8 +16,8 @@ dlmp.remove_event_handler(event, element, fn)    -- true | nil, err
 | Argument | Contract |
 |---|---|
 | `event` | A built-in event name, or `"<resource>:<event>"` for an [event between resources](#events-between-resources). The built-in names and the arguments of each event are listed at `dlmp.add_event_handler` in [`dlmp.lua`](../../resources/.types/dlmp.lua). An unknown name returns `nil, err`. |
-| `element` | An `Element`: `dlmp.root`, `dlmp.resource`, `dlmp.resource_root`, or a `dlmp.source` kept from an earlier event. Any other value, a `Player` or `Vehicle` handle included, raises an error. |
-| `fn` | The handler. The same `event`, `element` and `fn` registered twice by one resource returns `nil, err`, and so does removing a handler that is not registered. |
+| `element` | An `Element`: `dlmp.root`, `dlmp.resource`, `dlmp.resource_root`, or a `dlmp.source` kept from an earlier event. Passing any other value, including a `Player` or `Vehicle` handle, raises an error. |
+| `fn` | The handler. Registering the same combination of `event`, `element` and `fn` twice in one resource returns `nil, err`. Removing an unregistered handler also returns `nil, err`. |
 | `opts.propagate` | `true` by default: the handler also fires for events whose source lies below `element` in the [element tree](elements.md#the-element-tree). `false`: only for events sourced at `element` itself. |
 | `opts.priority` | `"high"`, `"normal"` (the default) or `"low"`. Any other string raises an error. |
 
@@ -42,9 +42,10 @@ Every event has a source element; the source decides which handlers hear it.
 | the edited element, or the editing resource's `resource_root` | `entity_select`, `entity_edit`, `edit_end` of an edit session |
 | the raising resource's `resource_root` | [events between resources](#events-between-resources) |
 
-Players hang under the root, created elements under their resource's `dlmp.resource_root`. So `dlmp.root` hears
-everything, `dlmp.resource_root` hears the events of the resource's own elements and its own `resource_start` and
-`resource_stop`, and player events are heard only on `dlmp.root`.
+Players belong directly under `dlmp.root`. Elements created by a resource belong under its
+`dlmp.resource_root`. With propagation enabled, a handler on `dlmp.root` receives matching events from
+the entire tree, including player events. A handler on `dlmp.resource_root` receives matching events
+from that resource's elements, plus its own `resource_start` and `resource_stop`.
 
 ### Matching and order
 
@@ -285,21 +286,21 @@ end)
   connection, not per account.
 - `request:pending()` is the connection while it waits for the login decision and `request:player()` the player after
   it, so the same handler serves the login form and a signed-in player's account settings.
-- Answer with `request:reply(ok, fields)`: up to 8 strings of up to 512 bytes. A reply after the page cancelled, after
-  the time limit or after the connection left returns `nil, err`.
-- `dlmp.hash_password`, `dlmp.verify_password` and `dlmp.verify_legacy_password` call back later. By then the connection may have left and another
-  one may hold its id: change your own state only after `request:reply` succeeded, or check that the state you
-  captured is still the one stored under that id.
+- Call `request:reply(ok, fields)` with up to eight strings of up to 512 bytes each. The call returns
+  `nil, err` if the page canceled the request, the deadline passed or the connection closed.
+- The password functions below run asynchronously. By the time the callback runs, the client may have disconnected
+  and another connection may have the same ID. Before updating your resource's state, check that
+  `request:reply` succeeded or that the ID still refers to the state you captured.
 
-The server gives the resource what it needs to keep logins safe:
+Use these functions to implement sign-in and account recovery.
 
 | Function | Purpose |
 |---|---|
 | `dlmp.hash_password(password, callback)`, `dlmp.verify_password(password, hash, callback)` | Store an Argon2id hash with its own salt, never the password. Both run off the server loop and answer through the callback. |
 | `dlmp.verify_legacy_password(password, legacy, callback)` | Check a password against the hash another server stored, to move its accounts without a password reset: [Move accounts from another server](../guides/storage.md#move-accounts-from-another-server). |
-| `dlmp.totp_secret()`, `dlmp.totp_verify(secret, code, after_step)` | Codes of an authenticator app. Store the returned step and pass it back, and each code works once. |
-| `dlmp.seal(text)`, `dlmp.unseal(sealed)` | Encrypt what the storage holds, such as an authenticator secret, with a key that stays in `server_secrets.key`. |
-| `dlmp.random_token(bytes)` | Recovery codes and other values nobody may guess. Delete a recovery code when it is used. |
+| `dlmp.totp_secret()`, `dlmp.totp_verify(secret, code, after_step)` | Set up and verify authenticator app codes. Save the last accepted step and pass it as `after_step` to prevent reuse. |
+| `dlmp.seal(text)`, `dlmp.unseal(sealed)` | Encrypt and decrypt stored values, such as authenticator secrets, using the key in `server_secrets.key`. |
+| `dlmp.random_token(bytes)` | Generate unpredictable values such as recovery codes. Delete a recovery code when it is used. |
 
 Never print a request's fields, and never keep a password in a variable longer than the handler needs it. The shipped
 `sandbox` resource has a complete example in `passlogin.lua`: registration, login, an authenticator app as a second

@@ -1,9 +1,8 @@
 # Catalogs
 
-Many functions take a vehicle, a character, a weapon or a movement by its id or name. These pages show what each one
-looks like:
+Use these catalogs to find the IDs and names to pass to Lua functions.
 
-| Page | Ids for |
+| Catalog | API parameter |
 |---|---|
 | [Vehicles](vehicles.md) | `model` of [`dlmp.create_vehicle`](../../resources/.types/dlmp.lua#dlmp.create_vehicle) |
 | [Skins](skins.md) | `model` of [`Player:set_skin`](../../resources/.types/dlmp.lua#Player:set_skin) |
@@ -15,5 +14,5 @@ looks like:
 | [Surfaces](surfaces.md) | `surfaces` of [`[models.<name>]`](../scripting/resources.md#models): what a collision is made of |
 | [Textures](textures.md) | `texture` of [`[textures]`](../scripting/resources.md#retexturing-the-games-models) and of `set_texture`, by model, with each texture's size |
 
-Every picture is rendered in the game itself, one model at a time. Click an entry to copy its id, or the block and
-name of an animation. The sounds, the clothing and the surfaces are listed as tables, the textures as a list to filter.
+The previews show models and animations captured in the game. Click a preview to copy the ID or the animation block
+and name. You can also browse tables of sounds, clothing and surfaces or filter the texture list by model.

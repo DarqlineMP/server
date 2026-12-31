@@ -13,19 +13,19 @@ spawning, pickups and scoring work in a ported resource.
 
 ## What is different
 
-**Server-side Lua only.** A game mode is a set of [resources](../scripting/resources.md) that run on the server; there
-are no client-side scripts. Built-in dialogs, menus and HUD widgets cover most interface needs. For anything else, use a
-[view](../scripting/resources.md#client-files-and-views): an HTML page from your resource that the client displays and
-that communicates with your server code.
+**Server-side Lua.** A game mode consists of [resources](../scripting/resources.md) that run on the server.
+Use built-in dialogs, menus and HUD widgets for common interfaces. For custom interfaces, create a
+[view](../scripting/resources.md#client-files-and-views). The client displays an HTML page from your resource
+and exchanges messages with your server code.
 
-**The server is authoritative.** The server holds the state of health, armor, weapons, money, vehicles and the world.
-Clients report what their player does and the server decides what to accept; damage is confirmed by the player who
-takes it. Setters change the server's state and clients follow it, so the values you read back are the server's own.
+**Server authority.** The server tracks health, armor, weapons, money, vehicles and the world.
+It validates client reports and decides which changes to accept. The client of the player who was hit
+confirms the hit. Your Lua code reads the server's values.
 
-**Handles instead of ids.** Functions take and return handles: you write `player:set_health(50)` rather than passing a
-player id. Ids are still available (`player:id()`) for table keys and for data you pass between resources. A `Player`
-handle, however, belongs to one connection: after the player disconnects, `id()` still returns the old id, and calls
-that need a connected player return `nil, err`, even if another player now has that id.
+**Handles and IDs.** Call methods directly on a handle, as in `player:set_health(50)`. Use `player:id()`
+for table keys or to exchange IDs between resources. A `Player` handle refers to a single connection.
+After disconnect, `id()` still returns the original ID. Methods that require a connected player return
+`nil, err` even if the server has reassigned that ID.
 
 **Ownership.** Everything a resource creates (vehicles, pickups, objects, labels, timers, dialogs) belongs to it and is
 removed when the resource stops. A reload starts from a clean state, with nothing to clean up by hand.
@@ -38,17 +38,16 @@ raises an error. See [Errors and the sandbox](../scripting/errors-and-sandbox.md
 by returning `false`. Player commands and console commands are registered separately. See
 [Events, commands and timers](../scripting/events.md).
 
-**World clock and weather.** The server keeps one time of day for every player. It stands still at 12:00 until a
-resource changes it: [`dlmp.freeze_clock`](../../resources/.types/dlmp.lua#dlmp.freeze_clock) holds another time,
+**World clock and weather.** All players share a world clock. By default, the time stays at noon. [`dlmp.freeze_clock`](../../resources/.types/dlmp.lua#dlmp.freeze_clock) freezes the clock at a specified time,
 [`dlmp.run_clock`](../../resources/.types/dlmp.lua#dlmp.run_clock) runs the clock at a chosen pace, and
 [`dlmp.realtime_clock`](../../resources/.types/dlmp.lua#dlmp.realtime_clock) follows the server's calendar.
 [`dlmp.set_world_weather`](../../resources/.types/dlmp.lua#dlmp.set_world_weather) sets the weather for everyone,
-players who join later included. `player:set_time` and `player:set_weather` give one player its own time and weather,
-which the world's changes leave alone until `player:reset_time` and `player:reset_weather`.
+including players who join later. Use `player:set_time` and `player:set_weather` to override these settings
+for one player. The overrides remain in effect until you call `player:reset_time` and `player:reset_weather`,
+respectively.
 
-**Built-in storage.** A resource declares its schema and queries it through `dlmp.db`, with no database plugin; the
-server keeps the data in SQLite files, PostgreSQL, MySQL or MariaDB.
-See [Storing data](../guides/storage.md).
+**Built-in storage.** Each resource declares its schema and runs queries through `dlmp.db`.
+The server supports SQLite, PostgreSQL, MySQL and MariaDB. See [Storing data](../guides/storage.md).
 
 ## How to port
 
@@ -69,8 +68,8 @@ dlmp.add_event_handler("resource_start", dlmp.resource_root, function()
 end)
 ```
 
-6. Bring the models: [import](model-import.md) each DFF with its TXD and COL files into a resource of your game mode.
+6. [Import your models](model-import.md). Add each DFF with its TXD and COL files into a resource of your game mode.
    The import adds it to the resource's `resource.toml`; with `--replaces` it stands in for a game model for every
    player.
-7. Bring the accounts: copy them with their password hashes into your resource's storage. Players keep their
-   passwords, and each account moves to a new hash at its first sign-in: [Move accounts from another server](../guides/storage.md#move-accounts-from-another-server).
+7. [Migrate accounts](../guides/storage.md#move-accounts-from-another-server) and supported password hashes into your resource's storage. Players keep their
+   passwords. The resource can update each hash when the player first signs in.

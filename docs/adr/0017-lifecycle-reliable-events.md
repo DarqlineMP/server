@@ -1,4 +1,4 @@
-# Death and respawn: server-owned life state plus reliable lifecycle events
+# Server-managed death and respawn with reliable events
 
 Status: Accepted (2026-06-25); revised 2026-12-19: the frame carries `alive` only, and the server keeps the life
 generation ([ADR 0117](0117-lean-frames.md)); no teleport reaches a player from its death until its respawn is
@@ -54,7 +54,7 @@ respawn rule. A death, on the other hand, is first seen by the victim's own game
   request is idempotent, repeating it is safe, and the server decides the moment anyway. The client starts only once
   the server has acked its `DeathReport`. The server therefore has the report of a death before it grants the respawn
   that ends it, so a report that arrives while that grant is unconfirmed can only come from the new life.
-- The server grants it when its policy allows: the gamemode's per-death decision or the core defaults
+- The server grants it when its policy allows: the game mode's per-death decision or the core defaults
   ([ADR 0020](0020-gamemode-respawn-policy-decision.md), [ADR 0012](0012-server-owned-spawn-policy.md)). The grant
   starts a new generation, resets combat correlation so a shot or credit of the previous life cannot carry over, and
   sends [RespawnPlayer](../protocol/player.md#respawnplayer-0x0d) with the point to the respawning player. Until its
@@ -90,7 +90,7 @@ respawn rule. A death, on the other hand, is first seen by the victim's own game
   happened, and the server owns both.
 - Lifecycle edges and chat share one ordered reliable stream per connection; there is still a single stream, not one
   per event type.
-- The death commit and the respawn grant are the natural points for gamemode events; `player_death` and `player_spawn`
+- The death commit and the respawn grant are the natural points for game mode events; `player_death` and `player_spawn`
   are raised there.
 - The life generation is not on the frame ([ADR 0117](0117-lean-frames.md)): the edges are events, and no receiver
   needs it there.

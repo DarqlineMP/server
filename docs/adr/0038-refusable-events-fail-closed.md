@@ -1,13 +1,13 @@
-# Refusable events fail closed; chat is one of them
+# Cancelable events fail closed on handler errors
 
 Status: Accepted (2026-10-28); revised 2026-12-30: the shop events and `player_use_entrance` are refusable
 
 ## Context
 
-Some events let the gamemode refuse a player's action: a handler returns `false` and the action does not happen. If an
-error or a timeout in a handler counted as "not refused", a bug in a mode that forbids, for example, entering team
-vehicles would silently lift the ban. The same contract decides what happens to an ordinary chat line, which a
-resource may filter, answer or replace, and which must not escape a filter that crashed.
+An event handler can block a player's action by returning `false`. A handler that crashes or times out
+must also block the action. Otherwise, a bug could let players enter restricted team vehicles or send
+messages that bypass a chat filter. The same rule applies when a resource replaces a chat message
+or responds to it directly.
 
 Events reach resources through the server's event stream ([ADR 0048](0048-game-event-stream.md)); the reliable event
 lane ([ADR 0007](0007-reliable-event-lane.md)) carries chat in both directions.

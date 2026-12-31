@@ -13,8 +13,9 @@ both:
 player:apply_animation({ lib = "DANCING", name = "DAN_LOOP_A", looped = true })
 ```
 
-The themes below show a selection, each picture one cycle of the animation, at most its first four seconds.
-[All animations](#all-animations) lists every name by block; the underlined ones have a picture.
+Browse selected animations by category below. Each preview shows one cycle or the first four seconds,
+whichever is shorter. [All animations](#all-animations) lists every animation by block.
+Underlined names have previews.
 
 ## Dancing
 

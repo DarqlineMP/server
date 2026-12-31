@@ -1,20 +1,19 @@
-# The server keeps each life's health; the victim confirms the hit
+# Server health tracking and client hit confirmation
 
 Status: Accepted (2026-11-04); revised 2026-12-19: the server credits no damage of a class the player is protected from.
 
 ## Context
 
-Every client computes the damage to its own player, and the server has no collision world: only the victim's client
-sees a wall between the shooter and itself, and only the clients' physics know the point and force of an explosion, a
-fire, a ram or a fall. If the victim's client were also the authority of its health and death:
+Each client simulates damage to its own player. The server lacks the collision geometry needed to check
+whether a wall blocked a shot or determine the force of an explosion, collision or fall. Relying on clients
+to determine health and death as well would create three problems.
 
-- a client that keeps its own health up (a ready-made "infinite health" trainer) stays alive for everyone until the
-  gamemode notices and kicks it;
-- a client that takes 15 % less damage passes under the `god_mode` suspicion detector, whose threshold is a felt loss
-  below 10 % of the claimed one;
-- a gamemode's health command races with damage already in flight. A fixed time window around each command does not
-  hold that race: in a measurement at 200 ms round-trip time, 19 of 80 `set_health` commands crossed a damage report
-  created before the client applied them.
+- A client that restores its own health could keep the player alive until the game mode detects the problem.
+- The `god_mode` detector flags a loss below 10% of the reported damage. A client that reduces damage by 15%
+  would stay above that threshold.
+- A server command can overlap with a damage report still in transit. At a round-trip time of 200 ms,
+  19 of 80 `set_health` commands overlapped with reports sent before the client applied the command.
+  A fixed time window around each command cannot reliably resolve this race.
 
 This ADR builds on the events and attribution of [ADR 0029](0029-damage-event-and-death-attribution.md), the causes of
 [ADR 0033](0033-area-damage-cause-correlation.md) and [ADR 0034](0034-vehicle-kill-attribution.md), friendly fire of
@@ -26,17 +25,18 @@ This ADR builds on the events and attribution of [ADR 0029](0029-damage-event-an
 
 ## Decision
 
-**A hybrid.** The server owns the amount of health and armor and the death; the victim confirms that a hit happened;
-damage from the environment stays the victim's observation.
+The server tracks health and armor and decides when a player dies. The victim's client confirms hits
+and reports environmental damage.
 
 ### The ledger
 
-The server's health and armor of each player's life (`src/vitals.rs`) are canonical: Lua reads them, the relay sends
-them to others as the player's health, and the detectors judge by them. A life starts at 100 health and 0 armor from the
-spawn or respawn grant. Only the server's commands raise the ledger (spawn, set, add). The owner's frames and accepted
-damage reports only lower it. A frame value above the ledger is cut and raises the `god_mode` flag (up to 1.0 above is
-tolerated: the game rounds health), except for a frame taken before a report the server credited less than 1 s ago: an
-honest frame showing the health from before the hit still arrives after the report.
+The server keeps a separate health and armor ledger for each life (`src/vitals.rs`). Lua, other players and
+the server's detectors all use those values. Players spawn and respawn with 100 health and no armor.
+Only server commands can increase these values. Client frames and accepted damage reports can only reduce them.
+
+If a frame reports a higher value, the server caps it at the ledger value. The `god_mode` check tolerates
+a difference of up to 1.0 to allow for rounding. A frame that predates the latest damage report
+does not trigger this check if the server processed the report less than one second ago.
 
 ### Gamemode health commands
 
@@ -48,7 +48,7 @@ honest frame showing the health from before the hit still arrives after the repo
 - `player:add_health(amount, max)` / `add_armor(amount, max)` add to the current value up to `max` and never lower it
   ([`GiveHealth` / `GiveArmor`](../protocol/combat.md#givehealth-0x17--givearmor-0x18)); `amount` and `max` must be
   finite, above 0 and at most 200. The add keeps "never lower", the set does not: an add is a reward and must not erase
-  fresh damage in a race, a set is the gamemode's explicit intent to make the value exactly so. The two intents stay two
+  fresh damage in a race, a set is the game mode's explicit intent to make the value exactly so. The two intents stay two
   verbs.
 - The commands are available only in a life the server counts: after the first frame of the life, while the player is
   alive and not counted dead. Otherwise they are refused (`PlayerNotAlive`). A client drops a set or an add that arrives
@@ -117,7 +117,7 @@ game's own damage, or it would correct an honest player.
 
 ### Damage multipliers
 
-The gamemode sets a damage multiplier per class (`dlmp.set_damage_multiplier`,
+The game mode sets a damage multiplier per class (`dlmp.set_damage_multiplier`,
 [`DamageMultipliers`](../protocol/combat.md#damagemultipliers-0xa0)) for damage that `WeaponProperties` does not cover:
 melee, fire, spray, extinguisher, explosion and the Predator's guns.
 
@@ -169,12 +169,12 @@ checked without a collision world.
 | Vehicle guns (`VehicleShot`) | the volley, model, rate, ray correlation; the floor | that it hit, body part, loss | the same | floor |
 | Melee, gun butt | attacker alive, weapon, ≤ 6 m, rate; the floor of the weakest blow | that it hit, body part, loss | a skipped hit | floor |
 | Stealth kill | the whole decision | the pose | — | death by the server |
-| Projectiles, satchels, gamemode explosions, Rhino cannon | cause, window, radius, scope | that it hit, amount | the amount (the point and the obstacles are in the clients' physics) | observation |
+| Projectiles, satchels, game mode explosions, Rhino cannon | cause, window, radius, scope | that it hit, amount | the amount (the point and the obstacles are in the clients' physics) | observation |
 | Fire, spray, extinguisher | cause and window | that it hit, amount, summed per 250 ms | the amount | observation |
 | Ramming, running over, rotor blades | driver, distance, vehicle motion | that it hit, amount | the amount | observation |
 | Explosion of a vehicle with occupants | the accepted `VehicleExplode` | — | — | death by the server |
 | Falls, drowning, unowned fire and explosions | cause in the list, rate | everything | skipping it (no falls, no drowning) only benefits the victim itself | observation |
-| Gamemode commands (`set_*`, `add_*`, `create_explosion`, `create_fire`) | value and revision; creator of the cause | — | — | canonical |
+| Game mode commands (`set_*`, `add_*`, `create_explosion`, `create_fire`) | value and revision; creator of the cause | — | — | canonical |
 | Healing by the game itself, without the server (if any) | — | — | — | the raise is cut and flagged |
 | Friendly fire | the damage group | — | — | refused on both clients and on the server |
 | Damage protection ([ADR 0133](0133-damage-protection-of-players.md)) | the protected classes | — | — | refused on both clients and on the server |
@@ -199,7 +199,7 @@ checked without a collision world.
 | A report created before a health command arrives after it | attribution only (see the revision) |
 | A duplicate | rejected by the report number and the shot credit |
 | Mutual kill | both shots were relayed before either death, so both die; after a death the server committed, the dead player's shots are refused |
-| Reconnection | a new life from the start; carrying health across sessions is gamemode policy, through storage ([ADR 0054](0054-resource-storage.md)) and `set_health` |
+| Reconnection | a new life from the start; carrying health across sessions is game mode policy, through storage ([ADR 0054](0054-resource-storage.md)) and `set_health` |
 | Rewind | unchanged; the floor uses the weapon properties revision of the shot |
 
 ## Consequences
@@ -214,7 +214,7 @@ checked without a collision world.
 ## Alternatives considered
 
 - **Keep health victim-authoritative.** The infinite-health trainer and reduced damage stay working for everyone; the
-  gamemode learns of them only from a suspicion flag.
+  game mode learns of them only from a suspicion flag.
 - **Fully server-side health with corrections.** The server cannot compute the amount of an explosion, a fire, a ram or
   a fall without physics and collisions: honest players would get corrections.
 - **The hit decided by the shooter's word.** A cheating shooter hits through walls (see ADR 0041). The same holds for
@@ -224,4 +224,4 @@ checked without a collision world.
 - **An absolute damage value per class instead of a multiplier.** Breaks the explosion falloff and the rhythm of fire.
 - **A time window instead of acknowledgements for a multiplier change.** A critical event behind a lost packet waits for
   delivery until the link breaks (15 s), and a floor at the new multiplier would deduct damage the victim never saw.
-- **A per-command `max` for absolute sets.** No gamemode needs a ceiling above 200 yet.
+- **A per-command `max` for absolute sets.** No game mode needs a ceiling above 200 yet.

@@ -1,4 +1,4 @@
-# Resources put effects and images on surfaces by texture name and pattern
+# Applying effects and images by texture name or pattern
 
 Status: Accepted (2026-12-06); revised 2026-12-11: variants and screens under patterns, patterns on one entity,
 and an overlay fixed by its declaration. Extends [ADR 0082](0082-retexturing-game-models.md) and
@@ -41,7 +41,7 @@ client finds those materials by walking the loaded map, which takes too long for
     costs a frame's share for each, so a script does not change it.
 
   The client draws each effect with one material of the game, so a set of properties that no single material of the
-  game draws, such as `scroll` with `glow`, refuses the start of the resource. The exact combinations and ranges are in
+  game draws, such as `scroll` with `glow`, prevents the resource from starting. The exact combinations and ranges are in
   the scripting reference.
 - **Effects on game models.** An effect names its surfaces like an image of [ADR 0082](0082-retexturing-game-models.md):
   `model` and `texture` in the effect's declaration. Without `model`, the effect applies to every model of the game and

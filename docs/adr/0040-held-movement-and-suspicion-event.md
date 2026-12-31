@@ -1,4 +1,4 @@
-# The server holds movement to plausible limits; the game mode decides on suspicion
+# Server movement limits and game mode responses to suspicious activity
 
 Status: Accepted (2026-11-02); revised 2026-12-30: a derailed train is held to its coast.
 

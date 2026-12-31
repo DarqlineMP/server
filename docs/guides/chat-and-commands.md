@@ -20,12 +20,12 @@ broadcasts the line to everyone. The demo limits chat to the sender's virtual wo
 ## Nearby chat
 
 The bundled [`local_chat`](../../resources/local_chat/server.lua) resource limits chat to the players near the speaker
-and shows each line as a bubble over the speaker. Start it next to a game mode that does not handle `player_chat`
-itself, such as `hello`: `resource start local_chat` on the console, or add it to `[resources] startup` in
-`server.toml`. Stopping it puts the default broadcast back and takes its bubbles down.
+and shows each line as a bubble over the speaker. Use it with a game mode that leaves `player_chat`
+unhandled, such as `hello`. Run `resource start local_chat` in the console or add `"local_chat"` to the
+`startup` list under `[resources]` in `server.toml`. Stopping the resource restores global chat and clears its bubbles.
 
-A line carries 40 meters by default, as far as voice chat does. The resource reads the distance from its `say_distance`
-[setting](../scripting/resources.md#settings), and the whisper and shout distances derive from it:
+The default chat range is 40 meters. The [`say_distance` setting](../scripting/resources.md#settings)
+controls this range. The resource uses it to calculate the ranges for whispers and shouts.
 
 <<< @/../resources/local_chat/server.lua#distances
 
@@ -36,13 +36,15 @@ To change it, set the value in `server.toml` (1 to 50 meters) and run `resource 
 say_distance = 30
 ```
 
-The `player_chat` handler sends the line to the players that
-[`dlmp.players_near`](../../resources/.types/dlmp.lua#dlmp.players_near) finds within that distance of the speaker, and
-returns `false`, so the server does not broadcast it as well. The speaker passed as the scope keeps the line in its
-virtual world and interior; only spawned players count, the speaker included, so a player before its first spawn is told
-to use `/o`. [`Player:set_chat_bubble`](../../resources/.types/dlmp.lua#Player:set_chat_bubble) takes the same distance.
-The line goes to the players within it when it is sent, while each client measures the bubble's distance from its camera
-and hides it behind walls, so near the edge one may show without the other:
+The `player_chat` handler calls [`dlmp.players_near`](../../resources/.types/dlmp.lua#dlmp.players_near)
+with the speaker as the scope. It sends the message to nearby players in the same virtual world and interior,
+then returns `false` to suppress the default broadcast. Only players who have spawned can participate,
+including the speaker. Before their first spawn, players get a prompt to use `/o`.
+
+[`Player:set_chat_bubble`](../../resources/.types/dlmp.lua#Player:set_chat_bubble) uses the same range.
+The server checks player positions when sending the message. Each client checks the distance from its camera
+to the bubble and hides bubbles behind walls. Near the edge of the range, a player may see the message
+without the bubble or vice versa.
 
 <<< @/../resources/local_chat/server.lua#speak
 
@@ -50,8 +52,8 @@ and hides it behind walls, so near the edge one may show without the other:
 
 <<< @/../resources/local_chat/server.lua#commands
 
-Handlers and commands go away with the resource, but a bubble it set stays until it expires, so the resource takes its
-unexpired bubbles down when it stops:
+The server removes handlers and commands automatically when the resource stops. Chat bubbles normally
+remain until they expire, so `local_chat` clears any remaining bubbles on shutdown.
 
 <<< @/../resources/local_chat/server.lua#cleanup
 
@@ -74,10 +76,10 @@ use, and reply with a usage line when one is invalid:
 The handler returns `true` in every branch, so the demo handles `/city` whatever arguments follow it.
 
 An argument that names a player, as in `/spec 3` or `/spec bob`, goes to
-[`dlmp.find_player`](../../resources/.types/dlmp.lua#dlmp.find_player). Digits are an id; any other text is a name,
-whole or the part of exactly one name, without case. Arguments are split at spaces, so a name with spaces is typed with
-`_` in place of each space: `/spec john_doe`. When the argument is missing or names nobody or several players, the second
-return value says so and is ready to show:
+[`dlmp.find_player`](../../resources/.types/dlmp.lua#dlmp.find_player). A numeric argument selects a player by ID.
+Otherwise, the function looks for an exact name or a unique partial match, ignoring case.
+Replace spaces in names with underscores, as in `/spec john_doe`. If the argument is missing or the search
+matches zero or multiple players, the second return value contains a message you can display to the caller.
 
 ```lua
 dlmp.add_command_handler("spec", function(player, who)

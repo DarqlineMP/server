@@ -1,9 +1,9 @@
 # Combat
 
-Shots, projectiles, satchels, stealth kills, damage reports, the server's health ledger, the weapon inventory commands
-and the gamemode's area effects (explosions, fire). Damage is victim-confirmed: every client computes the hits on its own
-player and reports them; the server validates each report against an accepted cause, keeps the health ledger and commits
-deaths.
+The client of the player who takes damage checks for hits and reports them. The server validates each report
+against an accepted cause, tracks health and armor, and determines when the player dies.
+This page covers shots, projectiles, satchels, stealth kills, damage reports, weapon inventory commands
+and area effects such as explosions and fires.
 
 ## Damage model
 
@@ -405,10 +405,11 @@ accepted attempt per 2.5 s) and the victim is not already doomed by another conf
 victim for up to 14 s or until its death). A refusal is logged with the exact rule and **changes nothing**; the reliable
 event is acknowledged all the same.
 
-A request that passes spends the attacker's cadence and goes to the refusable `player_stealth_kill(player, victim)`
-([ADR 0038](../adr/0038-refusable-events-fail-closed.md)): on a refusal nobody plays anything and the victim is not
-reserved. After the handlers the server checks the rules again (except the cadence): a handler may have changed the
-world, the weapon, or kicked a player.
+A valid request counts toward the attacker's rate limit and triggers the cancelable
+`player_stealth_kill(player, victim)` event ([ADR 0038](../adr/0038-refusable-events-fail-closed.md)).
+If a handler cancels the event, neither player starts the animation and the server does not reserve the victim.
+Otherwise, the server repeats all checks except the rate limit because a handler may have changed the world
+or weapon or disconnected a player.
 
 On acceptance the server stamps the victim's last damage `{killer = attacker, weapon = 4, body_part = 9}`, so the death
 that follows gives the gamemode the right attribution through the usual `player_death`, with no extra field on the wire.
@@ -596,9 +597,9 @@ Client → Server, on the [reliable event lane](README.md#reliable-event-lane) (
 [...]                     // the DamageReport fields after packet_id, in the same order
 ```
 
-Total: 52 bytes. A report after which the victim has `hp_after <= 0`: the same `DamageReport`, but on the reliable lane
-and queued before the `DeathReport` of this death, so the server credits it before committing the death and a lost
-datagram cannot give the death to a previous attacker or to nobody. The server acknowledges the stream (`ServerAck`),
+Total: 52 bytes. This is a reliable `DamageReport` for a hit that leaves the victim with `hp_after <= 0`.
+The client queues it before the corresponding `DeathReport` so the server processes the fatal hit first.
+This preserves kill attribution if a datagram is lost. The server acknowledges the stream (`ServerAck`),
 discards a report with `hp_after > 0` and otherwise handles it as a `DamageReport`.
 
 Example: [`lethal_damage_report.bin`](../fixtures/protocol/lethal_damage_report.bin).
@@ -918,7 +919,7 @@ its state on the projectile: its velocity is `velocity`, and a rocket's orientat
 orientation). From then on each copy flies, bounces, homes and blows up on its own, so its damage to players and vehicles
 and the fire it starts are computed locally and victim-confirmed. With a `creator`, the recipient makes that player the
 creator: the creator's own client its own player, everyone else the creator's remote player of the same generation;
-without such a remote player the projectile has no creator, and its blast hurts as nobody's. With a `target`, a
+if the remote player is missing, the projectile and its blast have no attributed creator. With a `target`, a
 heat-seeking rocket homes on the recipient's copy of that vehicle of the same life (otherwise it flies straight).
 
 ```

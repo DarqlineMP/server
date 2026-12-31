@@ -1,4 +1,4 @@
-# The player character wears clothing items by body slot, from the game's catalog and from resources
+# Clothing slots for built-in and custom items
 
 Status: Accepted (2026-12-03); implemented the same day, with the catalog of 327 game items
 
@@ -17,7 +17,7 @@ skeleton, of another game skin or built from a resource's file the way a ped mod
 follows the character's animation with its own materials when the client puts it on a body slot, so resources can add
 items of their own.
 
-Gamemodes need two things from this: a dressed character by default, and control over what each player and actor wears,
+Game modes need two things from this: a dressed character by default, and control over what each player and actor wears,
 so they can build clothing shops, saved outfits, uniforms and rewards.
 
 ## Decision
@@ -59,7 +59,7 @@ so they can build clothing shops, saved outfits, uniforms and rewards.
 - **Returning the game item a resource item covered when the resource stops.** It would keep a second item per slot on
   the server for a case that only arises when a resource stops mid-session. The slot's default is predictable and
   matches what `remove_clothes` does.
-- **Resetting the outfit when the skin changes.** Gamemodes that switch players to a uniform skin for a round and back
+- **Resetting the outfit when the skin changes.** Game modes that switch players to a uniform skin for a round and back
   would have to store and restore every outfit themselves.
 - **Clothing as a property of the skin.** Only skin 0 is built from parts; every other skin, including resource ped
   models, has one fixed mesh and its variations.
@@ -67,7 +67,7 @@ so they can build clothing shops, saved outfits, uniforms and rewards.
 ## Consequences
 
 - A player on skin 0 is dressed for everyone from the moment it appears.
-- Clothing shops, wardrobes and saved outfits are gamemode code on top of three calls; storing an outfit is storing a
+- Clothing shops, wardrobes and saved outfits are game mode code on top of three calls; storing an outfit is storing a
   table of names.
 - The body shape the game derives from fat and muscle is not part of an outfit; every skin-0 player has the default
   build.

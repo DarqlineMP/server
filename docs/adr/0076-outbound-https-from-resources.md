@@ -1,4 +1,4 @@
-# Resources make HTTPS requests to public addresses
+# Asynchronous HTTPS requests to public addresses
 
 Status: Accepted (2026-11-30)
 

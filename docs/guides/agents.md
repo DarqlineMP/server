@@ -1,14 +1,14 @@
 # Developing with a coding agent
 
-`darqlinemp-server mcp` runs a developer server for a coding agent such as Claude Code, Codex or Cursor. The agent
-talks to it over the [Model Context Protocol](https://modelcontextprotocol.io) (MCP). It can start and reload
-resources, read the server log with each Lua error's file and line, run a resource's
-[headless tests](testing.md) and check its maps, all without the game. You can join the same server with the game to
-see the result.
+Run `darqlinemp-server mcp` to connect a coding agent such as Claude Code, Codex or Cursor
+to a development server over the [Model Context Protocol](https://modelcontextprotocol.io) (MCP).
+The agent can start and reload resources, inspect log entries with Lua filenames and line numbers,
+run [headless tests](testing.md) and check maps without launching the game.
+You can join the same server to try the changes in the game.
 
 ## Connect the agent
 
-The server folder, the one that holds `resources/` and `server.toml`, must be the server's working directory. Add the
+Set the working directory to the folder containing `resources/` and `server.toml`. Add the
 server to the agent's MCP configuration as a command that runs over standard input and output. For Claude Code,
 started in the server folder:
 
@@ -44,11 +44,11 @@ developer server takes no players from other computers: to play a mode with othe
 | Tool | Does |
 |---|---|
 | `status` | The server's name, ports, players and running resources. |
-| `resource` | `list` the installed resources, or `start`, `stop` or `reload` one. A start or reload answers once the resource runs, or with the error that stopped it, with a Lua error's file and line. |
+| `resource` | `list` the installed resources, or `start`, `stop` or `reload` one. A start or reload returns when the resource starts or reports an error. Lua errors include the filename and line number. |
 | `console` | Runs one [console](../server/README.md#console) line, such as `players` or a resource's console command, and returns the answer. |
-| `logs` | The log after a line number, ending with the number of the last line, so the next call reads only what is new. `script_errors` shows only the errors that escaped resources' handlers, timers and commands; each line that names a script ends with its file and line. |
+| `logs` | Returns log entries after the specified line number. Pass the last line number from the response to the next call to fetch only new entries. `script_errors` shows only the errors that escaped resources' handlers, timers and commands; each line that names a script ends with its file and line. |
 | `run_tests` | Runs a resource's `tests/*.lua` and returns the [report](testing.md#when-a-test-fails). |
-| `check_map` | Checks a resource's maps as `dlmp.load_map` would and resolves the ids they name: scenario rules and resource models. |
+| `check_map` | Validates maps using the same checks as `dlmp.load_map` and resolves references to scenario rules and resource models. |
 
 The same checks run without an agent: `darqlinemp-server test <resource> [filter]` and
 `darqlinemp-server check-map <resource> [map]`, in the server folder.

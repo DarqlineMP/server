@@ -1,17 +1,17 @@
-# A vehicle may have its own gravity, a vector
+# Custom gravity vectors for individual vehicles
 
 Status: Accepted (2026-12-31)
 
 ## Context
 
-Game modes let players drive where the game's gravity does not: up a wall, across a ceiling, around the inside of a
-tube. MTA has `setVehicleGravity` for this. The world gravity of [ADR 0093](0093-world-gravity-by-world-scope.md) cannot
-do it: it only pulls down or up, and it is the same for everything in a virtual world, while two cars in one tube need
-different directions at the same moment.
+A stunt course may take vehicles up walls, across ceilings or around the inside of a tube.
+MTA provides `setVehicleGravity` for these cases. [World gravity](0093-world-gravity-by-world-scope.md)
+acts vertically and applies to an entire virtual world. Two cars on opposite sides of a tube need
+gravity to pull in different directions at the same time.
 
-As with the world's gravity, the client of the driver, or of the syncer when nobody drives, steps the vehicle, and every
-other client moves its copy between frames with its own physics. The chase camera of the game also assumes that down is
-the world's down, so without help it would show a car on a wall from the side.
+The driver's client or the assigned syncer simulates the vehicle. Other clients simulate their own
+copies between updates. The chase camera also needs to follow the vehicle's gravity. Otherwise, a car
+driving along a wall appears sideways.
 
 Wire details are on the [vehicles](../protocol/vehicles.md#vehiclegravity-0xe1) page.
 

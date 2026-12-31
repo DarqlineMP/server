@@ -1,10 +1,10 @@
-# Resources set the sea level per world scope
+# Independent sea levels for each world
 
 Status: Accepted (2026-11-29)
 
 ## Context
 
-Gamemodes flood the city or drain the bay: a rising tide that drives players to the rooftops, a race across a dry
+Game modes flood the city or drain the bay: a rising tide that drives players to the rooftops, a race across a dry
 seabed. Water in the game is one table of heights that every client loads from the game's files. Both the water a
 player sees and the water the game simulates read it every frame: where a body swims, drowns or floats, and where a
 boat stays up. Moving those heights on one client and not on another would put two players of the same world in

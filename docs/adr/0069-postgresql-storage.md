@@ -1,4 +1,4 @@
-# Resource storage on PostgreSQL: a schema and two roles per resource, made by the server
+# A PostgreSQL schema and two roles per resource
 
 Status: Accepted (2026-11-28); clarified 2026-12-01: `dlmp.db.backend` also names MySQL and MariaDB
 ([ADR 0070](0070-mysql-mariadb-storage.md))
@@ -25,12 +25,13 @@ privileges. Its connection is a network link that can break while a write commit
 
   Its password comes from `server.toml` or an environment variable and never reaches Lua or the log. The server
   revokes `CREATE` and `TEMPORARY` on that database and `CREATE` on its schemas from `PUBLIC`, so a resource role
-  cannot keep a table outside its schema; a schema it cannot close, because another role owns it, refuses the start.
+  cannot create tables outside its schema. If another role owns a schema and the server cannot revoke
+  access, startup fails.
 - **A schema and two roles per resource.** For resource `gangs`, served by role `darqlinemp`, the server makes the
   schema `gangs`, the role `darqlinemp.gangs.owner`, which owns the schema and runs the migrations, and the role
   `darqlinemp.gangs`, which runs the resource's requests. A resource name has no dot, so no two resources share a role
   name. The server marks the roles it makes with a comment and does not take over a role of that name without the
-  mark. A name over 63 bytes refuses the start, and so does a resource whose name starts with `pg_`, which PostgreSQL
+  mark. Startup fails if a name exceeds 63 bytes or a resource name starts with `pg_`, a prefix PostgreSQL
   reserves for its own schemas. The request role may
   only use the schema and select, insert, update and delete rows of its tables and use its sequences; it cannot change
   the schema, make temporary tables, or reach another resource's schema. The server sets both roles' `search_path` to

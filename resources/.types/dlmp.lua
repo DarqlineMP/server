@@ -11,19 +11,19 @@
 -- Opaque handles
 ---------------------------------------------------------------------------
 
----A node in the element/event-ownership tree (root, resource, resource_root,
----or the player/vehicle/pickup that sourced an event). Separate handles to the same
----element compare equal, so `source == dlmp.resource_root` works. `tostring` of a handle returns its kind and id
----(`"vehicle:5"`), a key that distinguishes an object from a vehicle with the same id.
+---A node in the element tree, such as the root, a resource, its resource root or the source of an event.
+---Handles to the same element compare equal, so `source == dlmp.resource_root` works. Applying `tostring`
+---to a handle returns its type and ID, such as `"vehicle:5"`, distinguishing elements of different types
+---even when their numeric IDs match.
 ---@class Element
 
----A connection awaiting the auth resource's decision. Only the resource named by `[auth] resource` in server.toml
----receives one, in `player_auth`. It is not a player yet, and no other resource knows about it. Once it is accepted,
----rejected, timed out or disconnected, every method but `id` returns `nil, err`.
+---A connection awaiting authentication. Only the resource configured under `[auth]` in `server.toml`
+---receives this handle in the `player_auth` event. The connection has no player yet.
+---After acceptance, rejection, timeout or disconnect, all methods except `id` return `nil, err`.
 ---@class Pending
 local Pending = {}
 
----The player id the connection receives once accepted; its `player_connect` handle has the same id.
+---Returns the player ID reserved for this connection. The `player_connect` event uses the same ID.
 ---@return integer id
 function Pending:id() end
 
@@ -33,16 +33,16 @@ function Pending:name() end
 ---@return string|nil ip, string|nil err
 function Pending:ip() end
 
----The opaque id of the credential the client's launcher proved to this server: the same for the same computer on this
----server, different on every other server. `nil` when the connection presented none (a client without a launcher). It
----identifies a device, not an account; no other part of the API exposes it.
+---Returns the opaque ID of the launcher credential verified for this connection. The same installation
+---uses a different credential for each server. Returns `nil` if the client provided no credential.
+---The ID identifies a device rather than an account and is available only through this method.
 ---@return string|nil credential, string|nil err
 function Pending:credential() end
 
----Admits the connection as a player of `account`; `player_connect` then fires for every resource. The account key
----(1..64 printable ASCII characters without spaces) names one player for good: never give it to anybody else, even
----after the account is deleted, so make it a random token stored with the account rather than a row number. The roles
----of the account act in the player's session; without a key the player is a guest and holds no role.
+---Accepts the connection and triggers `player_connect` for every resource. The player inherits the roles of
+---`account`. If you omit the account key, the player joins as a guest without roles.
+---Use a permanent account key of 1..64 printable ASCII characters without spaces. Store a random token with the
+---account. Never reuse the key, even after deleting the account. Database row numbers may be reused.
 ---@param account? string
 ---@return boolean|nil ok, string|nil err
 function Pending:accept(account) end
@@ -298,7 +298,8 @@ function Player:is_frozen() end
 ---@return boolean|nil proof, string|nil err
 function Player:is_damage_proof(class) end
 
----Whom the player passes through (`set_ghost`): `true` for everyone, `false` for nobody, a number for the group.
+---Returns the collision mode set by `set_ghost`. `true` disables collisions with all players, `false` restores normal
+---collision rules, and a number identifies the player's ghost group.
 ---@return boolean|integer|nil ghost, string|nil err
 function Player:ghost() end
 
@@ -455,8 +456,9 @@ function Player:send_chat(recipients, text) end
 ---@return boolean|nil ok, string|nil err
 function Player:give_weapon(weapon, ammo, set_current) end
 
----Sets health, up or down (0..200); 0 kills. Fails with `nil, err` before the player's first frame of a life, while
----dead, and once the server has counted it dead (health 0, its vehicle blew up with it inside, a stealth kill on it).
+---Sets health to a value from 0 to 200. Setting it to 0 kills the player. Returns `nil, err` before the first
+---frame of each life or if the player is dead. This includes deaths the server has already recorded because
+---health reached 0, the player's vehicle exploded with them inside or a stealth attack killed them.
 ---@param value number
 ---@return boolean|nil ok, string|nil err
 function Player:set_health(value) end
@@ -662,11 +664,11 @@ function Player:set_texture(texture, image) end
 ---@return table<string, string>|nil textures, string|nil err
 function Player:textures() end
 
----Draws effect `effect` (one of `[effects]` of the calling resource, or `"<resource>.<effect>"` of a running resource)
----over the surfaces of this player that draw `texture`, which names a texture or a material as `Player:set_texture`
----does, in place of an effect of its skin's model there; nil takes it off. Every player the player is shown to draws it
----over the player's images. A player holds up to 16 effects; a skin change takes them off. Fails for a texture name that
----is not one, a material the resource skin lacks, `"paintjob"`, an unknown effect, a scrolling effect and a 17th effect.
+---Applies a visual effect to the player's skin. Use a texture or material name accepted by `Player:set_texture`.
+---Specify an effect from this resource's `[effects]` or use `"<resource>.<effect>"` for another running resource.
+---The effect overrides the skin model's effect on that surface and appears over the player's textures for all viewers.
+---Pass `nil` to remove it. Changing skins clears all effects.
+---Fails for invalid names, missing materials, `"paintjob"`, unknown or scrolling effects, or more than 16 effects.
 ---@param texture string
 ---@param effect string|nil
 ---@return boolean|nil ok, string|nil err
@@ -676,11 +678,11 @@ function Player:set_effect(texture, effect) end
 ---@return table<string, string>|nil effects, string|nil err
 function Player:effects() end
 
----Shows this player the replacement of game model `model` that a running resource declares (`replaces` in
----resource.toml), or hides it from this player alone, who then sees the game's model. Without a call the player sees it
----as its `players` field says: every player for `"all"`, nobody for `"chosen"`. The choice lasts until the player leaves
----or the replacing resource stops, and any resource may make it. A player who does not see a replacement does not
----load it, though its files download with the resource. Fails when no running resource replaces `model`.
+---Shows or hides a resource's replacement for game model `model` for this player. Hiding it restores the original.
+---By default, the replacement is visible to everyone if `players = "all"` and hidden if `players = "chosen"`.
+---Any resource can override this setting until the player leaves or the resource providing the replacement stops.
+---The client downloads the files even if the replacement is hidden, but loads the model only when visible.
+---Fails if no running resource declares a replacement for `model` in `resource.toml`.
 ---@param model integer A game model number, as `replaces` names it.
 ---@param shown boolean
 ---@return boolean|nil ok, string|nil err
@@ -691,10 +693,9 @@ function Player:show_replacement(model, shown) end
 ---@return boolean|nil shown, string|nil err
 function Player:is_replacement_shown(model) end
 
----Shows this player the texture `texture` of game model `model` that a running resource declares under `[textures]`,
----with its effect under `[effects]`, or hides them from this player alone, who then sees the game's texture. It works
----as `Player:show_replacement` does for replacements. Fails when no running resource retextures `texture` of `model` or
----puts an effect on it.
+---Shows or hides a texture override and its effect for this player. Hiding them restores the original texture.
+---The visibility rules are the same as for `Player:show_replacement`. Fails if no running resource defines a
+---texture override or effect for the specified model and texture.
 ---@param model integer|nil A game model number, as `[textures]` names it; nil for a texture or an effect of no model.
 ---@param texture string The texture's name or pattern, as `[textures]` names it.
 ---@param shown boolean
@@ -768,16 +769,16 @@ function Player:set_headless(headless) end
 ---@return boolean|nil ok, string|nil err
 function Player:set_damage_proof(class, proof) end
 
----Lets the player pass through other players instead of colliding with them. `true`: through every player. A number: only
----through the players of the same group. `false`: collides again. Two players pass through each other when either has
----`true` or both have the same group. Groups are numbers from 1 to 4294967294 that you choose, shared by all resources.
----The vehicle the player drives takes the player's mode, with its trailer or the vehicle on its winch, and so does an RC
----the player drives; a passenger's own mode does not matter. Everything else stays solid: the world, objects, actors, and
----vehicles that nobody drives. A ram, a run-over and rotor blades do no damage between them; bullets, blows and explosions
----still do (`set_damage_proof` stops those).
----When the mode ends while two of them overlap, they become solid to each other once they are apart.
----Kept through death and respawn; ends on disconnect. If set before the first spawn, it applies from that spawn on.
----Everyone the player is shown to can learn its mode.
+---Sets collision rules between players. Pass `true` to let the player pass through everyone, `false` for normal
+---collisions, or a group ID from 1 to 4294967294. Groups are shared across resources. Two players pass through
+---each other if either uses `true` or both belong to the same group.
+---The driver's setting applies to the vehicle, its trailer and any vehicle suspended from its winch. It also
+---applies to remotely controlled vehicles. Passenger settings have no effect. The world, objects, actors and
+---driverless vehicles remain solid. Players who pass through each other cannot damage one another by ramming,
+---running each other over or using rotor blades. Use `set_damage_proof` for bullets, melee attacks and explosions.
+---If the mode ends while players overlap, collisions resume once they separate.
+---The setting persists across respawns until disconnect. You can set it before the first spawn.
+---Any client that can see the player can determine their collision mode.
 ---@param ghost boolean|integer A value of another type, or a number that is not a whole one, raises a Lua error.
 ---@return boolean|nil ok, string|nil err
 function Player:set_ghost(ghost) end
@@ -985,7 +986,7 @@ function Player:set_world_bounds(min_x, min_y, max_x, max_y) end
 ---@return boolean|nil ok, string|nil err
 function Player:clear_world_bounds() end
 
----Plays a game sound on the player's client; nobody else hears it. With a position, a world sound comes from that
+---Plays a game sound only for this player. With a position, a world sound comes from that
 ---point; without one it plays at full volume wherever the player is. Interface sounds and music tracks ignore the
 ---position. A music track plays until its stop sound or until the player disconnects. The sound catalog lists the ids.
 ---In place of the position, a player, vehicle, object or actor makes a world sound move with that entity and stop
@@ -1644,11 +1645,11 @@ function Object:set_texture(texture, image) end
 ---@return table<string, string>|nil textures, string|nil err
 function Object:textures() end
 
----Draws effect `effect` (one of `[effects]` of the calling resource, or `"<resource>.<effect>"` of a running resource)
----over the surfaces of this object that draw `texture`, which names a texture or a material as `Object:set_texture`
----does, in place of an effect of its model there; nil takes it off. A scrolling effect goes on an object only. An object
----holds up to 16 effects; a model change takes them off. Fails for a texture name that is not one, a material the
----resource model lacks, `"paintjob"`, an unknown effect and a 17th effect.
+---Applies a visual effect to an object surface. Use a texture or material name accepted by `Object:set_texture`.
+---Specify an effect from this resource's `[effects]` or use `"<resource>.<effect>"` for another running resource.
+---The effect overrides the model's effect on that surface. Only objects support scrolling effects.
+---Pass `nil` to remove an effect. Changing models clears all effects.
+---Fails for invalid names, missing materials, `"paintjob"`, unknown effects or more than 16 effects.
 ---@param texture string
 ---@param effect string|nil
 ---@return boolean|nil ok, string|nil err
@@ -1774,10 +1775,9 @@ function Vehicle:set_texture(texture, image) end
 ---@return table<string, string>|nil textures, string|nil err
 function Vehicle:textures() end
 
----Draws effect `effect` over the surfaces of this vehicle that draw `texture`, as `Player:set_effect` does for a player,
----in place of an effect of its model there; nil takes it off. A vehicle holds up to 16 effects. Fails for a texture name
----that is not one, a material the resource model lacks, `"paintjob"`, an unknown effect, a scrolling effect and a 17th
----effect.
+---Applies a visual effect to a vehicle surface, overriding the model's effect. Use the same naming rules as
+---`Player:set_effect`. Pass `nil` to remove the override.
+---Fails for invalid names, missing materials, `"paintjob"`, unknown or scrolling effects, or more than 16 effects.
 ---@param texture string
 ---@param effect string|nil
 ---@return boolean|nil ok, string|nil err
@@ -1863,8 +1863,8 @@ function Vehicle:is_wrecked() end
 ---@return integer|nil seconds, string|nil err
 function Vehicle:respawn_delay() end
 
----Seconds until the server respawns the vehicle if nobody uses it before then, or nil while it is not counting: it is in
----use, nobody has used it since its spawn and it is no wreck, or it has no respawn delay.
+---Returns the number of seconds until the vehicle respawns if it remains idle. Returns `nil` if the timer is
+---disabled, the vehicle is in use, or the vehicle has been unused since spawning and is not a wreck.
 ---@return number|nil seconds, string|nil err
 function Vehicle:respawn_in() end
 
@@ -1936,7 +1936,7 @@ function Vehicle:paintjob() end
 ---@return string|nil plate, string|nil err
 function Vehicle:plate() end
 
----Its dirt level, 0 (clean) .. 15: the one it was created with or the last `dlmp.set_vehicle_dirt`.
+---Returns the dirt level from 0 (clean) to 15. This is the initial level or the last value set by `dlmp.set_vehicle_dirt`.
 ---@return integer|nil level, string|nil err
 function Vehicle:dirt() end
 
@@ -2185,7 +2185,7 @@ function Map:despawn(id) end
 ---@field rule string|nil The rule's id; with `report`, the rule it is about, if any.
 ---@field name string|nil The rule's name, empty for none.
 ---@field event string|nil Its trigger's event.
----@field player Player|nil Whom it fired for; nil for nobody.
+---@field player Player|nil The player who triggered the rule, or nil if the trigger supplied no player.
 ---@field failed_if integer|nil The condition of `if` that did not hold, or failed with `error`.
 ---@field failed_any boolean|nil None of the conditions of `any` held, or one failed with `error`.
 ---@field branch "do"|"else"|nil Which actions ran: `do` when the conditions held, `else` when they did not; nil when
@@ -2227,8 +2227,8 @@ function Scenario:join(player) end
 ---@return boolean ok
 function Scenario:leave(player) end
 
----Fires the scenario's `signal` rules named `name`, for the player or for nobody. Fails when the signal is dropped: it is
----sent again while its own rules run, or the event that led here sent 64 signals already.
+---Triggers the scenario's `signal` rules for `name`, optionally associating them with a player.
+---Fails if the same signal is already being handled or the originating event has already sent 64 signals.
 ---@param name string
 ---@param player? Player
 ---@return boolean|nil ok, string|nil err
@@ -2389,8 +2389,8 @@ function Actor:clear_animations() end
 ---@return integer|nil weapon, string|nil err
 function Actor:weapon() end
 
----Puts a weapon in the actor's hands, 0 for none. Melee weapons (1-15) and hand guns up to the rifle (22-33) are
----allowed. It fires only while `Actor:set_firing` says so.
+---Equips the actor with a melee weapon (1..15) or firearm (22..33). Pass 0 to remove the weapon.
+---The actor fires only when firing is enabled with `Actor:set_firing`.
 ---@param weapon integer
 ---@return boolean|nil ok, string|nil err
 function Actor:set_weapon(weapon) end
@@ -2428,9 +2428,10 @@ function Actor:respawn() end
 ---@return boolean|nil vulnerable, string|nil err
 function Actor:is_vulnerable() end
 
----Makes the actor take damage, or none (the default). The client of the player who dealt a hit reports it, and the
----server takes it only from a shot, a blow, an explosion or a fire of that player near the actor, capped by what that
----cause can deal; `actor_damage` and `actor_death` follow. A vehicle running into it does not hurt it.
+---Enables or disables damage to the actor. Actors are invulnerable by default.
+---The attacker's client reports hits. The server checks for a nearby shot, melee hit, explosion or fire caused
+---by that player and limits damage to the amount the cause can inflict. Accepted hits trigger `actor_damage`
+---and lethal hits also trigger `actor_death`. Vehicle collisions never damage the actor.
 ---@param vulnerable boolean
 ---@return boolean|nil ok, string|nil err
 function Actor:set_vulnerable(vulnerable) end
@@ -2533,12 +2534,12 @@ function Actor:remove_from_vehicle() end
 ---@return Vehicle|nil vehicle, integer|string|nil seat_or_err
 function Actor:vehicle() end
 
----A hitscan weapon that stands in the world on its own, with nobody holding it: a turret or a trap. It aims at a player,
----a vehicle or a point, or along its own rotation, and fires at its pace while `Weapon:set_firing` holds, and once for
----each `Weapon:fire`, with unlimited rounds. Every player it is shown to fires its own copy at the std skill tier, and
----the player a shot hits takes the damage: `player_damage` and `player_death` then have no attacker and give the
----weapon as their last argument, to the resource that created it only. It is removed when its creating resource
----stops. Reads and actions return `nil, err` once it is gone.
+---A freestanding hitscan weapon, such as a turret or trap. It can aim at a player, vehicle or point, or fire
+---along its own rotation. Use `Weapon:set_firing` for continuous fire at the weapon's normal rate or `Weapon:fire`
+---for one shot. Ammunition is unlimited. Each client that sees the weapon simulates its shots at the standard
+---skill level. When a shot hits a player, `player_damage` and `player_death` have no attacker. Only the resource
+---that created the weapon receives its handle as the final event argument.
+---Stopping the resource removes the weapon. Subsequent reads and actions return `nil, err`.
 ---@class Weapon
 local Weapon = {}
 
@@ -3399,7 +3400,7 @@ function dlmp.seal(text) end
 function dlmp.unseal(sealed) end
 
 ---Returns `bytes` (1..64, 16 by default) random bytes from the operating system as lowercase hex: for recovery codes,
----invitations and other values nobody may guess.
+---invitations and other values that must be hard to guess.
 ---@param bytes? integer
 ---@return string|nil token, string|nil err
 function dlmp.random_token(bytes) end
@@ -5007,7 +5008,7 @@ function dlmp.colshapes() end
 ---@class ObjectSpec
 ---@field model integer A game object model, a weapon model (321..373), or a resource model from `dlmp.get_model`.
 ---LOD, vehicle and ped models are rejected. A weapon model keeps its size and has no collision: players, vehicles and
----shots pass through its object. A resource model keeps its size and goes, with its objects, when its resource stops.
+---shots pass through it. A resource model retains its size. Stopping its resource removes the model and its objects.
 ---@field x? number Required unless attached; when attached, the offset (default 0).
 ---@field y? number
 ---@field z? number
@@ -5220,9 +5221,9 @@ function dlmp.read_map(name, opts) end
 ---@return boolean|nil ok, string|nil err
 function dlmp.save_map(name, document, opts) end
 
----Creates a map's contents in a virtual world: objects, vehicles, pickups, labels, blips and markers at their
----coordinates, gang zones and building removals for everyone in that world, and colshapes, whose outlines are shown
----to nobody.
+---Loads a map into a virtual world, placing objects, vehicles, pickups, labels, blips and markers at their
+---specified coordinates. Gang zones and building removals apply to everyone in the world. The server creates
+---colshapes with their outlines hidden.
 ---Checkpoints remain templates (`Map:give_checkpoint`), and entities marked `spawn = false` wait for `Map:spawn`.
 ---Creation is all or nothing: nothing is created if the server has no room for everything or an object names a model
 ---of a resource that is not running. The created elements belong to this resource. `autosave` loads the draft that
@@ -5240,9 +5241,10 @@ function dlmp.load_map(name, opts) end
 ---it is `entity_edit(player, colshape, form)`, with a `ColshapeForm` of the colshape's kind, raised only for a colshape
 ---whose outline is shown to the player (`Colshape:show`); a polygon's form may have points added or removed. Apply a proposal with `set_position` / `set_rotation`,
 ---`Pickup:set_position`, `GangZone:set_area`, `Colshape:set_form`, or `dlmp.set_vehicle_position` /
----`dlmp.set_vehicle_rotation`; a proposal left unapplied is discarded. Vehicles: only one nobody is using, and not a
----train or a wreck; freeze it, or its physics moves it away from the pose the player sees. Pickups: only one shown to
----the player; a collected pickup waiting to respawn is not. The session ends with `end_edit`, when this resource stops,
+---`dlmp.set_vehicle_rotation`. Unapplied proposals are discarded. Only unused vehicles other than trains and
+---wrecks are editable. Freeze the vehicle to prevent physics from changing its position during editing.
+---Only pickups visible to the player can be edited. This excludes collected pickups awaiting respawn.
+---The session ends when the resource calls `end_edit`, when the resource stops,
 ---or when the player leaves or dies (`edit_end`). The player must be alive and on foot. The camera is the player's
 ---stream center: in a shared world it lets the player see whatever is around any point, so give each session its own
 ---world. A menu or dialog the resource showed stays open after the session ends; guard its callbacks.
@@ -5609,41 +5611,39 @@ function dlmp.open_view(player, spec, callbacks) end
 ---@field layer? "hud"|"view" Where the page is drawn while it has the input: `hud`, the default, keeps it in its place
 ---among the HUD pages, under the client's HUD widgets and chat; `view` draws it where a view is, over them.
 
----Gives this resource's HUD page (`[client].hud` in resource.toml) the player's input, as a view: the page already on
----the player's screen becomes the player's view, with no page load, and gets `darqlinemp.onFocus(true)`. It replaces the
----player's open view, and a view opened later replaces it. The view handle works as any view's: `view:send` snapshots
----reach the page with the view's revision, which starts at 0 with each focus, and actions arrive at `on_action` by their
----declared fields. `on_ready` is called once the page has loaded, at once when it has already. Closing the view, or
----replacing it, leaves the page on the screen without input, back in its place among the HUD pages. Fails for a
----resource without a HUD page; invalid arguments raise an error.
+---Gives the player control of the resource's HUD page (`[client].hud` in `resource.toml`) without reloading it.
+---The page receives `darqlinemp.onFocus(true)` and replaces any open view. The returned view starts at revision 0.
+---Use `view:send` to update its state and `on_action` to handle actions with the declared fields.
+---If the page has loaded, `on_ready` runs immediately. Otherwise it runs when loading finishes.
+---Closing or replacing the view restores the page to its usual HUD layer without focus.
+---Fails if the resource has no HUD page. Invalid arguments raise an error.
 ---@param player Player
 ---@param spec? HudFocusSpec
 ---@param callbacks? ViewCallbacks
 ---@return View|nil view, string|nil err
 function dlmp.focus_hud(player, spec, callbacks) end
 
----Sends `data` as the latest snapshot of `topic` for screen `screen` of this resource (`[screens]` in resource.toml). Every
----player's client hands it to the screen's page, as `view:send` hands a snapshot to a view; a player who joins later gets
----the latest snapshot of each topic, and a snapshot that has not reached a player yet is replaced by a newer one of its
----topic. Snapshots last until the resource stops. `data` is encoded as JSON like a view's snapshot, up to 16 KiB; a
----topic is 1..31 bytes of `[a-z0-9_]`. Fails for a screen the resource does not declare, a camera screen, a bad topic
----and a ninth topic of a screen. A snapshot that does not fit or cannot be encoded raises an error.
+---Publishes `data` to a topic on a page declared in `[screens]` in `resource.toml`. Each client delivers the
+---snapshot to the page. A new snapshot replaces any pending update for the same topic. The server retains
+---the latest snapshot per topic until the resource stops, including for players who join later.
+---A screen supports eight topics. Names must contain 1–31 lowercase ASCII letters, digits or underscores.
+---Returns an error for an unknown screen, a camera screen, an invalid name or a ninth topic.
+---Raises a Lua error if `data` cannot be encoded as JSON or the encoded snapshot exceeds 16 KiB.
 ---@param screen string
 ---@param topic string
 ---@param data any
 ---@return boolean|nil ok, string|nil err
 function dlmp.send_screen(screen, topic, data) end
 
----Sends `data` as the latest snapshot of `topic` for this resource's HUD page (`[client].hud` in resource.toml), to every
----player, or to `player` alone when given. Every client hands it to the page through `darqlinemp.on`, with revision 0. A
----player who joins later gets the latest snapshot for all players of each topic; a player's own snapshots last until the
----player leaves, and for one player the newer of the two snapshots of a topic wins. A snapshot that has not reached a
----player yet is replaced by a newer one of its topic. Snapshots last until the resource stops. They leave the revision
----a focused page's actions carry (`dlmp.focus_hud`), so keep them on other topics than the focus's snapshots. `data` is
----encoded as JSON like a view's snapshot, up to 16 KiB; a topic is 1..31 bytes of `[a-z0-9_]`. Fails for a resource
----without a HUD page,
----a bad topic, a ninth topic for all players and a ninth of one player's own. A snapshot that does not fit or cannot be
----encoded raises an error.
+---Publishes a HUD snapshot to all players or just to `player` if specified. The page receives it through
+---`darqlinemp.on` at revision 0. Use separate topics for focused view updates. HUD snapshots do not change
+---the revision used by actions during `dlmp.focus_hud`.
+---The server keeps the latest global snapshot for each topic until the resource stops. New players receive
+---these snapshots when they join. Personal snapshots expire when the player leaves or the resource stops.
+---For each player and topic, the newest applicable snapshot replaces any pending update.
+---The limit is eight global topics plus eight personal topics per player. Names must contain 1–31 lowercase
+---ASCII letters, digits or underscores. Returns an error if the resource has no HUD page, the topic name is
+---invalid or a topic limit would be exceeded. Raises a Lua error if JSON encoding fails or exceeds 16 KiB.
 ---@overload fun(topic: string, data: any): boolean|nil, string|nil
 ---@param player Player
 ---@param topic string
@@ -6175,11 +6175,11 @@ function dlmp.vehicle_jacking() end
 ---@return boolean|nil ok, string|nil err
 function dlmp.respawn_vehicle(vehicle) end
 
----Makes the server respawn the vehicle once it has stood idle for `seconds`, 0 .. 86400 (0 = never, the default). A
----vehicle is idle with no player or actor in its seats, nobody driving it remotely and no tow or winch link holding
----it. The count starts when its last user leaves or it becomes a wreck, and stops when someone uses it; a vehicle
----nobody has used since its spawn and no wreck never counts. A new delay keeps the start of a count already running. The respawn raises
----`vehicle_respawn` like `dlmp.respawn_vehicle` does.
+---Sets the idle respawn delay in seconds (0..86400). The default, 0, disables automatic respawns.
+---A vehicle is idle when no player or actor occupies a seat, no one controls it remotely and no tow or winch
+---link holds it. The timer starts when the last user leaves or the vehicle becomes a wreck. It stops when the
+---vehicle is used again. An unused vehicle that has never been wrecked does not start the timer just by spawning.
+---Changing the delay preserves the timer's start time. A respawn triggers `vehicle_respawn`, as with `dlmp.respawn_vehicle`.
 ---@param vehicle Vehicle
 ---@param seconds integer
 ---@return boolean|nil ok, string|nil err
@@ -6473,13 +6473,13 @@ function dlmp.vehicle_paintjobs(model) end
 ---@return DlmpVehicleModelInfo|nil
 function dlmp.vehicle_model_info(model) end
 
----The vehicle model `dlmp.create_vehicle` accepts that a command argument names, as in `/veh infernus` or `/veh 411`.
----An integer, or text made only of digits, is a model number. Any other text is a name, compared by its letters and
----digits without case, so `fire_truck` and `firetruck` both name the "Fire Truck": a model whose whole name it is comes
----first, then the one model whose name contains it. Text without a letter, such as `+500`, matches whole names only.
----The names are those `dlmp.vehicle_model_info` gives, resource models included as there. Returns `nil, err` when the
----text is `nil` or empty, when it names no model and when several models match; the error then names the first five of
----them with their numbers. Raises on any other argument type.
+---Resolves a command argument such as `infernus` or `411` to a model ID for `dlmp.create_vehicle`.
+---Integers and strings of digits are model IDs. For names, the search ignores case and nonalphanumeric
+---characters, so `fire_truck` and `firetruck` both match "Fire Truck". An exact match takes precedence over
+---a unique substring match. Text with no letters, such as `+500`, requires a full name match.
+---The search uses the names and resource models available through `dlmp.vehicle_model_info`.
+---Returns `nil, err` for missing, empty, unmatched or ambiguous input. For ambiguous names the error lists
+---up to five matches with their IDs. Other argument types raise a Lua error.
 ---@param text? string|integer
 ---@return integer|nil model, string|nil err
 function dlmp.find_vehicle_model(text) end

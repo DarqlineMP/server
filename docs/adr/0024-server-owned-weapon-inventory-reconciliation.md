@@ -1,16 +1,16 @@
-# The server owns the weapon inventory and reconciles it only downward
+# Server-managed weapon inventories and limits on client updates
 
 Status: Accepted (2026-07-03)
 
 ## Context
 
-The gamemode needs to read a player's weapons back (which weapon is held, how much ammo is left), and the server needs
+The game mode needs to read a player's weapons back (which weapon is held, how much ammo is left), and the server needs
 to validate a [`WeaponShot`](../protocol/combat.md#weaponshot-0x09) against what the player really owns, not only
 against its geometry and rate. That requires a server-side inventory.
 
 Keeping that inventory live is the hard part. The client switches weapons and spends ammo on its own; the server sees
 this only through the owner's [`PlayerSync`](../protocol/player.md#playersync-0x03) frames (the held weapon, its clip
-and total) and through accepted shots. A store that only the gamemode's commands change is stale after the first shot.
+and total) and through accepted shots. A store that only the game mode's commands change is stale after the first shot.
 Copying the reported ammo into the store as is would keep it live, but then a client that freezes its ammo counter has
 legal infinite ammo: there is no client-side anti-cheat to stop it, and the project does not build one. The protection
 has to come from validating the client against state the server owns.

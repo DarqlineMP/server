@@ -1,8 +1,9 @@
 # Map editing
 
-An edit session lets a resource give a player a free camera and a selection tool for moving objects, vehicles,
-pickups, gang zones and colshapes. The player only proposes; the server checks every proposal and the session's
-resource applies it. Decisions and limits are in [ADR 0043](../adr/0043-edit-session-and-map-documents.md).
+A resource can start an editing session to give a player a free camera and a selection tool for moving
+objects, vehicles, pickups, gang zones and colshapes. The client proposes changes. The server validates
+each proposal, and the resource decides whether to apply it.
+See [ADR 0043](../adr/0043-edit-session-and-map-documents.md) for design decisions and limits.
 
 ## Packets
 
@@ -44,10 +45,10 @@ well. An entity of another resource is refused the same way.
 
 Which entities can be edited:
 
-- **Vehicle:** not a train, not a wreck, nobody inside, and not in use without a seat: not driven by remote control,
-  not towed and not carried by a winch.
-- **Pickup:** streamed to the player (and so active and in their scope). An edit is refused with a nonzero rotation and
-  with a position outside the pickup bounds ([PickupSync](world.md#pickupsync-0x12)).
+- **Vehicle:** the vehicle must be unoccupied. Trains, wrecks, remotely controlled vehicles,
+  towed vehicles and vehicles suspended from a winch cannot be edited.
+- **Pickup:** the server must be streaming the pickup to the player. The server rejects nonzero rotation
+  or a position outside the [pickup bounds](world.md#pickupsync-0x12).
 - **Gang zone:** shown to this player (visible to them and in their scope). An edit is refused with a nonzero third
   coordinate on either corner, with min not below max on any axis and with a corner outside world bounds
   (|x|, |y| ≤ 6650).

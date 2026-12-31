@@ -1,18 +1,20 @@
 # Remote console
 
-The remote console runs [console commands](README.md#console) on a server from another machine. It uses the server's
-[secure control channel](../protocol/control-channel.md): an encrypted connection that reaches only the server whose
-identity key you name. Nobody can use it until the configuration lists an operator.
+Use the remote console to run [server commands](README.md#console) from another computer.
+The client verifies the server's public key before sending credentials over the encrypted
+[control channel](../protocol/control-channel.md). Remote access is disabled until you configure an operator.
 
 ## Add an operator
 
-1. Make a token. The command prints the token once and the configuration entry for it:
+1. Generate an operator token. Save the token now. The command displays it only once.
 
    ```sh
    darqlinemp-server operator-token night-shift
    ```
 
-2. Paste the entry into [`server.toml`](configuration.md) and name the operator's roles:
+2. Add the following entries to [`server.toml`](configuration.md). Replace `…` with the `token_sha256` hash
+   from the command output. Keep the token itself out of the file. This example uses a limited role
+   in place of the generated `owner` role.
 
    ```toml
    [roles.night-watch]
@@ -25,68 +27,68 @@ identity key you name. Nobody can use it until the configuration lists an operat
    roles = ["night-watch"]
    ```
 
-   The rights of the roles decide which lines the operator may run: each of the server's commands and subcommands
-   needs a right of its own, and a resource's console command needs the right the resource named for it
-   ([Roles and rights](roles.md#rights)). A role with `rights = ["*"]` runs every command, including `shutdown`,
-   `resource` and `password`. At most one of the roles has a rank. An entry with the former `allow` key does not load.
+   Each built-in command or subcommand requires a specific [right](roles.md#rights). Resources specify
+   the right required for each console command they register. At most one assigned role can have a rank.
+   A role with `rights = ["*"]` grants access to every command, including `shutdown`, `resource` and `password`.
+   The server rejects entries that use the obsolete `allow` key.
 
 3. Restart the server and give the token to the operator over a private channel.
 
-The server stores only the SHA-256 of the token. To revoke an operator, remove the entry and restart; to replace a
-token, make a new one. Up to 16 operators can be listed.
+You can configure up to 16 operators. To revoke access, remove the operator's entry and restart the server.
+To replace a token, generate a new one, update the hash, restart the server and deliver the new token privately.
 
 ## Connect
 
-```sh
-export DARQLINEMP_RCON_TOKEN=<token>
-darqlinemp-server rcon <host:port> <server-key> <operator> [command ...]
+Set `DARQLINEMP_RCON_TOKEN` to the operator's 64-digit hexadecimal token. In Bash, you can enter it
+at a hidden prompt. Replace the example address and enter the server's public key when prompted.
+
+```bash
+read -rsp 'Operator token: ' DARQLINEMP_RCON_TOKEN
+echo
+export DARQLINEMP_RCON_TOKEN
+read -rp 'Server public key: ' server_key
+darqlinemp-server rcon play.example.org:23277 "$server_key" night-shift players
+unset DARQLINEMP_RCON_TOKEN
 ```
+
+The general command syntax is `darqlinemp-server rcon <host:port> <server-key> <operator> [command ...]`.
 
 | Argument | Value |
 |---|---|
 | `host:port` | The server's address and its control port: the game port's number unless `control_port` is set. |
-| `server-key` | The server's identity key, 64 hex digits. The server prints it at start (`server identity … (key …)`). |
+| `server-key` | The 64 hexadecimal digits after `key` in the startup log (`server identity … (key …)`). Use the public key, not the fingerprint. |
 | `operator` | The operator's name from `server.toml`. |
 | `command ...` | One console line to run. Without it, the client reads lines from standard input until it ends. |
 
-The token is read from the `DARQLINEMP_RCON_TOKEN` environment variable, so it does not appear in the process list.
-The client prints the console's answer and exits with 0 when the last command succeeded.
+The client reads the token from the environment, so it does not appear in the command line.
+If the public key does not match, the client disconnects before sending the token or any commands.
 
-```console
-$ darqlinemp-server rcon play.example.org:23277 e9a6…26a6 night-shift players
-2 player(s):
-  id=0 name=Carl skin=0 alive=true spawned=true
-  id=1 name=Ryder skin=271 alive=true spawned=true
-```
-
-The client refuses to talk to a server that does not hold the key you gave, so a wrong address or a server posing as
-yours gets neither the token nor a command.
-
-A command answers a remote operator with the text it would write to the local console. A resource's console command
-answers with what it printed with `print`.
+The client prints the same response as the local console. For resource commands, this includes output
+from `print`. An exit code of 0 means the last command succeeded.
 
 ## Limits
 
-- An operator's line is 1..1024 bytes; an answer longer than 60000 bytes is cut.
-- An operator may send 20 lines at once, then 10 per second.
-- A connection that sends nothing for 15 minutes is closed.
-- After 5 refused attempts within a minute, an address is turned away until the minute is over.
-- An address may open 20 connections at once, then one per second, and hold 8 at a time. The server's own machine is
-  not limited, so behind a local proxy or tunnel every operator counts as the server's machine: limit them there.
+- Commands must be 1–1,024 bytes long. The server truncates responses at 60,000 bytes.
+- Each operator can send a burst of 20 commands, then 10 per second.
+- The server closes connections after 15 minutes without input.
+- After five failed attempts in a minute, the server blocks the address for the rest of that minute.
+- Each address can open a burst of 20 connections, then one per second, with up to eight active at once.
+  Local connections are exempt. If you use a local proxy or tunnel, enforce connection limits there.
 
 ## Audit
 
-Every remote line is written to the server log with the operator, the address it came from and how it ended; a line
-the operator's rights do not allow is answered `Forbidden` and logged as a warning:
+The server logs each command with the operator's name, source address and outcome.
+If the operator lacks the required right, the server rejects the command and logs a warning.
 
 ```
 INFO [AUDIT] remote console operator=night-shift address=203.0.113.7 command="ban 5 60" outcome=Success
 WARN [AUDIT] remote console operator=night-shift address=203.0.113.7 command="shutdown" outcome=Forbidden
 ```
 
-The command is quoted, and a character that could pass for another line or field is escaped. Nothing typed after
-`password set`, or after `password` or `login` in another form, is logged. A resource's console command is logged with its arguments, so do not pass secrets as
-arguments to one. `resource start` takes the name of a folder in `resources/`, never a path.
+The server quotes commands and escapes characters that could introduce extra log lines or fields.
+It redacts arguments after `password set`, other forms of `password` and `login`.
+Resource commands can log their arguments, so never pass secrets to them.
+For `resource start`, supply a folder name under `resources/` without a path.
 
 ## Writing a client
 

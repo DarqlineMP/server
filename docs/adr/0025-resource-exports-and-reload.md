@@ -1,10 +1,10 @@
-# Resources call each other through marshalled exports and start in dependency order
+# Resource startup order and calls between Lua VMs
 
 Status: Accepted (2026-07-07); revised 2026-12-17: export calls and events between resources share one nesting cap
 
 ## Context
 
-The server runs gamemode logic as Lua resources, each in its own sandboxed VM with its own handlers, commands, timers,
+The server runs game mode logic as Lua resources, each in its own sandboxed VM with its own handlers, commands, timers,
 owned elements and watchdog. To be a platform rather than a single script, the runtime must let several resources work
 together: a resource must be able to call functions of another one by name, resources must start in an order that
 satisfies what they need, and the operator must be able to stop and reload one without leaks.

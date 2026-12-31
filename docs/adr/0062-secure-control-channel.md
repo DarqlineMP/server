@@ -1,4 +1,4 @@
-# A TLS control channel next to the game's UDP, pinned to the server identity
+# A TLS control channel pinned to the game server's identity
 
 Status: Accepted (2026-11-16); revised 2026-12-18: the game connection is encrypted too
 ([ADR 0066](0066-encrypted-game-connection.md)), so `ServerHello` and the session secret travel inside it, and an

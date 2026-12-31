@@ -1,7 +1,7 @@
 # Sounds
 
-The game sounds [`Player:play_sound`](../../resources/.types/dlmp.lua#Player:play_sound) accepts as `sound`. Any other
-id is refused with `nil, err`.
+Pass a sound ID from the tables below to [`Player:play_sound`](../../resources/.types/dlmp.lua#Player:play_sound).
+An unsupported ID returns `nil, err`.
 
 ## Interface sounds
 
@@ -54,8 +54,8 @@ silent until the game has loaded the sound bank it belongs to.
 
 ## Music tracks
 
-A start sound begins a track that plays until a stop sound; any stop sound ends whichever track is playing. One track
-plays at a time, and it also ends when the player disconnects. A position is ignored.
+Only one track can play at a time. Use a start ID to play a track. Any stop ID stops the current track.
+Playback also ends when the player disconnects. The client ignores position arguments for these sounds.
 
 | Start | Stop | Track |
 |---:|---:|---|

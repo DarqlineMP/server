@@ -1,25 +1,25 @@
 # Surfaces
 
-Every triangle, sphere and box of a collision has one of the game's 179 surfaces. A model's collision names them by
-these names in `surfaces` of [`[models.<name>]`](../scripting/resources.md#models), and a collision file by their
-numbers ([ADR 0110](../adr/0110-collision-surfaces-and-surface-properties.md)). The set is fixed: there are no others.
-The names are the game's own, in lower case, misspellings included.
+Each triangle, sphere and box in a collision model uses one of 179 surface types. Use the names below
+in the `surfaces` field of [`[models.<name>]`](../scripting/resources.md#models) and the numeric IDs in
+[collision files](../adr/0110-collision-surfaces-and-surface-properties.md). Enter the lowercase names
+exactly as listed, including any spelling errors in the game data.
 
-The table shows what each surface does in the game, as SA DE ships it, and the properties
-[`dlmp.set_surface`](../scripting/resources.md#surface-properties) changes:
+The table lists the default properties you can change with
+[`dlmp.set_surface`](../scripting/resources.md#surface-properties).
 
-- **Rain**: how much the grip of tyres changes on the surface in full rain.
-- **Adhesion**: how the surface slides against others: `rubber`, `hard`, `road`, `loose`, `sand` or `wet`.
-- **Skidmarks**: the marks tyres leave on it: `normal`, `mud` or `sand`.
-- **Bullet effect**: what a bullet throws up where it hits: `sparks`, `sand`, `wood` or `dust`. With `none` a bullet
-  leaves no effect, hole or debris.
+- **Rain** measures the change in tire grip at maximum rainfall.
+- **Adhesion** determines how the surface slides against other surfaces (`rubber`, `hard`, `road`, `loose`, `sand` or `wet`).
+- **Skidmarks** specify which marks tires leave (`normal`, `mud` or `sand`).
+- **Bullet effect** sets the impact effect (`sparks`, `sand`, `wood` or `dust`). With `none`, bullets leave
+  no effect, hole or debris.
 - **Shoot through**: bullets pass through it.
 - **See through**: the camera passes through it.
 - **Steep slope**: characters cannot jump up it.
 - **Climbable**: characters can climb onto it.
 
-A surface the map hardly uses suits a model that needs its own properties: the properties belong to the surface, so a
-change to one reaches every collision of it, the map's included.
+Changing a surface affects every collision that uses it, including collisions on the game map.
+For custom behavior, choose a surface that the map rarely uses.
 
 | Number | Name | Rain | Adhesion | Skidmarks | Bullet effect | Shoot through | See through | Steep slope | Climbable |
 |---:|---|---:|---|---|---|---|---|---|---|

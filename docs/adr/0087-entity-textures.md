@@ -1,4 +1,4 @@
-# Resources give one vehicle, player or actor textures of its own
+# Custom textures for individual vehicles, players and actors
 
 Status: Accepted (2026-12-04); revised 2026-12-11: a model change removes the entity's textures even when it is
 undone right away.
@@ -6,7 +6,7 @@ undone right away.
 ## Context
 
 [ADR 0082](0082-retexturing-game-models.md) lets a resource redraw a texture of a game model on every entity of that
-model. Gamemodes also need the opposite: two cars of one model where only the police car wears the police livery, a gang
+model. Game modes also need the opposite: two cars of one model where only the police car wears the police livery, a gang
 member whose jacket has the gang's colors while other pedestrians of that skin keep theirs, a player whose clothes show
 the team they joined this round. That look belongs to the entity and changes while the game runs, so a declaration that
 lives as long as its resource does not fit it.
@@ -43,7 +43,7 @@ Models of resources have no texture names: their images come from the author's g
   over the game's. Removing an entity's texture shows what the model draws now, the model's texture included.
 - **Model changes.** A texture belongs to the model the entity had when it was set. When a player or an actor changes
   skin, or a vehicle or an object changes model ([ADR 0105](0105-changing-the-model-of-an-object-or-a-vehicle.md)), the
-  server removes all of the entity's textures, even if the entity gets its former model back right away; the gamemode
+  server removes all of the entity's textures, even if the entity gets its former model back right away; the game mode
   sets them again for the new model.
 - **Owner and lifetime.** Any running resource may set a texture of any entity, and the last call wins. A texture lasts
   until it is removed, the entity is destroyed, its model changes or the resource whose image it shows stops.
@@ -71,6 +71,6 @@ Models of resources have no texture names: their images come from the author's g
 
 - Liveries, team colors and uniforms are per entity and need neither a model per variant nor a resource per look.
 - A livery is drawn on the body's texture coordinates: an image made for one model does not fit another.
-- A gamemode that changes a skin or recreates a vehicle sets its textures again.
+- A game mode that changes a skin or recreates a vehicle sets its textures again.
 - MTA draws a texture on one element with `engineApplyShaderToWorldTexture` on each client; here the server sets it and
   every player sees it.

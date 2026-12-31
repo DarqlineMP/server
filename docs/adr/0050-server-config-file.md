@@ -1,4 +1,4 @@
-# Server configuration is a strict `server.toml` with environment overrides
+# Strict `server.toml` validation and environment overrides
 
 Status: Accepted (2026-11-06); revised 2026-12-18: `[resources.settings]` holds the operator's values of resource
 settings, read again at every start of a resource (ADR 0130)

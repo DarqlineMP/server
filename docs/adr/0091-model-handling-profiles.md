@@ -1,18 +1,17 @@
-# Gamemodes give a vehicle model a handling profile and set a vehicle's handling at once
+# Handling profiles for vehicle models and individual vehicles
 
 Status: Accepted (2026-12-04); builds on the per-vehicle handling of [ADR 0089](0089-advanced-vehicle-handling.md)
 
 ## Context
 
-`dlmp.set_vehicle_handling(vehicle, property, value)` changes one property of one vehicle. A drift server wants every
-Elegy to drift, with the cars that already exist, the ones created later and the ones a respawn brings back. With
-per-vehicle calls only, the gamemode has to track every vehicle of the model and repeat a dozen calls for each one. A
-tuning editor applies a whole set of values at a time, and a partly applied set leaves a car that matches neither the
-old setup nor the new one.
+`dlmp.set_vehicle_handling(vehicle, property, value)` changes one property on one vehicle.
+A drift server may need the same handling profile for every Elegy, including cars already on the map,
+newly created cars and respawns. With individual calls, the game mode would have to track every car
+and repeat the same sequence of changes. Tuning editors also need to apply a complete profile at once
+to avoid leaving a car with a mix of old and new settings.
 
-Several resources may want different handling for the same model at the same time, for example a freeroam map and a
-race that runs on top of it. When the race stops, the freeroam setup has to come back without the freeroam resource
-setting it again.
+A freeroam map and a race running on that map may assign different profiles to the same model.
+When the race ends, the freeroam profile should take effect again automatically.
 
 ## Decision
 
@@ -52,7 +51,7 @@ setting it again.
 
 - **Profiles as named server objects that resources share.** A table already names its properties, and a resource that
   wants to reuse a profile keeps it in a Lua variable or in its storage. A shared registry would add lookups and
-  ownership rules without giving a gamemode anything new.
+  ownership rules without giving a game mode anything new.
 - **One resource per model, other resources refused** (as with model draw distances). A race on top of a freeroam map
   could not change the handling of the map's cars, and the race's stop would leave the model with the game's values
   rather than the map's.

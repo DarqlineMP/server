@@ -1,9 +1,8 @@
 # Elements
 
-Everything a resource can point at in the world is an element: players, vehicles, pickups, objects and the rest. The
-server holds every element; a resource holds only handles to them. This page describes which elements exist, who owns
-them, what a handle is and what happens to handles and events when an element goes away. The functions of each family
-are in the API reference, [`dlmp.lua`](../../resources/.types/dlmp.lua).
+The server manages players, vehicles, pickups, objects and other elements. Scripts interact with them through
+handles. Each element type has its own [methods](../../resources/.types/dlmp.lua). Ownership determines which
+elements the server removes when a resource stops.
 
 ## The element tree
 
@@ -23,14 +22,15 @@ root                                 dlmp.root
 └── player:<id>
 ```
 
-- An element a resource created hangs under that resource's `dlmp.resource_root`, so a handler attached there hears the
-  events of the resource's own elements and nothing else.
-- Players belong to no resource and hang directly under the root.
-- Only the elements in the tree raise events. Labels, blips, objective markers, effects, sounds, world weapons and teams have handles but raise none. An actor is not in the tree: its `actor_damage` and `actor_death` reach its owner's `resource_root`.
+- Elements created by a resource belong under its `dlmp.resource_root`. Attach a handler there to listen
+  for events from that resource's elements.
+- Players belong directly under `dlmp.root` and do not belong to any resource.
+- Labels, blips, objective markers, effects, sounds, world weapons and teams have handles but do not raise events.
+  Actors are outside the tree. The server routes `actor_damage` and `actor_death` to the owning resource's
+  `resource_root`.
 
-These tree nodes reach Lua as `Element` handles: `dlmp.root`, `dlmp.resource`, `dlmp.resource_root`, and `dlmp.source`
-while an event is being dispatched. An `Element` only addresses events; reading and acting go through the family
-handles below.
+Lua exposes `dlmp.root`, `dlmp.resource`, `dlmp.resource_root` and, during event dispatch, `dlmp.source`
+as `Element` handles. Use these handles for event routing. To inspect or change game state, use the typed handles below.
 
 ## Families
 

@@ -1,4 +1,4 @@
-# Frames carry fixed-point motion, and server-set traits ride an event
+# Fixed-point motion in frames and server-controlled traits in events
 
 Status: Accepted (2026-12-09); revised 2026-12-14: the owner's frame carries every game control in `keys` (u32), the
 relay only the replayed ones (u16).
@@ -15,7 +15,7 @@ bytes changed rarely or carried nothing:
 - the player frame carried the owner's echoes (revisions and claims only the server reads) and two fields no receiver
   read: the animation shift and the life generation;
 - skin, appearance, styles, head, damage group, body gravity and the relation to the recipient were stamped into every
-  frame, although only the gamemode changes them;
+  frame, although only the game mode changes them;
 - the vehicle frame carried the fields of every vehicle class: a car sent the flight controls, rotor, turret, rails,
   winch, bike leans, nitro and hydraulics as zeros.
 
@@ -62,5 +62,5 @@ bytes changed rarely or carried nothing:
   effects (`SetGravity` takes part in the physics revision); for an observer they are state. A damage group and a
   relation have no owner packet at all.
 - **Keep the relation in the frame.** Five bytes in every frame of every player and vehicle, for a value that only a
-  gamemode command changes.
+  game mode command changes.
 - **A smallest-three quaternion.** One byte less per vehicle frame for a more complex codec.

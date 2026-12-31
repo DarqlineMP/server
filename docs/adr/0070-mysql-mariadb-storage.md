@@ -1,4 +1,4 @@
-# Resource storage on MySQL and MariaDB: a database and two users per resource, made by the server
+# A MySQL or MariaDB database and two users per resource
 
 Status: Accepted (2026-11-28)
 
@@ -19,7 +19,7 @@ rolled back.
   or MySQL. `dlmp.db.backend` is `"mysql"` or `"mariadb"`, and the resource's migrations are the list of that name in
   `[storage.migrations]`. The server never runs the list of one product on the other: a resource whose SQL suits both
   lists the same files under both keys. MySQL 8.4 and 9.7 and MariaDB 10.11, 11.4, 11.8 and 12.3 are supported and
-  tested. An older release refuses the start; a newer one starts but is not tested. Other servers that speak the
+  tested. Older versions prevent startup. Newer versions can start but have not been tested. Other servers that speak the
   protocol, such as Percona Server, TiDB or Vitess, are not supported. The request, reply and namespace types, the
   worker per namespace and the callbacks and tasks stay as they are.
 - **The operator gives the server one user and one database.** The server's database holds the server's records and
@@ -34,21 +34,22 @@ rolled back.
   ```
 
   The server checks the version, `CREATE USER` and the grantable rights on `darqlinemp\_%` before any resource starts,
-  and refuses the start with the missing `GRANT`. MySQL deprecates wildcards in database grants and reads them
+  and reports any missing `GRANT` as a startup error. MySQL deprecates wildcards in database grants and reads them
   literally when `partial_revokes` is on, so the server refuses that setting. The password comes from `server.toml` or
   an environment variable and never reaches Lua or the log.
 - **A database and two users per resource.** For resource `gangs` the server makes the database `darqlinemp_gangs`,
   the user `darqlinemp.gangs.owner`, which runs the migrations, and the user `darqlinemp.gangs`, which runs the
   resource's requests, both at host `%`. A resource name has no dot, so no two resources share a user name, and a
-  grant names the database with `_` and `%` escaped, so it never covers another one. A user name over MySQL's 32 bytes
-  or a database name over 64 refuses the start. The owner may change the schema of its database and define views,
+  grant names the database with `_` and `%` escaped, so it never covers another one. Startup fails if a username exceeds MySQL's 32-byte limit
+  or a database name exceeds 64. The owner may change the schema of its database and define views,
   triggers and routines in it, which run with its rights; it cannot make temporary tables, events or grants. A MySQL or
   MariaDB server that keeps a binary log lets a user without `SUPER` define triggers and stored functions only with
   `log_bin_trust_function_creators` on; the server warns at start when it is off. The request user may select, insert,
   update and delete rows of the database's tables and execute its routines, and nothing else. A session of either user
   starts with `SET ROLE NONE`, so a role the database activates at login gives it nothing, and the user cannot set one
   again. Before the namespace opens, each user's `SHOW GRANTS` must list only its login and its rights on its own
-  database: a role granted to it, or on MariaDB a grant to `PUBLIC`, which reaches every user, refuses the start. The
+  database. Any assigned role prevents startup. On MariaDB, a grant to `PUBLIC` also prevents startup
+  because it applies to every user. The
   server records the users and the database it makes in its own database and does not take over a user or a database
   of that name it did not record, as the grants would reach every table of that database. A recorded user the operator
   dropped is made again. A recorded database that is gone is made again only while no migration of the resource is

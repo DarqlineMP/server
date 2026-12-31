@@ -1,17 +1,17 @@
 # Lua scripting
 
-Game modes and server features are Lua resources that the server runs and that act on the game only through the `dlmp`
-API. These pages are the contract resource authors rely on:
+A game mode consists of one or more Lua resources. Each resource runs on the server and uses the `dlmp` API
+to interact with the game. Start with [Your first resource](../start/first-resource.md) to add a chat command.
 
 | Page | What it covers |
 |---|---|
 | [Resources](resources.md) | The resource folder, the `resource.toml` manifest, dependencies, `require` and `dlmp.import`, client files, storage, and start, stop, reload and shutdown |
 | [Elements](elements.md) | Element families, ownership, handles, players, and events whose source was removed |
-| [Events, commands and timers](events.md) | Subscribing to events, their order and refusal, player and console commands, timers |
+| [Events, commands and timers](events.md) | Event subscriptions, execution order, cancellation, player and console commands, timers |
 | [Errors and the sandbox](errors-and-sandbox.md) | `nil, err` versus raised errors, errors in callbacks, the libraries, the time limit and what a resource cannot reach |
 
-The function-by-function [API reference](../api/README.md) is built from
-[`resources/.types/dlmp.lua`](../../resources/.types/dlmp.lua), a type stub for Lua language servers that editors read
-for completion and checks. The shipped resources in [`resources/`](../../resources/) are working examples, and the
-[guides](../guides/chat-and-commands.md) walk through parts of them. Decisions behind the API are in the
-[architecture decisions](../adr/README.md); what crosses the wire is in the [protocol](../protocol/README.md).
+Explore the [API reference](../api/README.md) or follow the [guides](../guides/chat-and-commands.md)
+to see how the [sample resources](../../resources/) work. The reference and your editor's Lua completions
+use the same [type definitions](../../resources/.types/dlmp.lua).
+
+For design decisions, see the [architecture records](../adr/README.md). For packet formats, see the [protocol](../protocol/README.md).

@@ -1,4 +1,4 @@
-# One internal grant primitive, grown only by real consumers
+# A shared internal API for granting rewards
 
 Status: Accepted (2026-06-24)
 
@@ -25,14 +25,14 @@ and the server facade ([ADR 0009](0009-server-domain-facade-shape.md)).
 - **The client applies grants in order and drops none.** A grant is an event, so it is not latest-wins. A teleport, by
   contrast, is latest-wins on the client: only the final destination matters.
 - **The server validates before sending.** A weapon id must be one a player can hold (1 to 46, except 19, 20 and 21) and
-  allowed by the gamemode (`WeaponNotAllowed` otherwise); ammo must not exceed 65535, so every legal total fits the
+  allowed by the game mode (`WeaponNotAllowed` otherwise); ammo must not exceed 65535, so every legal total fits the
   frame's ammo field. `set_as_current` equips the weapon (the parachute is never equipped by a grant). Health and armor
   amounts and ceilings must be finite, positive and at most 200. An invalid grant never reaches the wire; the client
   checks the values again, because a wire value is untrusted on both sides. The server owns the weapon inventory and
   commits a weapon grant into it ([ADR 0024](0024-server-owned-weapon-inventory-reconciliation.md)).
-- **Teleport is a general facade action; destinations are gamemode data.** `teleport(player, position, heading,
+- **Teleport is a general facade action; destinations are game mode data.** `teleport(player, position, heading,
   interior)` (`dlmp.teleport(player, { x, y, z, heading, interior })`) knows nothing of named places. Any catalog of
-  destinations, including interiors, belongs to the gamemode that offers it, not to the core.
+  destinations, including interiors, belongs to the game mode that offers it, not to the core.
 
 ## Consequences
 

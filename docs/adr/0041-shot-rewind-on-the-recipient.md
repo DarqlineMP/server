@@ -1,13 +1,12 @@
-# A shot rewinds its recipient instead of deciding the hit for it
+# Client-side lag compensation for incoming shots
 
 Status: Accepted (2026-11-02)
 
 ## Context
 
-A shooter aims at where it sees the victim, which is where the victim was one network delay ago, while the hit is
-computed by the victim's client at its current position. Without compensation, a player has to lead its targets by its
-ping. The server has no collision world: only the clients know whether a wall stands between the shooter and the victim,
-so the server cannot decide hits itself.
+Network delay means the shooter sees the target at an earlier position. If the target's client checks
+the shot against its current position, the shooter must aim ahead to compensate for latency.
+The server cannot test line of sight because only the clients simulate the collision geometry.
 
 ## Decision
 
@@ -25,7 +24,7 @@ so the server cannot decide hits itself.
 ### Vehicles
 
 - The server keeps the pose history of every vehicle (position and rotation from the controlling player's accepted
-  frames). A gamemode move and a freeze change start that history anew from where the vehicle stands.
+  frames). A game mode move and a freeze change start that history anew from where the vehicle stands.
 - A recipient sitting in a vehicle is rewound together with it: the server sends the vehicle's pose at the same moment,
   and for the trace the recipient puts its copy of the vehicle there, itself along with it. A vehicle the shooter sits
   in, a frozen one and a wrecked one are not rewound.

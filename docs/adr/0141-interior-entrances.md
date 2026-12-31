@@ -1,4 +1,4 @@
-# The server runs the game's interior entrances
+# Server control of interior entrances
 
 Status: Accepted (2026-12-30); revised 2026-12-31: a shut entrance keeps who was refused, and world bounds shut an entrance
 

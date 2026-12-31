@@ -1,10 +1,10 @@
-# Resources set the sky, fog and weather looks per world scope and per player
+# Sky, fog and weather overrides for worlds and individual players
 
 Status: Accepted (2026-12-16)
 
 ## Context
 
-Gamemodes shape the atmosphere of a place: a horror world in thick fog, a red evening sky for an event, a storm over a
+Game modes shape the atmosphere of a place: a horror world in thick fog, a red evening sky for an event, a storm over a
 race, a tinted screen for a player who is drunk. A weather id ([ADR 0010](0010-frozen-server-owned-world-baseline.md))
 sets all of it at once and only as the game combines it. Authors coming from MTA expect separate controls for the sky
 colors, fog distance, draw distance, rain, wind, sun, moon, clouds, heat haze and color filter.
@@ -73,7 +73,7 @@ allows, and simplified proxies of the map fill the view to the horizon.
 
 - **One atmosphere value per world scope with every parameter in it.** Two resources that change different parts would
   replace each other's values, and a reset would lose both.
-- **Per-player settings only, as MTA's client functions are.** A gamemode would have to repeat each call for every
+- **Per-player settings only, as MTA's client functions are.** A game mode would have to repeat each call for every
   player of a world, players who join later included, while one look for a whole world is the common case.
 - **A far plane set by the server.** SA DE has no far plane to move, and a longer view costs the player's hardware.
 - **Wind per player.** The copies of an aircraft would disagree with its pilot between frames.
@@ -85,4 +85,4 @@ allows, and simplified proxies of the map fill the view to the horizon.
 - Fog hides players, vehicles and objects only from sight. The server still streams them, and markers and name tags
   that resources draw still show through; a hide-and-seek mode has to hide those as well.
 - A player who chose the game's classic lighting sees the same settings over that look.
-- The weather stays the base layer: a gamemode can set the weather and change only the parts it wants to.
+- The weather stays the base layer: a game mode can set the weather and change only the parts it wants to.

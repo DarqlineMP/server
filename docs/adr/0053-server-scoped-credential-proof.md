@@ -1,4 +1,4 @@
-# A server-scoped device credential, proven in the handshake and kept by the launcher
+# Device credentials scoped to a server and stored by the launcher
 
 Status: Accepted (2026-11-08); revised 2026-12-11: the proof signs the encrypted connection's binding
 ([ADR 0066](0066-encrypted-game-connection.md)), and the core also takes the credential as proof that a rejoin under a

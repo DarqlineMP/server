@@ -1,11 +1,11 @@
-# Friendly fire is refused by the victim's client through damage groups
+# Client-side friendly fire checks using damage groups
 
 Status: Accepted (2026-10-31); revised 2026-12-11: the relation travels in `PlayerTraits` on the reliable lane, not in
 frames ([ADR 0117](0117-lean-frames.md)).
 
 ## Context
 
-A gamemode team with friendly fire off must protect its members from every kind of damage between them. Damage is
+A game mode team with friendly fire off must protect its members from every kind of damage between them. Damage is
 applied by the victim's client at the moment of the hit, synchronously; neither Lua nor the server can take it back
 afterwards, and the server never corrects a living player's health
 ([ADR 0045](0045-server-vital-ledger.md)). So the refusal has to happen on the victim's client, and that client has to
@@ -38,7 +38,7 @@ This extends [ADR 0029](0029-damage-event-and-death-attribution.md): refused dam
   that killer. An explosion with no credited killer has no author and kills everyone inside; a player who hurt them
   earlier may still be the killer through the last damage.
 - The group is visible to everyone the player is shown to, because a client compares the groups of two remote players.
-  Gamemodes with hidden roles must not use damage groups for them.
+  Game modes with hidden roles must not use damage groups for them.
 - A hostile client can still ignore the refusal or apply damage it should not; the server's health ledger (ADR 0045)
   handles that.
 

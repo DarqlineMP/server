@@ -1,4 +1,4 @@
-# Resources ship vehicle models as glTF scenes of named frames on a game vehicle base
+# Custom vehicle models built from named glTF frames
 
 Status: Accepted (2026-12-02); revised 2026-12-11: the game's shared textures, number plates, decals and light
 bars. What vehicle models share with every resource model is in [ADR 0074](0074-resource-models.md).
@@ -76,12 +76,12 @@ turn.
   and the wheels and the `misc_*` parts replace frames every such model has, so they need nothing of the model. Part
   geometry is the game's and is built around the base's frames, so the model's tuning points and replaced frames stand
   where the base's do relative to the part.
-- **Levels of detail.** A vehicle model's level `n` is made of meshes named `lodN` placed under the frame nodes they
-  stand for, including frames that move, such as doors; a frame without one draws at that level what it draws at the
-  level before, its full mesh at the first, and wheels always draw their full mesh.
-- **Compilation.** The server refuses a start that names an unknown frame and compiles each vehicle into a vehicle model
-  file: frames, triangles bound to frames, material roles, game textures, colors and opacity, the plate scale and
-  collision, in game axes.
+- **Levels of detail.** For level `n`, each `lodN` mesh belongs under its corresponding frame node, including moving parts
+  such as doors. If a level omits a frame's mesh, that frame reuses the previous level's mesh, starting with
+  the full mesh. Wheels always use the full mesh.
+- **Compilation.** Unknown frame names prevent the resource from starting. The server compiles each vehicle
+  into a model file containing frames, triangles bound to frames, material roles, game textures, colors,
+  opacity, license plate scale and collision geometry. Coordinates use the game's axes.
 - **Budgets.** Those of every resource model ([ADR 0074](0074-resource-models.md)), with up to 128 nodes, extents within
   32 m of the model's origin and a col file of up to 1 MiB.
 - **Authority.** The server treats a resource vehicle as its base for every gameplay rule: seat count, entry, health,

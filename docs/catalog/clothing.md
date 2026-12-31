@@ -1,16 +1,15 @@
 # Clothing
 
-The clothing items of the player character (skin 0) that [`Player:wear_clothes`](../../resources/.types/dlmp.lua#Player:wear_clothes)
-and [`Actor:wear_clothes`](../../resources/.types/dlmp.lua#Actor:wear_clothes) accept, by body slot. Each item is named
-by its look, as the game names it, and goes in its own slot. A resource adds items of its own
-([Clothing items](../scripting/resources.md#clothing-items)), named `<resource>.<item>`.
+For skin 0, use [`Player:wear_clothes`](../../resources/.types/dlmp.lua#Player:wear_clothes) or
+[`Actor:wear_clothes`](../../resources/.types/dlmp.lua#Actor:wear_clothes) with an item name from the appropriate
+body slot below. [Custom clothing items](../scripting/resources.md#clothing-items) use the name `<resource>.<item>`.
 
-The default outfit is `vest`, `player_face`, `jeansdenim` and `sneakerbincblk`; the other slots hold nothing.
-[`Player:remove_clothes`](../../resources/.types/dlmp.lua#Player:remove_clothes) gives a slot back its default.
+The default outfit consists of `vest`, `player_face`, `jeansdenim` and `sneakerbincblk`. All other slots start empty.
+[`Player:remove_clothes`](../../resources/.types/dlmp.lua#Player:remove_clothes) restores a slot to its default.
 
-- `player_torso`, `player_legs` and `foot` are the bare body.
-- Some items of a costume dress the whole body in it, as the game does: `gimpleg` puts on the rest of its suit.
-- The game fits the necklace and the watch to the top, and tucks trousers into boots.
+- Use `player_torso`, `player_legs` and `foot` for a bare torso, bare legs and bare feet.
+- Some items equip a full costume. For example, selecting `gimpleg` equips the entire suit.
+- The game adjusts necklaces and watches to fit the top and tucks pants into boots.
 
 ## `torso`
 

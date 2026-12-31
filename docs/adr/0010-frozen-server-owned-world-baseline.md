@@ -1,4 +1,4 @@
-# The server owns time of day and weather; the clock stands still unless the server runs it
+# Server control of the clock and weather
 
 Status: Accepted (2026-06-24); revised 2026-12-17: a world weather for every player, a player's own time and weather
 kept until reset, and reading the clock and the weather.
@@ -48,8 +48,8 @@ and are covered by [ADR 0035](0035-player-streaming-by-world-scope.md).
   the world weather. `Player:time` and `Player:weather` return what one player sees: its own value, or the world's.
 - **The clock and the world weather are server-wide.** Each has one value, the latest call replaces it, and it stays
   after the resource that set it stops. They do not layer per resource as values that resources share by key do
-  ([ADR 0092](0092-values-several-resources-set.md)): they present the whole server's world, which the gamemode owns,
-  so a resource that changes them holds them until the gamemode sets them again.
+  ([ADR 0092](0092-values-several-resources-set.md)): they present the whole server's world, which the game mode owns,
+  so a resource that changes them holds them until the game mode sets them again.
 - **The client hides the game's HUD clock.** The time on screen is server policy, and a game clock that pretends to run
   on its own would mislead.
 
@@ -60,7 +60,7 @@ and are covered by [ADR 0035](0035-player-streaming-by-world-scope.md).
 - A rejoining or late player gets the exact current time and the world weather in `ServerHello`, and the running clock
   on connect. A connection that waited for the auth resource gets the time and the weather again when it is accepted,
   since they may have changed while it waited.
-- A player's own time and weather end with its connection: the gamemode sets them again after a join if it wants them.
+- A player's own time and weather end with its connection: the game mode sets them again after a join if it wants them.
 - A player's own time stands still. Per-player running clocks and persisting the clock and the weather across restarts
   are not provided.
 - The global clock modes are server facade operations (`run_clock`, `freeze_clock`, `realtime_clock` and `clock_time`
@@ -72,7 +72,7 @@ and are covered by [ADR 0035](0035-player-streaming-by-world-scope.md).
 - **Stream the server clock continuously.** A heavy per-frame channel for a value the client computes from an anchor and
   a rate; rare resyncs fix the drift instead.
 - **A player's time and weather that the next world change replaces.** A player's time would last at most until the
-  next resync of a running clock, and a change of the world weather would undo a weather the gamemode gave one player
+  next resync of a running clock, and a change of the world weather would undo a weather the game mode gave one player
   on purpose.
 - **A separate world-defaults packet at join.** The join already has a packet for server-wide configuration,
   `ServerHello`; changes after the join have packets of their own.

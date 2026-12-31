@@ -2,12 +2,12 @@
 
 ## Error model
 
-The scripting API reports a failure in one of two ways, depending on whose mistake it is.
+The API returns an error message when an action fails and raises a Lua error for programming mistakes.
 
-### `nil, err`: the server said no
+### Failed operations
 
-A call that is well formed but cannot be done returns `nil` and a readable error message instead of raising. On
-success it returns `true`, a handle or the value it reads.
+A valid request can still fail. In that case the API returns `nil` and an error message.
+Successful calls return `true`, a handle or the requested value.
 
 ```lua
 local ok, err = player:set_health(100)
@@ -18,26 +18,26 @@ end
 local vehicle, err = dlmp.create_vehicle({ model = 411, x = 2470.0, y = -1660.0, z = 13.3 })
 ```
 
-Typical reasons: the element is gone (a player who left, a destroyed vehicle), a value is out of range, or the current
-state forbids it (a seat that is taken, a wreck). The server checks every request itself; the message is for logs and
-for the player, not for parsing. A few lookups answer `nil` without a message when there is simply nothing to find:
-`dlmp.get_player(id)` for a free id.
+An operation can fail if a player disconnects, a vehicle is destroyed, a value falls outside the allowed
+range or a seat is occupied. Treat messages as text for players or logs. Avoid parsing them in scripts.
 
-### Raised errors: the script is wrong
+Some lookups return `nil` alone when there is no match. For example, `dlmp.get_player(id)` returns `nil`
+if no player has that ID.
+
+### Programming errors
 
 A programming mistake raises a Lua error inside the running callback:
 
 - an argument of the wrong type, a missing required field, or a handle of the wrong family
   (`dlmp.destroy_vehicle(pickup)`);
-- anything but `true`, `false` or `nil` where the reference types the parameter or field as `boolean`: `0` and `"false"`
-  raise, and `nil` is `false` or the default of the field;
-- a number with a fractional part where the reference types the parameter as `integer`: `2.0` passes, `2.5` raises,
-  as Lua's own `string.rep("x", 2.5)` does;
-- a string outside a fixed set where the API names one (an unknown `priority`, an unknown option field where the
-  reference says so);
-- a call that reads or changes the game at load time, at the top level of a script or module: the server is reachable
-  only from callbacks, while registration (`dlmp.add_event_handler`, `dlmp.add_command_handler`,
-  `dlmp.add_console_command`, `dlmp.set_timer`, `require`, `dlmp.import`) works at load time;
+- a value other than `true`, `false` or `nil` for a boolean parameter or field. Both `0` and `"false"` raise errors.
+  Passing `nil` selects `false` or the field's default value;
+- a fractional value for an integer parameter. For example, `2.0` is valid and `2.5` raises an error;
+- an unsupported option, such as an unknown `priority`, or an unknown field in a table that rejects extra fields;
+- reading or modifying game state at the top level of a script or module. Access game state from callbacks.
+  At load time you can register handlers, commands and timers with `dlmp.add_event_handler`,
+  `dlmp.add_command_handler`, `dlmp.add_console_command` and `dlmp.set_timer`. You can also use `require`
+  and `dlmp.import`;
 - `dlmp.import` of a resource that is neither a declared dependency nor a running resource that depends on the caller,
   and a call through an import that cannot be made
   ([Calling other resources](resources.md#calling-other-resources));

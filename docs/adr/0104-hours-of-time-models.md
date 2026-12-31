@@ -1,4 +1,4 @@
-# Resources change the hours of the day a timed object model is drawn
+# Visibility schedules for timed object models
 
 Status: Accepted (2026-12-06)
 
@@ -22,7 +22,7 @@ hours of a model therefore decide what is drawn only for the objects a server pl
   `dlmp.reset_model_hours(model)` takes back the hours the resource set.
 - **Hours.** `on` is a whole hour from 0 to 23 and `off` from 0 to 24, different from `on`. An object of the model is
   drawn while the player's clock is at or past `on` and before `off`, through midnight when `off` is smaller; `0, 24`
-  draws it all day. The clock is the one the server sets for each player.
+  draws it all day. Each player sees the model according to the time the server sets for them.
 - **What changes.** Every object of the model follows the hours, the objects shown when the call is made and those shown
   later; the client creates or removes their look within a few frames. An object keeps its collision all day, as under
   the game's hours. The game's map buildings of the number stay as they are.
@@ -44,13 +44,13 @@ hours of a model therefore decide what is drawn only for the objects a server pl
   hours to buildings the game never times, while the lit look of the map at night does not come from these models, so
   a lit building by day would still not be possible.
 - **Hours for any object model.** The client could give an untimed model a timed description. A model that needs hours
-  of its own is a resource model with `hours`; the game's untimed models can follow when a gamemode needs one.
+  of its own is a resource model with `hours`; the game's untimed models can follow when a game mode needs one.
 - **One holder for a model.** A call that sets a value follows the latest-call rule of ADR 0092; a race can show a
   freeroam map's night props by day and give the map its hours back when it ends.
 
 ## Consequences
 
-- A gamemode shows a neon sign or a night lamp it placed at any hour, or keeps a daytime prop for daytime only, with one
+- A game mode shows a neon sign or a night lamp it placed at any hour, or keeps a daytime prop for daytime only, with one
   call per model.
 - A model's hours cannot make the map look like night or day; that remains the time of day the server sets.
 - MTA's `engineSetModelVisibleTime` changes a timed model on one client, without the server knowing, and with the map's

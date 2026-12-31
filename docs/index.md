@@ -2,8 +2,8 @@
 layout: home
 title: Documentation
 hero:
-  text: Host a server. Write its game modes.
-  tagline: "DarqlineMP is multiplayer for Grand Theft Auto: San Andreas – The Definitive Edition. Learn to run a server, script game modes in Lua and work with the network protocol."
+  text: Run a server. Build a game mode.
+  tagline: "Create multiplayer game modes for Grand Theft Auto: San Andreas – The Definitive Edition. Learn how to host a DarqlineMP server, write Lua scripts and use the network protocol."
   actions:
     - theme: brand
       text: Run a server
@@ -15,8 +15,8 @@ hero:
       text: Lua API reference
       link: /api/
 features:
-  - title: The server owns the game
-    details: The server is the source of truth for players, vehicles, weapons, health and the world. Clients render that state and send their own player's input.
+  - title: Server authority
+    details: The server tracks game state and validates client reports. Learn how your scripts can manage players, vehicles and other elements.
     link: /scripting/elements
     linkText: Elements and ownership
   - title: Game modes are Lua resources
@@ -24,7 +24,7 @@ features:
     link: /scripting/
     linkText: Scripting overview
   - title: An open protocol
-    details: Every packet is documented, with golden byte-for-byte examples you can test a bot or another server against.
+    details: Check packet layouts and compare the bytes your client or server produces with the protocol examples.
     link: /protocol/
     linkText: Protocol
 ---

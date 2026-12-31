@@ -1,8 +1,8 @@
 # Testing without the game
 
-A resource's tests are Lua files in its `tests` folder. Each test starts a fresh server with the resource, joins virtual
-players, makes them act, and checks the result. No game, network or real time is involved, so a test runs in
-milliseconds and gives the same result every time. The design is in [ADR 0078](../adr/0078-developer-kit.md).
+Put Lua tests in your resource's `tests/` directory. Each test starts a fresh server instance with the resource.
+You can connect virtual players, simulate their actions and check the results without launching the game,
+opening a network connection or waiting for the game clock. For design details, see [ADR 0078](../adr/0078-developer-kit.md).
 
 The examples on this page test [`zone_capture`](../../examples/zone-capture/zone_capture/server.lua), a small game
 mode: standing in a zone for five seconds captures it for $100, a knockout pays the killer $50, a pickup gives armor,
@@ -54,14 +54,14 @@ files. The most common calls are below.
 | Call | Does |
 |---|---|
 | `p:chat(text)`, `p:command("/score")` | Sends a chat line or a command. |
-| `p:press(name)`, `p:release(name)` | Presses or releases the key of an action the resource registered. |
-| `p:walk_to(x, y, z)` | Runs there; zones on the way are entered and left. |
-| `p:pickup(id)` | Runs to a pickup the player was shown (`p:pickups()`) and touches it. |
+| `p:press(name)`, `p:release(name)` | Presses or releases the key bound to a registered action. |
+| `p:walk_to(x, y, z)` | Moves to the destination and triggers zone entry and exit events along the way. |
+| `p:pickup(id)` | Runs to a visible pickup from `p:pickups()` and touches it. |
 | `p:die(killer)` | Reports the player's death; `killer` gets the credit when standing within reach. |
 | `p:leave()` | Quits the game; `player_disconnect` fires with `quit`. |
-| `p:messages()`, `p:last_message()` | What the player was told, oldest first. |
+| `p:messages()`, `p:last_message()` | Returns the message history in chronological order or just the latest message. |
 | `p:view()`, `p:view_action(name, args)` | Reads the open view's latest snapshots and sends one of its actions, as its page would. |
-| `p:offer()`, `p:answer_offer(accept)` | Reads the offer card on the screen and answers it. |
+| `p:offer()`, `p:answer_offer(accept)` | Reads the current offer or accepts or declines it. |
 | `p:health()`, `p:money()`, `p:position()`, `p:is_alive()` | The server's view of the player, as the resource sees it. |
 
 A test of a death and a respawn:
@@ -96,9 +96,9 @@ when every test passes and 1 otherwise, which suits a CI job. The MCP server's `
 
 ## When a test fails
 
-A test fails on its own error and on any error that escapes the resource's Lua code while it runs, even if the test's
-checks pass. The report gives the line of the test, the resource's error with its file and line, and the last lines
-the server logged. Here the capture timer has a typo, `captured[player]` instead of `captured[id]`:
+Any uncaught Lua error in the test or resource fails the test, even if every assertion passes.
+The report includes the failing test line, the resource error with its filename and line number,
+and recent server log entries. In this example, the capture timer uses `captured[player]` instead of `captured[id]`:
 
 ```text
 FAIL zone_capture/tests/zone_capture.lua: holding the zone for five seconds captures it (9 ms)
@@ -117,20 +117,19 @@ FAIL zone_capture/tests/zone_capture.lua: holding the zone for five seconds capt
        INFO resource 'zone_capture' stopped (id 0)
 ```
 
-A resource that fails to start fails every test, with the start error as the reason. A test whose Lua code runs for
-more than 60 seconds fails with a time limit error.
+If the resource cannot start, every test fails with the startup error. The runner also fails any test
+whose Lua code runs for more than 60 seconds.
 
 ## What a test world is
 
 - **The real server.** The resource runs in the server's own Lua runtime and session, the same code that runs on a
   live server. A virtual player's packets go through the same checks as a game's.
-- **A fresh world for each test.** Every test starts with nobody connected, the resource just started and empty
-  storage. Tests do not see each other's state.
+- **A fresh world for each test.** Each test starts the resource with empty storage and no connected players.
+  Tests cannot access each other's state.
 - **Settings take their defaults.** The test world reads no `server.toml`, so `dlmp.setting` returns the default each
   setting declares in `resource.toml`.
 - **Storage works.** `dlmp.db` and password hashing run as they do on a server, and each step waits for their answers.
-  Outbound HTTPS is not available: `dlmp.http` answers `nil, err`.
-- **A virtual player is a simple game.** It joins as a guest, walks in straight lines and fights with its fists. Its
-  views have no browser: a page counts as loaded as soon as it opens, and the test reads its snapshots and sends its
-  actions. It does not drive, shoot or answer dialogs. Check what needs the game's physics or the look of a page in the
-  game.
+  Outbound HTTPS is not available: `dlmp.http` returns `nil, err`.
+- **Virtual players have limits.** They join as guests, walk in straight lines and fight with their fists.
+  Views load immediately without a browser. Tests can inspect snapshots and send actions. Virtual players cannot
+  drive, shoot or respond to dialogs. Check physics and visual presentation in the game.

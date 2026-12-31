@@ -1,4 +1,4 @@
-# Resources ship ped models as skinned glTF meshes on a game skin base
+# Custom ped models built from skinned glTF meshes
 
 Status: Accepted (2026-12-02); revised 2026-12-07: weapon sockets. What ped models share with every resource model
 is in [ADR 0074](0074-resource-models.md).

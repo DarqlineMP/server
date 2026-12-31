@@ -1,18 +1,16 @@
-# Players and the vehicles they move pass through each other by a ghost mode the server sets
+# Server-controlled ghost modes for players and vehicles
 
 Status: Accepted (2026-12-22)
 
 ## Context
 
-Players and their vehicles always collide. A race cannot start its cars from one point or keep a slow driver from
-blocking the others, a derby lobby lets players push each other around, and a player who has just spawned can be rammed
-before they look around. A gamemode needs to switch the collision between players off and on again, while the world, the
-objects and parked vehicles stay solid.
+A race may start several cars at the same position or let faster drivers pass through slower ones.
+A lobby may need to prevent ramming. In each case, the game mode needs to disable collisions between
+players while keeping buildings, objects and parked vehicles solid.
 
-Every client steps its own copies of the players and vehicles near it, and each client decides alone whether two of
-them collide. A pair that is solid on one client and not on another drifts apart, so all clients have to follow one
-answer. A ram is also reported by its victim ([ADR 0029](0029-damage-event-and-death-attribution.md)), so the server
-needs the same answer to refuse a report of a hit that cannot happen.
+Each client simulates nearby players and vehicles. If two clients disagree about a collision, their
+simulations diverge. The server also needs the same rule to reject impossible
+[damage reports](0029-damage-event-and-death-attribution.md) from players who claim they were hit.
 
 ## Decision
 
@@ -22,7 +20,7 @@ A player has one ghost mode:
 
 - **off**: the player collides with everyone. This is the default.
 - **everyone**: the player passes through every other player.
-- **a group**, a number the gamemode chooses: the player passes through the players of the same group.
+- **a group**, a number the game mode chooses: the player passes through the players of the same group.
 
 Two bodies pass through each other when either has the mode "everyone" or both have the same group. A body is a player
 on foot or a vehicle that a player moves.
@@ -82,7 +80,7 @@ for teams ([ADR 0039](0039-friendly-fire-damage-group.md)).
 - **Pairs of elements**, as MTA's `setElementCollidableWith` sets. The state grows with the square of the players, and
   every newcomer needs its pairs set. The modes above cover races, lobbies and spawn protection with one value per
   player.
-- **A mode of the vehicle that the gamemode sets.** The gamemode would have to follow every change of seat. A driver who
+- **A mode of the vehicle that the game mode sets.** The game mode would have to follow every change of seat. A driver who
   changes cars in a race would turn solid until a handler ran.
 - **The client works out a vehicle's mode from its driver.** It fails for an RC, whose driver the client does not know,
   and for a vehicle whose driver is not shown to it.

@@ -1,4 +1,4 @@
-# Voice chat travels inside the game connection, relayed by the game server
+# Server-relayed voice chat over the game connection
 
 Status: Accepted (2026-11-06); revised 2026-12-13: voice travels inside the game connection, routes name listeners
 only for speakers, a channel has a radio or telephone sound, and the listener's client muffles a voice behind an

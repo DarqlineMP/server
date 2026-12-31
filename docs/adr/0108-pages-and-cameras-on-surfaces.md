@@ -1,4 +1,4 @@
-# Resources draw web pages and camera views on surfaces
+# Rendering web pages and camera views on surfaces
 
 Status: Accepted (2026-12-06); extends [ADR 0049](0049-resource-client-files-and-views.md),
 [ADR 0082](0082-retexturing-game-models.md) and [ADR 0087](0087-entity-textures.md); revised 2026-12-12: a frame

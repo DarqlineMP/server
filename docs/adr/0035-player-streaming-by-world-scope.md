@@ -1,4 +1,4 @@
-# Players are shown only to players in the same world scope, within distance and up to a cap
+# Player visibility limits by world, distance and player count
 
 Status: Accepted (2026-10-26); revised 2026-12-11: the cap of 200 players, frames by distance and view, and how
 the streaming passes run.
@@ -48,7 +48,7 @@ The packet formats, radii and recipients are in [Player streaming](../protocol/p
 - **Spawn and respawn set the interior of the spawn point** (0, outside, by default); the virtual world is kept.
 - **Damage respects the scope.** An instant-hit shot counts only in the scope it was fired in, a melee blow only in the
   victim's current scope. Area damage and vehicle kills check the scope of their own cause.
-- **Chat stays global.** Chat per world is gamemode policy (`player_chat`, `send_chat` recipients), not a platform rule.
+- **Chat stays global.** Chat per world is game mode policy (`player_chat`, `send_chat` recipients), not a platform rule.
 - **Resources see the decision.** `player_stream_in` and `player_stream_out` report changes of the shown set.
 
 ### Frames by distance and view
@@ -66,7 +66,7 @@ The packet formats, radii and recipients are in [Player streaming](../protocol/p
   turn between two frames. A viewer under a camera not its own (fixed, spectating, free), a dead one, one whose respawn
   has not reached its frames yet and one that has not sent a direction yet get frames by distance alone. A camera
   switch the server commands (the end of spectating, an RC given or taken) moves the cone when the server sends it.
-- **The cap, the distances and the cone are server constants.** A gamemode does not change them.
+- **The cap, the distances and the cone are server constants.** A game mode does not change them.
 
 ### Streaming passes
 
@@ -119,7 +119,7 @@ The packet formats, radii and recipients are in [Player streaming](../protocol/p
 
 - The player radius (420 m) is larger than the vehicle radius (200 m): seated players disappear before players on foot,
   and shots from a vehicle do not reach past the vehicle radius. The player radius covers the longest instant-hit ray,
-  so a shot never goes to a player the shooter is not shown to; a gamemode weapon range extends it. In a crowd of up to
+  so a shot never goes to a player the shooter is not shown to; a game mode weapon range extends it. In a crowd of up to
   200 players being shown is mutual; past 200, a player hurts only the players it is shown to.
 - A copy out of view moves on its last frame between frames 200 ms apart, and the client corrects its error smoothly
   when the camera turns to it. The server learns of a turn only from the viewer's next frame, which the client sends on
@@ -128,7 +128,7 @@ The packet formats, radii and recipients are in [Player streaming](../protocol/p
   cannot choose which frames other viewers get.
 - A client draws up to 200 copies of players. A show of 200 players at once fills the reliable lane; the shows wait for
   room and go over several passes.
-- The player list does not depend on streaming: the gamemode decides who is listed, and a join's row goes to every
+- The player list does not depend on streaming: the game mode decides who is listed, and a join's row goes to every
   player.
 - A callback that moves players between worlds and creates or destroys entities costs one pass, and an entity created
   and destroyed within it reaches no client. `player_stream_in` and `player_stream_out` of deferred changes come after
@@ -153,7 +153,7 @@ The packet formats, radii and recipients are in [Player streaming](../protocol/p
 - **Hide with `PlayerLeave`.** A leave retires the subject's generation, so the same player could never be shown again.
   Rejected.
 - **A driver's scope change moves the vehicle with every passenger.** Other players would change worlds without a
-  gamemode decision. The gamemode moves a vehicle explicitly. Rejected.
+  game mode decision. The game mode moves a vehicle explicitly. Rejected.
 - **One scope check before damage is classified.** A grenade thrown before a world change would not count. Rejected.
 - **A cap of 50 players.** Being shown would be one-sided in every crowd past 50: a player's attacks would not reach
   the players with 50 others nearer to them. Comparable platforms show a client 110 to 200 players, and the game's ped

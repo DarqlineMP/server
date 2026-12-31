@@ -1,8 +1,9 @@
 # Feature status
 
-This page shows which systems of SA:MP, open.mp and MTA: San Andreas DarqlineMP has. It lists systems, not single
-functions: the [SA:MP and open.mp](samp.md) and [MTA](mta.md) mappings name the calls. DarqlineMP is in alpha, and
-planned items have no dates. [What DarqlineMP adds](#what-darqlinemp-adds) lists what is built in beyond them.
+Compare DarqlineMP features with SA:MP, open.mp and MTA: San Andreas.
+For individual functions and events, see the [SA:MP and open.mp](samp.md) and [MTA](mta.md) migration tables.
+DarqlineMP is in alpha. Planned features have no release dates.
+[What DarqlineMP adds](#what-darqlinemp-adds) covers features specific to DarqlineMP.
 
 | Status | Meaning |
 |---|---|

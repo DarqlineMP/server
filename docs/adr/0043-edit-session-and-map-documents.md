@@ -1,4 +1,4 @@
-# Map editing proposes and the owning resource applies; maps are documents the core validates
+# Resource ownership and server validation of map edits
 
 Status: Accepted (2026-11-02); revised 2026-12-17: a polygon colshape's edit carries all its points, over as many
 packets as they take.

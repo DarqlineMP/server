@@ -1,23 +1,23 @@
 # view_preact
 
-A template for a resource view built with [Vite](https://vite.dev), TypeScript and [Preact](https://preactjs.com): a
-counter page that receives a snapshot from the server and proposes two actions. The guide is
-[Building views](../../docs/guides/views.md).
+This [Vite](https://vite.dev), TypeScript and [Preact](https://preactjs.com) template shows how a resource
+can display a counter and send two kinds of requests to the server. The server owns the counter and sends
+the current value to the page. See [Building views](../../docs/guides/views.md).
 
 ## Use
 
-```sh
-npm install
-npm run dev      # the page in a browser, with a stand-in for the client's bridge
-npm run build    # type-checks and writes the page to ui/
-```
+Run `npm install` in this directory. To preview the page in a browser with a mock client bridge, run
+`npm run dev`. Stop the preview when you're ready to test in the game.
 
-The resource does not start before its first build: `ui/` is not committed. After a build, run
-`resource start view_preact` in the server console (`resource reload view_preact` after a later
-build), join the server and type `/panel`, or `/panel regions` for a panel under a cursor.
+1. Run `npm run build` to check the TypeScript code and generate `ui/`. The resource needs this directory
+   to start. It is excluded from version control.
+2. Run `resource start view_preact` in the server console.
+3. Join the server. Type `/panel` for a full-screen view or `/panel regions` to interact with the panel
+   while moving your character.
+4. After changing the page, rebuild it and run `resource reload view_preact`.
 
-To start your own view, copy this folder under `resources/` and change `name` in `resource.toml` to the new folder
-name.
+To create your own view, copy this directory under `resources/` and set `name` in `resource.toml`
+to match the new directory name.
 
 ## Layout
 
@@ -30,5 +30,5 @@ name.
 | `ui/`                                 | the build output, not committed                                                   |
 | `vite.config.ts`                      | build settings a view needs: relative URLs, stable file names, no inlined assets  |
 
-`npm run lint` runs ESLint, `npm run format` Prettier, `npm run typecheck` the TypeScript compiler alone. The types of
-`darqlinemp` come from [`../.types/darqlinemp.d.ts`](../.types/darqlinemp.d.ts).
+Run `npm run lint` for ESLint, `npm run format` for Prettier or `npm run typecheck` to check types without building.
+The client API types come from [`../.types/darqlinemp.d.ts`](../.types/darqlinemp.d.ts).

@@ -1,4 +1,4 @@
-# One removal path frees everything a departing player owned
+# A single cleanup path for disconnected players
 
 Status: Accepted (2026-06-27)
 

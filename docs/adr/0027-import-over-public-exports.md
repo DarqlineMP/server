@@ -1,4 +1,4 @@
-# Cross-resource calls go only through a dependency-gated `dlmp.import`
+# Cross-resource calls through declared dependencies and `dlmp.import`
 
 Status: Accepted (2026-07-07); revised 2026-12-12: a resource may also call a running resource that depends on it
 

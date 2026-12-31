@@ -1,28 +1,28 @@
-# A player protected from a class of damage refuses it on its own client, and the server credits none of it
+# Player protection against specific damage types
 
 Status: Accepted (2026-12-19)
 
 ## Context
 
-A gamemode needs players who cannot be hurt: a safe zone around a spawn, a few seconds of protection after spawning, a
-lobby or a menu, a race in which the racers cannot hurt each other, an administrator's god mode. Damage is applied by
-the victim's client at the moment of the hit, synchronously ([ADR 0045](0045-server-vital-ledger.md)): when the server
-hears of it, the health is already gone, so `player_damage` cannot be refused. A very large health does not help either:
-`set_health` takes at most 200, and the server keeps the health of each life itself.
+Spawn protection, safe zones, race rules and administrator tools may need to block some or all damage.
+The [victim's client](0045-server-vital-ledger.md) applies damage immediately. By the time the server
+receives the report, canceling `player_damage` would be too late. Raising health is also insufficient.
+`set_health` accepts at most 200, and the server tracks the remaining health for each life.
 
-The victim's client already refuses one kind of damage before it applies: the damage of a teammate while friendly fire is
-off ([ADR 0039](0039-friendly-fire-damage-group.md)). Protection uses the same point and the same rule for the server.
+The client already blocks damage from teammates before applying it when
+[friendly fire](0039-friendly-fire-damage-group.md) is disabled. Protection uses the same client check
+and the same server validation rule.
 
 ## Decision
 
 ### Classes
 
-Protection is a set of classes of damage that the gamemode sets for each player. Every hit belongs to exactly one class:
+Protection is a set of classes of damage that the game mode sets for each player. Every hit belongs to exactly one class:
 
 - `players`: damage another player deals, with any weapon or vehicle: bullets, blows, ramming, running over, rotor
   blades, and the projectiles, explosions and fire credited to that player (including the explosion of a vehicle it
-  destroyed and the gamemode's explosions, fire and projectiles created on its behalf). A stealth kill is in this class.
-  A gamemode effect has its creator only on the clients that are shown the creator; on any other client it has no
+  destroyed and the game mode's explosions, fire and projectiles created on its behalf). A stealth kill is in this class.
+  A game mode effect has its creator only on the clients that are shown the creator; on any other client it has no
   creator, so its damage there is `environment`.
 - `environment`: all other damage: falls, drowning, fire and explosions with no player behind them, the player's own
   weapons, static actors and world weapons.
@@ -66,7 +66,7 @@ when the explosion arrived, even if it applies the explosion a frame later.
 - The `god_mode` detector does not count a bullet through the player as unfelt while its client may refuse it: while the
   protection covers `players`, and after a removal until 2 s past the client's acknowledgement of it. Bullets that are
   still waiting to be judged when the protection comes are dropped.
-- Protection covers damage, not the gamemode's commands: `set_health` and `set_armor` set any value, including 0, which
+- Protection covers damage, not the game mode's commands: `set_health` and `set_armor` set any value, including 0, which
   kills a protected player.
 
 ### Lifetime and interface
@@ -86,7 +86,7 @@ when the explosion arrived, even if it applies the explosion a frame later.
 - A vehicle is not protected with its occupants: it can still be damaged and destroyed, and only its protected occupants
   survive the explosion. A vehicle has a protection of its own ([ADR 0134](0134-damage-proof-vehicles.md)).
 - Not covered, because it is not damage: the push of a ram or a blast, and falling off a bike after a collision.
-- A gamemode cannot refuse a single cause, such as falls alone.
+- A game mode cannot refuse a single cause, such as falls alone.
 - A protected player can still hurt others: protection is about the damage a player takes.
 
 ## Alternatives considered
@@ -99,8 +99,8 @@ when the explosion arrived, even if it applies the explosion a frame later.
   a vehicle that blew up, and it cannot tell who dealt the damage. Only its fire-proofing is used, for a player protected
   from both classes.
 - **Crediting a hit the victim applied before it received the protection.** It needs the protection's revision echoed
-  in every report for a window of one delivery, and the gamemode would see damage after it protected the player.
-- **Protection cleared by a respawn.** A spawn-protected or god-mode player would be exposed until the gamemode noticed;
-  respawning is the server's decision, not the gamemode's intent to end protection.
+  in every report for a window of one delivery, and the game mode would see damage after it protected the player.
+- **Protection cleared by a respawn.** A spawn-protected or god-mode player would be exposed until the game mode noticed;
+  respawning is the server's decision, not the game mode's intent to end protection.
 - **One class per cause (bullets, blows, fire, falls).** No use case needs more than "other players" and "the rest"
-  yet, and every class is one more rule for the gamemode to keep consistent.
+  yet, and every class is one more rule for the game mode to keep consistent.

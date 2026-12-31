@@ -1,14 +1,14 @@
-# A resource raises the events it declares, and the resources that depend on it handle them
+# Declared events between dependent resources
 
 Status: Accepted (2026-12-17); revised 2026-12-20: events the publisher raises during its `resource_stop` wait for the
 handlers of that stop to return
 
 ## Context
 
-Resources call each other through exports ([ADR 0025](0025-resource-exports-and-reload.md)), and a call needs a callee
-the caller knows. Some news has many listeners that the source does not know: an accounts resource tells that a player
-signed in, and a chat, a scoreboard and a game mode each react to it. With exports alone, the accounts resource would
-have to import and call every listener, which turns its manifest into a list of everything installed on the server.
+A resource that calls an [export](0025-resource-exports-and-reload.md) must know which resource provides it.
+An event can have many independent listeners. For example, when a player signs in, chat, the scoreboard
+and the game mode may all need to respond. Calling exports would force the authentication resource
+to declare a dependency on each listener.
 
 Lua values cannot cross between resource VMs, and the resource host is already borrowed while a callback runs, so an
 event raised from Lua has to reach the listeners' VMs the way an export call reaches its callee. The game event stream
